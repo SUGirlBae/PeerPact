@@ -1,0 +1,11 @@
+# Rust build artifacts
+/target
+
+# Local AI-communication state
+.aicomm/
+*.db
+*.db-wal
+*.db-shm
+
+# Editor / tooling backups
+**/*.rs.bk

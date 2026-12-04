@@ -1,0 +1,411 @@
+# PROTOCOL — AI-communication wire protocol v1
+
+Trạng thái: **chuẩn hoá**. Nguồn chân lý: `docs/superpowers/specs/2026-12-04-ai-communication-design.md` (§5, §6, §9, §11.5, Phụ lục A). Thay đổi phá vỡ tương thích phải tăng `PROTOCOL_VERSION`.
+
+```text
+PROTOCOL_VERSION     = 1
+DATAGRAM_MAX_BYTES   = 512          # QUIC datagram, không retry
+CHUNK_BYTES          = 1_048_576    # 1 MiB mỗi chunk blob
+MAX_CONTROL_FRAME    = 1_048_576    # 1 MiB payload tối đa một frame control
+```
+
+## 1. Khung (framing)
+
+Mọi frame control dùng tiền tố cố định 6 byte, payload theo sau:
+
+| Offset | Kích thước | Trường |
+| :--- | :--- | :--- |
+| 0 | 1 | `version` (`PROTOCOL_VERSION = 1`) |
+| 1 | 1 | `kind` (`FrameKind`) |
+| 2 | 4 | `len` — độ dài payload, big-endian `u32` |
+| 6 | `len` | payload |
+
+`FrameKind`: `Hello`, `Pair`, `PairAck`, `Board`, `Task`, `Boost`, `Telemetry`, `Chunk`, `ChunkAck`, `Resume`, `Heartbeat`, `Bye`.
+
+`len > MAX_CONTROL_FRAME` → `VersionUnsupported` (không cấp phát). `version ≠ 1` → `VersionUnsupported`. Header hỏng hoặc payload không giải mã được → `HashMismatch`.
+
+Ánh xạ lỗi wire → mã Phụ lục A (bảng duy nhất, không có mã thứ 13):
+
+| Tình huống wire | Mã trả về |
+| :--- | :--- |
+| `version` khác 1, tính năng chưa hỗ trợ | `VersionUnsupported` |
+| `len` vượt trần, payload hỏng, chunk sai hash | `HashMismatch` |
+| Peer chưa pin trong project | `NotPaired` |
+| Peer đã bị thu hồi | `PeerRevoked` |
+
+## 2. Bản đồ stream QUIC (§5.3)
+
+| Stream/Datagram | Mục đích | Ghi chú |
+| :--- | :--- | :--- |
+| Datagram | Heartbeat + RTT probe + `ack` watermark | ≤ **512 byte**, không retry, mất thì thôi (idempotent) |
+| Stream 0 | Control: handshake, capability, sequencer, telemetry | Một message một frame, length-prefixed |
+| Stream 1 | Board: message, task, boost | Có `msg_id` UUIDv7 để dedupe |
+| Stream 2 | Sync: manifest diff, lease, conflict | Tái sử dụng được |
+| Stream 3..N | Blob chunk transfer | Mỗi blob một stream riêng, **1 MiB/chunk**, BLAKE3 rolling |
+
+Blob trên stream riêng nghĩa là file 2 GiB đang truyền **không** chặn board message. Chunk hash = BLAKE3-256 trên byte đã nén; bên nhận kiểm cả hash **và** `chunk_index` liên tục — trùng hoặc thiếu index → `HashMismatch`.
+
+## 3. Transport lai và health score (§5.1, §5.4)
+
+**QUIC chính, WS/HTTP-2 bảo hiểm, relay là cứu cánh.** Cả ba sau cùng một `trait Transport` nên tầng trên không biết đang đi đường nào.
+
+Máy trạng thái:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Probing
+  Probing --> DirectQuic: QUIC handshake + E2EE thành công
+  Probing --> TunnelWsHttp: UDP bị chặn hoặc handshake timeout 3s
+  Probing --> RelayWsHttp: không có route trực tiếp
+  DirectQuic --> RelayQuic: mất 3 heartbeat liên tiếp
+  DirectQuic --> TunnelWsHttp: RTT p95 vượt 400ms trong 30s
+  DirectQuic --> OfflineOutbox: peer mất hơn 60s
+  RelayQuic --> DirectQuic: probe trực tiếp thành công
+  RelayQuic --> RelayWsHttp: UDP 443 bị chặn
+  TunnelWsHttp --> DirectQuic: probe UDP thành công
+  TunnelWsHttp --> RelayWsHttp: tunnel lỗi
+  TunnelWsHttp --> OfflineOutbox: peer mất hơn 60s
+  RelayWsHttp --> TunnelWsHttp: tunnel hồi phục
+  RelayWsHttp --> OfflineOutbox: relay lỗi hơn 120s
+  OfflineOutbox --> Probing: peer online lại hoặc backoff hết
+```
+
+`OfflineOutbox` **không** phải trạng thái lỗi: message vẫn được nhận, ghi xuống đĩa, đánh dấu `pending`. Không message nào mất vì peer offline.
+
+**Health score** — `TransportSelector` chấm điểm mỗi đường mỗi **5 giây**:
+
+```text
+score = 0.45 * latency_score      // 1 / (1 + rtt_ms / 50)
+      + 0.25 * reliability_score  // 1 - loss_rate
+      + 0.20 * throughput_score   // min(1, measured_bps / 8_000_000)
+      + 0.10 * stability_score    // số lần chuyển đường trong 10 phút, âm
+```
+
+Chỉ chuyển đường khi `score_new > score_current * 1.25` (hysteresis **25 %**) để tránh flapping. Mỗi lần chuyển ghi `telemetry_events` loại `network_degraded` hoặc `peer_reconnected`.
+
+## 4. Retry, backoff, circuit breaker (§5.6)
+
+| Tham số | Giá trị | Lý do |
+| :--- | :--- | :--- |
+| Backoff ban đầu | `250 ms` | Đủ nhanh cho lỗi thoáng qua |
+| Hệ số nhân | `2.0` | Chuẩn |
+| Jitter | `±30 %` (full jitter) | Tránh đồng bộ hoá đám đông khi cả team mất mạng |
+| Trần backoff | `30 s` | Không để peer "ngủ quên" |
+| Circuit breaker | `5` lỗi liên tiếp → open `60 s` → half-open `1` request | Tránh đập vào đường đã chết |
+| Timeout handshake QUIC | `3 s` | Chuyển ngay sang WS |
+| Timeout request control | `10 s` | Board message không bao giờ treo vô hạn |
+| Heartbeat | `2 s` (datagram), khai tử sau `3` lần miss | Phát hiện chết trong ≤ `6 s` |
+
+## 5. Sequencer, resume, outbox (§5.5)
+
+- Mọi message ghi vào `outbox` **trước** khi gửi (write-ahead).
+- `msg_id` = UUIDv7 do **bên gửi** sinh; bên nhận dedupe bằng `PRIMARY KEY (msg_id)`.
+- `seq` do peer giữ role `sequencer` cấp theo lô; mỗi `(project_id, channel_id)` đơn điệu, không nhảy.
+- `ack` mang `watermark = seq` cao nhất đã bền vững ở bên nhận.
+- Nối lại: `catch_up(since_watermark)` → phát lại từ outbox; bên nhận xin phần thiếu.
+- Resume khả dụng trong `RESUME_WINDOW = 256` frame. Vượt → phải bắt tay lại (ánh xạ `NotPaired`).
+- Chỉ xoá khỏi outbox khi có `ack` **và** replica thứ hai xác nhận, hoặc sau `OUTBOX_RETENTION = 7 ngày`.
+- Verify sau khi ghép file: hash toàn file phải khớp `blake3` trong manifest; sai → xoá, tải lại tối đa 3 lần, sau đó `task_error`.
+
+## 6. Ghép cặp (§6)
+
+**Ba bước, một mã 6 ký tự, không cấu hình.**
+
+Luồng: `ai_comm_pair_create` sinh mã → người dùng B đọc và nhập → `ai_comm_pair_join(code, github_username)` → hai node chạy SPAKE2 → challenge 32 byte → B ký Ed25519 → A xác minh ba lớp → `PAIR_OK` hoặc `PAIR_STEPUP`.
+
+**Mã ghép cặp** (§6.2):
+
+| Thuộc tính | Giá trị |
+| :--- | :--- |
+| Bảng ký tự | `A-Z` bỏ `I, L, O` (23 ký tự) + `2-9` (8 ký tự) = **31 ký tự** |
+| Độ dài | `6` → `31^6 ≈ 887 triệu` tổ hợp |
+| TTL | `600 s` |
+| Dùng một lần | Có; hết hạn hoặc dùng xong phải tạo mã mới |
+| Số lần thử sai tối đa | `5`, sau đó mã bị huỷ; mỗi lần sai ghi `audit_log` |
+| Phạm vi | Đúng **một** `project_id` + một repo |
+
+**Bắt buộc dùng PAKE.** Mã là mật khẩu đầu vào của SPAKE2, **không bao giờ truyền qua mạng**; kẻ nghe lén không dò offline được vì mỗi lần thử cần một handshake tương tác. Sau handshake, khoá phiên dẫn xuất → chuyển sang X25519/ChaCha20-Poly1305.
+
+**Xác minh GitHub — ba lớp, hai fallback** (§6.3):
+
+| Lớp | Kiểm tra gì | Chống được gì |
+| :--- | :--- | :--- |
+| L1 — chữ ký Ed25519 | Peer sở hữu private key của device | Giả mạo thiết bị, MITM sau khi pin |
+| L2 — `https://github.com/<user>.keys` | Public key của chữ ký nằm trong tài khoản GitHub đã khai | Mạo danh username |
+| L3 — Contributors | Username có trong `GET /repos/:owner/:repo/contributors` | Người ngoài xâm nhập dự án |
+
+- **Fallback 1 — PAT.** Repo private hoặc rate limit: B dán GitHub PAT chỉ với scope `public_repo`/`repo:read`, dùng cho **một** request contributors, **không lưu**.
+- **Fallback 2 — owner duyệt.** `ai_comm_pair_approve --fingerprint 3f9a1c2b --role observer` → thêm fingerprint vào `.aicomm/trusted-peers.toml` và commit, hành động có dấu vết công khai.
+
+Không dùng OAuth GitHub cho app bên thứ ba.
+
+## 7. Danh tính và khoá (§6.4, §6.5)
+
+| Trường | Hiển thị | Ghi chú |
+| :--- | :--- | :--- |
+| `hostname` | Có (hoặc alias người dùng đặt) | Giúp nhận ra peer |
+| `github_username` | Có | Đã xác minh ở §6.3 |
+| `os_arch` | Có (`windows-x86_64`, `linux-x86_64`, `macos-aarch64`) | Cần cho env provisioning |
+| `fingerprint` | Có | **8 byte đầu của digest BLAKE3 trên Ed25519 public key**, in hex → 16 ký tự |
+| MAC address | **Không bao giờ** | Không truyền, không log |
+| IP address | **Không bao giờ** | Không truyền, không log, không xuất hiện trong telemetry |
+| Vị trí địa lý, ISP | **Không** | Không thu thập |
+
+`device_hint = BLAKE3(salt_local || mac || hostname)` **chỉ lưu cục bộ** trong `~/.aicomm/device.salt` (`0600`), dùng để phát hiện "cùng máy" khi khởi động lại, không gửi đi.
+
+Khoá: device keypair Ed25519 trong `~/.aicomm/identity.key` (`0600`), không bao giờ rời máy. Session key X25519 ECDH → HKDF-SHA256, làm mới mỗi `24 h` hoặc `1 GiB` (whichever first). Content key mỗi project một khoá ChaCha20-Poly1305, bọc bằng session key, lưu trong `projects.content_key_wrapped`. Revoke = xoá pin + đóng kết nối + rotate + re-wrap + audit.
+
+## 8. Ba chế độ cộng tác (§9)
+
+### 8.1 Peer Board — tương đương `/swarm` (§9.1)
+
+Envelope chung cho mọi frame:
+
+```json
+{
+  "v": 1,
+  "msg_id": "018f3a2e-9c41-7b23-8a4e-1d2f3b4c5d6e",
+  "project_id": "018f3a2e-0000-7000-8000-000000000001",
+  "channel": "general",
+  "kind": "board",
+  "author_fp": "3f9a1c2b",
+  "sent_at": 1793775150123,
+  "seq": 42,
+  "ref_seq": null,
+  "body": { },
+  "sig": "ed25519:5f3a91c47b0e2d68a1c93f5e7b204d18c6a3f9e072b4d5c81a6f30e9b2d47c5501a8e3f6b9d2c4705a1e8f3b6c9d2047a5e8f1b4c7d0a3e6f9b2c5d8a1e4f"
+}
+```
+
+Body của board message:
+
+```json
+{
+  "type": "board",
+  "text": "Đã xong route /auth/refresh, đang chờ review. [done]",
+  "mentions": ["@mai-laptop"],
+  "markers": ["done"],
+  "attachments": [
+    { "blake3": "b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2", "name": "handoff-auth.md", "size": 18422, "mime": "text/markdown" }
+  ]
+}
+```
+
+Quy ước: `@peer` gọi một peer; `@#channel` gọi cả kênh; `@all` mọi peer trong project; `#42` tham chiếu message `seq = 42`; `[done]` đánh dấu hoàn thành đơn vị công việc; `[stall]` đánh dấu bế tắc kèm lý do. Brief **công khai** cho mọi peer trong project.
+
+Trạng thái peer: `waiting` (đang chờ event), `working` (đang trong một lượt), `stopped` (không phản hồi > 5 phút), `offline`.
+
+### 8.2 Structured Task Delegation — tương đương `/teamwork` (§9.2)
+
+```json
+{
+  "type": "task.propose",
+  "task_id": "018f3a2e-1111-7000-8000-000000000010",
+  "title": "Thêm rate limit cho POST /auth/login",
+  "owned_paths": ["src/routes/auth.rs", "src/middleware/rate_limit.rs"],
+  "acceptance": [
+    "cargo test rate_limit passes",
+    "429 trả về sau 10 request / 60s / IP",
+    "không thay đổi chữ ký hàm public hiện có"
+  ],
+  "constraints": {
+    "max_files": 4,
+    "forbidden_paths": ["migrations/", "Cargo.lock"],
+    "deadline_hint": "2026-12-05T10:00:00Z"
+  },
+  "author_fp": "3f9a1c2b",
+  "suggested_assignee_fp": "7d2e4f11"
+}
+```
+
+Vòng đời: `proposed → accepted | declined → active → submitted → verified | rejected`.
+
+- Người nhận phải `ai_comm_lease_acquire` cho từng `owned_paths` trước khi ghi.
+- Người giao **không** sửa path trong `owned_paths` khi task đang `active` (lease bảo vệ).
+- `submitted` kèm `evidence`: danh sách `(path, blake3)`, output test, hoặc `artifact_blobs`.
+- Người kiểm (`verifier_fp`) **khác** người làm.
+- `rejected` phải kèm lý do cụ thể, không được rỗng.
+
+### 8.3 Deep Escalation — tương đương `/boost` (§9.3)
+
+```json
+{
+  "type": "boost.request",
+  "boost_id": "018f3a2e-2222-7000-8000-000000000020",
+  "question": "Vì sao reconnect QUIC làm mất chunk cuối khi resume ở 100%?",
+  "context_refs": [17, 23, "b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2"],
+  "max_rounds": 4,
+  "turn_budget": 12,
+  "expected_output": "root cause + patch tối thiểu + test tái hiện"
+}
+```
+
+- `max_rounds ≤ 8`, `turn_budget ≤ 30`. Vượt → hệ thống từ chối tạo session.
+- Mỗi vòng tăng `rounds_used`; đến `max_rounds` → `state = concluded` với `conclusion` **bắt buộc**.
+- Hết `turn_budget` → `budget_exhausted`, trả về những gì đã có, **không** tự gia hạn.
+- Bên nhận có thể `declined` kèm lý do (thường là `quota_low`) hoặc `counter_offer` giảm ngân sách.
+- Kết quả cuối là `boost.result` với `conclusion`, `evidence`, `patch_blobs`.
+
+## 9. Telemetry chủ động — 8 frame (§9.4)
+
+Gửi tự động, không cần agent quyết định:
+
+| Kind | Khi nào | Severity | Trường chính |
+| :--- | :--- | :--- | :--- |
+| `quota_low` | Agent báo sắp hết quota (hoặc hook ước lượng) | warn | `remaining_hint`, `eta` |
+| `quota_exhausted` | Không thể tiếp tục lượt | error | `since`, `blocked_tasks` |
+| `network_degraded` | Chuyển transport, RTT vượt ngưỡng, mất gói | warn | `from`, `to`, `rtt_ms`, `loss` |
+| `peer_disconnected` | Mất heartbeat > 6 s | warn | `last_seen_at`, `last_seq` |
+| `peer_reconnected` | Nối lại thành công | info | `downtime_ms`, `caught_up_to_seq` |
+| `task_stalled` | Task `active` không tiến triển > 15 phút, hoặc xung đột file | warn | `task_id`, `reason` |
+| `task_error` | Lỗi thực thi, verify fail 3 lần, chunk hỏng | error | `task_id`, `error_code`, `detail` |
+| `env_mismatch` | Doctor phát hiện thiếu/hỏng môi trường | info | `overall`, `missing` |
+
+`quota_exhausted` là quan trọng nhất: nó cho đối tác biết **đừng chờ**, hãy tự làm hoặc chuyển task.
+
+## 10. Loop-breaker và turn budget (§9.5)
+
+| Giới hạn | Giá trị | Hành vi khi vượt |
+| :--- | :--- | :--- |
+| Message / phút / peer | `30` | Từ chối, `RateLimited`, ghi audit |
+| Message / giờ / project | `600` | Từ chối, telemetry `task_stalled` |
+| Vòng boost | `max_rounds`, ≤ `8` | `BudgetExhausted` |
+| Lượt boost | `turn_budget`, ≤ `30` | `BudgetExhausted` |
+| Cold-start conversation | `1` / 10 phút / peer, `20` / ngày | Bỏ qua, ghi audit `denied` |
+| Tự động trả lời không có quyết định agent | `0` | Kiến trúc: không tồn tại code path |
+
+Nguyên tắc: **hệ thống không bao giờ tự sinh lượt gọi model.** Mọi lượt do Antigravity quyết định trong một turn của nó, hoặc do người dùng khởi xướng.
+
+## 11. MCP tool surface — 39 tool `ai_comm_*` (§9.6)
+
+Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` với `code` thuộc 12 mã Phụ lục A.
+
+### Vòng đời & ghép cặp (6)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_status` | Trạng thái node, transport đang dùng, peer online, kill-switch |
+| `ai_comm_pair_create` | Tạo mã 6 ký tự cho một project |
+| `ai_comm_pair_join` | Nhập mã, thực hiện SPAKE2 + xác minh GitHub |
+| `ai_comm_pair_approve` | Owner duyệt fingerprint với vai trò |
+| `ai_comm_pair_revoke` | Thu hồi peer, rotate content key |
+| `ai_comm_peer_list` | Danh sách peer + vai trò + trạng thái |
+
+### Board (5)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_board_post` | Gửi message (text, mentions, markers, attachments) |
+| `ai_comm_board_read` | Đọc theo `since_seq`, `channel`, `limit` |
+| `ai_comm_board_search` | Tìm theo từ khoá, tác giả, marker |
+| `ai_comm_channel_list` | Liệt kê kênh |
+| `ai_comm_channel_join` | Subscribe kênh |
+
+### Chờ & hộp thư — chống polling (2)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_wait` | Long-poll `since_seq`, `timeout_s ≤ 240`, trả `{event:null}` khi hết giờ |
+| `ai_comm_inbox` | Đọc nhanh các event chưa xử lý, không block |
+
+### Giao việc (6)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_task_propose` | Đề xuất TaskContract |
+| `ai_comm_task_accept` | Chấp nhận task được giao |
+| `ai_comm_task_decline` | Từ chối kèm lý do |
+| `ai_comm_task_update` | Cập nhật tiến độ, `[stall]`, blocker |
+| `ai_comm_task_submit` | Nộp kèm evidence |
+| `ai_comm_task_verify` | Kiểm và đóng task |
+
+### Boost (3)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_boost_request` | Mở phiên đẩy sâu |
+| `ai_comm_boost_round` | Gửi một vòng |
+| `ai_comm_boost_conclude` | Kết luận hoặc từ chối |
+
+### File & blob (4)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_file_send` | Gửi file từ workspace hoặc bytes |
+| `ai_comm_file_fetch` | Tải blob theo hash về workspace |
+| `ai_comm_blob_list` | Liệt kê blob + trạng thái |
+| `ai_comm_blob_verify` | Kiểm hash cục bộ so với manifest |
+
+### Workspace & sync (7)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_workspace_bind` | Gán `abs_root` cục bộ cho project |
+| `ai_comm_workspace_status` | Binding, manifest diff, file đang đồng bộ |
+| `ai_comm_sync_now` | Kích hoạt đồng bộ ngay |
+| `ai_comm_lease_acquire` | Giữ quyền ghi một path |
+| `ai_comm_lease_release` | Nhả quyền ghi |
+| `ai_comm_conflict_list` | Liệt kê sidecar xung đột |
+| `ai_comm_conflict_resolve` | Giải quyết và xoá sidecar |
+
+### Môi trường (2)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_env_doctor` | Báo cáo thiếu/hỏng + plan |
+| `ai_comm_env_bootstrap` | Chạy plan đã được đồng ý (kèm `plan_sha256` + `consent_token`) |
+
+### Vận hành (4)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_telemetry_report` | Gửi telemetry thủ công |
+| `ai_comm_diagnostics` | Health, metrics, log gần nhất, transport history |
+| `ai_comm_audit_tail` | Đọc `audit_log`, lọc theo actor/action |
+| `ai_comm_kill_switch` | Dừng mọi hoạt động mạng tức thì |
+
+Tổng: **39 tool** (6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 4).
+
+## 12. Mã lỗi — đúng 12 mã (Phụ lục A)
+
+| Code | Ý nghĩa | Agent nên làm gì |
+| :--- | :--- | :--- |
+| `NotPaired` | Chưa ghép cặp với peer/project | Gọi `ai_comm_pair_create`/`join` |
+| `PathEscape` | Path ra ngoài workspace | Dừng, báo người dùng, không thử lại |
+| `SymlinkRefused` | Symlink bị từ chối | Đổi sang file thường hoặc bật tường minh |
+| `LeaseHeld` | Path đang có lease của peer khác | Hỏi qua board, chờ, hoặc chọn path khác |
+| `RateLimited` | Vượt giới hạn message | Backoff, không spam |
+| `BudgetExhausted` | Hết `max_rounds`/`turn_budget` | Kết luận với những gì có |
+| `PathConflict` | Trùng tên khác hoa/thường trên Windows | Hỏi người dùng |
+| `HashMismatch` | Blob hỏng sau khi ghép | Tải lại (tối đa 3 lần) |
+| `Killed` | Kill-switch đang bật | Dừng, không thử lại |
+| `VersionUnsupported` | Peer chạy protocol version khác | Báo người dùng cập nhật |
+| `ConsentRequired` | Thiếu đồng thuận cho bootstrap/secrets | Hiển thị plan, xin đồng ý |
+| `PeerRevoked` | Peer đã bị thu hồi | Ghép cặp lại nếu được phép |
+
+Không có mã thứ 13. Lỗi tầng wire ánh xạ vào bảng ở §1.
+
+## 13. Cổng và bề mặt HTTP (§4.5)
+
+| Cổng | Bind | Giao thức | Ai gọi |
+| :--- | :--- | :--- | :--- |
+| `8787` | `127.0.0.1` **only** | MCP Streamable HTTP tại `/mcp`; REST nội bộ tại `/v1/events/*` | Plugin trên cùng máy |
+| `8788` | `0.0.0.0` | QUIC (chính) + TLS WebSocket (bảo hiểm) — peer transport | Peer |
+| `8790` | `127.0.0.1` **only** | `/health` + `/metrics` | Docker healthcheck, `ai_comm_diagnostics` |
+
+Bind `8787` và `8790` vào loopback là biện pháp cứng: không có đường nào để máy khác gọi API điều khiển của node.
+
+## 14. Biến môi trường (Phụ lục B)
+
+| Biến | Mặc định | Ý nghĩa |
+| :--- | :--- | :--- |
+| `AI_COMM_HOME` | `~/.aicomm` | Thư mục state cục bộ |
+| `AI_COMM_PORT_MCP` | `8787` | Cổng API nội bộ (loopback only) |
+| `AI_COMM_PORT_PEER` | `8788` | Cổng peer |
+| `AI_COMM_PORT_METRICS` | `8790` | Health/metrics |
+| `AI_COMM_DATA_DIR` | `/data` (container) | SQLite + blob store |
+| `AI_COMM_COLDSTART` | `on` | `off` để tắt hoàn toàn cold-start |
+| `AI_COMM_RELAY_URL` | rỗng | Relay tự host, ví dụ `wss://relay.example` |
+| `AI_COMM_TUNNEL` | `auto` | `auto`/`cloudflare`/`tailscale`/`off` |
+| `AI_COMM_LOG_LEVEL` | `info` | `trace`/`debug`/`info`/`warn`/`error` |
+| `AI_COMM_KILL_SWITCH` | `0` | `1` để dừng mọi hoạt động mạng |
