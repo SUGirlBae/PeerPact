@@ -1,0 +1,21 @@
+[package]
+name = "aicomm-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Hybrid transport trait, health-based selector, backoff and resume window for ai-comm"
+
+[dependencies]
+aicomm-proto = { workspace = true }
+async-trait = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

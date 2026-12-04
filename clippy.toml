@@ -1,0 +1,5 @@
+# Alibaba AST invariant gate.
+# These thresholds are enforced by `cargo clippy` with `-D warnings`.
+
+avoid-breaking-exported-api = false
+disallowed-methods = []
