@@ -1,0 +1,31 @@
+# Build-context exclusions shipped with the image in this directory.
+#
+# Honest note on where Docker reads this: Docker only honours a `.dockerignore`
+# at the *root of the build context*, and the context this Dockerfile needs is the
+# repository root (the build stage copies `Cargo.toml`, `rust-toolchain.toml`, and
+# `crates/`). So this file is the canonical exclusion list kept beside the
+# Dockerfile it belongs to — a root-level copy with the same contents is what
+# actually filters a `docker build .` from the repository root.
+#
+# Paths are written relative to that root.
+#
+# Two entries are not housekeeping:
+#   * `*.db`, `*.db-wal`, `*.db-shm` keep a developer's live SQLite board out of
+#     the image. A stale WAL baked into a layer is a corrupted board at run time.
+#   * `.scratch` keeps local probe output out, so an image built on one machine
+#     matches one built on another.
+#
+# Nothing here is a build input: `crates/`, `Cargo.toml`, `Cargo.lock*`,
+# `rust-toolchain.toml`, and `container/` must stay in the context.
+
+.git
+.github
+target
+docs
+plugin
+.scratch
+node_modules
+
+*.db
+*.db-wal
+*.db-shm

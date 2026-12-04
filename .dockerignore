@@ -1,0 +1,33 @@
+# Build-context exclusions — root copy.
+#
+# This is the file Docker actually reads. `container/Dockerfile` needs the
+# repository root as its build context (its build stage copies `Cargo.toml`,
+# `rust-toolchain.toml`, and `crates/`), and Docker honours a `.dockerignore`
+# only when it sits at the root of the context. That is why this file exists
+# alongside `container/.dockerignore`, which carries the same list and documents
+# the same intent for anyone building from inside `container/`.
+#
+# Paths are relative to this directory, which is the context root.
+#
+# Nothing listed here is a build input. The build needs `Cargo.toml`,
+# `Cargo.lock*`, `rust-toolchain.toml`, `crates/`, and `container/`; everything
+# below is either a local artifact, a non-Rust tree, or a file that must never be
+# baked into an image.
+#
+# Two entries are not housekeeping:
+#   * `*.db`, `*.db-wal`, `*.db-shm` keep a developer's live SQLite board out of
+#     the image. A stale WAL baked into a layer is a corrupted board at run time.
+#   * `.scratch` keeps local probe output out, so an image built on one machine
+#     matches one built on another.
+
+.git
+.github
+target
+docs
+plugin
+.scratch
+node_modules
+
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,19 @@
+{
+  "ai-comm-events": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/wait-event.mjs --arm",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/wait-event.mjs --drain",
+        "timeout": 5
+      }
+    ]
+  }
+}

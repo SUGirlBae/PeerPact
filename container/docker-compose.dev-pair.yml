@@ -1,0 +1,135 @@
+# Two-node E2E pair. This is the fixture the spec refers to in §11.1 and §11.6:
+#
+#   docker compose -f container/docker-compose.dev-pair.yml up --abort-on-container-exit
+#
+# What it builds is the smallest topology that exercises a real pair:
+#
+#   alice  node, own data volume, reaches bob directly and relay by name
+#   bob    node, own data volume, reaches alice directly and relay by name
+#   relay  relay role, forwards opaque frames between the two
+#
+# Three deliberate choices:
+#
+#   * Nothing is published to the host. Every service keeps its ports on the
+#     internal bridge and is reached by service name, so a pair run never
+#     collides with the single-node stack in `docker-compose.yml`, with a second
+#     concurrent pair run, or with anything else already bound on the host. The
+#     E2E driver works from inside the network (`docker compose exec` / `run`).
+#   * The network is `internal: true`. A pair test that can quietly reach the
+#     public internet is not testing the pair; it is testing the internet. The
+#     relay and both peers must find each other on this bridge or fail loudly.
+#   * Each node has its own named volume. Sharing one would make the test pass for
+#     the wrong reason: two replicas that are really one database always converge.
+#
+# The pairing code is not pre-seeded. Pairing is a protocol step (§6.1), so the
+# fixture starts in the pre-pair state and the E2E driver runs it.
+
+services:
+  alice:
+    build:
+      context: ..
+      dockerfile: container/Dockerfile
+      target: node
+    image: aicomm-node:local
+    container_name: aicomm-dev-alice
+    restart: "no"
+    environment:
+      AI_COMM_ROLE: node
+      AI_COMM_DATA_DIR: /data
+      AI_COMM_LOG_LEVEL: debug
+      AI_COMM_PORT_MCP: "8787"
+      AI_COMM_PORT_PEER: "8788"
+      AI_COMM_PORT_METRICS: "8790"
+      AI_COMM_RELAY_URL: "ws://relay:8788"
+      AI_COMM_COLDSTART: "off"
+    expose:
+      - "8787"
+      - "8788"
+      - "8790"
+    volumes:
+      - alice-data:/data
+    networks:
+      - pair
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 5
+
+  bob:
+    build:
+      context: ..
+      dockerfile: container/Dockerfile
+      target: node
+    image: aicomm-node:local
+    container_name: aicomm-dev-bob
+    restart: "no"
+    environment:
+      AI_COMM_ROLE: node
+      AI_COMM_DATA_DIR: /data
+      AI_COMM_LOG_LEVEL: debug
+      AI_COMM_PORT_MCP: "8787"
+      AI_COMM_PORT_PEER: "8788"
+      AI_COMM_PORT_METRICS: "8790"
+      AI_COMM_RELAY_URL: "ws://relay:8788"
+      AI_COMM_COLDSTART: "off"
+    expose:
+      - "8787"
+      - "8788"
+      - "8790"
+    volumes:
+      - bob-data:/data
+    networks:
+      - pair
+    depends_on:
+      relay:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 5
+
+  relay:
+    build:
+      context: ..
+      dockerfile: container/Dockerfile
+      target: relay
+    image: aicomm-relay:local
+    container_name: aicomm-dev-relay
+    restart: "no"
+    environment:
+      AI_COMM_ROLE: relay
+      AI_COMM_DATA_DIR: /data
+      AI_COMM_LOG_LEVEL: debug
+      # The relay serves health on its peer port (§4.5), so the healthcheck in
+      # the image asks the same port the peers connect to.
+      AI_COMM_PORT_PEER: "8788"
+    expose:
+      - "8788"
+    volumes:
+      - relay-data:/data
+    networks:
+      - pair
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 10s
+      timeout: 3s
+      start_period: 15s
+      retries: 5
+
+networks:
+  pair:
+    name: aicomm-dev-pair
+    driver: bridge
+    internal: true
+
+volumes:
+  alice-data:
+    name: aicomm-dev-alice-data
+  bob-data:
+    name: aicomm-dev-bob-data
+  relay-data:
+    name: aicomm-dev-relay-data
