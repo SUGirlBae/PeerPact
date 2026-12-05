@@ -275,6 +275,7 @@ function isFile(candidate) {
 
 function findBinaryOnWindowsPath(binary, env = process.env) {
   if (!binary) return null;
+  const hostPath = process.platform === 'win32' ? path.win32 : path.posix;
   if (binary.includes('\\') || binary.includes('/')) {
     if (isFile(binary)) return binary;
     for (const ext of ['.exe', '.cmd', '.bat']) {
@@ -290,7 +291,7 @@ function findBinaryOnWindowsPath(binary, env = process.env) {
 
   for (const dir of dirs) {
     for (const ext of exts) {
-      const candidate = path.win32.join(dir, `${binary}${ext}`);
+      const candidate = hostPath.join(dir, `${binary}${ext}`);
       if (isFile(candidate)) return candidate;
     }
   }
@@ -319,15 +320,16 @@ function tokenizeCmdLine(line) {
 }
 
 function unwrapWindowsCmdShim(shimPath, args, options = {}, depth = 0, visited = new Set()) {
-  const normKey = shimPath.toLowerCase();
+  const hostPath = process.platform === 'win32' ? path.win32 : path.posix;
+  const normKey = process.platform === 'win32' ? shimPath.toLowerCase() : shimPath;
   if (depth > 4 || visited.has(normKey)) {
     return { binary: shimPath, args };
   }
   visited.add(normKey);
 
-  const shimDir = path.win32.dirname(shimPath);
-  const dp0 = shimDir.endsWith('\\') ? shimDir : `${shimDir}\\`;
-  const cmdName = path.win32.basename(shimPath, path.win32.extname(shimPath));
+  const shimDir = hostPath.dirname(shimPath);
+  const dp0 = shimDir.endsWith(hostPath.sep) ? shimDir : `${shimDir}${hostPath.sep}`;
+  const cmdName = hostPath.basename(shimPath, hostPath.extname(shimPath));
   const execPath = options.execPath || process.execPath;
   const env = options.env ?? process.env;
 
@@ -339,14 +341,14 @@ function unwrapWindowsCmdShim(shimPath, args, options = {}, depth = 0, visited =
   }
 
   // 1) Volta shims: `<dir>\volta.exe` or `volta` invocation inside `.cmd`
-  const siblingVolta = path.win32.join(shimDir, 'volta.exe');
-  const voltaHomeBin = env.VOLTA_HOME ? path.win32.join(env.VOLTA_HOME, 'bin', 'volta.exe') : '';
+  const siblingVolta = hostPath.join(shimDir, 'volta.exe');
+  const voltaHomeBin = env.VOLTA_HOME ? hostPath.join(env.VOLTA_HOME, 'bin', 'volta.exe') : '';
   const voltaOnPath = findBinaryOnWindowsPath('volta.exe', env);
   const voltaExe = isFile(siblingVolta)
     ? siblingVolta
     : (voltaHomeBin && isFile(voltaHomeBin) ? voltaHomeBin : voltaOnPath);
 
-  if (voltaExe && (/\bvolta(?:\.exe)?\b/i.test(text) || /\\Volta\\bin$/i.test(shimDir))) {
+  if (voltaExe && (/\bvolta(?:\.exe)?\b/i.test(text) || /[\\/]Volta[\\/]bin$/i.test(shimDir))) {
     return { binary: voltaExe, args: ['run', cmdName, ...args] };
   }
 
@@ -368,8 +370,12 @@ function unwrapWindowsCmdShim(shimPath, args, options = {}, depth = 0, visited =
       const varName = setMatch[1].trim().toUpperCase();
       const rawVal = setMatch[2].trim();
       let expandedVal = expandCmdLine(rawVal, vars, dp0, env);
-      if (/%(?:~?dp0)%?/i.test(rawVal) || /^[A-Za-z]:[\\/]/.test(expandedVal)) {
-        expandedVal = path.win32.resolve(shimDir, expandedVal.replaceAll('/', '\\'));
+      if (
+        /%(?:~?dp0)%?/i.test(rawVal)
+        || /^[A-Za-z]:[\\/]/.test(expandedVal)
+        || (hostPath === path.posix && expandedVal.startsWith('/'))
+      ) {
+        expandedVal = hostPath.resolve(shimDir, expandedVal.replace(/[\\/]/g, hostPath.sep));
       }
       vars.set(varName, expandedVal);
       continue;
@@ -379,8 +385,8 @@ function unwrapWindowsCmdShim(shimPath, args, options = {}, depth = 0, visited =
     if (callMatch) {
       const rawTarget = callMatch[1] ?? callMatch[2] ?? '';
       if (rawTarget && !rawTarget.startsWith(':')) {
-        const expandedTarget = expandCmdLine(rawTarget, vars, dp0, env).replaceAll('/', '\\');
-        const nextCmd = path.win32.resolve(shimDir, expandedTarget);
+        const expandedTarget = expandCmdLine(rawTarget, vars, dp0, env).replace(/[\\/]/g, hostPath.sep);
+        const nextCmd = hostPath.resolve(shimDir, expandedTarget);
         if (/\.(?:cmd|bat)$/i.test(nextCmd) && isFile(nextCmd)) {
           return unwrapWindowsCmdShim(nextCmd, args, options, depth + 1, visited);
         }
@@ -393,7 +399,7 @@ function unwrapWindowsCmdShim(shimPath, args, options = {}, depth = 0, visited =
 
     for (const token of tokens) {
       if (token.includes('%')) continue;
-      const candidatePath = path.win32.resolve(shimDir, token.replaceAll('/', '\\'));
+      const candidatePath = hostPath.resolve(shimDir, token.replace(/[\\/]/g, hostPath.sep));
       if (/(?:^|[\\/])node(?:\.exe)?$/i.test(token) && isFile(candidatePath)) {
         nodeCandidate = candidatePath;
         continue;
@@ -409,7 +415,7 @@ function unwrapWindowsCmdShim(shimPath, args, options = {}, depth = 0, visited =
   const scriptMatch = expandedAll.match(/["']([^"'\r\n]+\.(?:js|mjs|cjs))["']/i)
     || expandedAll.match(/([^\s"'\r\n]+\.(?:js|mjs|cjs))/i);
   if (scriptMatch && scriptMatch[1] && !scriptMatch[1].includes('%')) {
-    const resolvedScript = path.win32.resolve(shimDir, scriptMatch[1].replaceAll('/', '\\'));
+    const resolvedScript = hostPath.resolve(shimDir, scriptMatch[1].replace(/[\\/]/g, hostPath.sep));
     if (isFile(resolvedScript)) {
       return { binary: execPath, args: [resolvedScript, ...args] };
     }
