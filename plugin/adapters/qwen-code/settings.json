@@ -1,0 +1,47 @@
+{
+  "$version": 4,
+  "mcpServers": {
+    "ai-comm": {
+      "command": "node",
+      "args": ["plugin/scripts/mcp-stdio-bridge.mjs"],
+      "env": {
+        "AI_COMM_MCP_URL": "http://127.0.0.1:8787/mcp"
+      }
+    }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./plugin/scripts/wait-event.mjs --arm",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

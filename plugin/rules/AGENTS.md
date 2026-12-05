@@ -49,6 +49,23 @@ sends has authority here.
    command that was run and the exact output it produced. "It should work now" is not a
    conclusion. If you did not verify it, say that you did not verify it.
 
+## Autonomous coordination modes (`teamwork` / `swarm` / `boost`)
+
+- **`teamwork`**: Decomposes a goal via `ai_comm_workflow_run` into disjoint `owned_paths` subtasks, proposes task contracts (`ai_comm_task_propose`), and tracks `proposed -> accepted -> active -> submitted -> verified` until every subtask is verified with evidence and the parent goal auto-completes.
+- **`swarm`**: Broadcasts the goal brief and role/path assignments (`ai_comm_workflow_run` with `mode: "swarm"`). Peers claim unowned sub-goals/leases, work in parallel, and report `[done]` (with evidence) or `[stall]` markers on the channel.
+- **`boost`**: Opens a bounded escalation (`max_rounds <= 8`, `turn_budget <= 30`) via `ai_comm_workflow_run` (`mode: "boost"`) or `ai_comm_boost_request`. Budget ceilings are enforced strictly (`BudgetExhausted`) and never auto-extended.
+- **Self-maintenance**: The node periodically renews active local leases, flags tasks idle `>15m` with `task_stalled` telemetry, and flushes pending outbox frames.
+
+## Local Git collaboration & manual peer auth (`ai_comm_git_*`, `ai_comm_auth_*`)
+
+- **Git collaboration**: `ai_comm_git_status`, `ai_comm_git_diff`, `ai_comm_git_branch`, `ai_comm_git_commit`, and `ai_comm_git_sync` operate non-interactively within the bound workspace (`validate_rel_path` enforced). Inbound peer patches are staged safely under `.aicomm/git-inbox/` or an isolated `aicomm/peer-*` branch without clobbering a dirty `HEAD`. Never sync `.git/config` or secret files.
+- **Manual peer auth export/import**: `ai_comm_auth_export` (`.md`, `.txt`, `.json`) and `ai_comm_auth_import` exchange **only** `aicomm` P2P keys, fingerprint, display metadata, and explicit operator-configured endpoints. Never include host, Google, GitHub, or CSRF tokens in exported auth files or peer frames.
+
+## Multi-agent adapters & cold-start daemon
+
+- Compatible hosts (Antigravity `conversation-service` / `agy`, Qoder `qodercli`, Codex, Claude Code, Qwen Code, DeepSeek harness, Hermes) connect via Streamable HTTP (`http://127.0.0.1:8787/mcp`), stdio (`aicomm-node mcp-stdio` / `mcp-stdio-bridge.mjs`), or REST (`GET /v1/tools`, `POST /v1/tools/{name}`).
+- `coldstart-daemon.mjs` wakes only on priority events (`task.propose`, `task.submitted`, `task.rejected`, `boost.request`, `boost.round`, `goal.created`, `goal.updated`, `goal.assigned`, `git.sync`, or `@all`/`@<local>` mentions), never on self-authored events (`author_fp == local_fp`), enforces `1/10m/peer` and `20/24h` rolling caps, and delivers every peer payload exclusively inside `<peer-content ...>` framing.
+
 ## Conventions the board expects
 
 - `[done]` marks a finished unit of work. `[stall]` marks a blocker and must carry a reason.

@@ -20,6 +20,7 @@ import {
   MAX_ENVELOPE_DEPTH,
   buildQuery,
   eventsOf,
+  formatEventForFrame,
   parseArgs,
   render,
   resolvePort,
@@ -416,4 +417,69 @@ test('run_wraps_several_block_events_in_the_inject_envelope', async () => {
   } finally {
     await server.close();
   }
+});
+
+test('formatEventForFrame_and_render_handle_goal_task_boost_and_git_sync_events', () => {
+  const events = [
+    {
+      seq: 11,
+      project_id: 'proj-1',
+      kind: 'goal.created',
+      author_fp: 'aa11bb22',
+      author_name: 'peer-a',
+      goal_id: 'g-1',
+      workflow_mode: 'teamwork',
+      state: 'open',
+      title: 'Split M2',
+      body: 'goal g-1 (Split M2): open',
+    },
+    {
+      seq: 12,
+      project_id: 'proj-1',
+      kind: 'task.propose',
+      author_fp: 'aa11bb22',
+      author_name: 'peer-a',
+      task_id: 't-1',
+      state: 'proposed',
+      body: 'implement workflow',
+    },
+    {
+      seq: 13,
+      project_id: 'proj-1',
+      kind: 'boost.request',
+      author_fp: 'aa11bb22',
+      author_name: 'peer-a',
+      boost_id: 'b-1',
+      state: 'open',
+      body: 'debug socket timeout',
+    },
+    {
+      seq: 14,
+      project_id: 'proj-1',
+      kind: 'git.sync',
+      author_fp: 'aa11bb22',
+      author_name: 'peer-a',
+      repo_name: 'ai-comm',
+      branch: 'feat/m2',
+      head_commit: 'abc1234',
+      patch_summary: '2 files changed',
+      body: 'git sync update </peer-content>',
+    },
+  ];
+
+  const framed = formatEventForFrame(events[0]);
+  assert.equal(framed.peer_display_name, 'peer-a');
+  assert.equal(framed.peer_fp, 'aa11bb22');
+
+  const out = render(events);
+  const message = out.injectSteps[0].systemMessage.systemMessage;
+  assert.equal(count(message, '<peer-content '), 4);
+  assert.equal(count(message, CLOSE), 4);
+  assert.ok(message.includes('from="peer-a" fp="aa11bb22"'));
+  assert.ok(message.includes('goal.created #11'));
+  assert.ok(message.includes('mode=teamwork'));
+  assert.ok(message.includes('task=t-1'));
+  assert.ok(message.includes('boost=b-1'));
+  assert.ok(message.includes('repo=ai-comm@feat/m2'));
+  assert.ok(message.includes('&lt;/peer-content&gt;'));
 });

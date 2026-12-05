@@ -121,6 +121,98 @@ export function eventsOf(payload) {
 }
 
 /**
+ * Normalise a node `Event` (or structured goal/task/boost/git.sync event)
+ * into the shape `wrapPeerContent` reads, preserving legacy test shapes.
+ *
+ * @param {unknown} event Raw event from `/v1/events/pending` or `/v1/events/next`.
+ * @returns {Record<string, unknown>} Normalised event for [`wrapPeerContent`].
+ */
+export function formatEventForFrame(event) {
+  if (!event || typeof event !== 'object') return event;
+  const ev = event;
+  const kind = typeof ev.kind === 'string' ? ev.kind.trim() : '';
+  const hasNodeFields = typeof ev.author_name === 'string'
+    || typeof ev.author_fp === 'string'
+    || typeof ev.body === 'string';
+  const hasStructuredFields = typeof ev.goal_id === 'string'
+    || typeof ev.task_id === 'string'
+    || typeof ev.boost_id === 'string'
+    || typeof ev.repo_name === 'string'
+    || typeof ev.bundle_hash === 'string';
+
+  if (typeof ev.text === 'string' && !hasNodeFields && !hasStructuredFields) {
+    return ev;
+  }
+
+  let baseText = typeof ev.text === 'string'
+    ? ev.text
+    : typeof ev.body === 'string'
+      ? ev.body
+      : ev.body && typeof ev.body === 'object' && typeof ev.body.text === 'string'
+        ? ev.body.text
+        : '';
+
+  const details = [];
+  if (kind.startsWith('goal.') || typeof ev.goal_id === 'string') {
+    const parts = [
+      typeof ev.goal_id === 'string' && !baseText.includes(ev.goal_id) ? `goal=${ev.goal_id}` : '',
+      typeof ev.workflow_mode === 'string' ? `mode=${ev.workflow_mode}` : '',
+      typeof ev.state === 'string' ? `state=${ev.state}` : '',
+      typeof ev.assigned_to === 'string' && ev.assigned_to !== '' ? `assigned=${ev.assigned_to}` : '',
+    ].filter(Boolean);
+    if (parts.length > 0) details.push(`[${parts.join(' ')}]`);
+    if (typeof ev.title === 'string' && ev.title !== '' && !baseText.includes(ev.title)) {
+      details.push(ev.title);
+    }
+  } else if (kind.startsWith('task.') || typeof ev.task_id === 'string') {
+    const parts = [
+      typeof ev.task_id === 'string' && !baseText.includes(ev.task_id) ? `task=${ev.task_id}` : '',
+      typeof ev.state === 'string' ? `state=${ev.state}` : '',
+    ].filter(Boolean);
+    if (parts.length > 0) details.push(`[${parts.join(' ')}]`);
+    if (typeof ev.title === 'string' && ev.title !== '' && !baseText.includes(ev.title)) {
+      details.push(ev.title);
+    }
+  } else if (kind.startsWith('boost.') || typeof ev.boost_id === 'string') {
+    const parts = [
+      typeof ev.boost_id === 'string' && !baseText.includes(ev.boost_id) ? `boost=${ev.boost_id}` : '',
+      typeof ev.state === 'string' ? `state=${ev.state}` : '',
+    ].filter(Boolean);
+    if (parts.length > 0) details.push(`[${parts.join(' ')}]`);
+  } else if (kind === 'git.sync' || typeof ev.repo_name === 'string') {
+    const repo = typeof ev.repo_name === 'string' ? ev.repo_name : '';
+    const branch = typeof ev.branch === 'string' ? ev.branch : '';
+    const commit = typeof ev.head_commit === 'string' ? ev.head_commit : '';
+    const parts = [
+      repo ? `repo=${repo}${branch ? `@${branch}` : ''}` : '',
+      commit && !baseText.includes(commit) ? `commit=${commit}` : '',
+      typeof ev.patch_summary === 'string' && ev.patch_summary !== '' && !baseText.includes(ev.patch_summary)
+        ? ev.patch_summary
+        : '',
+    ].filter(Boolean);
+    if (parts.length > 0) details.push(`[${parts.join(' ')}]`);
+  }
+
+  if (typeof ev.project_id === 'string' && ev.project_id !== '' && !baseText.includes(ev.project_id)) {
+    details.unshift(`project=${ev.project_id}`);
+  }
+
+  if (details.length > 0) {
+    const suffix = details.join(' ');
+    baseText = baseText === '' ? suffix : `${baseText}\n${suffix}`;
+  }
+
+  const out = { ...ev, text: baseText };
+  if (typeof out.peer_display_name !== 'string' && typeof ev.author_name === 'string' && ev.author_name.trim() !== '') {
+    out.peer_display_name = ev.author_name;
+  }
+  if (typeof out.peer_fp !== 'string' && typeof ev.author_fp === 'string' && ev.author_fp.trim() !== '') {
+    out.peer_fp = ev.author_fp;
+  }
+  return out;
+}
+
+/**
  * Render events as the hook envelope the host understands.
  *
  * @param {object[]} events Peer events.
@@ -133,7 +225,7 @@ export function render(events) {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: list.map((e) => wrapPeerContent(e)).join('\n'),
+          systemMessage: list.map((e) => wrapPeerContent(formatEventForFrame(e))).join('\n'),
         },
       },
     ],

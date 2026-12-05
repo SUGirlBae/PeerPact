@@ -1,0 +1,129 @@
+{
+  "schema": 1,
+  "protocol_version": 1,
+  "mcp_http_url": "http://127.0.0.1:8787/mcp",
+  "rest_base_url": "http://127.0.0.1:8787",
+  "stdio_transports": {
+    "windows": {
+      "command": "node",
+      "args": ["plugin/scripts/mcp-stdio-bridge.mjs"]
+    },
+    "linux_wsl": {
+      "command": "aicomm-node",
+      "args": ["mcp-stdio"]
+    }
+  },
+  "adapters": {
+    "antigravity": {
+      "id": "agy",
+      "display_name": "Google Antigravity",
+      "transports": ["http", "stdio", "conversation-service"],
+      "config_paths": {
+        "mcp": "plugin/mcp_config.json",
+        "hooks": "plugin/hooks.json",
+        "rules": "plugin/rules/AGENTS.md",
+        "skill": "plugin/skills/ai-comm/SKILL.md"
+      },
+      "cli": {
+        "binary": "agy",
+        "args_template": ["-p", "{framed_prompt}"]
+      }
+    },
+    "qoder": {
+      "id": "qodercli",
+      "display_name": "Qoder CLI / IDE",
+      "transports": ["stdio", "http"],
+      "config_paths": {
+        "mcp": "plugin/adapters/qoder/mcp.json",
+        "hooks": "plugin/adapters/qoder/hooks.json",
+        "adapter": "plugin/adapters/qoder/adapter.mjs",
+        "installer": "plugin/adapters/qoder/install.mjs",
+        "host_user_settings": "~/.qoder/settings.json",
+        "host_project_mcp": ".mcp.json"
+      },
+      "cli": {
+        "binary": "qodercli",
+        "args_template": [
+          "--mcp-config",
+          "{mcp_config}",
+          "--no-session-persistence",
+          "-o",
+          "json",
+          "-p",
+          "--",
+          "{framed_prompt}"
+        ]
+      }
+    },
+    "codex": {
+      "id": "codex",
+      "display_name": "OpenAI Codex CLI",
+      "transports": ["stdio", "http"],
+      "config_paths": {
+        "mcp": "plugin/adapters/codex/config.toml",
+        "adapter": "plugin/adapters/codex/adapter.mjs",
+        "host_user_config": "~/.codex/config.toml"
+      },
+      "cli": {
+        "binary": "codex",
+        "args_template": ["exec", "{framed_prompt}"]
+      }
+    },
+    "claude-code": {
+      "id": "claude",
+      "display_name": "Claude Code",
+      "transports": ["http", "stdio"],
+      "config_paths": {
+        "mcp": "plugin/adapters/claude-code/.mcp.json",
+        "hooks": "plugin/adapters/claude-code/hooks.json",
+        "adapter": "plugin/adapters/claude-code/adapter.mjs",
+        "host_project_mcp": ".mcp.json"
+      },
+      "cli": {
+        "binary": "claude",
+        "args_template": ["-p", "{framed_prompt}"]
+      }
+    },
+    "qwen-code": {
+      "id": "qwen",
+      "display_name": "Qwen Code",
+      "transports": ["stdio", "http"],
+      "config_paths": {
+        "settings": "plugin/adapters/qwen-code/settings.json",
+        "adapter": "plugin/adapters/qwen-code/adapter.mjs",
+        "host_user_settings": "~/.qwen/settings.json"
+      },
+      "cli": {
+        "binary": "qwen",
+        "args_template": ["-p", "{framed_prompt}"]
+      }
+    },
+    "deepseek": {
+      "id": "deepseek",
+      "display_name": "DeepSeek Tool Harness",
+      "transports": ["rest", "stdio"],
+      "config_paths": {
+        "tools_schema": "plugin/adapters/deepseek/tools-openai.json",
+        "adapter": "plugin/adapters/deepseek/adapter.mjs"
+      },
+      "cli": {
+        "binary": "node",
+        "args_template": ["plugin/adapters/deepseek/adapter.mjs", "--prompt", "{framed_prompt}"]
+      }
+    },
+    "hermes": {
+      "id": "hermes",
+      "display_name": "Hermes Agent",
+      "transports": ["stdio", "http", "rest"],
+      "config_paths": {
+        "skill": "plugin/adapters/hermes/SKILL.md",
+        "mcp": "plugin/adapters/hermes/mcp_config.json",
+        "adapter": "plugin/adapters/hermes/adapter.mjs"
+      },
+      "cli": {
+        "binary": "hermes",
+        "args_template": ["-z", "{framed_prompt}"]
+      }
+    }
+  }
+}

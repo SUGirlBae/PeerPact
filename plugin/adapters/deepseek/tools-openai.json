@@ -1,0 +1,877 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_status",
+      "description": "Node state, active transport, online peers, kill switch",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_pair_create",
+      "description": "Mint a six-character pairing code for a project",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "description": "project_id (required)" },
+          "role": { "type": "string", "description": "Default role for the joining peer (owner, collaborator, observer)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["project_id"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_pair_join",
+      "description": "Enter a code, run SPAKE2 and verify the GitHub identity",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string", "description": "code (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "response": { "type": "string", "description": "Serialized PairingResponse JSON for round 2" },
+          "github_username": { "type": "string", "description": "Optional GitHub username label" },
+          "repo": { "type": "string", "description": "Optional owner/repo slug" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["code"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_pair_approve",
+      "description": "Owner approves a fingerprint with a role",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "fingerprint": { "type": "string", "description": "fingerprint (required)" },
+          "role": { "type": "string", "description": "role (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["fingerprint", "role"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_pair_revoke",
+      "description": "Revoke a peer and rotate the project content key",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "fingerprint": { "type": "string", "description": "fingerprint (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["fingerprint"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_peer_list",
+      "description": "List peers with role and state",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_board_post",
+      "description": "Post a message with text, mentions, markers and attachments",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string", "description": "text (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "channel": { "type": "string", "description": "Board channel name" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["text"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_board_read",
+      "description": "Read by since_seq, channel and limit",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "channel": { "type": "string", "description": "Board channel name" },
+          "since_seq": { "type": "integer", "description": "Read messages with seq greater than since_seq" },
+          "limit": { "type": "integer", "description": "Maximum messages to return" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_board_search",
+      "description": "Search by keyword, author or marker",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "query (required)" },
+          "limit": { "type": "integer", "description": "Maximum matching messages" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["query"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_channel_list",
+      "description": "List channels",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_channel_join",
+      "description": "Subscribe to a channel",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "channel": { "type": "string", "description": "channel (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["channel"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_wait",
+      "description": "Long-poll since_seq for at most 240 s, then return null",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "since_seq": { "type": "integer", "description": "Event sequence cursor" },
+          "timeout_s": { "type": "integer", "description": "Maximum wait seconds (0..240)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_inbox",
+      "description": "Read unprocessed events without blocking",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "since_seq": { "type": "integer", "description": "Event sequence cursor" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_task_propose",
+      "description": "Propose a TaskContract",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string", "description": "title (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "owned_paths": { "type": "array", "description": "Disjoint workspace relative paths owned by task" },
+          "acceptance": { "type": "array", "description": "Acceptance checks" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["title"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_task_accept",
+      "description": "Accept an assigned task",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string", "description": "task_id (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["task_id"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_task_decline",
+      "description": "Decline a task with a reason",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string", "description": "task_id (required)" },
+          "reason": { "type": "string", "description": "reason (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["task_id", "reason"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_task_update",
+      "description": "Update progress, [stall] or blocker",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string", "description": "task_id (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["task_id"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_task_submit",
+      "description": "Submit with evidence",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string", "description": "task_id (required)" },
+          "evidence": { "type": "string", "description": "evidence (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["task_id", "evidence"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_task_verify",
+      "description": "Verify and close a task",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string", "description": "task_id (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["task_id"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_boost_request",
+      "description": "Open a deep-escalation session",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": { "type": "string", "description": "question (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "responder_fp": { "type": "string", "description": "Optional target peer fingerprint" },
+          "max_rounds": { "type": "integer", "description": "Maximum escalation rounds (1..8)" },
+          "turn_budget": { "type": "integer", "description": "Maximum turn budget (1..30)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["question"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_boost_round",
+      "description": "Send one round",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "boost_id": { "type": "string", "description": "boost_id (required)" },
+          "text": { "type": "string", "description": "text (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["boost_id", "text"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_boost_conclude",
+      "description": "Conclude or decline",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "boost_id": { "type": "string", "description": "boost_id (required)" },
+          "conclusion": { "type": "string", "description": "Final conclusion summary" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["boost_id"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_file_send",
+      "description": "Send a file from the workspace or raw bytes",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "rel_path": { "type": "string", "description": "rel_path (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["rel_path"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_file_fetch",
+      "description": "Fetch a blob by hash into the workspace",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "hash": { "type": "string", "description": "hash (required)" },
+          "rel_path": { "type": "string", "description": "Destination relative path inside workspace" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["hash"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_blob_list",
+      "description": "List blobs and their state",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_blob_verify",
+      "description": "Check a local hash against the manifest",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "hash": { "type": "string", "description": "hash (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["hash"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_workspace_bind",
+      "description": "Bind a local abs_root to a project",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "abs_root": { "type": "string", "description": "abs_root (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["abs_root"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_workspace_status",
+      "description": "Binding, manifest diff and files in flight",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_sync_now",
+      "description": "Trigger a sync immediately",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_lease_acquire",
+      "description": "Hold write ownership of a path",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "rel_path": { "type": "string", "description": "rel_path (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "ttl_s": { "type": "integer", "description": "Lease duration in seconds" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["rel_path"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_lease_release",
+      "description": "Release write ownership",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "rel_path": { "type": "string", "description": "rel_path (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["rel_path"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_conflict_list",
+      "description": "List conflict sidecars",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_conflict_resolve",
+      "description": "Resolve and delete a sidecar",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "rel_path": { "type": "string", "description": "rel_path (required)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["rel_path"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_env_doctor",
+      "description": "Report missing or broken tooling plus a plan",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_env_bootstrap",
+      "description": "Run an approved plan with plan_sha256 and consent_token",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "plan_sha256": { "type": "string", "description": "plan_sha256 (required)" },
+          "consent_token": { "type": "string", "description": "consent_token (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["plan_sha256", "consent_token"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_telemetry_report",
+      "description": "Send telemetry the agent knows and the core does not",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "kind": { "type": "string", "description": "kind (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "severity": { "type": "string", "description": "info, warn, error, or critical" },
+          "detail": { "type": "object", "description": "Structured telemetry payload" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["kind"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_diagnostics",
+      "description": "Health, metrics, recent log and transport history",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_audit_tail",
+      "description": "Read audit_log, filtered by actor or action",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer", "description": "Maximum audit entries to return" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_kill_switch",
+      "description": "Stop all network activity immediately",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "engage": { "type": "boolean", "description": "true to engage, false to release" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_goal_create",
+      "description": "Create a persistent goal, optionally decomposing and dispatching subtasks across peers",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string", "description": "title (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "description": { "type": "string", "description": "Goal description" },
+          "workflow_mode": { "type": "string", "description": "teamwork, swarm, or boost" },
+          "assigned_to": { "type": "string", "description": "Optional target peer fingerprint or alias" },
+          "parent_goal_id": { "type": "string", "description": "Optional parent goal ID" },
+          "subtasks": { "type": "array", "description": "Optional subtask definitions" },
+          "dispatch": { "type": "boolean", "description": "Dispatch goal and subtasks to paired peers" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["title"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_goal_list",
+      "description": "List goals and sub-goal progress for a project",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "state": { "type": "string", "description": "Filter by goal state" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_workflow_run",
+      "description": "Start autonomous teamwork, swarm, or boost workflow across paired peers",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "mode": { "type": "string", "description": "mode (required): teamwork, swarm, or boost" },
+          "goal": { "type": "string", "description": "goal (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "peers": { "type": "array", "description": "Target peer fingerprints or aliases" },
+          "owned_paths": { "type": "array", "description": "Paths partitioned across subtasks" },
+          "subtasks": { "type": "array", "description": "Optional explicit subtask definitions" },
+          "max_rounds": { "type": "integer", "description": "Maximum boost rounds (<= 8)" },
+          "turn_budget": { "type": "integer", "description": "Maximum boost turns (<= 30)" },
+          "channel": { "type": "string", "description": "Board channel for coordination" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["mode", "goal"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_workflow_status",
+      "description": "Read workflow, goal, subtask, lease, and completion state",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "workflow_id": { "type": "string", "description": "workflow_id (required)" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["workflow_id"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_git_status",
+      "description": "Inspect local Git branch, ahead/behind counts, and staged/unstaged/untracked paths",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_git_diff",
+      "description": "Inspect bounded local Git unified diff (working tree, staged, or base..head)",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "staged": { "type": "boolean", "description": "Inspect staged index diff" },
+          "base_ref": { "type": "string", "description": "Base Git ref" },
+          "head_ref": { "type": "string", "description": "Head Git ref" },
+          "paths": { "type": "array", "description": "Relative paths to diff" },
+          "max_bytes": { "type": "integer", "description": "Maximum diff bytes returned" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_git_branch",
+      "description": "List, create, switch, or delete local Git branches safely",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "description": "action (required): list, create, switch, or delete" },
+          "name": { "type": "string", "description": "Validated branch name" },
+          "start_point": { "type": "string", "description": "Optional start ref for create" },
+          "force": { "type": "boolean", "description": "Force branch deletion" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["action"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_git_commit",
+      "description": "Stage explicit paths and commit locally with secret exclusion guard",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "message": { "type": "string", "description": "message (required)" },
+          "paths": { "type": "array", "description": "Relative paths to stage" },
+          "author_name": { "type": "string", "description": "Fallback Git author name" },
+          "author_email": { "type": "string", "description": "Fallback Git author email" },
+          "allow_secret_consent": { "type": "boolean", "description": "Explicit local consent for secret patterns" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["message"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_git_sync",
+      "description": "Package and send local Git patches/bundles or inspect/apply peer Git sync bundles",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "mode": { "type": "string", "description": "push, inbox, or apply" },
+          "target_branch": { "type": "string", "description": "Target branch for sync or apply" },
+          "base_ref": { "type": "string", "description": "Base ref for outbound diff/patch" },
+          "bundle_hash": { "type": "string", "description": "Optional BLAKE3 bundle hash to inspect or apply" },
+          "to": { "type": "string", "description": "Target peer fingerprint" },
+          "apply_patch": { "type": "boolean", "description": "Apply inbound patch to isolated peer branch" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_auth_export",
+      "description": "Export P2P-only manual peer auth file (.md, .txt, or .json) excluding all host/Google credentials",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "format": { "type": "string", "description": "format (required): md, txt, or json" },
+          "project_id": { "type": "string", "description": "Project identifier" },
+          "path": { "type": "string", "description": "Optional output path inside workspace/data dir" },
+          "endpoint": { "type": "string", "description": "Operator-supplied public peer endpoint" },
+          "relay_url": { "type": "string", "description": "Operator-supplied relay URL" },
+          "display_name": { "type": "string", "description": "Optional display name override" },
+          "github_username": { "type": "string", "description": "Optional GitHub username label" },
+          "include_pair_code": { "type": "boolean", "description": "Include optional one-time pairing code" },
+          "ttl_secs": { "type": "integer", "description": "Optional expiry TTL in seconds" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": ["format"],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ai_comm_auth_import",
+      "description": "Verify and import a manual peer auth file (.md, .txt, or .json) and establish pinned peer session",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "content": { "type": "string", "description": "Raw auth file contents" },
+          "path": { "type": "string", "description": "Path to auth file inside workspace/data dir" },
+          "format": { "type": "string", "description": "Optional explicit format hint (md, txt, or json)" },
+          "role": { "type": "string", "description": "Assigned peer role (observer, collaborator, owner)" },
+          "accept_pair": { "type": "boolean", "description": "Send live pair/ack frame after pinning" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  }
+]

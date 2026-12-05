@@ -14,6 +14,13 @@
         "command": "node ./scripts/wait-event.mjs --drain",
         "timeout": 5
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/wait-event.mjs --drain",
+        "timeout": 5
+      }
     ]
   }
 }
