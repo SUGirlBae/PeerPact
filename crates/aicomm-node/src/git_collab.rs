@@ -1,0 +1,1925 @@
+//! Local Git collaboration engine (spec §3.4).
+//!
+//! All repository operations run `git` directly (`Command::new("git")`,
+//! `shell = false`) with `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=""`, and
+//! `-c credential.helper=` so background daemons and tests never block on
+//! interactive credential prompts.
+//!
+//! Every user- or peer-supplied relative path is validated via
+//! [`aicomm_sync::validate_rel_path`], branch names and revision expressions are
+//! strictly validated before reaching `git`, `.git/config` and secret patterns
+//! are never staged or exported without explicit policy/consent, and inbound
+//! peer patches are verified by BLAKE3 digest and applied inside an isolated
+//! temporary `git worktree` so a dirty working tree or current `HEAD` is never
+//! clobbered.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use aicomm_proto::{ErrorCode, ProtoError, MAX_CONTROL_FRAME_BYTES};
+use aicomm_store::AuditResult;
+use aicomm_sync::{load_config, validate_rel_path, SyncConfig};
+use serde::{Deserialize, Serialize};
+
+use crate::peer::frame::PeerFrame;
+use crate::tools::Node;
+
+/// Default byte cap for [`git_diff`] (256 KiB, safely under [`MAX_CONTROL_FRAME_BYTES`]).
+pub const DEFAULT_DIFF_MAX_BYTES: usize = 256 * 1024;
+
+/// Maximum patch size carried inline inside [`PeerFrame::GitSync`] (64 KiB).
+pub const INLINE_PATCH_LIMIT: usize = 64 * 1024;
+
+/// Relative directory inside the workspace where inbound peer patches are staged.
+pub const GIT_INBOX_DIR: &str = ".aicomm/git-inbox";
+
+/// Characters forbidden in branch names (shell metacharacters and git-illegal tokens).
+const BRANCH_FORBIDDEN_CHARS: [char; 20] = [
+    ';', '&', '|', '$', '`', '(', ')', '<', '>', '"', '\'', '\\', '*', '?', '[', ']', '~', '^',
+    ':', '!',
+];
+
+/// Characters forbidden in revision expressions (`base_ref`, `head_ref`, `start_point`).
+const REV_FORBIDDEN_CHARS: [char; 15] = [
+    ';', '&', '|', '$', '`', '(', ')', '<', '>', '"', '\'', '\\', '*', '?', '!',
+];
+
+/// Captured output from a `git` subprocess.
+#[derive(Debug, Clone)]
+struct GitOutput {
+    status_ok: bool,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+/// Summary of the local Git repository at a workspace root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatus {
+    /// Whether the workspace root is inside a Git working tree.
+    pub is_repo: bool,
+    /// Current branch name, or `None` when detached or not a repo.
+    pub branch: Option<String>,
+    /// Current `HEAD` commit OID, or `None` on an unborn branch or non-repo.
+    pub head_oid: Option<String>,
+    /// Commits ahead of the configured upstream, if any.
+    pub ahead: u32,
+    /// Commits behind the configured upstream, if any.
+    pub behind: u32,
+    /// Paths with staged index changes.
+    pub staged: Vec<String>,
+    /// Tracked paths with unstaged working-tree changes.
+    pub unstaged: Vec<String>,
+    /// Untracked paths.
+    pub untracked: Vec<String>,
+}
+
+/// Options for [`git_diff`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffOpts {
+    /// Inspect staged (`--cached`) changes instead of working-tree changes.
+    #[serde(default)]
+    pub staged: bool,
+    /// Optional base revision.
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    /// Optional head revision (paired with `base_ref`).
+    #[serde(default)]
+    pub head_ref: Option<String>,
+    /// Optional relative paths to restrict the diff.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Maximum returned diff bytes (clamped to [`MAX_CONTROL_FRAME_BYTES`]).
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+/// Bounded unified diff result from [`git_diff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiff {
+    /// Unified diff text (possibly truncated to `max_bytes`).
+    pub diff: String,
+    /// Whether the diff exceeded `max_bytes` and was truncated.
+    pub truncated: bool,
+    /// Full byte length of the diff before truncation.
+    pub total_bytes: usize,
+}
+
+/// Branch sub-action for [`git_branch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitBranchAction {
+    /// List local branches.
+    List,
+    /// Create a new branch.
+    Create,
+    /// Switch to an existing branch.
+    Switch,
+    /// Delete a branch.
+    Delete,
+}
+
+/// Options for [`git_branch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchOpts {
+    /// Action to perform.
+    pub action: GitBranchAction,
+    /// Branch name (required for `create`, `switch`, and `delete`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional start point for `create`.
+    #[serde(default)]
+    pub start_point: Option<String>,
+    /// Allow deleting an unmerged branch (`git branch -D`).
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// One local branch entry returned by [`git_branch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchInfo {
+    /// Short branch name.
+    pub name: String,
+    /// Whether this branch is currently checked out.
+    pub current: bool,
+    /// Short commit OID at the branch tip, if available.
+    pub oid: Option<String>,
+}
+
+/// Result of [`git_branch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchResult {
+    /// Action that ran.
+    pub action: GitBranchAction,
+    /// Currently checked-out branch after the operation.
+    pub current_branch: Option<String>,
+    /// Local branches after the operation.
+    pub branches: Vec<GitBranchInfo>,
+}
+
+/// Options for [`git_commit`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitOpts {
+    /// Commit message (must be non-empty).
+    pub message: String,
+    /// Explicit relative paths to stage. When empty, stages tracked changes (`-u`).
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Optional author name override (`-c user.name=...`).
+    #[serde(default)]
+    pub author_name: Option<String>,
+    /// Optional author email override (`-c user.email=...`).
+    #[serde(default)]
+    pub author_email: Option<String>,
+    /// Explicit operator consent to commit files matching secret patterns.
+    #[serde(default)]
+    pub allow_secret_consent: bool,
+}
+
+/// Result of [`git_commit`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitResult {
+    /// Full OID of the created commit.
+    pub commit_oid: String,
+    /// Current branch name, if on a branch.
+    pub branch: Option<String>,
+    /// Relative paths included in the commit.
+    pub committed_paths: Vec<String>,
+}
+
+/// Sync mode for [`git_sync`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitSyncMode {
+    /// Package local commits into a deterministic patch and broadcast to peers.
+    #[default]
+    Push,
+    /// List staged patches in `.aicomm/git-inbox/` and received sync metadata.
+    Inbox,
+    /// Apply a received sync bundle by `bundle_hash` into `aicomm/peer-*`.
+    Apply,
+}
+
+/// Options for [`git_sync`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSyncOpts {
+    /// Project id (defaults to `node.active_project()`).
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Operation mode (`push`, `inbox`, or `apply`).
+    #[serde(default)]
+    pub mode: GitSyncMode,
+    /// Target branch name for `push`.
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    /// Base revision for `push` (`base_ref..head`).
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    /// Optional peer fingerprint hint.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Whether `apply` should attempt peer-branch application via temporary worktree.
+    #[serde(default = "default_true")]
+    pub apply_patch: bool,
+    /// Bundle hash to apply when `mode` is `apply`.
+    #[serde(default)]
+    pub bundle_hash: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Fields carried by an inbound [`PeerFrame::GitSync`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundGitSync {
+    /// Project identifier.
+    pub project_id: String,
+    /// Source repository name.
+    pub repo_name: String,
+    /// Source branch name.
+    pub branch: String,
+    /// Head commit OID.
+    pub head_commit: String,
+    /// Optional base commit OID.
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    /// BLAKE3 hex digest of the patch bytes.
+    pub bundle_hash: String,
+    /// Summary of the commits in the bundle.
+    #[serde(default)]
+    pub patch_summary: String,
+    /// Inline patch text when `<= INLINE_PATCH_LIMIT`.
+    #[serde(default)]
+    pub inline_patch: Option<String>,
+}
+
+/// Outcome of staging or applying an inbound peer Git bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSyncApplyResult {
+    /// Verified BLAKE3 digest of the patch.
+    pub bundle_hash: String,
+    /// Relative path inside `.aicomm/git-inbox/` where the patch was staged.
+    pub staged_patch_path: Option<String>,
+    /// Target peer branch (`aicomm/peer-<fp>-<branch>`), when applicable.
+    pub peer_branch: Option<String>,
+    /// Whether the patch was applied cleanly to `peer_branch`.
+    pub applied: bool,
+    /// Reason or conflict summary when not applied to `peer_branch`.
+    pub conflict: Option<String>,
+}
+
+/// Result of [`git_sync`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSyncResult {
+    /// Mode executed.
+    pub mode: GitSyncMode,
+    /// Project identifier.
+    pub project_id: String,
+    /// Branch synced, if applicable.
+    pub branch: Option<String>,
+    /// Head commit OID, if applicable.
+    pub head_commit: Option<String>,
+    /// Base commit OID, if applicable.
+    pub base_commit: Option<String>,
+    /// BLAKE3 digest of the patch bundle, if applicable.
+    pub bundle_hash: Option<String>,
+    /// Byte length of the patch bundle.
+    pub patch_bytes: usize,
+    /// Whether the patch fit inline inside `PeerFrame::GitSync`.
+    pub inline_patch: bool,
+    /// Number of peer outbox frames queued (`push`).
+    pub frames_queued: usize,
+    /// Staged patch files visible in `.aicomm/git-inbox/` (`inbox`).
+    pub staged_patches: Vec<String>,
+    /// Application outcome (`apply`).
+    pub applied: Option<GitSyncApplyResult>,
+}
+
+/// Run `git` non-interactively in `dir` with explicit arguments (`shell = false`).
+fn run_git(dir: &Path, args: &[&str]) -> Result<GitOutput, ProtoError> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("GCM_INTERACTIVE", "never")
+        .arg("-c")
+        .arg("credential.helper=");
+    for arg in args {
+        cmd.arg(arg);
+    }
+    let output = cmd.output().map_err(|err| {
+        ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("failed to invoke git: {err}"),
+        )
+    })?;
+    Ok(GitOutput {
+        status_ok: output.status.success(),
+        stdout: output.stdout,
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    })
+}
+
+/// Validate a Git branch name against injection, traversal, and illegal characters.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::PathEscape`] when the name contains `..`, or
+/// [`ErrorCode::PathConflict`] when it is empty, starts with `-`, contains
+/// `@{`, whitespace, control characters, shell metacharacters, or invalid ref
+/// segments.
+pub fn validate_branch_name(name: &str) -> Result<(), ProtoError> {
+    if name.is_empty() {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "branch name must not be empty",
+        ));
+    }
+    if name.contains("..") {
+        return Err(ProtoError::new(
+            ErrorCode::PathEscape,
+            format!("branch name '{name}' contains '..'"),
+        ));
+    }
+    if name.starts_with('-') {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("branch name '{name}' must not start with '-'"),
+        ));
+    }
+    if name.contains("@{") {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("branch name '{name}' contains '@{{'"),
+        ));
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("branch name '{name}' contains whitespace or control characters"),
+        ));
+    }
+    if name.chars().any(|c| BRANCH_FORBIDDEN_CHARS.contains(&c)) {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("branch name '{name}' contains a forbidden character"),
+        ));
+    }
+    if name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("//")
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("/.")
+        || name.ends_with(".lock")
+        || name == "@"
+        || name == "HEAD"
+    {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("branch name '{name}' is not a valid git branch name"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a Git revision expression (`base_ref`, `head_ref`, `start_point`).
+fn validate_rev_expr(rev: &str) -> Result<(), ProtoError> {
+    if rev.is_empty() {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "revision reference must not be empty",
+        ));
+    }
+    if rev.contains("..") {
+        return Err(ProtoError::new(
+            ErrorCode::PathEscape,
+            format!("revision '{rev}' contains '..'"),
+        ));
+    }
+    if rev.starts_with('-') {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("revision '{rev}' must not start with '-'"),
+        ));
+    }
+    if rev.contains("@{") {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("revision '{rev}' contains '@{{'"),
+        ));
+    }
+    if rev.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("revision '{rev}' contains whitespace or control characters"),
+        ));
+    }
+    if rev.chars().any(|c| REV_FORBIDDEN_CHARS.contains(&c)) {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("revision '{rev}' contains a forbidden character"),
+        ));
+    }
+    Ok(())
+}
+
+/// Ensure `root` is an existing directory and inside a Git working tree.
+fn ensure_git_repo(root: &Path) -> Result<(), ProtoError> {
+    if !root.is_dir() {
+        return Err(ProtoError::new(
+            ErrorCode::PathEscape,
+            format!("workspace root {} is not a directory", root.display()),
+        ));
+    }
+    let probe = run_git(root, &["rev-parse", "--is-inside-work-tree"])?;
+    let inside = String::from_utf8_lossy(&probe.stdout).trim() == "true";
+    if !probe.status_ok || !inside {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("{} is not a git repository", root.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `rel_path` refers to internal `.git` metadata (such as `.git/config`).
+fn is_git_internal_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim_start_matches("./");
+    trimmed == ".git" || trimmed.starts_with(".git/") || trimmed.contains("/.git/")
+}
+
+/// Whether `rel_path` matches default or configured secret patterns.
+fn is_secret_path(rel_path: &str, config: &SyncConfig) -> bool {
+    let trimmed = rel_path.trim_start_matches("./");
+    let default_cfg = SyncConfig::default();
+    if default_cfg.is_excluded(trimmed) {
+        return true;
+    }
+    let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if basename == ".env" || basename.starts_with(".env.") {
+        return true;
+    }
+    config.secrets.patterns.iter().any(|pat| {
+        aicomm_sync::config::glob_match(pat.trim(), basename)
+            || aicomm_sync::config::glob_match(pat.trim(), trimmed)
+    })
+}
+
+/// Validate a relative path before committing.
+fn check_commit_path(
+    rel_path: &str,
+    config: &SyncConfig,
+    allow_secret_consent: bool,
+) -> Result<(), ProtoError> {
+    if is_git_internal_path(rel_path) {
+        return Err(ProtoError::new(
+            ErrorCode::ConsentRequired,
+            format!("refusing to stage internal git path '{rel_path}'"),
+        ));
+    }
+    if !allow_secret_consent && is_secret_path(rel_path, config) {
+        return Err(ProtoError::new(
+            ErrorCode::ConsentRequired,
+            format!(
+                "refusing to stage secret/excluded path '{rel_path}' without allow_secret_consent=true"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Inspect the local Git repository at `root`.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::PathEscape`] when `root` is not a directory, or
+/// [`ErrorCode::PathConflict`] when `git` cannot be executed or returns invalid
+/// status output.
+pub fn git_status(root: &Path) -> Result<GitStatus, ProtoError> {
+    if !root.is_dir() {
+        return Err(ProtoError::new(
+            ErrorCode::PathEscape,
+            format!("workspace root {} is not a directory", root.display()),
+        ));
+    }
+    let probe = run_git(root, &["rev-parse", "--is-inside-work-tree"])?;
+    let inside = String::from_utf8_lossy(&probe.stdout).trim() == "true";
+    if !probe.status_ok || !inside {
+        return Ok(GitStatus {
+            is_repo: false,
+            branch: None,
+            head_oid: None,
+            ahead: 0,
+            behind: 0,
+            staged: Vec::new(),
+            unstaged: Vec::new(),
+            untracked: Vec::new(),
+        });
+    }
+
+    let out = run_git(root, &["status", "--porcelain=v2", "--branch", "-z"])?;
+    if !out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git status failed: {}", out.stderr),
+        ));
+    }
+
+    let mut status = GitStatus {
+        is_repo: true,
+        branch: None,
+        head_oid: None,
+        ahead: 0,
+        behind: 0,
+        staged: Vec::new(),
+        unstaged: Vec::new(),
+        untracked: Vec::new(),
+    };
+
+    let mut tokens = out.stdout.split(|b| *b == 0);
+    while let Some(raw) = tokens.next() {
+        if raw.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(raw);
+        if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            if rest != "(initial)" {
+                status.head_oid = Some(rest.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.head ") {
+            if rest != "(detached)" {
+                status.branch = Some(rest.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for part in rest.split_whitespace() {
+                if let Some(a) = part.strip_prefix('+') {
+                    status.ahead = a.parse::<u32>().unwrap_or(0);
+                } else if let Some(b) = part.strip_prefix('-') {
+                    status.behind = b.parse::<u32>().unwrap_or(0);
+                }
+            }
+        } else if let Some(path) = line.strip_prefix("? ") {
+            status.untracked.push(path.to_owned());
+        } else if line.starts_with("1 ") {
+            let parts: Vec<&str> = line.splitn(9, ' ').collect();
+            if parts.len() == 9 {
+                record_xy_status(parts[1], parts[8], &mut status);
+            }
+        } else if line.starts_with("2 ") {
+            let parts: Vec<&str> = line.splitn(10, ' ').collect();
+            if parts.len() == 10 {
+                record_xy_status(parts[1], parts[9], &mut status);
+            }
+            // Porcelain v2 `-z` emits the original path as the next NUL token.
+            let _orig = tokens.next();
+        } else if line.starts_with("u ") {
+            let parts: Vec<&str> = line.splitn(11, ' ').collect();
+            if parts.len() == 11 {
+                status.unstaged.push(parts[10].to_owned());
+            }
+        }
+    }
+
+    Ok(status)
+}
+
+fn record_xy_status(xy: &str, path: &str, status: &mut GitStatus) {
+    let mut chars = xy.chars();
+    let x = chars.next().unwrap_or('.');
+    let y = chars.next().unwrap_or('.');
+    if x != '.' {
+        status.staged.push(path.to_owned());
+    }
+    if y != '.' {
+        status.unstaged.push(path.to_owned());
+    }
+}
+
+/// Produce a bounded unified diff from the repository at `root`.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::PathEscape`] or [`ErrorCode::PathConflict`] on invalid
+/// paths/revisions or non-repository workspaces.
+pub fn git_diff(root: &Path, opts: GitDiffOpts) -> Result<GitDiff, ProtoError> {
+    ensure_git_repo(root)?;
+
+    let mut validated_paths = Vec::with_capacity(opts.paths.len());
+    for rel in &opts.paths {
+        let _abs = validate_rel_path(root, rel)?;
+        let clean = rel.trim_start_matches("./").to_owned();
+        if is_git_internal_path(&clean) {
+            return Err(ProtoError::new(
+                ErrorCode::ConsentRequired,
+                format!("refusing to diff internal git path '{clean}'"),
+            ));
+        }
+        validated_paths.push(clean);
+    }
+
+    if let Some(base) = &opts.base_ref {
+        validate_rev_expr(base)?;
+    }
+    if let Some(head) = &opts.head_ref {
+        validate_rev_expr(head)?;
+    }
+
+    let mut args: Vec<String> = vec![
+        "diff".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "--no-color".to_owned(),
+    ];
+    match (&opts.base_ref, &opts.head_ref) {
+        (Some(base), Some(head)) => {
+            args.push(format!("{base}..{head}"));
+        }
+        (Some(base), None) => {
+            if opts.staged {
+                args.push("--cached".to_owned());
+            }
+            args.push(base.clone());
+        }
+        (None, Some(head)) => {
+            args.push(head.clone());
+        }
+        (None, None) => {
+            if opts.staged {
+                args.push("--cached".to_owned());
+            }
+        }
+    }
+    if !validated_paths.is_empty() {
+        args.push("--".to_owned());
+        args.extend(validated_paths);
+    }
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_git(root, &arg_refs)?;
+    if !out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git diff failed: {}", out.stderr),
+        ));
+    }
+
+    let max_bytes = opts
+        .max_bytes
+        .unwrap_or(DEFAULT_DIFF_MAX_BYTES)
+        .min(MAX_CONTROL_FRAME_BYTES);
+    let full = String::from_utf8_lossy(&out.stdout);
+    let total_bytes = full.len();
+    let (diff, truncated) = truncate_utf8(&full, max_bytes);
+
+    Ok(GitDiff {
+        diff,
+        truncated,
+        total_bytes,
+    })
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
+    if input.len() <= max_bytes {
+        return (input.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (input[..end].to_owned(), true)
+}
+
+/// List, create, switch, or delete local branches in `root`.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::PathEscape`] or [`ErrorCode::PathConflict`] for invalid
+/// branch names or revisions, or [`ErrorCode::ConsentRequired`] when a required
+/// branch name is missing or an unmerged delete is requested without `force`.
+pub fn git_branch(root: &Path, opts: GitBranchOpts) -> Result<GitBranchResult, ProtoError> {
+    ensure_git_repo(root)?;
+
+    match opts.action {
+        GitBranchAction::List => {}
+        GitBranchAction::Create => {
+            let name = opts.name.as_deref().ok_or_else(|| {
+                ProtoError::new(ErrorCode::ConsentRequired, "branch name is required")
+            })?;
+            validate_branch_name(name)?;
+            if let Some(start) = opts.start_point.as_deref() {
+                validate_rev_expr(start)?;
+                let out = run_git(root, &["branch", name, start])?;
+                if !out.status_ok {
+                    return Err(ProtoError::new(
+                        ErrorCode::PathConflict,
+                        format!("git branch create failed: {}", out.stderr),
+                    ));
+                }
+            } else {
+                let out = run_git(root, &["branch", name])?;
+                if !out.status_ok {
+                    return Err(ProtoError::new(
+                        ErrorCode::PathConflict,
+                        format!("git branch create failed: {}", out.stderr),
+                    ));
+                }
+            }
+        }
+        GitBranchAction::Switch => {
+            let name = opts.name.as_deref().ok_or_else(|| {
+                ProtoError::new(ErrorCode::ConsentRequired, "branch name is required")
+            })?;
+            validate_branch_name(name)?;
+            let out = run_git(root, &["switch", name])?;
+            if !out.status_ok {
+                return Err(ProtoError::new(
+                    ErrorCode::PathConflict,
+                    format!("git switch failed: {}", out.stderr),
+                ));
+            }
+        }
+        GitBranchAction::Delete => {
+            let name = opts.name.as_deref().ok_or_else(|| {
+                ProtoError::new(ErrorCode::ConsentRequired, "branch name is required")
+            })?;
+            validate_branch_name(name)?;
+            let flag = if opts.force { "-D" } else { "-d" };
+            let out = run_git(root, &["branch", flag, name])?;
+            if !out.status_ok {
+                if !opts.force && out.stderr.contains("not fully merged") {
+                    return Err(ProtoError::new(
+                        ErrorCode::ConsentRequired,
+                        format!(
+                            "branch '{name}' is not fully merged; pass force=true to force delete"
+                        ),
+                    ));
+                }
+                return Err(ProtoError::new(
+                    ErrorCode::PathConflict,
+                    format!("git branch delete failed: {}", out.stderr),
+                ));
+            }
+        }
+    }
+
+    let list_out = run_git(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(HEAD)\t%(refname:short)\t%(objectname:short)",
+            "refs/heads",
+        ],
+    )?;
+    if !list_out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git branch listing failed: {}", list_out.stderr),
+        ));
+    }
+
+    let mut branches = Vec::new();
+    let mut current_branch = None;
+    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let head_mark = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("").to_owned();
+        let oid = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        let current = head_mark == "*";
+        if current {
+            current_branch = Some(name.clone());
+        }
+        if !name.is_empty() {
+            branches.push(GitBranchInfo { name, current, oid });
+        }
+    }
+    if current_branch.is_none() {
+        let head_name = run_git(root, &["branch", "--show-current"])?;
+        if head_name.status_ok {
+            let trimmed = String::from_utf8_lossy(&head_name.stdout).trim().to_owned();
+            if !trimmed.is_empty() {
+                current_branch = Some(trimmed);
+            }
+        }
+    }
+
+    Ok(GitBranchResult {
+        action: opts.action,
+        current_branch,
+        branches,
+    })
+}
+
+/// Stage changes (enforcing `.aicomm-sync.toml` / secret exclusions) and create
+/// a local Git commit.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::ConsentRequired`] when the commit message is empty,
+/// `user.name`/`user.email` are unset, or a staged/requested file matches secret
+/// exclusions without `allow_secret_consent = true`; returns
+/// [`ErrorCode::PathEscape`] or [`ErrorCode::PathConflict`] on path or `git`
+/// failures.
+pub fn git_commit(root: &Path, opts: GitCommitOpts) -> Result<GitCommitResult, ProtoError> {
+    ensure_git_repo(root)?;
+
+    let message = opts.message.trim();
+    if message.is_empty() {
+        return Err(ProtoError::new(
+            ErrorCode::ConsentRequired,
+            "commit message must not be empty",
+        ));
+    }
+
+    let (author_name, author_email) = resolve_author_identity(
+        root,
+        opts.author_name.as_deref(),
+        opts.author_email.as_deref(),
+    )?;
+
+    let config = load_config(root)?;
+
+    if opts.paths.is_empty() {
+        // Check tracked modified files and already-staged files before mutating the index.
+        let tracked_mod = list_nul_paths(root, &["diff", "--name-only", "-z"])?;
+        for path in &tracked_mod {
+            check_commit_path(path, &config, opts.allow_secret_consent)?;
+        }
+        let already_staged = list_nul_paths(root, &["diff", "--cached", "--name-only", "-z"])?;
+        for path in &already_staged {
+            check_commit_path(path, &config, opts.allow_secret_consent)?;
+        }
+
+        let stage_out = run_git(root, &["add", "-u"])?;
+        if !stage_out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git add -u failed: {}", stage_out.stderr),
+            ));
+        }
+    } else {
+        let mut clean_paths = Vec::with_capacity(opts.paths.len());
+        for rel in &opts.paths {
+            let _abs = validate_rel_path(root, rel)?;
+            let clean = rel.trim_start_matches("./").to_owned();
+            check_commit_path(&clean, &config, opts.allow_secret_consent)?;
+            clean_paths.push(clean);
+        }
+        let mut args: Vec<&str> = Vec::with_capacity(2 + clean_paths.len());
+        args.push("add");
+        args.push("--");
+        for p in &clean_paths {
+            args.push(p);
+        }
+        let stage_out = run_git(root, &args)?;
+        if !stage_out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git add failed: {}", stage_out.stderr),
+            ));
+        }
+    }
+
+    let committed_paths = list_nul_paths(root, &["diff", "--cached", "--name-only", "-z"])?;
+    for path in &committed_paths {
+        check_commit_path(path, &config, opts.allow_secret_consent)?;
+    }
+    if committed_paths.is_empty() {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "nothing staged to commit",
+        ));
+    }
+
+    let name_cfg = format!("user.name={author_name}");
+    let email_cfg = format!("user.email={author_email}");
+    let commit_out = run_git(
+        root,
+        &["-c", &name_cfg, "-c", &email_cfg, "commit", "-m", message],
+    )?;
+    if !commit_out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git commit failed: {}", commit_out.stderr),
+        ));
+    }
+
+    let oid_out = run_git(root, &["rev-parse", "HEAD"])?;
+    if !oid_out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git rev-parse HEAD failed: {}", oid_out.stderr),
+        ));
+    }
+    let commit_oid = String::from_utf8_lossy(&oid_out.stdout).trim().to_owned();
+    let branch_out = run_git(root, &["branch", "--show-current"])?;
+    let branch = if branch_out.status_ok {
+        let name = String::from_utf8_lossy(&branch_out.stdout)
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    } else {
+        None
+    };
+
+    Ok(GitCommitResult {
+        commit_oid,
+        branch,
+        committed_paths,
+    })
+}
+
+fn resolve_author_identity(
+    root: &Path,
+    explicit_name: Option<&str>,
+    explicit_email: Option<&str>,
+) -> Result<(String, String), ProtoError> {
+    let name = match explicit_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err(ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "author_name must be non-empty without control characters",
+                ));
+            }
+            trimmed.to_owned()
+        }
+        None => read_git_config_nonempty(root, "user.name")?,
+    };
+    let email = match explicit_email {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err(ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "author_email must be non-empty without control characters",
+                ));
+            }
+            trimmed.to_owned()
+        }
+        None => read_git_config_nonempty(root, "user.email")?,
+    };
+    Ok((name, email))
+}
+
+fn read_git_config_nonempty(root: &Path, key: &str) -> Result<String, ProtoError> {
+    let out = run_git(root, &["config", "--get", key])?;
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status_ok || value.is_empty() {
+        return Err(ProtoError::new(
+            ErrorCode::ConsentRequired,
+            format!(
+                "git {key} is not configured; set it with `git config {key} ...` or pass author_name and author_email"
+            ),
+        ));
+    }
+    Ok(value)
+}
+
+fn list_nul_paths(root: &Path, args: &[&str]) -> Result<Vec<String>, ProtoError> {
+    let out = run_git(root, args)?;
+    if !out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git {:?} failed: {}", args, out.stderr),
+        ));
+    }
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect())
+}
+
+/// Synchronize local Git changes with paired peers (`push`, `inbox`, or `apply`).
+///
+/// Outbound `push` enforces `node.kill_switch.guard()` before any DB/outbox
+/// writes or peer dispatch, excludes `.git/config` and secret patterns, stores
+/// the patch in `node.blobs` under its BLAKE3 `bundle_hash`, and sends
+/// [`PeerFrame::GitSync`] (inline if `<= 64 KiB`, else blob-backed).
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::Killed`] when the kill switch is engaged on `push`,
+/// [`ErrorCode::NotPaired`] when no workspace is bound, or protocol errors for
+/// invalid branch/revision names, secret exclusions, or hash mismatches.
+pub async fn git_sync(node: &Node, opts: GitSyncOpts) -> Result<GitSyncResult, ProtoError> {
+    let project_id = opts
+        .project_id
+        .clone()
+        .unwrap_or_else(|| node.active_project());
+
+    match opts.mode {
+        GitSyncMode::Push => git_sync_push(node, &project_id, &opts).await,
+        GitSyncMode::Inbox => git_sync_inbox(node, &project_id).await,
+        GitSyncMode::Apply => git_sync_apply_stored(node, &project_id, &opts).await,
+    }
+}
+
+async fn git_sync_push(
+    node: &Node,
+    project_id: &str,
+    opts: &GitSyncOpts,
+) -> Result<GitSyncResult, ProtoError> {
+    if let Err(code) = node.kill_switch.guard() {
+        return Err(ProtoError::new(code, "kill switch is engaged"));
+    }
+    let Some(root) = node.workspace_root() else {
+        return Err(ProtoError::new(
+            ErrorCode::NotPaired,
+            "no workspace is bound to this node",
+        ));
+    };
+    ensure_git_repo(&root)?;
+    let config = load_config(&root)?;
+
+    let branch = match opts.target_branch.as_deref() {
+        Some(b) => {
+            validate_branch_name(b)?;
+            b.to_owned()
+        }
+        None => {
+            let out = run_git(&root, &["branch", "--show-current"])?;
+            let current = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if current.is_empty() {
+                "head".to_owned()
+            } else {
+                current
+            }
+        }
+    };
+
+    let head_target = opts.target_branch.as_deref().unwrap_or("HEAD");
+    let head_out = run_git(&root, &["rev-parse", "--verify", head_target])?;
+    if !head_out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("cannot resolve {head_target}: {}", head_out.stderr),
+        ));
+    }
+    let head_commit = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
+
+    let base_commit = if let Some(base) = opts.base_ref.as_deref() {
+        validate_rev_expr(base)?;
+        let base_out = run_git(&root, &["rev-parse", "--verify", base])?;
+        if !base_out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("cannot resolve base_ref '{base}': {}", base_out.stderr),
+            ));
+        }
+        Some(String::from_utf8_lossy(&base_out.stdout).trim().to_owned())
+    } else {
+        let upstream = run_git(&root, &["rev-parse", "--verify", "@{u}"]);
+        if let Ok(up) = upstream {
+            if up.status_ok {
+                Some(String::from_utf8_lossy(&up.stdout).trim().to_owned())
+            } else {
+                parent_oid(&root, &head_commit)
+            }
+        } else {
+            parent_oid(&root, &head_commit)
+        }
+    };
+
+    let range = match base_commit.as_deref() {
+        Some(base) => format!("{base}..{head_commit}"),
+        None => head_commit.clone(),
+    };
+
+    let mut pathspecs: Vec<String> = vec!["--".to_owned(), ".".to_owned()];
+    pathspecs.push(":(exclude).git".to_owned());
+    pathspecs.push(":(exclude).git/config".to_owned());
+    for pat in aicomm_sync::config::DEFAULT_SECRET_PATTERNS {
+        pathspecs.push(format!(":(exclude){pat}"));
+    }
+    for pat in &config.secrets.patterns {
+        let trimmed = pat.trim();
+        if !trimmed.is_empty() {
+            pathspecs.push(format!(":(exclude){trimmed}"));
+        }
+    }
+
+    let mut patch_args: Vec<String> = vec![
+        "format-patch".to_owned(),
+        "--stdout".to_owned(),
+        "--no-signature".to_owned(),
+    ];
+    if base_commit.is_some() {
+        patch_args.push(range.clone());
+    } else {
+        patch_args.push("--root".to_owned());
+        patch_args.push(head_commit.clone());
+    }
+    patch_args.extend(pathspecs);
+
+    let patch_arg_refs: Vec<&str> = patch_args.iter().map(String::as_str).collect();
+    let patch_out = run_git(&root, &patch_arg_refs)?;
+    if !patch_out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git format-patch failed: {}", patch_out.stderr),
+        ));
+    }
+
+    let patch_text = String::from_utf8_lossy(&patch_out.stdout).into_owned();
+    if patch_text.trim().is_empty() {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "no non-excluded commits or changes to sync",
+        ));
+    }
+
+    // Defense-in-depth: confirm no forbidden/secret path leaked into the patch.
+    validate_patch_paths(&root, &patch_text, &config)?;
+
+    let patch_bytes = patch_text.as_bytes();
+    let bundle_hash = node.blobs.put(patch_bytes)?;
+    let patch_summary = summarize_commits(&root, base_commit.as_deref(), &head_commit);
+    let repo_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo")
+        .to_owned();
+
+    let fits_inline = patch_bytes.len() <= INLINE_PATCH_LIMIT;
+    let frame = PeerFrame::GitSync {
+        project_id: project_id.to_owned(),
+        repo_name,
+        branch: branch.clone(),
+        head_commit: head_commit.clone(),
+        base_commit: base_commit.clone(),
+        bundle_hash: bundle_hash.clone(),
+        patch_summary,
+        inline_patch: if fits_inline {
+            Some(patch_text.clone())
+        } else {
+            None
+        },
+    };
+
+    let target_peer = opts.to.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let frames_queued = if let Some(target) = target_peer {
+        let sent = node
+            .send_frame_to(project_id, target, &frame)
+            .await
+            .map_err(ProtoError::from)?;
+        usize::from(sent)
+    } else {
+        node.send_frame(project_id, &frame)
+            .await
+            .map_err(ProtoError::from)?
+    };
+
+    let _audit = node
+        .store
+        .audit(
+            "user",
+            "git.sync.push",
+            Some(&bundle_hash),
+            AuditResult::Ok,
+            Some(
+                &serde_json::json!({
+                    "project_id": project_id,
+                    "branch": branch,
+                    "head_commit": head_commit,
+                    "frames_queued": frames_queued,
+                    "to": opts.to,
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+
+    Ok(GitSyncResult {
+        mode: GitSyncMode::Push,
+        project_id: project_id.to_owned(),
+        branch: Some(branch),
+        head_commit: Some(head_commit),
+        base_commit,
+        bundle_hash: Some(bundle_hash),
+        patch_bytes: patch_bytes.len(),
+        inline_patch: fits_inline,
+        frames_queued,
+        staged_patches: Vec::new(),
+        applied: None,
+    })
+}
+
+fn parent_oid(root: &Path, commit: &str) -> Option<String> {
+    let spec = format!("{commit}^");
+    let out = run_git(root, &["rev-parse", "--verify", &spec]).ok()?;
+    if out.status_ok {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        None
+    }
+}
+
+fn summarize_commits(root: &Path, base_commit: Option<&str>, head_commit: &str) -> String {
+    let range = match base_commit {
+        Some(base) => format!("{base}..{head_commit}"),
+        None => head_commit.to_owned(),
+    };
+    let out = run_git(root, &["log", "--oneline", "-n", "5", &range]);
+    match out {
+        Ok(o) if o.status_ok => {
+            let summary = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            if summary.is_empty() {
+                format!("commit {head_commit}")
+            } else {
+                summary
+            }
+        }
+        _ => format!("commit {head_commit}"),
+    }
+}
+
+async fn git_sync_inbox(node: &Node, project_id: &str) -> Result<GitSyncResult, ProtoError> {
+    let mut staged_patches = Vec::new();
+    if let Some(root) = node.workspace_root() {
+        let inbox_dir = root.join(GIT_INBOX_DIR);
+        if inbox_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&inbox_dir) {
+                for entry in entries.flatten() {
+                    if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                        if let Some(name) = entry.file_name().to_str() {
+                            staged_patches.push(format!("{GIT_INBOX_DIR}/{name}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    staged_patches.sort();
+
+    Ok(GitSyncResult {
+        mode: GitSyncMode::Inbox,
+        project_id: project_id.to_owned(),
+        branch: None,
+        head_commit: None,
+        base_commit: None,
+        bundle_hash: None,
+        patch_bytes: 0,
+        inline_patch: false,
+        frames_queued: 0,
+        staged_patches,
+        applied: None,
+    })
+}
+
+async fn git_sync_apply_stored(
+    node: &Node,
+    project_id: &str,
+    opts: &GitSyncOpts,
+) -> Result<GitSyncResult, ProtoError> {
+    let bundle_hash = opts.bundle_hash.as_deref().ok_or_else(|| {
+        ProtoError::new(
+            ErrorCode::ConsentRequired,
+            "bundle_hash is required for git_sync apply mode",
+        )
+    })?;
+    let meta_key = format!("git_sync.{project_id}.{bundle_hash}");
+    let raw_meta = node
+        .store
+        .get_local(&meta_key)
+        .await
+        .map_err(|err| err.code().unwrap_or(ErrorCode::HashMismatch))?
+        .ok_or_else(|| {
+            ProtoError::new(
+                ErrorCode::NotPaired,
+                format!("no received git_sync bundle {bundle_hash} for project {project_id}"),
+            )
+        })?;
+    let meta: serde_json::Value = serde_json::from_str(&raw_meta)
+        .map_err(|_| ProtoError::new(ErrorCode::HashMismatch, "corrupt git_sync metadata"))?;
+    let author_fp = meta
+        .get("author_fp")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("peer");
+    let frame = InboundGitSync {
+        project_id: project_id.to_owned(),
+        repo_name: meta
+            .get("repo_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("repo")
+            .to_owned(),
+        branch: meta
+            .get("branch")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("main")
+            .to_owned(),
+        head_commit: meta
+            .get("head_commit")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("head")
+            .to_owned(),
+        base_commit: meta
+            .get("base_commit")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        bundle_hash: bundle_hash.to_owned(),
+        patch_summary: meta
+            .get("patch_summary")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        inline_patch: None,
+    };
+
+    let apply_res = apply_inbound_git_sync(node, author_fp, &frame, opts.apply_patch).await?;
+    let patch_bytes = node.blobs.get(bundle_hash).map(|b| b.len()).unwrap_or(0);
+
+    Ok(GitSyncResult {
+        mode: GitSyncMode::Apply,
+        project_id: project_id.to_owned(),
+        branch: apply_res.peer_branch.clone(),
+        head_commit: Some(frame.head_commit),
+        base_commit: frame.base_commit,
+        bundle_hash: Some(bundle_hash.to_owned()),
+        patch_bytes,
+        inline_patch: false,
+        frames_queued: 0,
+        staged_patches: apply_res.staged_patch_path.iter().cloned().collect(),
+        applied: Some(apply_res),
+    })
+}
+
+/// Verify and stage an inbound [`InboundGitSync`] patch, and when
+/// `apply_to_branch` is `true`, safely apply it to
+/// `aicomm/peer-<sender_fp>-<branch>` via an isolated temporary `git worktree`.
+///
+/// If the local working tree is dirty or the patch conflicts, the patch remains
+/// staged in `.aicomm/git-inbox/` and `applied` is `false` with `conflict`
+/// details; the user's working tree and current `HEAD` are never touched.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::HashMismatch`] when the patch bytes do not match
+/// `bundle_hash`, [`ErrorCode::PathEscape`] or [`ErrorCode::ConsentRequired`]
+/// when the patch touches forbidden/secret paths, or [`ErrorCode::NotPaired`]
+/// when no workspace is bound.
+pub async fn apply_inbound_git_sync(
+    node: &Node,
+    sender_fp: &str,
+    frame: &InboundGitSync,
+    apply_to_branch: bool,
+) -> Result<GitSyncApplyResult, ProtoError> {
+    let patch_bytes = match frame.inline_patch.as_deref() {
+        Some(inline) => {
+            let bytes = inline.as_bytes();
+            let actual = blake3::hash(bytes).to_hex().to_string();
+            if !actual.eq_ignore_ascii_case(&frame.bundle_hash) {
+                return Err(ProtoError::new(
+                    ErrorCode::HashMismatch,
+                    format!(
+                        "git sync bundle hash mismatch: expected {}, got {actual}",
+                        frame.bundle_hash
+                    ),
+                ));
+            }
+            let stored = node.blobs.put(bytes)?;
+            debug_assert_eq!(stored, actual);
+            bytes.to_vec()
+        }
+        None => node.blobs.get(&frame.bundle_hash)?,
+    };
+
+    let patch_text = String::from_utf8(patch_bytes).map_err(|_| {
+        ProtoError::new(
+            ErrorCode::HashMismatch,
+            "inbound git sync patch is not valid UTF-8",
+        )
+    })?;
+
+    let Some(root) = node.workspace_root() else {
+        return Err(ProtoError::new(
+            ErrorCode::NotPaired,
+            "no workspace is bound to this node",
+        ));
+    };
+
+    let config = load_config(&root)?;
+    validate_patch_paths(&root, &patch_text, &config)?;
+
+    let safe_sender = sanitize_ref_token(sender_fp);
+    let safe_commit = sanitize_ref_token(&frame.head_commit);
+    let commit_short: String = safe_commit.chars().take(12).collect();
+    let inbox_rel = format!(
+        "{GIT_INBOX_DIR}/{safe_sender}-{}.patch",
+        if commit_short.is_empty() {
+            "patch"
+        } else {
+            &commit_short
+        }
+    );
+    let inbox_abs = validate_rel_path(&root, &inbox_rel)?;
+    if let Some(parent) = inbox_abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            ProtoError::new(
+                ErrorCode::PathEscape,
+                format!("cannot create {}: {err}", parent.display()),
+            )
+        })?;
+    }
+    std::fs::write(&inbox_abs, patch_text.as_bytes()).map_err(|err| {
+        ProtoError::new(
+            ErrorCode::PathEscape,
+            format!("cannot write {}: {err}", inbox_abs.display()),
+        )
+    })?;
+
+    if !apply_to_branch {
+        return Ok(GitSyncApplyResult {
+            bundle_hash: frame.bundle_hash.clone(),
+            staged_patch_path: Some(inbox_rel),
+            peer_branch: None,
+            applied: false,
+            conflict: None,
+        });
+    }
+
+    let status = git_status(&root)?;
+    if !status.is_repo {
+        return Ok(GitSyncApplyResult {
+            bundle_hash: frame.bundle_hash.clone(),
+            staged_patch_path: Some(inbox_rel),
+            peer_branch: None,
+            applied: false,
+            conflict: Some(
+                "workspace is not a git repository; staged in .aicomm/git-inbox/".into(),
+            ),
+        });
+    }
+
+    let safe_branch = sanitize_branch_suffix(&frame.branch);
+    let peer_branch = format!("aicomm/peer-{safe_sender}-{safe_branch}");
+    validate_branch_name(&peer_branch)?;
+
+    // Never touch branches when the user has uncommitted staged/unstaged work
+    // outside `.aicomm/`.
+    let dirty_staged = status.staged.iter().any(|p| !p.starts_with(".aicomm/"));
+    let dirty_unstaged = status.unstaged.iter().any(|p| !p.starts_with(".aicomm/"));
+    if dirty_staged || dirty_unstaged {
+        return Ok(GitSyncApplyResult {
+            bundle_hash: frame.bundle_hash.clone(),
+            staged_patch_path: Some(inbox_rel),
+            peer_branch: Some(peer_branch),
+            applied: false,
+            conflict: Some(
+                "dirty working tree; left HEAD and working tree untouched and staged patch in .aicomm/git-inbox/"
+                    .into(),
+            ),
+        });
+    }
+
+    let outcome = apply_in_temp_worktree(
+        &root,
+        &peer_branch,
+        frame.base_commit.as_deref(),
+        &frame.head_commit,
+        &inbox_abs,
+    )?;
+
+    let _audit = node
+        .store
+        .audit(
+            "peer",
+            "git.sync.apply",
+            Some(&peer_branch),
+            if outcome.applied {
+                AuditResult::Ok
+            } else {
+                AuditResult::Denied
+            },
+            Some(
+                &serde_json::json!({
+                    "bundle_hash": frame.bundle_hash,
+                    "applied": outcome.applied,
+                    "conflict": outcome.conflict,
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+
+    Ok(GitSyncApplyResult {
+        bundle_hash: frame.bundle_hash.clone(),
+        staged_patch_path: Some(inbox_rel),
+        peer_branch: Some(peer_branch),
+        applied: outcome.applied,
+        conflict: outcome.conflict,
+    })
+}
+
+struct WorktreeOutcome {
+    applied: bool,
+    conflict: Option<String>,
+}
+
+struct TempWorktreeHolder(PathBuf);
+
+impl TempWorktreeHolder {
+    fn new() -> Result<Self, ProtoError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aicomm-git-wt-{}-{}-{seq}",
+            std::process::id(),
+            aicomm_store::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            ProtoError::new(
+                ErrorCode::PathEscape,
+                format!("cannot create temporary worktree dir: {err}"),
+            )
+        })?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempWorktreeHolder {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn apply_in_temp_worktree(
+    root: &Path,
+    peer_branch: &str,
+    base_commit: Option<&str>,
+    head_commit: &str,
+    patch_abs: &Path,
+) -> Result<WorktreeOutcome, ProtoError> {
+    let branch_ref = format!("refs/heads/{peer_branch}");
+    let branch_exists = run_git(root, &["show-ref", "--verify", "--quiet", &branch_ref])?.status_ok;
+
+    if branch_exists {
+        if let Ok(tip) = run_git(root, &["rev-parse", "--verify", &branch_ref]) {
+            if tip.status_ok && String::from_utf8_lossy(&tip.stdout).trim() == head_commit {
+                return Ok(WorktreeOutcome {
+                    applied: true,
+                    conflict: None,
+                });
+            }
+        }
+    }
+
+    let wt_holder = TempWorktreeHolder::new()?;
+    let wt_path = wt_holder.path().join("wt");
+    let wt_str = wt_path.to_str().ok_or_else(|| {
+        ProtoError::new(
+            ErrorCode::PathConflict,
+            "temporary worktree path is not valid UTF-8",
+        )
+    })?;
+    let patch_str = patch_abs
+        .to_str()
+        .ok_or_else(|| ProtoError::new(ErrorCode::PathConflict, "patch path is not valid UTF-8"))?;
+
+    let add_out = if branch_exists {
+        run_git(root, &["worktree", "add", wt_str, peer_branch])?
+    } else if let Some(base) = base_commit {
+        validate_rev_expr(base)?;
+        let base_spec = format!("{base}^{{commit}}");
+        let has_base = run_git(root, &["cat-file", "-e", &base_spec])?.status_ok;
+        if has_base {
+            run_git(root, &["worktree", "add", "-b", peer_branch, wt_str, base])?
+        } else if run_git(root, &["rev-parse", "--verify", "HEAD"])?.status_ok {
+            run_git(
+                root,
+                &["worktree", "add", "-b", peer_branch, wt_str, "HEAD"],
+            )?
+        } else {
+            run_git(
+                root,
+                &["worktree", "add", "--orphan", "-b", peer_branch, wt_str],
+            )?
+        }
+    } else if run_git(root, &["rev-parse", "--verify", "HEAD"])?.status_ok {
+        run_git(
+            root,
+            &["worktree", "add", "-b", peer_branch, wt_str, "HEAD"],
+        )?
+    } else {
+        run_git(
+            root,
+            &["worktree", "add", "--orphan", "-b", peer_branch, wt_str],
+        )?
+    };
+
+    if !add_out.status_ok {
+        let _prune = run_git(root, &["worktree", "prune"]);
+        return Ok(WorktreeOutcome {
+            applied: false,
+            conflict: Some(format!(
+                "could not create isolated worktree: {}",
+                add_out.stderr
+            )),
+        });
+    }
+
+    let am_out = run_git(
+        &wt_path,
+        &[
+            "-c",
+            "user.name=aicomm-sync",
+            "-c",
+            "user.email=aicomm-sync@local",
+            "am",
+            patch_str,
+        ],
+    )?;
+
+    let outcome = if am_out.status_ok {
+        WorktreeOutcome {
+            applied: true,
+            conflict: None,
+        }
+    } else {
+        let _abort = run_git(&wt_path, &["am", "--abort"]);
+        WorktreeOutcome {
+            applied: false,
+            conflict: Some(format!(
+                "patch did not apply cleanly to {peer_branch}; staged in .aicomm/git-inbox/: {}",
+                am_out.stderr
+            )),
+        }
+    };
+
+    let _remove = run_git(root, &["worktree", "remove", "--force", wt_str]);
+    let _prune = run_git(root, &["worktree", "prune"]);
+    if !outcome.applied && !branch_exists {
+        let _del = run_git(root, &["branch", "-D", peer_branch]);
+    }
+
+    Ok(outcome)
+}
+
+/// Validate every path and file mode referenced in a unified diff / `format-patch` payload.
+fn validate_patch_paths(root: &Path, patch: &str, config: &SyncConfig) -> Result<(), ProtoError> {
+    for line in patch.lines() {
+        if line == "new file mode 120000"
+            || line == "deleted file mode 120000"
+            || line == "old mode 120000"
+            || line == "new mode 120000"
+            || (line.starts_with("index ") && line.split_whitespace().last() == Some("120000"))
+        {
+            return Err(ProtoError::new(
+                ErrorCode::SymlinkRefused,
+                "patch attempts to create or modify a symlink (mode 120000)",
+            ));
+        }
+
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let unquoted = unquote_git_path(rest.trim())?;
+            if unquoted == "/dev/null" {
+                continue;
+            }
+            let rel = unquoted.strip_prefix("b/").unwrap_or(&unquoted);
+            check_patch_rel_path(root, rel, config)?;
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let unquoted = unquote_git_path(rest.trim())?;
+            if unquoted == "/dev/null" {
+                continue;
+            }
+            let rel = unquoted.strip_prefix("a/").unwrap_or(&unquoted);
+            check_patch_rel_path(root, rel, config)?;
+        } else if let Some(rest) = line.strip_prefix("rename from ") {
+            let unquoted = unquote_git_path(rest.trim())?;
+            check_patch_rel_path(root, &unquoted, config)?;
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            let unquoted = unquote_git_path(rest.trim())?;
+            check_patch_rel_path(root, &unquoted, config)?;
+        } else if let Some(rest) = line.strip_prefix("copy from ") {
+            let unquoted = unquote_git_path(rest.trim())?;
+            check_patch_rel_path(root, &unquoted, config)?;
+        } else if let Some(rest) = line.strip_prefix("copy to ") {
+            let unquoted = unquote_git_path(rest.trim())?;
+            check_patch_rel_path(root, &unquoted, config)?;
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some((a_tok, b_tok)) = split_diff_git_paths(rest)? {
+                let a_rel = a_tok.strip_prefix("a/").unwrap_or(&a_tok);
+                let b_rel = b_tok.strip_prefix("b/").unwrap_or(&b_tok);
+                check_patch_rel_path(root, a_rel, config)?;
+                check_patch_rel_path(root, b_rel, config)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Split the two path arguments of a `diff --git <a_path> <b_path>` line,
+/// supporting C-quoted and unquoted paths.
+fn split_diff_git_paths(rest: &str) -> Result<Option<(String, String)>, ProtoError> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('"') {
+        let (first_raw, after) = take_quoted_token(trimmed)?;
+        let second_raw = after.trim();
+        if second_raw.is_empty() {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "malformed diff --git header",
+            ));
+        }
+        let first = unquote_git_path(first_raw)?;
+        let second = unquote_git_path(second_raw)?;
+        return Ok(Some((first, second)));
+    }
+    if let Some((a_part, rest_after_quote)) = trimmed.split_once(" \"") {
+        let first = unquote_git_path(a_part.trim())?;
+        let quoted_b = format!("\"{rest_after_quote}");
+        let second = unquote_git_path(quoted_b.trim())?;
+        return Ok(Some((first, second)));
+    }
+    if let Some((a_part, b_part)) = trimmed.split_once(" b/") {
+        let first = unquote_git_path(a_part.trim())?;
+        let second = unquote_git_path(&format!("b/{}", b_part.trim()))?;
+        return Ok(Some((first, second)));
+    }
+    Ok(None)
+}
+
+fn take_quoted_token(input: &str) -> Result<(&str, &str), ProtoError> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "expected quoted git path",
+        ));
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+            }
+            b'"' => {
+                let token = &input[..=i];
+                let rest = &input[i + 1..];
+                return Ok((token, rest));
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Err(ProtoError::new(
+        ErrorCode::PathConflict,
+        "unterminated quoted path in patch header",
+    ))
+}
+
+/// Unquote a Git C-escaped path (e.g., `"b/.env"` or `"b/dir/my\040file"`).
+fn unquote_git_path(raw: &str) -> Result<String, ProtoError> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2) {
+        return Ok(trimmed.to_owned());
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "trailing backslash in quoted patch path",
+            ));
+        }
+        match bytes[i] {
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+            }
+            b'a' => {
+                out.push(0x07);
+                i += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0c);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0b);
+                i += 1;
+            }
+            b'0'..=b'7' => {
+                let mut val: u16 = 0;
+                let mut count = 0usize;
+                while i < bytes.len() && count < 3 && (b'0'..=b'7').contains(&bytes[i]) {
+                    val = (val << 3) | u16::from(bytes[i] - b'0');
+                    i += 1;
+                    count += 1;
+                }
+                let byte = u8::try_from(val).map_err(|_| {
+                    ProtoError::new(
+                        ErrorCode::PathConflict,
+                        "octal escape out of byte range in patch path",
+                    )
+                })?;
+                out.push(byte);
+            }
+            _ => {
+                return Err(ProtoError::new(
+                    ErrorCode::PathConflict,
+                    "unsupported escape sequence in quoted patch path",
+                ));
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        ProtoError::new(
+            ErrorCode::PathConflict,
+            "quoted patch path is not valid UTF-8",
+        )
+    })
+}
+
+fn check_patch_rel_path(root: &Path, rel: &str, config: &SyncConfig) -> Result<(), ProtoError> {
+    if rel == "/dev/null" {
+        return Ok(());
+    }
+    let _abs = validate_rel_path(root, rel)?;
+    if is_git_internal_path(rel) || is_secret_path(rel, config) {
+        return Err(ProtoError::new(
+            ErrorCode::ConsentRequired,
+            format!("patch references excluded/secret path '{rel}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn sanitize_ref_token(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        "peer".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn sanitize_branch_suffix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if ch == '/' || ch == '.' {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.']);
+    if trimmed.is_empty() {
+        "main".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}

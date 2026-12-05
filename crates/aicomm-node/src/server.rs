@@ -16,7 +16,8 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -98,6 +99,9 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/events/arm", post(arm_handler))
         .route("/v1/events/pending", get(pending_handler))
         .route("/v1/events/next", get(next_handler))
+        .route("/v1/events/ack", post(ack_handler))
+        .route("/v1/tools", get(tools_list_handler))
+        .route("/v1/tools/:name", post(tool_call_handler))
         .with_state(state)
 }
 
@@ -181,6 +185,69 @@ async fn next_handler(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct AckBody {
+    seq: i64,
+}
+
+async fn ack_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<AckBody>,
+) -> impl IntoResponse {
+    if let Err(err) = state
+        .node
+        .store
+        .set_local("coldstart.cursor", &body.seq.to_string())
+        .await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(mcp::err(
+                aicomm_proto::ErrorCode::HashMismatch,
+                err.to_string(),
+            )),
+        );
+    }
+    state.node.events.advance_seq_floor(body.seq);
+    (StatusCode::OK, Json(json!({"ok": true, "seq": body.seq})))
+}
+
+async fn tools_list_handler() -> impl IntoResponse {
+    (StatusCode::OK, Json(mcp::tool_list()))
+}
+
+async fn tool_call_handler(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let args = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(val) => val,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        aicomm_proto::ErrorCode::ConsentRequired,
+                        format!("invalid JSON body: {err}"),
+                    )),
+                );
+            }
+        }
+    };
+    state.metrics.tool_calls.fetch_add(1, Ordering::Relaxed);
+    let result = state.node.call(&name, &args).await;
+    if mcp::error_code(&result) == Some(aicomm_proto::ErrorCode::Killed) {
+        state
+            .metrics
+            .killed_refusals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    (StatusCode::OK, Json(result))
+}
+
 async fn mcp_handler(
     State(state): State<ApiState>,
     Json(request): Json<Value>,
@@ -209,6 +276,11 @@ pub async fn dispatch(state: &ApiState, request: &Value) -> Value {
                 "serverInfo": {"name": "ai-comm", "version": "0.1.0"},
                 "capabilities": {"tools": {"listChanged": false}},
             }
+        }),
+        "notifications/initialized" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {},
         }),
         "tools/list" => json!({
             "jsonrpc": "2.0",

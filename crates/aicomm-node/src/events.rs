@@ -12,6 +12,7 @@
 //! `ai_comm_board_read(since_seq)` instead.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,7 @@ pub struct EventQueue {
 struct Inner {
     events: std::sync::Mutex<VecDeque<Event>>,
     notify: Notify,
+    seq: AtomicI64,
 }
 
 impl Default for EventQueue {
@@ -68,8 +70,24 @@ impl EventQueue {
             inner: Arc::new(Inner {
                 events: std::sync::Mutex::new(VecDeque::new()),
                 notify: Notify::new(),
+                seq: AtomicI64::new(0),
             }),
         }
+    }
+
+    /// Allocate the next monotonic event-queue sequence number, starting at 1.
+    ///
+    /// Keeping one sequence across board, task, boost, goal and git-sync events
+    /// ensures [`Self::pending`] and [`Self::wait_for`] never skip an event due
+    /// to per-channel numbering collisions.
+    #[must_use]
+    pub fn allocate_seq(&self) -> i64 {
+        self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Ensure future [`Self::allocate_seq`] values are strictly greater than `min_seq`.
+    pub fn advance_seq_floor(&self, min_seq: i64) {
+        let _prev = self.inner.seq.fetch_max(min_seq, Ordering::SeqCst);
     }
 
     /// Push an event and wake every waiter.
@@ -224,5 +242,14 @@ mod tests {
         queue.push(event(9));
         let found = handle.await.expect("join");
         assert_eq!(found.map(|e| e.seq), Some(9));
+    }
+
+    #[test]
+    fn allocate_seq_is_strictly_monotonic() {
+        let queue = EventQueue::new();
+        assert_eq!(queue.allocate_seq(), 1);
+        assert_eq!(queue.allocate_seq(), 2);
+        queue.advance_seq_floor(10);
+        assert_eq!(queue.allocate_seq(), 11);
     }
 }

@@ -1,4 +1,4 @@
-//! The 39 `ai_comm_*` tools (spec §9.6).
+//! The 50 `ai_comm_*` tools (spec §9.6 + M5 §3.2).
 //!
 //! The list is the contract: the tool names, their order and their grouping are
 //! fixed by the spec, and `tests/mcp_contract.rs` asserts all three. Each spec is
@@ -34,6 +34,12 @@ pub enum ToolGroup {
     Env,
     /// Operations.
     Ops,
+    /// Autonomous goal and workflow orchestration.
+    Goal,
+    /// Local Git collaboration and patch sync.
+    Git,
+    /// Out-of-band manual peer authentication.
+    Auth,
 }
 
 impl ToolGroup {
@@ -50,8 +56,22 @@ impl ToolGroup {
             Self::Workspace => "workspace",
             Self::Env => "env",
             Self::Ops => "ops",
+            Self::Goal => "goal",
+            Self::Git => "git",
+            Self::Auth => "auth",
         }
     }
+}
+
+/// Typed JSON Schema descriptor for an optional tool argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolArgSpec {
+    /// Argument name.
+    pub name: &'static str,
+    /// JSON Schema primitive/container type (`"string"`, `"integer"`, `"boolean"`, `"array"`, `"object"`).
+    pub json_type: &'static str,
+    /// Human-readable description.
+    pub description: &'static str,
 }
 
 /// One declared tool.
@@ -65,46 +85,55 @@ pub struct ToolSpec {
     pub summary: &'static str,
     /// Argument names that must be present.
     pub required: &'static [&'static str],
+    /// Typed optional argument specifications emitted into `inputSchema`.
+    pub optional: &'static [ToolArgSpec],
 }
 
-/// The complete tool surface, in spec §9.6 order: 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 4.
-pub const TOOLS: [ToolSpec; 39] = [
+/// The complete tool surface, in spec §9.6 + M5 §3.2 order:
+/// 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 4 + 4 + 5 + 2 = 50.
+pub const TOOLS: [ToolSpec; 50] = [
     // Lifecycle and pairing (6).
     ToolSpec {
         name: "ai_comm_status",
         group: ToolGroup::Lifecycle,
         summary: "Node state, active transport, online peers, kill switch",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_pair_create",
         group: ToolGroup::Lifecycle,
         summary: "Mint a six-character pairing code for a project",
         required: &["project_id"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_pair_join",
         group: ToolGroup::Lifecycle,
         summary: "Enter a code, run SPAKE2 and verify the GitHub identity",
         required: &["code"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_pair_approve",
         group: ToolGroup::Lifecycle,
         summary: "Owner approves a fingerprint with a role",
         required: &["fingerprint", "role"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_pair_revoke",
         group: ToolGroup::Lifecycle,
         summary: "Revoke a peer and rotate the project content key",
         required: &["fingerprint"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_peer_list",
         group: ToolGroup::Lifecycle,
         summary: "List peers with role and state",
         required: &[],
+        optional: &[],
     },
     // Board (5).
     ToolSpec {
@@ -112,30 +141,35 @@ pub const TOOLS: [ToolSpec; 39] = [
         group: ToolGroup::Board,
         summary: "Post a message with text, mentions, markers and attachments",
         required: &["text"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_board_read",
         group: ToolGroup::Board,
         summary: "Read by since_seq, channel and limit",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_board_search",
         group: ToolGroup::Board,
         summary: "Search by keyword, author or marker",
         required: &["query"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_channel_list",
         group: ToolGroup::Board,
         summary: "List channels",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_channel_join",
         group: ToolGroup::Board,
         summary: "Subscribe to a channel",
         required: &["channel"],
+        optional: &[],
     },
     // Wait and inbox (2).
     ToolSpec {
@@ -143,12 +177,14 @@ pub const TOOLS: [ToolSpec; 39] = [
         group: ToolGroup::Wait,
         summary: "Long-poll since_seq for at most 240 s, then return null",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_inbox",
         group: ToolGroup::Wait,
         summary: "Read unprocessed events without blocking",
         required: &[],
+        optional: &[],
     },
     // Task delegation (6).
     ToolSpec {
@@ -156,36 +192,42 @@ pub const TOOLS: [ToolSpec; 39] = [
         group: ToolGroup::Task,
         summary: "Propose a TaskContract",
         required: &["title"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_task_accept",
         group: ToolGroup::Task,
         summary: "Accept an assigned task",
         required: &["task_id"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_task_decline",
         group: ToolGroup::Task,
         summary: "Decline a task with a reason",
         required: &["task_id", "reason"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_task_update",
         group: ToolGroup::Task,
         summary: "Update progress, [stall] or blocker",
         required: &["task_id"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_task_submit",
         group: ToolGroup::Task,
         summary: "Submit with evidence",
         required: &["task_id", "evidence"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_task_verify",
         group: ToolGroup::Task,
         summary: "Verify and close a task",
         required: &["task_id"],
+        optional: &[],
     },
     // Boost (3).
     ToolSpec {
@@ -193,18 +235,21 @@ pub const TOOLS: [ToolSpec; 39] = [
         group: ToolGroup::Boost,
         summary: "Open a deep-escalation session",
         required: &["question"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_boost_round",
         group: ToolGroup::Boost,
         summary: "Send one round",
         required: &["boost_id", "text"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_boost_conclude",
         group: ToolGroup::Boost,
         summary: "Conclude or decline",
         required: &["boost_id"],
+        optional: &[],
     },
     // Files and blobs (4).
     ToolSpec {
@@ -212,24 +257,28 @@ pub const TOOLS: [ToolSpec; 39] = [
         group: ToolGroup::File,
         summary: "Send a file from the workspace or raw bytes",
         required: &["rel_path"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_file_fetch",
         group: ToolGroup::File,
         summary: "Fetch a blob by hash into the workspace",
         required: &["hash"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_blob_list",
         group: ToolGroup::File,
         summary: "List blobs and their state",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_blob_verify",
         group: ToolGroup::File,
         summary: "Check a local hash against the manifest",
         required: &["hash"],
+        optional: &[],
     },
     // Workspace and sync (7).
     ToolSpec {
@@ -237,42 +286,49 @@ pub const TOOLS: [ToolSpec; 39] = [
         group: ToolGroup::Workspace,
         summary: "Bind a local abs_root to a project",
         required: &["abs_root"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_workspace_status",
         group: ToolGroup::Workspace,
         summary: "Binding, manifest diff and files in flight",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_sync_now",
         group: ToolGroup::Workspace,
         summary: "Trigger a sync immediately",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_lease_acquire",
         group: ToolGroup::Workspace,
         summary: "Hold write ownership of a path",
         required: &["rel_path"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_lease_release",
         group: ToolGroup::Workspace,
         summary: "Release write ownership",
         required: &["rel_path"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_conflict_list",
         group: ToolGroup::Workspace,
         summary: "List conflict sidecars",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_conflict_resolve",
         group: ToolGroup::Workspace,
         summary: "Resolve and delete a sidecar",
         required: &["rel_path"],
+        optional: &[],
     },
     // Environment (2).
     ToolSpec {
@@ -280,12 +336,14 @@ pub const TOOLS: [ToolSpec; 39] = [
         group: ToolGroup::Env,
         summary: "Report missing or broken tooling plus a plan",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_env_bootstrap",
         group: ToolGroup::Env,
         summary: "Run an approved plan with plan_sha256 and consent_token",
         required: &["plan_sha256", "consent_token"],
+        optional: &[],
     },
     // Operations (4).
     ToolSpec {
@@ -293,24 +351,365 @@ pub const TOOLS: [ToolSpec; 39] = [
         group: ToolGroup::Ops,
         summary: "Send telemetry the agent knows and the core does not",
         required: &["kind"],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_diagnostics",
         group: ToolGroup::Ops,
         summary: "Health, metrics, recent log and transport history",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_audit_tail",
         group: ToolGroup::Ops,
         summary: "Read audit_log, filtered by actor or action",
         required: &[],
+        optional: &[],
     },
     ToolSpec {
         name: "ai_comm_kill_switch",
         group: ToolGroup::Ops,
         summary: "Stop all network activity immediately",
         required: &[],
+        optional: &[],
+    },
+    // Autonomous goals and workflows (4).
+    ToolSpec {
+        name: "ai_comm_goal_create",
+        group: ToolGroup::Goal,
+        summary: "Create a persistent goal and optionally dispatch it to paired peers",
+        required: &["title"],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Target project id (defaults to \"default\")",
+            },
+            ToolArgSpec {
+                name: "description",
+                json_type: "string",
+                description: "Detailed goal description",
+            },
+            ToolArgSpec {
+                name: "workflow_mode",
+                json_type: "string",
+                description: "Workflow mode: teamwork, swarm, or boost",
+            },
+            ToolArgSpec {
+                name: "parent_goal_id",
+                json_type: "string",
+                description: "Optional parent goal id",
+            },
+            ToolArgSpec {
+                name: "subtasks",
+                json_type: "array",
+                description: "Optional array of subtask plans",
+            },
+            ToolArgSpec {
+                name: "assigned_to",
+                json_type: "string",
+                description: "Optional assigned peer fingerprint",
+            },
+            ToolArgSpec {
+                name: "dispatch",
+                json_type: "boolean",
+                description: "Broadcast PeerFrame::Goal to paired peers when true",
+            },
+        ],
+    },
+    ToolSpec {
+        name: "ai_comm_goal_list",
+        group: ToolGroup::Goal,
+        summary: "List goals and sub-goal progress for a project_id",
+        required: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Optional project id filter",
+            },
+            ToolArgSpec {
+                name: "state",
+                json_type: "string",
+                description: "Optional goal state filter",
+            },
+        ],
+    },
+    ToolSpec {
+        name: "ai_comm_workflow_run",
+        group: ToolGroup::Goal,
+        summary: "Start autonomous teamwork, swarm, or boost workflow across peers",
+        required: &["mode", "goal"],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Target project id (defaults to \"default\")",
+            },
+            ToolArgSpec {
+                name: "peers",
+                json_type: "array",
+                description: "Candidate peer fingerprints (defaults to online peers)",
+            },
+            ToolArgSpec {
+                name: "owned_paths",
+                json_type: "array",
+                description: "Disjoint workspace-relative paths partitioned across subtasks",
+            },
+            ToolArgSpec {
+                name: "subtasks",
+                json_type: "array",
+                description: "Optional explicit subtask plans",
+            },
+            ToolArgSpec {
+                name: "max_rounds",
+                json_type: "integer",
+                description: "Maximum boost rounds (1..=8)",
+            },
+            ToolArgSpec {
+                name: "turn_budget",
+                json_type: "integer",
+                description: "Maximum boost turn budget (1..=30)",
+            },
+            ToolArgSpec {
+                name: "channel",
+                json_type: "string",
+                description: "Board channel for swarm coordination (defaults to \"general\")",
+            },
+        ],
+    },
+    ToolSpec {
+        name: "ai_comm_workflow_status",
+        group: ToolGroup::Goal,
+        summary: "Read workflow, goal, subtask, lease, and boost completion state",
+        required: &["workflow_id"],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Optional project id",
+        }],
+    },
+    // Local Git collaboration (5).
+    ToolSpec {
+        name: "ai_comm_git_status",
+        group: ToolGroup::Git,
+        summary: "Local Git branch, ahead/behind, staged/unstaged/untracked paths",
+        required: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Optional project id",
+        }],
+    },
+    ToolSpec {
+        name: "ai_comm_git_diff",
+        group: ToolGroup::Git,
+        summary: "Bounded local Git unified diff for working tree, staged, or refs",
+        required: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "staged",
+                json_type: "boolean",
+                description: "Diff staged index changes instead of working tree",
+            },
+            ToolArgSpec {
+                name: "base_ref",
+                json_type: "string",
+                description: "Optional base revision expression",
+            },
+            ToolArgSpec {
+                name: "head_ref",
+                json_type: "string",
+                description: "Optional head revision expression",
+            },
+            ToolArgSpec {
+                name: "paths",
+                json_type: "array",
+                description: "Optional workspace-relative paths to scope diff",
+            },
+            ToolArgSpec {
+                name: "max_bytes",
+                json_type: "integer",
+                description: "Maximum diff bytes returned",
+            },
+        ],
+    },
+    ToolSpec {
+        name: "ai_comm_git_branch",
+        group: ToolGroup::Git,
+        summary: "List, create, switch, or delete local Git branches",
+        required: &["action"],
+        optional: &[
+            ToolArgSpec {
+                name: "name",
+                json_type: "string",
+                description: "Target branch name",
+            },
+            ToolArgSpec {
+                name: "start_point",
+                json_type: "string",
+                description: "Optional start revision for branch create",
+            },
+            ToolArgSpec {
+                name: "force",
+                json_type: "boolean",
+                description: "Allow force-deleting an unmerged branch",
+            },
+        ],
+    },
+    ToolSpec {
+        name: "ai_comm_git_commit",
+        group: ToolGroup::Git,
+        summary: "Stage validated paths and create a local Git commit",
+        required: &["message"],
+        optional: &[
+            ToolArgSpec {
+                name: "paths",
+                json_type: "array",
+                description: "Relative paths to stage (defaults to tracked modified files)",
+            },
+            ToolArgSpec {
+                name: "author_name",
+                json_type: "string",
+                description: "Optional git user.name override",
+            },
+            ToolArgSpec {
+                name: "author_email",
+                json_type: "string",
+                description: "Optional git user.email override",
+            },
+            ToolArgSpec {
+                name: "allow_secret_consent",
+                json_type: "boolean",
+                description: "Explicit consent to stage non-git secret-matched files",
+            },
+        ],
+    },
+    ToolSpec {
+        name: "ai_comm_git_sync",
+        group: ToolGroup::Git,
+        summary: "Push local Git patch bundle to peers, inspect inbox, or apply to peer branch",
+        required: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Target project id",
+            },
+            ToolArgSpec {
+                name: "mode",
+                json_type: "string",
+                description: "Sync mode: push (default), inbox, or apply",
+            },
+            ToolArgSpec {
+                name: "target_branch",
+                json_type: "string",
+                description: "Target branch for push",
+            },
+            ToolArgSpec {
+                name: "base_ref",
+                json_type: "string",
+                description: "Base revision for patch range",
+            },
+            ToolArgSpec {
+                name: "to",
+                json_type: "string",
+                description: "Optional peer fingerprint hint",
+            },
+            ToolArgSpec {
+                name: "apply_patch",
+                json_type: "boolean",
+                description: "Attempt isolated worktree branch apply (default true)",
+            },
+            ToolArgSpec {
+                name: "bundle_hash",
+                json_type: "string",
+                description: "Received bundle BLAKE3 hash for apply mode",
+            },
+        ],
+    },
+    // Manual peer authentication (2).
+    ToolSpec {
+        name: "ai_comm_auth_export",
+        group: ToolGroup::Auth,
+        summary: "Export a signed manual peer auth card in md, txt, or json",
+        required: &["format"],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project id to bind in the card",
+            },
+            ToolArgSpec {
+                name: "path",
+                json_type: "string",
+                description: "Optional file path to write the exported card",
+            },
+            ToolArgSpec {
+                name: "display_name",
+                json_type: "string",
+                description: "Optional human-readable display name",
+            },
+            ToolArgSpec {
+                name: "endpoint",
+                json_type: "string",
+                description: "Optional explicit peer host:port endpoint",
+            },
+            ToolArgSpec {
+                name: "relay_url",
+                json_type: "string",
+                description: "Optional explicit relay URL",
+            },
+            ToolArgSpec {
+                name: "github_username",
+                json_type: "string",
+                description: "Optional GitHub handle",
+            },
+            ToolArgSpec {
+                name: "include_pair_code",
+                json_type: "boolean",
+                description: "Include a one-time six-character pairing code",
+            },
+            ToolArgSpec {
+                name: "ttl_secs",
+                json_type: "integer",
+                description: "Optional card lifetime in seconds",
+            },
+        ],
+    },
+    ToolSpec {
+        name: "ai_comm_auth_import",
+        group: ToolGroup::Auth,
+        summary: "Verify and import a manual peer auth card (.md, .txt, or .json)",
+        required: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "content",
+                json_type: "string",
+                description: "Inline manual peer auth card text",
+            },
+            ToolArgSpec {
+                name: "path",
+                json_type: "string",
+                description: "File path to manual peer auth card",
+            },
+            ToolArgSpec {
+                name: "format",
+                json_type: "string",
+                description: "Optional format override: md, txt, or json",
+            },
+            ToolArgSpec {
+                name: "role",
+                json_type: "string",
+                description: "Role to assign: owner, collaborator, or observer",
+            },
+            ToolArgSpec {
+                name: "accept_pair",
+                json_type: "boolean",
+                description: "Queue a live PeerFrame::Hello after pinning when true",
+            },
+        ],
     },
 ];
 
@@ -330,6 +729,15 @@ pub fn input_schema(spec: &ToolSpec) -> Value {
             json!({
                 "type": "string",
                 "description": format!("{arg} (required)"),
+            }),
+        );
+    }
+    for opt in spec.optional {
+        properties.insert(
+            opt.name.to_owned(),
+            json!({
+                "type": opt.json_type,
+                "description": opt.description,
             }),
         );
     }
@@ -423,8 +831,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn there_are_thirty_nine_tools() {
-        assert_eq!(TOOLS.len(), 39);
+    fn there_are_fifty_tools() {
+        assert_eq!(TOOLS.len(), 50);
     }
 
     #[test]
@@ -446,6 +854,23 @@ mod tests {
         assert_eq!(count(ToolGroup::Workspace), 7);
         assert_eq!(count(ToolGroup::Env), 2);
         assert_eq!(count(ToolGroup::Ops), 4);
+        assert_eq!(count(ToolGroup::Goal), 4);
+        assert_eq!(count(ToolGroup::Git), 5);
+        assert_eq!(count(ToolGroup::Auth), 2);
+    }
+
+    #[test]
+    fn typed_optional_schema_emits_real_json_types() {
+        let wf = find("ai_comm_workflow_run").expect("ai_comm_workflow_run");
+        let schema = input_schema(wf);
+        assert_eq!(schema["properties"]["mode"]["type"], "string");
+        assert_eq!(schema["properties"]["peers"]["type"], "array");
+        assert_eq!(schema["properties"]["max_rounds"]["type"], "integer");
+
+        let goal = find("ai_comm_goal_create").expect("ai_comm_goal_create");
+        let goal_schema = input_schema(goal);
+        assert_eq!(goal_schema["properties"]["dispatch"]["type"], "boolean");
+        assert_eq!(goal_schema["properties"]["subtasks"]["type"], "array");
     }
 
     #[test]

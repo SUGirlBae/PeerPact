@@ -17,6 +17,8 @@ aicomm-proto = { workspace = true }
 aicomm-crypto = { workspace = true }
 aicomm-store = { workspace = true }
 aicomm-sync = { workspace = true }
+aicomm-transport = { workspace = true }
+aicomm-relay = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 sqlx = { workspace = true }
@@ -26,10 +28,17 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 blake3 = { workspace = true }
 thiserror = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+spake2 = { workspace = true }
+async-trait = { workspace = true }
+clap = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 walkdir = { workspace = true }
+tower = { workspace = true }
+http-body-util = { workspace = true }
 
 [lints]
 workspace = true
