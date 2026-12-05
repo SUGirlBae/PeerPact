@@ -13,11 +13,15 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/SUGirlBae/AI-communication"
 authors = ["SUGirlBae"]
 
+# Every entry below is used by at least one member, so cargo's
+# `unused_workspace_dependency` manifest lint stays silent. `aicomm-node` has no
+# entry on purpose: it is a workspace member and a binary target, and nothing
+# depends on it by package name, so declaring it here would be dead weight.
 [workspace.dependencies]
 # Internal crates
 aicomm-proto = { path = "crates/aicomm-proto" }
@@ -25,7 +29,6 @@ aicomm-crypto = { path = "crates/aicomm-crypto" }
 aicomm-store = { path = "crates/aicomm-store" }
 aicomm-transport = { path = "crates/aicomm-transport" }
 aicomm-sync = { path = "crates/aicomm-sync" }
-aicomm-node = { path = "crates/aicomm-node" }
 aicomm-relay = { path = "crates/aicomm-relay" }
 
 # Serialization
@@ -37,7 +40,6 @@ toml = "0.8"
 # Hashing / encoding
 blake3 = "1"
 hex = "0.4"
-base64 = "0.22"
 rand = "0.8"
 
 # Crypto
@@ -46,6 +48,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
+spake2 = "0.4"
 subtle = "2"
 zeroize = { version = "1", features = ["derive"] }
 
@@ -57,18 +60,18 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 futures-util = "0.3"
 async-trait = "0.1"
 
-# HTTP
-axum = { version = "0.7", features = ["json"] }
+# HTTP / WebSocket
+axum = { version = "0.7", features = ["json", "ws"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
 
 # Filesystem
 walkdir = "2"
 
 # CLI / config
 clap = { version = "4", features = ["derive", "env"] }
-directories = "5"
 
 # Logging / observability
 tracing = "0.1"
@@ -76,10 +79,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Errors
 thiserror = "2"
-anyhow = "1"
-
-# Time / ids
-uuid = { version = "1", features = ["v4", "serde"] }
 
 # Testing
 tempfile = "3"

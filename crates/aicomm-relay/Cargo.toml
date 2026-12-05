@@ -20,11 +20,16 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 blake3 = { workspace = true }
+hex = { workspace = true }
 thiserror = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
 
 [dev-dependencies]
 http-body-util = { workspace = true }
 tower = { workspace = true }
+tokio-tungstenite = { workspace = true }
+reqwest = { workspace = true }
 
 [lints]
 workspace = true

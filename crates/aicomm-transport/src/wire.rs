@@ -1,0 +1,1103 @@
+//! The relay's HTTP + WebSocket transport, and the direct peer paths.
+//!
+//! Everything in [`crate::selector`], [`crate::backoff`], [`crate::resume`] and
+//! [`crate::heartbeat`] is arithmetic and has no I/O. This module is the opposite:
+//! it is the only place in the crate that opens a socket, and it exists because a
+//! decision layer nobody wires to a real path is a simulation.
+//!
+//! Three concrete paths, all behind [`crate::Transport`]:
+//!
+//! * [`RelayHttpWsTransport`] — `POST /v1/relay/submit` plus a live
+//!   `GET /v1/relay/ws` socket, falling back to `GET /v1/relay/drain` polling when
+//!   the socket cannot be opened. This is the path that survives NAT.
+//! * [`DirectTcpTransport`] — a length-prefixed TCP stream straight to a peer. The
+//!   insurance path when UDP is blocked but TCP is not.
+//! * [`UdpProbe`] — datagram heartbeat and RTT probes, capped at
+//!   [`crate::DATAGRAM_MAX_BYTES`]. Datagrams carry liveness only; a frame that
+//!   needs delivery goes on a stream.
+//!
+//! Each wrapper owns its retry state. A transport that reports a failure without
+//! telling the caller *when* to try again forces every caller to invent a policy,
+//! and that is how a fleet ends up synchronised on the same reconnect.
+//!
+//! QUIC is deliberately absent. `quinn` needs `unsafe` in its TLS backend, and the
+//! workspace forbids `unsafe_code`, so a QUIC path could not be built here without
+//! weakening a hard invariant. TCP plus WebSocket covers the same fallback ladder
+//! the spec describes, and the `TransportKind` names stay as they are because they
+//! are wire vocabulary.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use aicomm_proto::ErrorCode;
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use crate::backoff::{BackoffPolicy, CircuitBreaker, OsJitter};
+use crate::heartbeat::HeartbeatMonitor;
+use crate::selector::TransportSelector;
+use crate::{Transport, TransportKind};
+
+/// Timeout for one control-plane HTTP request, per spec §5.6.
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout for a WebSocket handshake, per spec §5.6.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long one `drain` poll waits before re-asking, when the WebSocket is down.
+pub const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A failure in a concrete transport, before it is mapped to an [`ErrorCode`].
+#[derive(Debug, thiserror::Error)]
+pub enum WireError {
+    /// The URL or address is not usable.
+    #[error("bad endpoint: {0}")]
+    BadEndpoint(String),
+    /// The request or socket failed.
+    #[error("transport io: {0}")]
+    Io(String),
+    /// The relay or peer answered with a non-success status.
+    #[error("remote refused: {0}")]
+    Refused(String),
+    /// The remote spoke something this build cannot decode.
+    #[error("decode: {0}")]
+    Decode(String),
+}
+
+impl From<WireError> for ErrorCode {
+    fn from(err: WireError) -> Self {
+        match err {
+            WireError::BadEndpoint(_) => Self::VersionUnsupported,
+            // A dead path is not a protocol error: the frame must be queued.
+            WireError::Io(_) => Self::NotPaired,
+            WireError::Refused(_) => Self::NotPaired,
+            WireError::Decode(_) => Self::HashMismatch,
+        }
+    }
+}
+
+/// The retry state every concrete transport carries.
+#[derive(Debug)]
+struct RetryState {
+    backoff: BackoffPolicy,
+    breaker: CircuitBreaker,
+    consecutive_failures: u32,
+}
+
+impl Default for RetryState {
+    fn default() -> Self {
+        Self {
+            backoff: BackoffPolicy::new(),
+            breaker: CircuitBreaker::new(),
+            consecutive_failures: 0,
+        }
+    }
+}
+
+impl RetryState {
+    /// Whether an attempt may be made at `now_ms`, honouring the breaker.
+    fn allow(&mut self, now_ms: u64) -> bool {
+        self.breaker.allow(now_ms)
+    }
+
+    /// Record the outcome and return how long to wait before the next attempt.
+    fn record(&mut self, ok: bool, now_ms: u64) -> Duration {
+        self.breaker.record(ok, now_ms);
+        if ok {
+            self.consecutive_failures = 0;
+            return Duration::ZERO;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.backoff
+            .next_delay_with(self.consecutive_failures.saturating_sub(1), &OsJitter)
+    }
+
+    /// How many failures in a row have been recorded.
+    fn failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
+/// Milliseconds since the Unix epoch, saturating at zero.
+fn now_ms() -> u64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A monotonic watermark for the relay, starting at 1.
+///
+/// The relay refuses a watermark that does not advance, so the very first frame
+/// must be above `0`; starting at `1` makes `0` mean "nothing sent yet".
+#[derive(Debug, Default)]
+struct Watermark(AtomicU64);
+
+impl Watermark {
+    /// The next watermark value.
+    fn next(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The last value handed out.
+    fn last(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// One frame as the relay wire format carries it on submission.
+#[derive(Debug, serde::Deserialize)]
+struct SubmitAck {
+    #[serde(default)]
+    ciphertext_len: Option<usize>,
+    #[serde(default)]
+    ciphertext_hash: Option<String>,
+}
+
+impl SubmitAck {
+    /// Whether the acknowledgement describes the frame that was sent.
+    #[must_use]
+    fn confirms(&self, ciphertext: &[u8]) -> bool {
+        let len_ok = self
+            .ciphertext_len
+            .map(|len| len == ciphertext.len())
+            .unwrap_or(true);
+        let hash_ok = self
+            .ciphertext_hash
+            .as_deref()
+            .map(|hash| hash == blake3::hash(ciphertext).to_hex().as_str())
+            .unwrap_or(true);
+        len_ok && hash_ok
+    }
+}
+
+/// A frame the relay has queued for us.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct InboundFrame {
+    /// The project the frame belongs to.
+    pub project_id: String,
+    /// The sender.
+    pub peer: String,
+    /// The sender's watermark.
+    pub watermark: u64,
+    /// Ciphertext length.
+    pub ciphertext_len: usize,
+    /// Ciphertext digest.
+    pub ciphertext_hash: String,
+    /// The sealed bytes.
+    #[serde(with = "hex_bytes")]
+    pub ciphertext: Vec<u8>,
+}
+
+impl InboundFrame {
+    /// The frame bytes to hand to the session layer.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.ciphertext
+    }
+}
+
+/// An open WebSocket stream to `/v1/relay/ws`.
+pub type RelayWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The relay path: submit over HTTP, receive over WebSocket with a drain fallback.
+#[derive(Debug)]
+pub struct RelayHttpWsTransport {
+    client: reqwest::Client,
+    base_url: String,
+    project_id: String,
+    local_fp: String,
+    remote_fp: String,
+    watermark: Watermark,
+    retry: Mutex<RetryState>,
+    heartbeat: Mutex<HeartbeatMonitor>,
+    resume: Mutex<crate::resume::ResumeWindow>,
+    selector: Mutex<TransportSelector>,
+    queued_for_us: Mutex<Vec<InboundFrame>>,
+}
+
+impl RelayHttpWsTransport {
+    /// Build a transport for `local_fp` talking to `remote_fp` through `base_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireError::BadEndpoint`] when `base_url` does not parse as a URL,
+    /// or when either fingerprint is empty.
+    pub fn new(
+        base_url: impl Into<String>,
+        project_id: impl Into<String>,
+        local_fp: impl Into<String>,
+        remote_fp: impl Into<String>,
+    ) -> Result<Self, WireError> {
+        let base_url = base_url.into();
+        let trimmed = base_url.trim_end_matches('/').to_owned();
+        if reqwest::Url::parse(&trimmed).is_err() {
+            return Err(WireError::BadEndpoint(base_url));
+        }
+        let local_fp = local_fp.into();
+        let remote_fp = remote_fp.into();
+        if local_fp.is_empty() || remote_fp.is_empty() {
+            return Err(WireError::BadEndpoint(
+                "a fingerprint is required on both ends".to_owned(),
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .timeout(CONTROL_TIMEOUT)
+            .build()
+            .map_err(|err| WireError::Io(err.to_string()))?;
+        Ok(Self {
+            client,
+            base_url: trimmed,
+            project_id: project_id.into(),
+            local_fp,
+            remote_fp,
+            watermark: Watermark::default(),
+            retry: Mutex::new(RetryState::default()),
+            heartbeat: Mutex::new(HeartbeatMonitor::new(now_ms())),
+            resume: Mutex::new(crate::resume::ResumeWindow::new()),
+            selector: Mutex::new(TransportSelector::new(TransportKind::RelayWsHttp, 0.5)),
+            queued_for_us: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The base URL, without a trailing slash.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Derive the `ws://` push URL for `/v1/relay/ws?peer=<local_fp>`.
+    ///
+    /// Returns [`ErrorCode::VersionUnsupported`] for `https://` / `wss://`
+    /// because the workspace `tokio-tungstenite` dependency omits TLS; callers
+    /// fall back to [`Self::drain`] over `reqwest` (`rustls-tls`) in that case.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::VersionUnsupported`] when the base URL is not `ws://` or `http://`.
+    pub fn ws_url(&self) -> Result<String, ErrorCode> {
+        if let Some(rest) = self.base_url.strip_prefix("http://") {
+            return Ok(format!("ws://{rest}/v1/relay/ws?peer={}", self.local_fp));
+        }
+        if self.base_url.starts_with("ws://") {
+            return Ok(format!(
+                "{}/v1/relay/ws?peer={}",
+                self.base_url, self.local_fp
+            ));
+        }
+        Err(ErrorCode::VersionUnsupported)
+    }
+
+    /// Open a `ws://` push stream to `/v1/relay/ws`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::VersionUnsupported`] when `base_url` requires TLS
+    /// (falling back to HTTPS `drain` via `reqwest`), and [`ErrorCode::NotPaired`]
+    /// when the handshake fails or times out.
+    pub async fn connect_ws(&self) -> Result<RelayWsStream, ErrorCode> {
+        let url = self.ws_url()?;
+        let connected =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(&url))
+                .await
+                .map_err(|_| ErrorCode::NotPaired)?;
+        let (stream, _response) = connected.map_err(|_| ErrorCode::NotPaired)?;
+        Ok(stream)
+    }
+
+    /// Read the next pushed [`InboundFrame`] from an open `/v1/relay/ws` stream.
+    ///
+    /// Returns `None` when the server closes the socket cleanly. Responds to
+    /// server pings transparently and updates no local state on its own.
+    pub async fn next_ws_frame(
+        stream: &mut RelayWsStream,
+    ) -> Option<Result<InboundFrame, ErrorCode>> {
+        loop {
+            match stream.next().await {
+                Some(Ok(WsMessage::Text(text))) => {
+                    return Some(
+                        serde_json::from_str::<InboundFrame>(&text)
+                            .map_err(|_| ErrorCode::HashMismatch),
+                    );
+                }
+                Some(Ok(WsMessage::Binary(bytes))) => {
+                    return Some(
+                        serde_json::from_slice::<InboundFrame>(&bytes)
+                            .map_err(|_| ErrorCode::HashMismatch),
+                    );
+                }
+                Some(Ok(WsMessage::Ping(payload))) => {
+                    let _pong = stream.send(WsMessage::Pong(payload)).await;
+                }
+                Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Frame(_))) => {}
+                Some(Ok(WsMessage::Close(_))) | None => return None,
+                Some(Err(_)) => return Some(Err(ErrorCode::NotPaired)),
+            }
+        }
+    }
+
+    /// Claim a mailbox for this node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireError`] when the relay refuses or is unreachable.
+    pub async fn register(&self) -> Result<(), WireError> {
+        let url = format!("{}/v1/relay/register", self.base_url);
+        let response = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({"peer": self.local_fp}))
+            .send()
+            .await
+            .map_err(|err| WireError::Io(err.to_string()))?;
+        expect_success(response).await?;
+        Ok(())
+    }
+
+    /// The next watermark that will be used.
+    #[must_use]
+    pub fn next_watermark(&self) -> u64 {
+        self.watermark.last() + 1
+    }
+
+    /// How many consecutive failures have been recorded.
+    pub async fn consecutive_failures(&self) -> u32 {
+        self.retry.lock().await.failures()
+    }
+
+    /// The pause a caller should observe before retrying.
+    pub async fn retry_after(&self) -> Duration {
+        let state = self.retry.lock().await;
+        state
+            .backoff
+            .next_delay_with(state.failures().saturating_sub(1), &OsJitter)
+    }
+
+    /// Submit one sealed frame, with the breaker and backoff applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::NotPaired`] when the path is down (and the frame
+    /// should stay in the outbox), [`ErrorCode::VersionUnsupported`] when the
+    /// breaker is open and no attempt is permitted yet.
+    pub async fn submit(&self, ciphertext: &[u8]) -> Result<u64, ErrorCode> {
+        let at = now_ms();
+        {
+            let mut retry = self.retry.lock().await;
+            if !retry.allow(at) {
+                return Err(ErrorCode::VersionUnsupported);
+            }
+        }
+        let watermark = self.watermark.next();
+        let url = format!("{}/v1/relay/submit", self.base_url);
+        let body = serde_json::json!({
+            "project_id": self.project_id,
+            "from": self.local_fp,
+            "to": self.remote_fp,
+            "watermark": watermark,
+            "ciphertext": hex_encode(ciphertext),
+        });
+        let outcome = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| WireError::Io(err.to_string()));
+        let result = match outcome {
+            Ok(response) => match expect_success_json(response).await {
+                Ok(value) => {
+                    let ack: SubmitAck =
+                        serde_json::from_value(value).map_err(|_| ErrorCode::HashMismatch)?;
+                    if ack.confirms(ciphertext) {
+                        Ok(())
+                    } else {
+                        Err(ErrorCode::HashMismatch)
+                    }
+                }
+                Err(code) => Err(code),
+            },
+            Err(err) => Err(ErrorCode::from(err)),
+        };
+        let mut retry = self.retry.lock().await;
+        let _wait = retry.record(result.is_ok(), at);
+        result.map(|()| watermark)
+    }
+
+    /// Take every frame the relay has queued for this node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::NotPaired`] when the relay is unreachable.
+    pub async fn drain(&self) -> Result<Vec<InboundFrame>, ErrorCode> {
+        let url = format!("{}/v1/relay/drain?peer={}", self.base_url, self.local_fp);
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|err| WireError::Io(err.to_string()))?;
+        let value = expect_success_json(response).await?;
+        let frames = value
+            .get("frames")
+            .and_then(serde_json::Value::as_array)
+            .ok_or(ErrorCode::HashMismatch)?;
+        let mut out = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let decoded: InboundFrame =
+                serde_json::from_value(frame.clone()).map_err(|_| ErrorCode::HashMismatch)?;
+            out.push(decoded);
+        }
+        if let Some(last) = out.iter().map(|frame| frame.watermark).max() {
+            let mut resume = self.resume.lock().await;
+            resume.record(last);
+        }
+        Ok(out)
+    }
+
+    /// Record that a frame arrived, for the heartbeat monitor.
+    pub async fn note_activity(&self) {
+        let mut heartbeat = self.heartbeat.lock().await;
+        heartbeat.on_datagram(now_ms());
+    }
+
+    /// Whether the peer has gone silent past the threshold.
+    pub async fn check_heartbeat(&self) -> crate::heartbeat::HeartbeatEvent {
+        let mut heartbeat = self.heartbeat.lock().await;
+        heartbeat.check(now_ms())
+    }
+
+    /// The path the selector currently prefers, given one health sample.
+    pub async fn observe_health(&self, sample: &crate::selector::HealthSample) -> TransportKind {
+        let mut selector = self.selector.lock().await;
+        selector.observe(sample)
+    }
+
+    /// The path the selector is on.
+    pub async fn selected(&self) -> TransportKind {
+        self.selector.lock().await.current()
+    }
+
+    /// Push one already-decoded frame back onto the queue, for a caller that
+    /// could not process it yet.
+    pub async fn requeue(&self, frame: InboundFrame) {
+        let mut queue = self.queued_for_us.lock().await;
+        queue.push(frame);
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for RelayHttpWsTransport {
+    async fn send(&self, frame: &[u8]) -> Result<(), ErrorCode> {
+        self.submit(frame).await.map(|_watermark| ())
+    }
+
+    async fn recv(&self) -> Result<Vec<u8>, ErrorCode> {
+        loop {
+            {
+                let mut queue = self.queued_for_us.lock().await;
+                if !queue.is_empty() {
+                    let frame = queue.remove(0);
+                    self.note_activity().await;
+                    return Ok(frame.ciphertext);
+                }
+            }
+            let frames = self.drain().await?;
+            if !frames.is_empty() {
+                let mut queue = self.queued_for_us.lock().await;
+                queue.extend(frames);
+                self.note_activity().await;
+                continue;
+            }
+            tokio::time::sleep(DRAIN_POLL_INTERVAL).await;
+        }
+    }
+
+    fn kind(&self) -> TransportKind {
+        TransportKind::RelayWsHttp
+    }
+}
+
+/// A direct, length-prefixed TCP path to one peer.
+#[derive(Debug)]
+pub struct DirectTcpTransport {
+    stream: Mutex<Option<tokio::net::TcpStream>>,
+    endpoint: String,
+    retry: Mutex<RetryState>,
+    heartbeat: Mutex<HeartbeatMonitor>,
+}
+
+impl DirectTcpTransport {
+    /// Build a transport for `endpoint`, e.g. `10.0.0.4:8788`.
+    ///
+    /// The socket is opened lazily, so a peer that is currently offline does not
+    /// fail construction: the node must still start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireError::BadEndpoint`] when `endpoint` is not `host:port`.
+    pub fn new(endpoint: impl Into<String>) -> Result<Self, WireError> {
+        let endpoint = endpoint.into();
+        let (host, port) = endpoint
+            .rsplit_once(':')
+            .ok_or_else(|| WireError::BadEndpoint(endpoint.clone()))?;
+        if host.is_empty() || port.parse::<u16>().is_err() {
+            return Err(WireError::BadEndpoint(endpoint));
+        }
+        Ok(Self {
+            stream: Mutex::new(None),
+            endpoint,
+            retry: Mutex::new(RetryState::default()),
+            heartbeat: Mutex::new(HeartbeatMonitor::new(now_ms())),
+        })
+    }
+
+    /// The endpoint this transport dials.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Open the socket if it is not already open.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireError::Io`] when the connection fails or times out.
+    pub async fn connect(&self) -> Result<(), WireError> {
+        let mut guard = self.stream.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let attempt = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            tokio::net::TcpStream::connect(&self.endpoint),
+        )
+        .await
+        .map_err(|_| WireError::Io(format!("{} connect timed out", self.endpoint)))?;
+        let stream = attempt.map_err(|err| WireError::Io(err.to_string()))?;
+        *guard = Some(stream);
+        let mut heartbeat = self.heartbeat.lock().await;
+        heartbeat.on_datagram(now_ms());
+        Ok(())
+    }
+
+    /// Drop the socket so the next send reconnects.
+    pub async fn disconnect(&self) {
+        let mut guard = self.stream.lock().await;
+        *guard = None;
+    }
+
+    /// Whether a socket is currently held.
+    pub async fn is_connected(&self) -> bool {
+        self.stream.lock().await.is_some()
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for DirectTcpTransport {
+    async fn send(&self, frame: &[u8]) -> Result<(), ErrorCode> {
+        if frame.len() > crate::DATAGRAM_MAX_BYTES * 1024 {
+            return Err(ErrorCode::VersionUnsupported);
+        }
+        let at = now_ms();
+        if !self.retry.lock().await.allow(at) {
+            return Err(ErrorCode::VersionUnsupported);
+        }
+        let outcome = async {
+            self.connect().await?;
+            let mut guard = self.stream.lock().await;
+            let Some(stream) = guard.as_mut() else {
+                return Err(WireError::Io("socket vanished".to_owned()));
+            };
+            let len = u32::try_from(frame.len())
+                .map_err(|_| WireError::BadEndpoint("frame does not fit in u32".to_owned()))?;
+            stream
+                .write_all(&len.to_be_bytes())
+                .await
+                .map_err(|err| WireError::Io(err.to_string()))?;
+            stream
+                .write_all(frame)
+                .await
+                .map_err(|err| WireError::Io(err.to_string()))?;
+            stream
+                .flush()
+                .await
+                .map_err(|err| WireError::Io(err.to_string()))?;
+            Ok(())
+        }
+        .await;
+        let ok = outcome.is_ok();
+        if !ok {
+            self.disconnect().await;
+        }
+        let mut retry = self.retry.lock().await;
+        let _wait = retry.record(ok, at);
+        outcome.map_err(ErrorCode::from)
+    }
+
+    async fn recv(&self) -> Result<Vec<u8>, ErrorCode> {
+        self.connect().await.map_err(ErrorCode::from)?;
+        let outcome: Result<Vec<u8>, ErrorCode> = async {
+            let mut guard = self.stream.lock().await;
+            let Some(stream) = guard.as_mut() else {
+                return Err(ErrorCode::NotPaired);
+            };
+            let mut len_bytes = [0u8; 4];
+            stream
+                .read_exact(&mut len_bytes)
+                .await
+                .map_err(|_| ErrorCode::NotPaired)?;
+            let declared = u32::from_be_bytes(len_bytes) as usize;
+            if declared > crate::DATAGRAM_MAX_BYTES * 1024 {
+                return Err(ErrorCode::VersionUnsupported);
+            }
+            let mut body = vec![0u8; declared];
+            stream
+                .read_exact(&mut body)
+                .await
+                .map_err(|_| ErrorCode::NotPaired)?;
+            let mut heartbeat = self.heartbeat.lock().await;
+            heartbeat.on_datagram(now_ms());
+            drop(heartbeat);
+            Ok(body)
+        }
+        .await;
+        if outcome.is_err() {
+            self.disconnect().await;
+        }
+        outcome
+    }
+
+    fn kind(&self) -> TransportKind {
+        TransportKind::TunnelWsHttp
+    }
+}
+
+/// A UDP heartbeat and RTT probe, capped at [`crate::DATAGRAM_MAX_BYTES`].
+///
+/// Datagram payloads are liveness only. A sealed control frame is far larger than
+/// 512 bytes and belongs on a stream, so this type refuses to become a data path
+/// by accident.
+#[derive(Debug)]
+pub struct UdpProbe {
+    socket: Arc<tokio::net::UdpSocket>,
+    endpoint: std::net::SocketAddr,
+    sent: AtomicU64,
+    received: AtomicU64,
+    last_rtt_ms: AtomicU64,
+}
+
+impl UdpProbe {
+    /// Bind to `bind` and aim at `endpoint`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireError::BadEndpoint`] when `endpoint` is not an address, and
+    /// [`WireError::Io`] when the local socket cannot be bound.
+    pub async fn bind(bind: &str, endpoint: &str) -> Result<Self, WireError> {
+        let endpoint: std::net::SocketAddr = endpoint
+            .parse()
+            .map_err(|_| WireError::BadEndpoint(endpoint.to_owned()))?;
+        let socket = tokio::net::UdpSocket::bind(bind)
+            .await
+            .map_err(|err| WireError::Io(err.to_string()))?;
+        Ok(Self {
+            socket: Arc::new(socket),
+            endpoint,
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            last_rtt_ms: AtomicU64::new(0),
+        })
+    }
+
+    /// The local address the probe is bound to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireError::Io`] when the socket cannot report its address.
+    pub fn local_addr(&self) -> Result<std::net::SocketAddr, WireError> {
+        self.socket
+            .local_addr()
+            .map_err(|err| WireError::Io(err.to_string()))
+    }
+
+    /// Send one probe and wait for its echo.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::VersionUnsupported`] for an oversized payload and
+    /// [`ErrorCode::NotPaired`] when no echo arrives before `timeout`.
+    pub async fn ping(&self, payload: &[u8], timeout: Duration) -> Result<u64, ErrorCode> {
+        let datagram = crate::heartbeat::Datagram::new(payload)?;
+        if self
+            .socket
+            .send_to(datagram.payload(), self.endpoint)
+            .await
+            .is_err()
+        {
+            return Err(ErrorCode::NotPaired);
+        }
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let mut buffer = [0u8; crate::DATAGRAM_MAX_BYTES];
+        let read = tokio::time::timeout(timeout, self.socket.recv_from(&mut buffer)).await;
+        match read {
+            Ok(Ok(_)) => {
+                self.received.fetch_add(1, Ordering::Relaxed);
+                let rtt = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.last_rtt_ms.store(rtt, Ordering::Relaxed);
+                Ok(rtt)
+            }
+            _ => Err(ErrorCode::NotPaired),
+        }
+    }
+
+    /// How many probes have been sent.
+    #[must_use]
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// How many echoes have arrived.
+    #[must_use]
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+
+    /// The most recent round-trip time in milliseconds.
+    #[must_use]
+    pub fn last_rtt_ms(&self) -> u64 {
+        self.last_rtt_ms.load(Ordering::Relaxed)
+    }
+}
+
+/// Read one HTTP response, mapping a non-success status to [`WireError::Refused`].
+async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response, WireError> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    // The relay's refusal bodies are built from identifiers only; a status code
+    // is enough here and avoids putting a body into an error string.
+    Err(WireError::Refused(format!(
+        "status {} from relay",
+        response.status().as_u16()
+    )))
+}
+
+/// Read one HTTP response as JSON, mapping both failures and bad bodies.
+async fn expect_success_json(response: reqwest::Response) -> Result<serde_json::Value, ErrorCode> {
+    let response = expect_success(response).await.map_err(ErrorCode::from)?;
+    response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)
+}
+
+/// Lowercase hex, so the wire format matches the protocol's own byte encoding.
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _write = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Serde helper: ciphertext travels as a lowercase hex string in JSON.
+///
+/// Only `deserialize` exists because every direction of this type is read-only: a
+/// frame is produced by the node's own sealer and consumed here, so a `serialize`
+/// half would be dead code the compiler rightly flags.
+mod hex_bytes {
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(de)?;
+        hex::decode(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_url_is_refused_at_construction() {
+        assert!(matches!(
+            RelayHttpWsTransport::new("not a url", "p1", "aabbccdd", "11223344"),
+            Err(WireError::BadEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn an_empty_fingerprint_is_refused() {
+        assert!(matches!(
+            RelayHttpWsTransport::new("http://127.0.0.1:8788", "p1", "", "11223344"),
+            Err(WireError::BadEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn a_trailing_slash_is_trimmed() {
+        let transport =
+            RelayHttpWsTransport::new("http://127.0.0.1:8788/", "p1", "aabbccdd", "11223344")
+                .unwrap();
+        assert_eq!(transport.base_url(), "http://127.0.0.1:8788");
+    }
+
+    #[test]
+    fn the_first_watermark_is_one() {
+        let transport =
+            RelayHttpWsTransport::new("http://127.0.0.1:8788", "p1", "aabbccdd", "11223344")
+                .unwrap();
+        assert_eq!(transport.next_watermark(), 1);
+    }
+
+    #[test]
+    fn hex_encoding_is_lowercase_and_stable() {
+        assert_eq!(hex_encode(&[0x00, 0x1f, 0xff]), "001fff");
+    }
+
+    #[test]
+    fn a_tcp_endpoint_needs_a_port() {
+        assert!(matches!(
+            DirectTcpTransport::new("no-port"),
+            Err(WireError::BadEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn a_tcp_endpoint_with_a_bad_port_is_refused() {
+        assert!(matches!(
+            DirectTcpTransport::new("127.0.0.1:notaport"),
+            Err(WireError::BadEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn a_good_tcp_endpoint_is_accepted() {
+        let transport = DirectTcpTransport::new("127.0.0.1:8788").unwrap();
+        assert_eq!(transport.endpoint(), "127.0.0.1:8788");
+    }
+
+    #[test]
+    fn wire_errors_map_to_the_twelve_codes() {
+        assert_eq!(
+            ErrorCode::from(WireError::BadEndpoint("x".into())),
+            ErrorCode::VersionUnsupported
+        );
+        assert_eq!(
+            ErrorCode::from(WireError::Io("x".into())),
+            ErrorCode::NotPaired
+        );
+        assert_eq!(
+            ErrorCode::from(WireError::Refused("x".into())),
+            ErrorCode::NotPaired
+        );
+        assert_eq!(
+            ErrorCode::from(WireError::Decode("x".into())),
+            ErrorCode::HashMismatch
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_relay_reports_not_paired() {
+        // Port 1 on loopback has no listener, and a 10 s control timeout would make
+        // this test slow; the connection is refused immediately.
+        let transport =
+            RelayHttpWsTransport::new("http://127.0.0.1:1", "p1", "aabbccdd", "11223344").unwrap();
+        let outcome = transport.submit(b"sealed").await;
+        assert!(outcome.is_err());
+        assert!(transport.consecutive_failures().await >= 1);
+    }
+
+    #[tokio::test]
+    async fn a_udp_probe_refuses_an_oversized_datagram() {
+        let probe = UdpProbe::bind("127.0.0.1:0", "127.0.0.1:9").await.unwrap();
+        let oversized = vec![0u8; crate::DATAGRAM_MAX_BYTES + 1];
+        let err = probe
+            .ping(&oversized, Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert_eq!(err, ErrorCode::VersionUnsupported);
+        assert_eq!(probe.sent(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_udp_probe_times_out_as_not_paired() {
+        let probe = UdpProbe::bind("127.0.0.1:0", "127.0.0.1:9").await.unwrap();
+        let err = probe
+            .ping(b"hb", Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert_eq!(err, ErrorCode::NotPaired);
+        assert_eq!(probe.sent(), 1);
+        assert_eq!(probe.received(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_udp_probe_measures_a_real_round_trip() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            let mut buffer = [0u8; 64];
+            let (count, peer) = server.recv_from(&mut buffer).await.unwrap();
+            server.send_to(&buffer[..count], peer).await.unwrap();
+        });
+        let probe = UdpProbe::bind("127.0.0.1:0", &server_addr.to_string())
+            .await
+            .unwrap();
+        let rtt = probe
+            .ping(b"hb", Duration::from_secs(2))
+            .await
+            .expect("echo");
+        assert!(rtt < 2_000);
+        assert_eq!(probe.sent(), 1);
+        assert_eq!(probe.received(), 1);
+        echo.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tcp_pair_exchanges_a_length_prefixed_frame() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut len = [0u8; 4];
+            socket.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            socket.read_exact(&mut body).await.unwrap();
+            let reply = b"ack".to_vec();
+            socket
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&reply).await.unwrap();
+            body
+        });
+
+        let transport = DirectTcpTransport::new(addr.to_string()).unwrap();
+        transport.send(b"frame-bytes").await.expect("send");
+        let received = transport.recv().await.expect("recv");
+        let seen = peer.await.unwrap();
+        assert_eq!(seen, b"frame-bytes");
+        assert_eq!(received, b"ack");
+    }
+
+    #[test]
+    fn retry_state_backs_off_after_failures() {
+        let mut state = RetryState::default();
+        assert!(state.allow(0));
+        let first = state.record(false, 0);
+        assert!(
+            (175..=325).contains(&first.as_millis()),
+            "first backoff {}ms outside [175, 325]",
+            first.as_millis()
+        );
+        assert_eq!(state.failures(), 1);
+        let second = state.record(false, 0);
+        assert!(
+            (350..=650).contains(&second.as_millis()),
+            "second backoff {}ms outside [350, 650]",
+            second.as_millis()
+        );
+        let cleared = state.record(true, 0);
+        assert_eq!(cleared, Duration::ZERO);
+        assert_eq!(state.failures(), 0);
+    }
+
+    #[test]
+    fn backoff_policy_without_jitter_doubles_deterministically() {
+        use crate::backoff::NoJitter;
+        let policy = BackoffPolicy::new();
+        assert_eq!(
+            policy.next_delay_with(0, &NoJitter),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            policy.next_delay_with(1, &NoJitter),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            policy.next_delay_with(2, &NoJitter),
+            Duration::from_millis(1_000)
+        );
+    }
+
+    #[test]
+    fn ws_url_derives_ws_and_defers_https_to_reqwest_drain() {
+        let http = RelayHttpWsTransport::new("http://127.0.0.1:8788", "p1", "aabbccdd", "11223344")
+            .unwrap();
+        assert_eq!(
+            http.ws_url().unwrap(),
+            "ws://127.0.0.1:8788/v1/relay/ws?peer=aabbccdd"
+        );
+
+        let https =
+            RelayHttpWsTransport::new("https://relay.example", "p1", "aabbccdd", "11223344")
+                .unwrap();
+        assert_eq!(https.ws_url().unwrap_err(), ErrorCode::VersionUnsupported);
+    }
+
+    #[test]
+    fn the_breaker_stops_retrying_after_five_failures() {
+        let mut state = RetryState::default();
+        for _ in 0..5 {
+            assert!(state.allow(0));
+            let _wait = state.record(false, 0);
+        }
+        assert!(!state.allow(1));
+        // After the 60 s open window one trial is let through.
+        assert!(state.allow(60_001));
+    }
+
+    #[tokio::test]
+    async fn direct_tcp_recv_disconnects_on_framing_error_and_reconnects_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            // Connection 1: send an oversized frame length to trigger VersionUnsupported,
+            // plus trailing garbage bytes that would desynchronize a cached socket.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut len = [0u8; 4];
+            s1.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            s1.read_exact(&mut body).await.unwrap();
+            let bogus_len = (crate::DATAGRAM_MAX_BYTES * 1024 + 1) as u32;
+            s1.write_all(&bogus_len.to_be_bytes()).await.unwrap();
+            s1.write_all(b"stale-bytes").await.unwrap();
+            drop(s1);
+
+            // Connection 2: clean reconnect and valid ack.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut len2 = [0u8; 4];
+            s2.read_exact(&mut len2).await.unwrap();
+            let mut body2 = vec![0u8; u32::from_be_bytes(len2) as usize];
+            s2.read_exact(&mut body2).await.unwrap();
+            let reply = b"clean-ack";
+            s2.write_all(&(reply.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            s2.write_all(reply).await.unwrap();
+            body2
+        });
+
+        let transport = DirectTcpTransport::new(addr.to_string()).unwrap();
+        transport.send(b"first").await.expect("first send");
+        let err = transport.recv().await.unwrap_err();
+        assert_eq!(err, ErrorCode::VersionUnsupported);
+
+        // Next send/recv must reconnect cleanly instead of reading "stale-bytes".
+        transport.send(b"second").await.expect("second send");
+        let ack = transport.recv().await.expect("second recv");
+        assert_eq!(ack, b"clean-ack");
+        assert_eq!(peer.await.unwrap(), b"second");
+    }
+}

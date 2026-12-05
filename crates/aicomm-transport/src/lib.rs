@@ -6,6 +6,16 @@
 //! that decides *which* path to use is pure arithmetic that must be testable
 //! without opening a socket. What lives here is the decision layer:
 //!
+//! The concrete transports live in [`wire`]: they are the only code in this
+//! crate that opens a socket, and they exist because a decision layer nobody
+//! wires to a real path is a simulation.
+//!
+//! QUIC is deliberately absent. `quinn` requires `unsafe` in its TLS backend and
+//! the workspace forbids `unsafe_code`, so a QUIC path could not be added without
+//! weakening a hard invariant. TCP plus WebSocket covers the same fallback ladder
+//! the spec describes; the [`TransportKind`] names stay as they are because they
+//! are wire vocabulary, not an implementation promise.
+//!
 //! * [`Transport`] — the trait every concrete transport implements, so the
 //!   layers above never learn which path a frame took.
 //! * [`selector`] — the health score of spec §5.4 and the 1.25 hysteresis that
@@ -15,6 +25,7 @@
 //! * [`resume`] — the 256-frame resume window that decides whether a reconnect
 //!   can replay or must rehandshake.
 //! * [`heartbeat`] — the 6 s silence threshold and the 512-byte datagram guard.
+//! * [`wire`] — the relay HTTP/WebSocket path, direct TCP, and the UDP probe.
 
 #![deny(missing_docs)]
 
@@ -22,11 +33,13 @@ pub mod backoff;
 pub mod heartbeat;
 pub mod resume;
 pub mod selector;
+pub mod wire;
 
 pub use backoff::{BackoffPolicy, BreakerState, CircuitBreaker, Jitter, NoJitter, OsJitter};
 pub use heartbeat::{Datagram, DatagramTracker, HeartbeatEvent, HeartbeatMonitor};
 pub use resume::{is_resumable, resume_error, ResumeWindow, RESUME_WINDOW};
 pub use selector::{score, HealthSample, TransportSelector};
+pub use wire::{DirectTcpTransport, InboundFrame, RelayHttpWsTransport, UdpProbe, WireError};
 
 use aicomm_proto::ErrorCode;
 

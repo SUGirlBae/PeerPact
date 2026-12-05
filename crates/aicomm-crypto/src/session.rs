@@ -13,11 +13,12 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey as XPublicKey};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::identity::{Fingerprint, Identity};
+use crate::identity::{Fingerprint, Identity, PublicIdentity};
 
 /// Length of a derived directional key.
 pub const KEY_BYTES: usize = 32;
@@ -29,12 +30,27 @@ pub const NONCE_BYTES: usize = 12;
 pub const TAG_BYTES: usize = 16;
 
 /// Which side of the conversation a key belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Direction {
     /// Frames sent by the initiator.
     InitiatorToResponder,
     /// Frames sent by the responder.
     ResponderToInitiator,
+}
+
+/// Deterministic send direction tie-breaker between two peers.
+///
+/// The peer with the lexicographically smaller fingerprint sends in
+/// [`Direction::InitiatorToResponder`], and the larger sends in
+/// [`Direction::ResponderToInitiator`].
+#[must_use]
+pub fn direction_for_pair(own: &Fingerprint, peer: &Fingerprint) -> Direction {
+    if own < peer {
+        Direction::InitiatorToResponder
+    } else {
+        Direction::ResponderToInitiator
+    }
 }
 
 impl Direction {
@@ -107,6 +123,38 @@ impl SessionKeys {
         );
         let mut okm = [0u8; KEY_BYTES * 2];
         hk.expand(b"aicomm-session-v1", &mut okm)
+            .map_err(|_| SessionError::Derivation)?;
+        let mut i2r = [0u8; KEY_BYTES];
+        let mut r2i = [0u8; KEY_BYTES];
+        i2r.copy_from_slice(&okm[..KEY_BYTES]);
+        r2i.copy_from_slice(&okm[KEY_BYTES..]);
+        okm.zeroize();
+        Ok(Self {
+            initiator_to_responder: i2r,
+            responder_to_initiator: r2i,
+        })
+    }
+
+    /// Derive both directional keys from an X25519 shared secret and an
+    /// out-of-band salt (used for salted static ECDH fallback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Derivation`] if HKDF rejects the output length.
+    pub fn derive_salted(
+        shared: &[u8; 32],
+        salt: &[u8],
+        initiator: &Fingerprint,
+        responder: &Fingerprint,
+        initiator_key: &[u8; 32],
+        responder_key: &[u8; 32],
+    ) -> Result<Self, SessionError> {
+        let mut ikm_salt = transcript(initiator, responder, initiator_key, responder_key);
+        ikm_salt.extend_from_slice(b":salt:");
+        ikm_salt.extend_from_slice(salt);
+        let hk = Hkdf::<Sha256>::new(Some(&ikm_salt), shared);
+        let mut okm = [0u8; KEY_BYTES * 2];
+        hk.expand(b"aicomm-session-salted-v1", &mut okm)
             .map_err(|_| SessionError::Derivation)?;
         let mut i2r = [0u8; KEY_BYTES];
         let mut r2i = [0u8; KEY_BYTES];
@@ -199,6 +247,37 @@ pub fn open(
         .map_err(|_| SessionError::BadFrame)
 }
 
+/// Serializable snapshot of an established [`Session`] for persistence.
+///
+/// Preserves both directional keys and monotonic AEAD counters across node
+/// restarts so a resumed session never reuses a `(direction, counter)` nonce.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
+pub struct SessionSnapshot {
+    /// Initiator-to-responder directional key.
+    pub initiator_to_responder: [u8; KEY_BYTES],
+    /// Responder-to-initiator directional key.
+    pub responder_to_initiator: [u8; KEY_BYTES],
+    /// Direction this side sends in.
+    #[zeroize(skip)]
+    pub send: Direction,
+    /// Number of frames sent so far.
+    #[zeroize(skip)]
+    pub send_counter: u64,
+    /// Number of frames received so far.
+    #[zeroize(skip)]
+    pub recv_counter: u64,
+}
+
+impl std::fmt::Debug for SessionSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSnapshot")
+            .field("send", &self.send)
+            .field("send_counter", &self.send_counter)
+            .field("recv_counter", &self.recv_counter)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One side of an established session.
 pub struct Session {
     keys: SessionKeys,
@@ -288,6 +367,71 @@ impl Session {
     #[must_use]
     pub const fn received(&self) -> u64 {
         self.recv_counter
+    }
+
+    /// Export a serializable snapshot of the session's keys and counters.
+    #[must_use]
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            initiator_to_responder: self.keys.initiator_to_responder,
+            responder_to_initiator: self.keys.responder_to_initiator,
+            send: self.send,
+            send_counter: self.send_counter,
+            recv_counter: self.recv_counter,
+        }
+    }
+
+    /// Restore a [`Session`] from a persisted [`SessionSnapshot`].
+    #[must_use]
+    pub fn from_snapshot(snapshot: &SessionSnapshot) -> Self {
+        Self {
+            keys: SessionKeys {
+                initiator_to_responder: snapshot.initiator_to_responder,
+                responder_to_initiator: snapshot.responder_to_initiator,
+            },
+            send: snapshot.send,
+            send_counter: snapshot.send_counter,
+            recv_counter: snapshot.recv_counter,
+        }
+    }
+
+    /// Derive a salted static X25519 fallback session between two pinned identities
+    /// using the deterministic `own_fp < peer_fp` role tie-breaker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::BadEphemeralKey`] / [`SessionError::LowOrderEphemeralKey`]
+    /// if the peer's static key is invalid, or [`SessionError::Derivation`] if HKDF fails.
+    pub fn establish_salted_static(
+        own: &Identity,
+        peer: &PublicIdentity,
+        salt: &[u8],
+    ) -> Result<Self, SessionError> {
+        let own_fp = own.fingerprint();
+        let peer_fp = peer.fingerprint;
+        let peer_pub = peer
+            .static_public_key()
+            .map_err(|_| SessionError::BadEphemeralKey(0))?;
+        let peer_bytes = check_ephemeral(peer_pub.as_bytes())?;
+        let peer_pub = XPublicKey::from(peer_bytes);
+        let own_pub = XPublicKey::from(own.static_secret()).to_bytes();
+        let shared = own.static_secret().diffie_hellman(&peer_pub);
+
+        let send = direction_for_pair(&own_fp, &peer_fp);
+        let (initiator, responder, init_key, resp_key) = if own_fp < peer_fp {
+            (&own_fp, &peer_fp, &own_pub, &peer_bytes)
+        } else {
+            (&peer_fp, &own_fp, &peer_bytes, &own_pub)
+        };
+        let keys = SessionKeys::derive_salted(
+            shared.as_bytes(),
+            salt,
+            initiator,
+            responder,
+            init_key,
+            resp_key,
+        )?;
+        Ok(Self::new(keys, send))
     }
 }
 
@@ -606,5 +750,43 @@ mod tests {
     fn keys_are_redacted_in_debug() {
         let (a, _) = establish();
         assert_eq!(format!("{:?}", a.keys), "SessionKeys(<redacted>)");
+    }
+
+    #[test]
+    fn session_snapshot_preserves_keys_and_counters() {
+        let (mut a, mut b) = establish();
+        let _c0 = a.seal_frame(b"aad", b"first").unwrap();
+        b.open_frame(b"aad", &_c0).unwrap();
+
+        let snap_a = a.snapshot();
+        let json_a = serde_json::to_string(&snap_a).unwrap();
+        let decoded_a: SessionSnapshot = serde_json::from_str(&json_a).unwrap();
+        let mut restored_a = Session::from_snapshot(&decoded_a);
+        assert_eq!(restored_a.sent(), 1);
+        assert_eq!(restored_a.received(), 0);
+
+        let c1 = restored_a.seal_frame(b"aad", b"second").unwrap();
+        assert_eq!(restored_a.sent(), 2);
+        assert_eq!(b.open_frame(b"aad", &c1).unwrap(), b"second");
+    }
+
+    #[test]
+    fn salted_static_session_matches_both_sides_with_tie_breaker() {
+        let (a, b) = paired();
+        let salt = b"epoch-salt-16b!!";
+        let mut sa = Session::establish_salted_static(&a, &b.public(), salt).unwrap();
+        let mut sb = Session::establish_salted_static(&b, &a.public(), salt).unwrap();
+        assert_ne!(sa.send_direction(), sb.send_direction());
+
+        let ct = sa.seal_frame(b"hdr", b"hello-static").unwrap();
+        assert_eq!(sb.open_frame(b"hdr", &ct).unwrap(), b"hello-static");
+
+        // Changing the salt rotates the derived keys cleanly.
+        let mut sa_rot = Session::establish_salted_static(&a, &b.public(), b"other-salt").unwrap();
+        let ct_rot = sa_rot.seal_frame(b"hdr", b"rotated").unwrap();
+        assert_eq!(
+            sb.open_frame(b"hdr", &ct_rot).unwrap_err(),
+            SessionError::BadFrame
+        );
     }
 }
