@@ -3,19 +3,40 @@
 # Multi-stage build for both shipped binaries. The builder is a full Rust image
 # because the workspace has native dependencies that want a real toolchain; the
 # runtime is slim because neither binary needs one at run time.
+#
+# Why the builder is pinned to 1.88 and not the 1.82 in `Cargo.toml`:
+#
+# 1.82 is the *language* floor this code is written to, but it is not the floor
+# the locked dependency graph needs. `Cargo.lock` pulls `icu_*` 2.4.0 through
+# `url` <- `reqwest`, and those declare `rust-version = 1.88`. Building the
+# image on 1.82 fails in the dependency tree, not in our code, which is a
+# confusing failure to debug from a `docker build` log. 1.88 is the highest MSRV
+# anywhere in the lock file, so it is the lowest version that can build this
+# tree at all.
+#
+# `RUSTUP_TOOLCHAIN` is set explicitly because `rust-toolchain.toml` declares
+# `channel = "stable"`. Inside a versioned image that would make rustup download
+# a *different* compiler over the network mid-build: slow, non-reproducible, and
+# it means the image is not actually the version its tag claims. The env var has
+# higher precedence than the toolchain file, so the build uses exactly the toolchain
+# the image ships.
 
-FROM rust:1.82-bookworm AS builder
+FROM rust:1.88-bookworm AS builder
+
+# Pins the compiler this image was built with, over `rust-toolchain.toml`'s
+# floating `stable`. Change this and the `FROM` tag together or not at all.
+ENV RUSTUP_TOOLCHAIN=1.88
 
 WORKDIR /src
 
 # Copy manifests first so the dependency layer caches independently of source
-# edits. `Cargo.lock` is optional: the repo ships binaries and does track it, but
-# a fresh checkout before the first build will not have one.
+# edits. `Cargo.lock` is what makes the build reproducible — it is tracked, and
+# `--locked` below refuses to silently re-resolve if it ever drifts.
 COPY Cargo.toml rust-toolchain.toml ./
 COPY Cargo.lock* ./
 COPY crates ./crates
 
-RUN cargo build --release --bin aicomm-node --bin aicomm-relay \
+RUN cargo build --release --locked --bin aicomm-node --bin aicomm-relay \
     && strip target/release/aicomm-node target/release/aicomm-relay
 
 

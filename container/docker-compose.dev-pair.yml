@@ -8,7 +8,7 @@
 #   bob    node, own data volume, reaches alice directly and relay by name
 #   relay  relay role, forwards opaque frames between the two
 #
-# Three deliberate choices:
+# Four deliberate choices:
 #
 #   * Nothing is published to the host. Every service keeps its ports on the
 #     internal bridge and is reached by service name, so a pair run never
@@ -20,6 +20,18 @@
 #     relay and both peers must find each other on this bridge or fail loudly.
 #   * Each node has its own named volume. Sharing one would make the test pass for
 #     the wrong reason: two replicas that are really one database always converge.
+#   * Both nodes wait for the relay to be healthy. Starting a relay client loop
+#     against a relay that is not listening yet produces a burst of connection
+#     errors at boot, which reads like a broken fixture even when the retry path
+#     recovers. `bob` had this; `alice` did not, and that asymmetry meant the
+#     first node to start raced the relay.
+#
+# `AI_COMM_RELAY_URL` is `http://`, not `ws://`, on purpose. The relay's live
+# surface is HTTP — `POST /v1/relay/submit`, `POST /v1/relay/register`,
+# `GET /v1/relay/drain` — and `RelayHttpWsTransport` appends those paths to this
+# base and hands them to `reqwest`, which cannot speak `ws://`. The same origin
+# carries the `GET /v1/relay/ws` upgrade, so one `http://` base serves both the
+# request/response calls and the WebSocket upgrade.
 #
 # The pairing code is not pre-seeded. Pairing is a protocol step (§6.1), so the
 # fixture starts in the pre-pair state and the E2E driver runs it.
@@ -40,7 +52,7 @@ services:
       AI_COMM_PORT_MCP: "8787"
       AI_COMM_PORT_PEER: "8788"
       AI_COMM_PORT_METRICS: "8790"
-      AI_COMM_RELAY_URL: "ws://relay:8788"
+      AI_COMM_RELAY_URL: "http://relay:8788"
       AI_COMM_COLDSTART: "off"
     expose:
       - "8787"
@@ -50,6 +62,9 @@ services:
       - alice-data:/data
     networks:
       - pair
+    depends_on:
+      relay:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck.sh"]
       interval: 10s
@@ -72,7 +87,7 @@ services:
       AI_COMM_PORT_MCP: "8787"
       AI_COMM_PORT_PEER: "8788"
       AI_COMM_PORT_METRICS: "8790"
-      AI_COMM_RELAY_URL: "ws://relay:8788"
+      AI_COMM_RELAY_URL: "http://relay:8788"
       AI_COMM_COLDSTART: "off"
     expose:
       - "8787"
@@ -105,7 +120,9 @@ services:
       AI_COMM_DATA_DIR: /data
       AI_COMM_LOG_LEVEL: debug
       # The relay serves health on its peer port (§4.5), so the healthcheck in
-      # the image asks the same port the peers connect to.
+      # the image asks the same port the peers connect to. `start_period: 15s`
+      # plus five retries gives the relay ~65 s to come up; the two nodes wait
+      # on `service_healthy`, so this is what gates the whole fixture.
       AI_COMM_PORT_PEER: "8788"
     expose:
       - "8788"

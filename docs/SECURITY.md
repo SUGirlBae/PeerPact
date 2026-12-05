@@ -18,8 +18,8 @@ Nguồn chân lý: `docs/superpowers/specs/2026-12-04-ai-communication-design.md
 
 Đây là **ràng buộc kiến trúc cứng**, không phải lời khuyên. Mỗi bất biến có cơ chế cưỡng chế và test tương ứng.
 
-**I1 — Chỉ dùng harness Antigravity nguyên bản, qua bề mặt customization chính thức.**
-Hệ thống chỉ tương tác với Antigravity bằng: MCP server (Stdio hoặc Streamable HTTP), `plugin/plugin.json`, `hooks.json`, `rules/`, `skills/`, `ConversationService` (HTTP+JSON nội bộ do host cung cấp), và `agy` CLI ở chế độ headless chính thức.
+**I1 — Chỉ dùng harness nguyên bản, qua bề mặt customization chính thức.**
+Hệ thống chỉ tương tác với Antigravity và các coding agent tương thích (`qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) qua bề mặt chính thức: MCP server (`aicomm-node mcp-stdio`, `mcp-stdio-bridge.mjs`, hoặc Streamable HTTP `127.0.0.1:8787/mcp`), REST `GET /v1/tools` + `POST /v1/tools/{name}`, `plugin/plugin.json`, `hooks.json` (`SessionStart`, `PreInvocation`, `Stop`), `rules/`, `skills/`, `ConversationService`, và headless CLI được người dùng cấu hình (`execFile` với `shell: false` và prompt bọc `<peer-content>`).
 **Cấm:** patch binary, inject vào tiến trình, sửa runtime, đọc/ghi state nội bộ ngoài API công bố, giả lập giao thức của model provider.
 
 **I2 — Không chia sẻ, trích xuất, tái sử dụng credential; không proxy model.**
@@ -216,3 +216,11 @@ Container chạy non-root (`USER 10001`), có `HEALTHCHECK` gọi `GET http://12
 Mọi lỗi trả `{ "ok": false, "error": { "code", "message", "hint" } }` với `code` thuộc đúng 12 mã của Phụ lục A. `hint` là câu hành động được và **không** lộ chi tiết nội bộ: không đường dẫn tuyệt đối, không tên bảng, không stack trace, không khoá.
 
 Không log khoá riêng, mật khẩu SPAKE2, plaintext chunk, hay nội dung message đã giải mã ở mức `info`. Relay chỉ thấy frame đã mã hoá và watermark.
+
+## 13. An toàn cho Git cục bộ (R3) & Peer Auth thủ công (R4)
+
+- **Git cục bộ (`ai_comm_git_*`):** Mọi lệnh `git` chạy trực tiếp qua argv (`shell = false`), ép `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=""`, `-c credential.helper=` để không bao giờ treo chờ nhập mật khẩu hoặc dùng credential helper ngoài ý muốn. Đường dẫn luôn kiểm qua `validate_rel_path`; tên nhánh từ chối `..`, `@{`, ký tự điều khiển, khoảng trắng hoặc dấu `-` đầu dòng. `.git/config` (có thể chứa remote PAT) và các mẫu bí mật trong `.aicomm-sync.toml` không bao giờ đưa vào gói sync. Patch từ peer được lưu vào `.aicomm/git-inbox/` hoặc áp dụng qua `git worktree` tạm thời vào nhánh `aicomm/peer-<fp>-<branch>`, tuyệt đối không ghi đè working tree đang bẩn.
+- **Xuất/Nhập Peer Auth thủ công (`.md`, `.txt`, `.json`):**
+  - Tệp xuất từ `ai_comm_auth_export` **chỉ** chứa metadata P2P công khai (`format_version`, `project_id`, `fingerprint`, khoá công khai `signing_key`/`static_key`, `display_name`, `os_arch`, `auth_epoch_salt`, endpoint do người vận hành khai báo tường minh, `pair_code` tuỳ chọn) và chữ ký tự xác thực Ed25519.
+  - Bộ quét secret trước khi xuất và trước khi nhập chặn tuyệt đối mọi token Google (`ya29.`, `AIza...`, `GEMINI_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, URL OAuth/model), `ANTIGRAVITY_CSRF_TOKEN`, `GITHUB_TOKEN`, `ghp_`, `github_pat_`, `sk-`, và khoá bí mật `identity.key` (trả về `ConsentRequired` / `HashMismatch`).
+  - Phiên tĩnh fallback pha `auth_epoch_salt` vào `HKDF` và lưu `SessionSnapshot` (`send_counter`, `recv_counter`) nguyên tử trong SQLite để khởi động lại không bao giờ tái sử dụng nonce AEAD; khi kết nối trực tiếp hoặc qua relay, hai peer nâng cấp ngay lên khoá phiên tạm thời qua `PeerFrame::Hello` có chữ ký Ed25519.

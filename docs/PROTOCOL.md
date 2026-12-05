@@ -20,7 +20,7 @@ Mọi frame control dùng tiền tố cố định 6 byte, payload theo sau:
 | 2 | 4 | `len` — độ dài payload, big-endian `u32` |
 | 6 | `len` | payload |
 
-`FrameKind`: `Hello`, `Pair`, `PairAck`, `Board`, `Task`, `Boost`, `Telemetry`, `Chunk`, `ChunkAck`, `Resume`, `Heartbeat`, `Bye`.
+`FrameKind`: `Hello`, `Pair`, `PairAck`, `Board`, `Task`, `Boost`, `Telemetry`, `Chunk`, `ChunkAck`, `Resume`, `Heartbeat`, `Bye` (cố định 12 variant). Các frame mở rộng ánh xạ lên đúng 12 kind này: `PeerFrame::Hello` (tái tạo khoá phiên X25519 tạm thời có chữ ký Ed25519) dùng `FrameKind::Hello`; `PeerFrame::Goal` dùng `FrameKind::Task`; `PeerFrame::GitSync` dùng `FrameKind::Chunk`.
 
 `len > MAX_CONTROL_FRAME` → `VersionUnsupported` (không cấp phát). `version ≠ 1` → `VersionUnsupported`. Header hỏng hoặc payload không giải mã được → `HashMismatch`.
 
@@ -276,9 +276,9 @@ Gửi tự động, không cần agent quyết định:
 
 Nguyên tắc: **hệ thống không bao giờ tự sinh lượt gọi model.** Mọi lượt do Antigravity quyết định trong một turn của nó, hoặc do người dùng khởi xướng.
 
-## 11. MCP tool surface — 39 tool `ai_comm_*` (§9.6)
+## 11. MCP tool surface — 50 tool `ai_comm_*` (§9.6 & mở rộng M5)
 
-Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` với `code` thuộc 12 mã Phụ lục A.
+Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` với `code` thuộc 12 mã Phụ lục A. Bề mặt hợp nhất gồm 39 tool gốc (`0..39`) cộng 11 tool mở rộng (`39..50`) cho điều phối tự chủ (`Goal`), Git cục bộ (`Git`), và xuất/nhập auth thủ công (`Auth`).
 
 ### Vòng đời & ghép cặp (6)
 
@@ -364,7 +364,33 @@ Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` v
 | `ai_comm_audit_tail` | Đọc `audit_log`, lọc theo actor/action |
 | `ai_comm_kill_switch` | Dừng mọi hoạt động mạng tức thì |
 
-Tổng: **39 tool** (6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 4).
+### Goal & Workflow tự chủ (4)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_goal_create` | Tạo mục tiêu bền vững (tuỳ chọn phân rã và gửi subtask cho peer) |
+| `ai_comm_goal_list` | Liệt kê goal và tiến độ sub-goal theo `project_id` |
+| `ai_comm_workflow_run` | Khởi chạy điều phối tự chủ `teamwork`, `swarm`, hoặc `boost` (có `kill_switch.guard()`) |
+| `ai_comm_workflow_status` | Đọc trạng thái workflow, goal, subtask, lease và kết quả |
+
+### Cộng tác Git cục bộ (5)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_git_status` | Branch, ahead/behind, danh sách file staged/unstaged/untracked trong workspace |
+| `ai_comm_git_diff` | Unified diff có giới hạn kích thước (working tree, staged, hoặc `base..head`) |
+| `ai_comm_git_branch` | `list`, `create`, `switch`, `delete` branch cục bộ (kiểm tra tên branch, không qua shell) |
+| `ai_comm_git_commit` | Stage các `paths` chỉ định và commit cục bộ (chặn secret trừ khi có đồng thuận) |
+| `ai_comm_git_sync` | Đóng gói/gửi patch qua `PeerFrame::GitSync` hoặc áp dụng vào `.aicomm/git-inbox/` / nhánh `aicomm/peer-*` |
+
+### Xuất/Nhập Peer Auth thủ công (2)
+
+| Tool | Mục đích |
+| :--- | :--- |
+| `ai_comm_auth_export` | Xuất thẻ peer P2P dạng `.md`, `.txt`, `.json` (chỉ khoá công khai + endpoint; không có secret/Google token) |
+| `ai_comm_auth_import` | Kiểm tra chữ ký Ed25519 + quét secret, pin peer và thiết lập phiên an toàn |
+
+Tổng: **50 tool** (6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 4 + 4 + 5 + 2).
 
 ## 12. Mã lỗi — đúng 12 mã (Phụ lục A)
 
@@ -389,9 +415,11 @@ Không có mã thứ 13. Lỗi tầng wire ánh xạ vào bảng ở §1.
 
 | Cổng | Bind | Giao thức | Ai gọi |
 | :--- | :--- | :--- | :--- |
-| `8787` | `127.0.0.1` **only** | MCP Streamable HTTP tại `/mcp`; REST nội bộ tại `/v1/events/*` | Plugin trên cùng máy |
+| `8787` | `127.0.0.1` **only** | MCP Streamable HTTP tại `/mcp`; REST nội bộ `/v1/events/{arm,pending,next,ack}`, `GET /v1/tools`, `POST /v1/tools/{name}` | Plugin, `mcp-stdio-bridge.mjs` & adapter trên cùng máy |
 | `8788` | `0.0.0.0` | QUIC (chính) + TLS WebSocket (bảo hiểm) — peer transport | Peer |
 | `8790` | `127.0.0.1` **only** | `/health` + `/metrics` | Docker healthcheck, `ai_comm_diagnostics` |
+
+Ngoài HTTP loopback, `aicomm-node mcp-stdio` (Linux/WSL/native) và `node plugin/scripts/mcp-stdio-bridge.mjs` (Windows/Docker fallback) cung cấp giao tiếp MCP JSON-RPC 2.0 qua stdin/stdout cho các agent đa nền tảng (`antigravity`, `qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`) được khai báo trong `plugin/adapters/registry.json`.
 
 Bind `8787` và `8790` vào loopback là biện pháp cứng: không có đường nào để máy khác gọi API điều khiển của node.
 
@@ -405,6 +433,13 @@ Bind `8787` và `8790` vào loopback là biện pháp cứng: không có đườ
 | `AI_COMM_PORT_METRICS` | `8790` | Health/metrics |
 | `AI_COMM_DATA_DIR` | `/data` (container) | SQLite + blob store |
 | `AI_COMM_COLDSTART` | `on` | `off` để tắt hoàn toàn cold-start |
+| `AI_COMM_AGENT_ADAPTER` | rỗng | Adapter đánh thức (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `hermes`) |
+| `AI_COMM_COLDSTART_CLI` | rỗng | CLI fallback khi không dùng `ConversationService` |
+| `AI_COMM_COLDSTART_ACTIVE_CHECK` | `require` | `require` / `best-effort` / `off` |
+| `AI_COMM_CURSOR_FILE` | rỗng | Đường dẫn lưu cursor cold-start (opt-in) |
+| `AI_COMM_ACK_CURSOR` | `0` | `1`/`true` để gửi `POST /v1/events/ack` |
+| `AI_COMM_MCP_URL` | `http://127.0.0.1:8787/mcp` | URL đích cho `mcp-stdio-bridge.mjs` |
+| `AI_COMM_MCP_CONFIG` | rỗng | Đường dẫn `--mcp-config` truyền cho `qodercli`/`claude` |
 | `AI_COMM_RELAY_URL` | rỗng | Relay tự host, ví dụ `wss://relay.example` |
 | `AI_COMM_TUNNEL` | `auto` | `auto`/`cloudflare`/`tailscale`/`off` |
 | `AI_COMM_LOG_LEVEL` | `info` | `trace`/`debug`/`info`/`warn`/`error` |

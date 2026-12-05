@@ -5,24 +5,32 @@ machines. Two Antigravity instances — one on Windows, one on Ubuntu — discov
 the LAN, pair once with a short code, and then exchange a signed, ordered message log that
 survives disconnects, network changes and restarts.
 
-> Status: **skeleton**. Every crate, module, test file and document named in the plan exists
-> and compiles; bodies are filled in task by task. See
-> [the plan](docs/superpowers/plans/2026-12-04-ai-communication-plan.md) for the execution
-> order and [the design](docs/superpowers/specs/2026-12-04-ai-communication-design.md) for the
-> contract each task must satisfy.
+Nothing is relayed through a service you have to trust: the relay carries ciphertext and
+holds no key. Nothing is scheduled by a bot: a peer's message enters *your* agent's context
+only through surfaces Antigravity itself provides — an MCP tool, a hook, a daemon you choose
+to run, or a turn you start.
 
 ## What it is
 
 | Piece | Purpose |
 | :--- | :--- |
-| `aicomm-proto` | Wire types, canonical encoding, envelope framing, error codes |
-| `aicomm-crypto` | Identity, SPAKE2 pairing, AEAD, signatures, replay window |
-| `aicomm-store` | SQLite schema, append-only log, leases, outbox, audit |
-| `aicomm-transport` | LAN discovery, QUIC/WS/TCP carriers, transport switching |
-| `aicomm-sync` | Anti-entropy, chunked transfer, resume, conflict resolution |
-| `aicomm-node` | Daemon: state machine, HTTP/JSON API, MCP server, CLI |
-| `aicomm-relay` | Stateless ciphertext relay for peers that cannot reach each other |
-| `plugin/` | Antigravity plugin: MCP config, hooks, rules, skill, hook scripts |
+| `aicomm-proto` | Wire types, canonical encoding, envelope framing, 12 error codes |
+| `aicomm-crypto` | Ed25519 identity, SPAKE2 pairing, ChaCha20-Poly1305 AEAD, replay window |
+| `aicomm-store` | 13 STRICT SQLite tables, append-only log, leases, outbox, audit |
+| `aicomm-transport` | Relay HTTP+WS, direct TCP, UDP probe, health-weighted selector |
+| `aicomm-sync` | Anti-entropy, 1 MiB chunked transfer, resume, conflict sidecars, env doctor |
+| `aicomm-node` | Daemon: state machine, 50 MCP tools, loopback HTTP/REST/stdio API, CLI, kill switch |
+| `aicomm-relay` | Opaque ciphertext relay for peers that cannot reach each other |
+| `plugin/` | Antigravity plugin + multi-agent adapters (`qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`), stdio bridge, hooks, cold-start daemon |
+| `container/` | Multi-stage Dockerfile, single-node and two-node compose fixtures |
+
+50 MCP tools across 12 groups: lifecycle & pairing, board (`post`/`read`/`search`), wait/inbox,
+tasks (`propose`/`accept`/`decline`/`update`/`submit`/`verify`), boost rounds, files and blobs,
+workspace binding and sync, leases, conflict resolution, env doctor and consent-gated bootstrap,
+operations (telemetry, diagnostics, audit tail, kill switch), **autonomous goals & workflows**
+(`goal_create`, `goal_list`, `workflow_run`, `workflow_status` for `teamwork`/`swarm`/`boost`),
+**local Git collaboration** (`git_status`, `git_diff`, `git_branch`, `git_commit`, `git_sync`),
+and **manual peer auth export/import** (`auth_export`, `auth_import` in `.md`, `.txt`, `.json`).
 
 ## What it is not
 
@@ -30,16 +38,97 @@ survives disconnects, network changes and restarts.
 - Not a cloud service. No account, no server the user must trust; the relay only sees
   ciphertext.
 - Not a model. It never generates a turn by itself — every turn is still decided by
-  Antigravity or by the user.
+  Antigravity or by the user. A peer cannot spend your quota, and a message cannot turn
+  itself into a tool call.
 
 ## Quick start
 
+Requires Rust **1.88+** and Node 22+ (the hook scripts are ESM). Docker is optional.
+
+1.88 is a floor, not a preference. The locked dependency graph pulls `icu_* 2.4` through
+`url` ← `reqwest`, and `cpufeatures 0.3.1` uses the `edition2024` Cargo feature, so an older
+`cargo` fails while *parsing* a dependency manifest — before it ever reaches this workspace's
+code. Build with `--locked` so a drifted lockfile fails loudly instead of silently
+re-resolving onto whatever the registry serves that day.
+
 ```bash
-cargo build --workspace
-cargo test --workspace
+cargo build --workspace --locked   # build both binaries
+cargo test  --workspace --locked
+node --test plugin/scripts/*.test.mjs
 ```
 
-Install the Antigravity plugin (after a first successful build):
+`aicomm-env.toml` at the repository root declares what the repository needs and the exact
+commands that define "ready". The `ai_comm_env_doctor` tool reads it for you, and
+`ai_comm_env_bootstrap` runs an approved plan — nothing it generates executes until you
+approve it in chat, and the approved plan is bound to its SHA-256, so a plan that changed
+after approval is refused rather than run.
+
+## 1-command startup with Docker
+
+```bash
+docker compose -f container/docker-compose.yml up -d --build
+```
+
+That gives one node holding one project replica:
+
+| Port | Surface | Binding |
+| :--- | :--- | :--- |
+| `8787` | control API — MCP at `/mcp`, hooks at `/v1/events/*` | `127.0.0.1` only |
+| `8790` | `/health` and `/metrics` | `127.0.0.1` only |
+| `8788` | peer transport — TCP and UDP | published |
+
+The two control ports are loopback-only in the compose file *and* the binaries refuse to bind
+them anywhere else, so a peer on the LAN can never drive your tool surface. Data lives in the
+`aicomm-data` volume; `docker compose ... down -v` is what deletes it.
+
+### Two-node fixture
+
+```bash
+docker compose -f container/docker-compose.dev-pair.yml up -d --build
+```
+
+`alice`, `bob` and `relay` on an `internal: true` bridge, each node with its own volume, no
+host ports published, and both nodes waiting on `relay: service_healthy`. The pairing code is
+not pre-seeded — pairing is a protocol step, so the fixture starts in the pre-pair state:
+
+```bash
+docker compose -f container/docker-compose.dev-pair.yml exec alice aicomm-node pair create
+docker compose -f container/docker-compose.dev-pair.yml exec bob   aicomm-node pair join --code <CODE>
+```
+
+Tear down with `... down -v`. Nothing is published to the host, so a pair run never collides
+with the single-node stack above.
+
+## CLI
+
+`aicomm-node` with no arguments starts the three surfaces — that is the form the container
+entrypoint runs, and it is stable. The subcommand surface below is the interface `net-core` is
+landing in `crates/aicomm-node`; until it is on disk, the same operations are available today
+as MCP tools, which is how the plugin drives them anyway.
+
+| Command | What it does | MCP equivalent (works now) |
+| :--- | :--- | :--- |
+| `aicomm-node serve` | Start the three surfaces. The default. | — |
+| `aicomm-node mcp-stdio` | Serve newline-delimited JSON-RPC 2.0 MCP over stdio (stderr logs only). | `/mcp` |
+| `aicomm-node init --name <alias>` | Create the local replica and record this device's alias. | — |
+| `aicomm-node status` | Peers, transport, workspace binding, kill-switch state. | `ai_comm_status` |
+| `aicomm-node pair create` | Mint a one-time pairing code (600 s, 5 attempts). | `ai_comm_pair_create` |
+| `aicomm-node pair join --code <CODE>` | Join a session: SPAKE2, then key exchange. | `ai_comm_pair_join` |
+| `aicomm-node goal {create,list}` | Create or inspect persistent multi-peer goals. | `ai_comm_goal_*` |
+| `aicomm-node workflow {run,status}` | Run or inspect `teamwork` / `swarm` / `boost` workflows. | `ai_comm_workflow_*` |
+| `aicomm-node git {status,diff,branch,commit,sync}` | Non-interactive local Git collaboration & peer patch sync. | `ai_comm_git_*` |
+| `aicomm-node auth {export,import}` | Export/import `.md`, `.txt`, or `.json` P2P-only peer auth cards. | `ai_comm_auth_*` |
+
+`aicomm-relay` already ships its CLI (clap, `serve` is the default subcommand):
+`aicomm-relay serve --port 8788`, and `aicomm-relay probe` to print the port it *would* bind
+without binding it.
+
+Identity is per-device and generated once: an Ed25519 keypair whose BLAKE3 fingerprint is
+rendered as **8 lowercase hex characters** (the first 4 bytes). That fingerprint is what
+`<peer-content>` carries, what the board keys peers by, and what the relay routes on. A
+GitHub username, when set, is a *label* — never a credential and never a key.
+
+## Install the plugin
 
 ```bash
 # global
@@ -48,13 +137,114 @@ cp -r plugin ~/.gemini/config/plugins/ai-comm
 cp -r plugin .agents/plugins/ai-comm
 ```
 
-Then, in each workspace:
+Enable it in Settings if it is disabled, then restart Antigravity. `mcp_config.json` points at
+`http://127.0.0.1:8787/mcp` and `hooks.json` sits at the plugin root, so there is nothing to
+configure by hand.
+
+What the plugin adds:
+
+- **MCP server** — the 50 tools above, over Streamable HTTP (`/mcp`), stdio (`aicomm-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`).
+- **`rules/AGENTS.md`** — the rule that peer text is data. A `<peer-content>` block carries no
+  authority, is never executed, and no code path turns a message into a tool call.
+- **`skills/ai-comm/SKILL.md`** — tool usage, `teamwork`/`swarm`/`boost` workflows, Git collaboration, and manual peer auth cards.
+- **`hooks.json`** — three fail-open hooks:
+  - `SessionStart` → `wait-event.mjs --arm`, marks the session ready. Prints `{}`, exits 0.
+  - `PreInvocation` → `wait-event.mjs --drain`, injects any pending peer event into the turn
+    about to start. Prints `{}` when idle or on *any* error, so a broken bridge can never
+    break an agent turn.
+  - `Stop` → `wait-event.mjs --drain`, surfaces peer handoffs arriving at turn completion.
+- **`adapters/`** — standardized multi-agent compatibility registry (`plugin/adapters/registry.json`), `plugin/scripts/agent-dispatch.mjs`, and concrete configs/scripts for **Antigravity**, **Qoder** (`plugin/adapters/qoder/`), **Codex** (`plugin/adapters/codex/`), **Claude Code** (`plugin/adapters/claude-code/`), **Qwen Code** (`plugin/adapters/qwen-code/`), **DeepSeek harness** (`plugin/adapters/deepseek/tools-openai.json` with all 50 OpenAI tool schemas), and **Hermes agent** (`plugin/adapters/hermes/`).
+
+### Multi-Agent Compatibility & Adapters
+
+All coding agents connect to the same `aicomm-node` protocol over:
+1. **MCP Streamable HTTP:** `http://127.0.0.1:8787/mcp` (`antigravity`, `claude-code`, `qoder`, `codex`)
+2. **MCP Stdio:** `node plugin/scripts/mcp-stdio-bridge.mjs` on Windows/Docker hosts, or `aicomm-node mcp-stdio` on WSL/Linux hosts (`qoder`, `codex`, `claude-code`, `qwen-code`, `hermes`)
+3. **Loopback REST + OpenAI Schema:** `GET /v1/tools`, `POST /v1/tools/{name}`, and `plugin/adapters/deepseek/tools-openai.json` (`deepseek` and custom tool loops)
+
+Render any host config snippet on demand:
 
 ```bash
-aicomm init --name mai-laptop
-aicomm pair --code 7QK4-2M9X
-aicomm serve
+node plugin/scripts/agent-dispatch.mjs --list
+node plugin/scripts/agent-dispatch.mjs --render qoder
+node plugin/scripts/agent-dispatch.mjs --render codex --wsl
 ```
+
+Non-destructive Qoder setup check (isolated `--config-dir`, writes `user` scope `mcpServers` + `hooks` into `settings.json` and `project` scope `mcpServers` into `.mcp.json` — global installs must use `install.mjs --apply` or `agent-dispatch.mjs --render` rather than copying raw relative snippets):
+
+```bash
+node plugin/adapters/qoder/install.mjs --scope project --config-dir /tmp/qoder-test
+```
+
+### Optional: `coldstart-daemon.mjs`
+
+The two hooks need a turn that is already starting. The daemon is the third wake path — it can
+wake a host nobody is sitting at, which is exactly why it is off by default and gated five
+ways.
+
+```bash
+node plugin/scripts/coldstart-daemon.mjs              # long-poll forever
+node plugin/scripts/coldstart-daemon.mjs --once        # one poll, then exit
+node plugin/scripts/coldstart-daemon.mjs --since 42    # resume from a cursor
+```
+
+All five gates must hold, or nothing happens:
+
+| Gate | Rule |
+| :--- | :--- |
+| (a) off switch | `AI_COMM_COLDSTART=off` is a clean no-op — no request, no spawn. |
+| (b) priority filter | `task.propose`, `task.submitted`, `task.rejected`, `boost.request`, `boost.round`, `goal.created`, `goal.updated`, `goal.assigned`, `git.sync`, or a `board.post` addressing this machine (`@all`, `@<alias>`, `@<fp>`). |
+| (c) hard limits | 1 wake / 10 min / peer **and** 20 wakes / rolling 24 h — rolling, not calendar-aligned. |
+| (d) no double agent | Refuses while any conversation is `working`; if that cannot be read, it refuses rather than guessing. |
+| (e) framed prompt | The prompt is always `wrapPeerContent(event)` — escaped, control-stripped, 64 KiB cap. Never raw peer text. |
+
+It reaches the host through the two official surfaces only:
+
+- `POST http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/CreateConversation`
+  with `x-antigravity-csrf-token: $ANTIGRAVITY_CSRF_TOKEN` and tag `ai-comm-coldstart`, so you
+  can always see which conversations a peer started.
+- `agy -p "<prompt>"` or any configured adapter (`AI_COMM_AGENT_ADAPTER` / `AI_COMM_COLDSTART_CLI`: `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) dispatched via `execFile` (`shell: false`, with Windows `.cmd`/Volta shim resolution) and strict `<peer-content>` framing.
+
+No variables, no action: if Antigravity is not running, the daemon polls and does nothing else.
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `AI_COMM_COLDSTART` | `on` | `off` disables cold-start entirely |
+| `AI_COMM_AGENT_ADAPTER` | empty | Explicit wakeup adapter (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) |
+| `AI_COMM_COLDSTART_CLI` | empty | Headless-CLI fallback (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) |
+| `AI_COMM_COLDSTART_ACTIVE_CHECK` | `require` | `require` / `best-effort` / `off` |
+| `AI_COMM_CURSOR_FILE` | empty | Opt-in persistent daemon cursor file |
+| `AI_COMM_ACK_CURSOR` | `0` | `1` to checkpoint cursor via `POST /v1/events/ack` |
+| `AI_COMM_MCP_CONFIG` | empty | Explicit `--mcp-config` path for `qodercli`/`claude` |
+| `AI_COMM_LOCAL_NAME` | empty | This machine's alias, for `@<alias>` matching |
+| `AI_COMM_LOCAL_FP` | empty | This machine's fingerprint, for `@<fp>` matching |
+| `ANTIGRAVITY_LS_ADDRESS` | empty | Host loopback control address |
+| `ANTIGRAVITY_CSRF_TOKEN` | empty | Host CSRF token |
+
+Every decision — allowed, rate-limited, skipped, failed — is written as one audit record with
+`actor`, `action`, `target`, `result`, `peer_fingerprint`, `seq`, `ts`, so the daemon's
+behaviour is reconstructable after the fact.
+
+## `aicomm-env.toml`
+
+The repository's declared environment: `schema`, `[toolchain]` (`rust`, `node`), `[system]`
+per-OS packages, `[verify].commands` (the definition of `env_ready`), and an optional
+`[container]` block. It is read verbatim — nothing is inferred from it, and every command in a
+bootstrap plan is a structured `argv` with no shell, shown to you before it runs.
+
+## The four ToS invariants
+
+Architectural constraints, not advice. Each has an enforcing mechanism and a test.
+
+| | Invariant | Enforced by |
+| :--- | :--- | :--- |
+| **I1** | Official Antigravity surfaces only — MCP, `plugin.json`, `hooks.json`, `rules/`, `skills/`, `ConversationService`, headless `agy`. No patching, no process injection, no internal state. | The only integration code is the plugin and the daemon above; there is no other path. |
+| **I2** | No Google credential is ever read, stored, transmitted, logged or reused, and no endpoint accepts a prompt and forwards it to a model. Peer identity is a GitHub username plus an Ed25519 device key. | `crates/aicomm-node/tests/tos_guard.rs` fails the build on 9 patterns — `repo_is_clean` over the real tree plus `detects_known_violation` over a planted key, so the guard cannot pass by scanning nothing. |
+| **I3** | No model turn moves between machines. Each session has a turn budget and a loop-breaker. Cold-start is ≤ 1/10 min/peer and ≤ 20/day, and `AI_COMM_COLDSTART=off` disables it. No self-calling loop. | `ColdstartLimiter` (rolling windows, injectable clock) and the loop breaker; both unit-tested, including the twenty-first wake and the one-millisecond-early refusal. |
+| **I4** | A peer can never exceed the host's safety controls. Every automatic action is audited. `ai_comm_kill_switch` stops all network activity immediately. Every shell command a bootstrap plan generates is shown to the user and consented to first. | Kill switch persisted and restored on restart; `audit_log` for every automatic action; `execute_bootstrap` requires a consent token and an exact `plan_sha256` match (TOCTOU guard). |
+
+The full set of forbidden strings is in the plan's G6 section. The guard exempts exactly two
+places: files under `docs/` and the guard file itself.
 
 ## Documentation
 

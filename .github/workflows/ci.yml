@@ -29,7 +29,10 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      # `-D warnings` covers rustc lints; `-D unused-crate-dependencies`-class
+      # manifest lints arrive as `cargo::` warnings and do not fail the build on
+      # their own, so the workspace keeps its dependency list honest separately.
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -42,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --all --all-features
+      - run: cargo test --workspace --all-features
 
   tos:
     name: tos-guard
@@ -52,6 +55,48 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p aicomm-node --test tos_guard
+
+  docs:
+    name: rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --workspace --no-deps
+
+  # The plugin scripts are plain Node ESM with no dependencies, so this job
+  # needs a checkout and a Node install and nothing else. It runs all three
+  # suites: the two hook scripts and the cold-start daemon. The daemon suite
+  # binds real loopback servers and spawns the real CLI, so it exercises the
+  # wire contract rather than a mock of it.
+  plugin:
+    name: plugin (node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test plugin/scripts/wait-event.test.mjs plugin/scripts/peer-content.test.mjs plugin/scripts/coldstart-daemon.test.mjs
+
+  # Compose validation only: parsing both fixtures catches the class of defect
+  # that costs a maintainer a whole `up --build` to discover (an undefined
+  # variable, a `depends_on` pointing at a service that was renamed, a health
+  # condition Compose rejects). The real `up` is the e2e job below.
+  container:
+    name: container (compose)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate the single-node compose file
+        run: docker compose -f container/docker-compose.yml config --quiet
+      - name: Validate the two-node compose file
+        run: docker compose -f container/docker-compose.dev-pair.yml config --quiet
+      - name: Check the shell scripts parse
+        run: |
+          sh -n container/entrypoint.sh
+          sh -n container/healthcheck.sh
 
   audit:
     name: cargo-audit
