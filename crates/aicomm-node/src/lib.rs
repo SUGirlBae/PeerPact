@@ -19,7 +19,7 @@
 //! * [`peer`] — the wire: framing and sealing ([`peer::frame`]), real SPAKE2
 //!   pairing ([`peer::pairing`]), the three-layer GitHub check
 //!   ([`peer::github`]), outbound/inbound sync into SQLite and the
-//!   [`EventQueue`](crate::events::EventQueue) ([`peer::sync`]), and the peer and
+//!   [`EventQueue`] ([`peer::sync`]), and the peer and
 //!   relay listeners ([`peer::server`]).
 
 #![deny(missing_docs)]

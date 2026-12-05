@@ -78,7 +78,7 @@ impl SyncPayload {
 /// The frame must have been opened by [`crate::peer::frame::open_frame`] first:
 /// this function trusts its input completely, which is why it is not public
 /// outside the crate's own call graph and is only ever reached through
-/// [`Node::apply_inbound`](crate::tools::Node::apply_inbound).
+/// [`Node::handle_inbound_frame`](crate::tools::Node::handle_inbound_frame).
 ///
 /// # Errors
 ///

@@ -5,7 +5,7 @@
 //! into a file anybody could grind. Instead it is the *password* of a SPAKE2
 //! exchange: an eavesdropper who records the whole conversation learns nothing that
 //! lets them test a guess without a fresh interactive handshake, and the pair
-//! aborts after [`PAIR_MAX_ATTEMPTS`] wrong guesses anyway.
+//! aborts after [`PAIR_MAX_ATTEMPTS`](aicomm_crypto::PAIR_MAX_ATTEMPTS) wrong guesses anyway.
 //!
 //! The transcript is:
 //!

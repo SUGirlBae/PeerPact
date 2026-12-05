@@ -817,7 +817,7 @@ pub async fn export_peer_auth(
 /// a salted static session with persisted counters.
 ///
 /// Local pin/session installation is permitted even when the kill switch is
-/// engaged; however, if `opts.accept_pair` is `true`, [`Node::kill_switch`] is
+/// engaged; however, if `opts.accept_pair` is `true`, `Node::kill_switch` is
 /// guarded at entry BEFORE any SQLite or session mutation so zero writes occur
 /// when killed.
 ///

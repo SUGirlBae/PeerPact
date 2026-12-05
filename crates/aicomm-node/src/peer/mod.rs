@@ -7,7 +7,7 @@
 //!   possession, and the optional three-layer GitHub check. The pairing code never
 //!   travels; what travels is a SPAKE2 share, and an eavesdropper cannot test a
 //!   guess offline because every guess costs an interactive handshake.
-//! * [`frame`] — the envelope the peers exchange: a `postcard` [`Envelope`] whose
+//! * [`frame`] — the envelope the peers exchange: a `postcard` [`Envelope`](aicomm_proto::Envelope) whose
 //!   payload is an AEAD-sealed JSON body. The envelope is signed with the sender's
 //!   Ed25519 key and sealed under the session key, so the receiver can tell
 //!   `NotPaired` (no session), `PeerRevoked` (a pinned peer that was revoked) and
