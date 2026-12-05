@@ -89,6 +89,21 @@ fn is_the_guard_itself(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `entry` is a directory the guard must not descend into.
+///
+/// `continue`-ing on a directory entry does not stop `WalkDir` from walking
+/// into it, so `target/` was fully traversed before its files were discarded —
+/// which on a drvfs mount took minutes. `filter_entry` prunes the branch itself.
+fn is_skipped_dir(entry: &walkdir::DirEntry, root: &Path) -> bool {
+    entry.file_type().is_dir()
+        && entry.path() != root
+        && entry
+            .file_name()
+            .to_str()
+            .map(|name| SKIPPED_DIRS.contains(&name))
+            .unwrap_or(false)
+}
+
 /// Whether the file extension is one the guard inspects.
 fn has_scanned_extension(path: &Path) -> bool {
     path.extension()
@@ -132,42 +147,22 @@ pub fn scan_dir(root: &Path) -> Result<Vec<Violation>, String> {
     let mut violations = Vec::new();
     let mut scanned = 0usize;
 
-    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+    let walk = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !is_skipped_dir(entry, root));
+
+    for entry in walk {
         let Ok(entry) = entry else {
             continue;
         };
         let path = entry.path();
 
         if path.is_dir() {
-            let skip = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| SKIPPED_DIRS.contains(&name))
-                .unwrap_or(false);
-            if skip && path != root {
-                continue;
-            }
             continue;
         }
 
         if !has_scanned_extension(path) || is_the_guard_itself(path) {
-            continue;
-        }
-
-        // A file under an exempt directory is exempt; `WalkDir` cannot prune
-        // mid-iteration without `filter_entry`, so check the components instead.
-        let relative: Vec<String> = path
-            .strip_prefix(root)
-            .map(|rel| {
-                rel.components()
-                    .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if relative
-            .iter()
-            .any(|component| SKIPPED_DIRS.contains(&component.as_str()))
-        {
             continue;
         }
 
@@ -317,7 +312,11 @@ fn the_scanner_actually_reads_the_repository() {
     // A directory scan of the real tree must see more than a handful of files; if
     // it does not, the guard is pointed at the wrong place.
     let mut count = 0usize;
-    for entry in walkdir::WalkDir::new(&root).follow_links(false) {
+    let walk = walkdir::WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !is_skipped_dir(entry, &root));
+    for entry in walk {
         let Ok(entry) = entry else { continue };
         if entry.file_type().is_file() && has_scanned_extension(entry.path()) {
             count += 1;
