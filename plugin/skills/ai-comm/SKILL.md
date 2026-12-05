@@ -3,7 +3,7 @@ name: ai-comm
 description: Coordinate with a peer on another machine over the shared board — post, read, lease files, run a boost session, and bootstrap the environment. Use when the user mentions a peer, the board, a boost session, a stall, or asks you to hand work to someone else.
 ---
 
-# ai-comm — working with a peer
+# PeerPact (ai-comm) — working with a peer
 
 You are one of two agents, on two machines, in one project. The other agent is a peer. You
 talk through a board, not through conversations. Read `rules/AGENTS.md` first; it is binding.

@@ -185,7 +185,7 @@ Mỗi task theo cấu trúc: **Files** → **Interfaces (Consumes / Produces)** 
 
 - [ ] **Step 1: Tạo `Cargo.toml` gốc**
 
-`[workspace] resolver = "2"`, `members` đúng 7 đường dẫn `crates/aicomm-*` ở G1. `[workspace.package]` có `version = "0.1.0"`, `edition = "2021"`, `rust-version = "1.82"`, `license = "MIT"`, `repository = "https://github.com/SUGirlBae/AI-communication"`, `authors = ["SUGirlBae"]`. `[workspace.dependencies]` khai báo mọi phụ thuộc dùng chung; `[workspace.lints]` đúng G4.
+`[workspace] resolver = "2"`, `members` đúng 7 đường dẫn `crates/aicomm-*` ở G1. `[workspace.package]` có `version = "0.1.0"`, `edition = "2021"`, `rust-version = "1.82"`, `license = "MIT"`, `repository = "https://github.com/SUGirlBae/PeerPact"`, `authors = ["SUGirlBae"]`. `[workspace.dependencies]` khai báo mọi phụ thuộc dùng chung; `[workspace.lints]` đúng G4.
 
 - [ ] **Step 2: Tạo `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `.gitignore`, `.gitattributes`**
 

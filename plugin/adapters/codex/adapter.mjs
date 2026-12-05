@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// OpenAI Codex CLI adapter for AI-communication (`codex exec <framed_prompt>`).
+// OpenAI Codex CLI adapter for PeerPact (`codex exec <framed_prompt>`).
 
 import { pathToFileURL } from 'node:url';
 import { buildAgentCommand, dispatchAgent, renderHostConfig } from '../../scripts/agent-dispatch.mjs';

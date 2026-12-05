@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// DeepSeek harness adapter for AI-communication.
+// DeepSeek harness adapter for PeerPact.
 // Connects via loopback REST (`/v1/tools`, `/v1/tools/{name}`) or stdio bridge
 // (`mcp-stdio-bridge.mjs`), executing OpenAI-compatible chat-completions with
 // `DEEPSEEK_API_KEY` (zero Google credentials).

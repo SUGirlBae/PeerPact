@@ -1,4 +1,4 @@
-# PROTOCOL — AI-communication wire protocol v1
+# PROTOCOL — PeerPact wire protocol v1
 
 Trạng thái: **chuẩn hoá**. Nguồn chân lý: `docs/superpowers/specs/2026-12-04-ai-communication-design.md` (§5, §6, §9, §11.5, Phụ lục A). Thay đổi phá vỡ tương thích phải tăng `PROTOCOL_VERSION`.
 

@@ -1,7 +1,7 @@
 # Rust build artifacts
 /target
 
-# Local AI-communication state
+# Local PeerPact state
 .aicomm/
 *.db
 *.db-wal

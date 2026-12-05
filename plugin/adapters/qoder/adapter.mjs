@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Qoder CLI headless adapter for AI-communication (`qodercli`).
+// Qoder CLI headless adapter for PeerPact (`qodercli`).
 // Enforces exact flag order:
 //   qodercli --mcp-config <path> --no-session-persistence -o json -p -- <framed_prompt>
 

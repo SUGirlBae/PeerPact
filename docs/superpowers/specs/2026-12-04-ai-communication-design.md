@@ -4,7 +4,7 @@
 | :--- | :--- |
 | Ngày | 2026-12-04 |
 | Trạng thái | Draft — chờ người dùng phê duyệt (User Review Gate) |
-| Repo | `https://github.com/SUGirlBae/AI-communication` |
+| Repo | `https://github.com/SUGirlBae/PeerPact` |
 | Giấy phép | MIT (xem `LICENSE`) |
 | Tác giả | SUGirlBae |
 | Phạm vi | Toàn bộ hệ thống (Rust Core trong Kiri container + Antigravity Plugin), triển khai một lần, không chia giai đoạn MVP |
@@ -267,7 +267,7 @@ members = [
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
-repository = "https://github.com/SUGirlBae/AI-communication"
+repository = "https://github.com/SUGirlBae/PeerPact"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -1192,8 +1192,8 @@ Cài đặt: copy thư mục `plugin/` thành `~/.gemini/config/plugins/ai-comm/
 {
   "name": "ai-comm",
   "author": "SUGirlBae",
-  "repository": "https://github.com/SUGirlBae/AI-communication",
-  "homepage": "https://github.com/SUGirlBae/AI-communication"
+  "repository": "https://github.com/SUGirlBae/PeerPact",
+  "homepage": "https://github.com/SUGirlBae/PeerPact"
 }
 ```
 

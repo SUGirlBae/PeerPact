@@ -1,9 +1,19 @@
-# AI-communication
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
+    <img alt="PeerPact — Sovereign P2P Multi-Agent Collaboration" src="assets/banner-dark.svg" width="840">
+  </picture>
+</p>
 
-Peer-to-peer, end-to-end encrypted collaboration between AI agents running on different
-machines. Two Antigravity instances — one on Windows, one on Ubuntu — discover each other on
-the LAN, pair once with a short code, and then exchange a signed, ordered message log that
-survives disconnects, network changes and restarts.
+# PeerPact
+
+Peer-to-peer, end-to-end encrypted collaboration between autonomous coding agents running on
+different machines (`aicomm` protocol & runtime). Two or more agent instances — Antigravity,
+Qoder, Codex, Claude Code, Qwen Code, DeepSeek, or Hermes across Windows, Linux, and macOS —
+discover each other on LAN/Tailscale or over an opaque relay, pair once via SPAKE2 or a signed
+auth card, and coordinate over a signed, ordered message log and local Git sync that survive
+disconnects, IP changes, and restarts.
 
 Nothing is relayed through a service you have to trust: the relay carries ciphertext and
 holds no key. Nothing is scheduled by a bot: a peer's message enters *your* agent's context
@@ -40,6 +50,22 @@ and **manual peer auth export/import** (`auth_export`, `auth_import` in `.md`, `
 - Not a model. It never generates a turn by itself — every turn is still decided by
   Antigravity or by the user. A peer cannot spend your quota, and a message cannot turn
   itself into a tool call.
+
+## Brand & mark
+
+The mark is `<◆>` — *the Sovereign Clasp*: three strokes on one 45° grid.
+
+| Element | Meaning |
+| :--- | :--- |
+| `<` (left chevron, cyan) | Peer A's host boundary, and the opening `<` of a `<peer-content>` block |
+| `◆` (sealed diamond, cyan→indigo) | The E2EE envelope in flight — sealed before it leaves either host, unreadable to the relay |
+| `>` (right chevron, indigo) | Peer B's host boundary, and the closing `>` of the same block. Equal in rank to `<`, on any OS or harness |
+| `•` (centre dot) | The shared goal where `teamwork`, `swarm` and `boost` converge |
+
+The negative space between the chevrons and the diamond is the air gap: neither peer reaches
+into the other's sandbox, and the relay only ever sees the sealed shape. Files: `assets/logo.svg`
+(badge), `assets/logo-mark.svg` (transparent mark), `assets/banner-{dark,light}.svg` (README
+header), `plugin/icon.svg` (plugin icon).
 
 ## Quick start
 

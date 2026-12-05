@@ -1,4 +1,4 @@
-# SECURITY — AI-communication
+# SECURITY — PeerPact
 
 Nguồn chân lý: `docs/superpowers/specs/2026-12-04-ai-communication-design.md` (§3, §6, §7.5, §7.6, §10.6, §11.4, §11.5). Tài liệu này là mô hình đe doạ và các bảo đảm mà mã nguồn phải giữ; nó không phải tư vấn pháp lý.
 

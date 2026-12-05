@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none" role="img" aria-label="PeerPact mark">
+  <defs>
+    <linearGradient id="pp-mark" x1="88" y1="92" x2="168" y2="164" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <path d="M 104 68 L 44 128 L 104 188" stroke="#06B6D4" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 152 68 L 212 128 L 152 188" stroke="#6366F1" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 128 92 L 164 128 L 128 164 L 92 128 Z" stroke="url(#pp-mark)" stroke-width="15" stroke-linejoin="round"/>
+  <circle cx="128" cy="128" r="8" fill="#06B6D4"/>
+</svg>

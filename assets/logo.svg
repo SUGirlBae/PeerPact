@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none" role="img" aria-label="PeerPact logo">
+  <defs>
+    <linearGradient id="pp-bg" x1="24" y1="16" x2="232" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#090D16"/>
+    </linearGradient>
+    <linearGradient id="pp-pact" x1="88" y1="92" x2="168" y2="164" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#pp-bg)" stroke="#1E293B" stroke-width="3"/>
+  <path d="M 104 68 L 44 128 L 104 188" stroke="#22D3EE" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 152 68 L 212 128 L 152 188" stroke="#818CF8" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 128 92 L 164 128 L 128 164 L 92 128 Z" stroke="url(#pp-pact)" stroke-width="15" stroke-linejoin="round"/>
+  <circle cx="128" cy="128" r="8" fill="#E2E8F0"/>
+</svg>

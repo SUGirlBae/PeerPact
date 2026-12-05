@@ -15,7 +15,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
-repository = "https://github.com/SUGirlBae/AI-communication"
+repository = "https://github.com/SUGirlBae/PeerPact"
 authors = ["SUGirlBae"]
 
 # Every entry below is used by at least one member, so cargo's

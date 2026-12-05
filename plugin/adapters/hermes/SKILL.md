@@ -1,4 +1,4 @@
-# AI-communication (Hermes Skill)
+# PeerPact (Hermes Skill)
 
 This workspace is connected to a peer-to-peer `ai-comm` node over MCP (`ai-comm`).
 
