@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -64,12 +67,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   # The plugin scripts are plain Node ESM with no dependencies, so this job
-  # needs a checkout and a Node install and nothing else. It runs all three
-  # suites: the two hook scripts and the cold-start daemon. The daemon suite
-  # binds real loopback servers and spawns the real CLI, so it exercises the
-  # wire contract rather than a mock of it.
+  # needs a checkout and a Node install and nothing else. It runs all plugin
+  # test suites (adapter sync, hook scripts, and the cold-start daemon). The
+  # daemon suite binds real loopback servers and spawns the real CLI, so it
+  # exercises the wire contract rather than a mock of it.
   plugin:
     name: plugin (node)
     runs-on: ubuntu-latest
@@ -78,7 +83,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test plugin/scripts/wait-event.test.mjs plugin/scripts/peer-content.test.mjs plugin/scripts/coldstart-daemon.test.mjs
+      - run: node --test plugin/scripts/*.test.mjs
 
   # Compose validation only: parsing both fixtures catches the class of defect
   # that costs a maintainer a whole `up --build` to discover (an undefined
@@ -103,6 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - run: cargo audit
