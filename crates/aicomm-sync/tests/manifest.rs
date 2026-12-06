@@ -147,3 +147,34 @@ fn entry_hash_is_blake3_of_normalised_content() {
     );
     assert_eq!(entry.size_bytes, 8);
 }
+
+#[test]
+fn aicomm_dir_never_enters_manifest_even_when_secrets_included() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".aicomm/blobs")).unwrap();
+    std::fs::write(dir.path().join(".aicomm/identity.key"), b"secret-key").unwrap();
+    std::fs::write(dir.path().join(".aicomm/replica.db"), b"sqlite-db").unwrap();
+    std::fs::write(dir.path().join(".aicomm/blobs/abc"), b"blob").unwrap();
+    std::fs::write(dir.path().join("src.rs"), b"fn main() {}\n").unwrap();
+
+    let mut default_cfg = SyncConfig::default();
+    default_cfg.sync.debounce_ms = 0;
+    let manifest_default = build_manifest_with_config(dir.path(), &default_cfg).unwrap();
+    let default_paths: Vec<&str> = manifest_default
+        .entries
+        .iter()
+        .map(|e| e.rel_path.as_str())
+        .collect();
+    assert_eq!(default_paths, vec!["src.rs"]);
+
+    let mut secrets_on_cfg = SyncConfig::default();
+    secrets_on_cfg.sync.debounce_ms = 0;
+    secrets_on_cfg.secrets.include = true;
+    let manifest_secrets = build_manifest_with_config(dir.path(), &secrets_on_cfg).unwrap();
+    let secrets_paths: Vec<&str> = manifest_secrets
+        .entries
+        .iter()
+        .map(|e| e.rel_path.as_str())
+        .collect();
+    assert_eq!(secrets_paths, vec!["src.rs"]);
+}

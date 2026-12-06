@@ -1388,21 +1388,29 @@ Skill dạy agent: đọc `ai_comm_status` trước; dùng `ai_comm_board_read` 
 | Property | Chunk/resume, path policy, hash | `proptest` | 10 000 case mỗi property, không panic |
 | Contract | MCP Streamable HTTP, JSON schema | `crates/aicomm-node/tests/mcp_contract.rs` | 39 tool, mọi input sai đều trả `error.code` hợp lệ |
 | Integration | Store + sync + transport trên localhost | `crates/aicomm-node/tests/integration_*.rs` | Hội tụ sau 1 lần catch-up |
-| E2E | Hai node trong Docker | `docker-compose.dev-pair.yml` | 8 kịch bản dưới |
+| E2E | Hai node trong Docker / in-process relay | `docker-compose.dev-pair.yml`, `two_node_e2e.rs`, `p0_hardening.rs` | 3 kịch bản E2E P0 dưới (5 kịch bản còn lại hoãn sang P1/P2) |
 | Chaos | Rớt mạng, mất gói, latency | `tc netem` trong container | 0 message mất, 0 trùng |
 | Compliance | ToS guard | `crates/aicomm-node/tests/tos_guard.rs` | Không tìm thấy pattern cấm |
 | Cross-OS | Windows ↔ Ubuntu | GitHub Actions matrix | Byte-identical, mode giữ nguyên |
 
-### 11.2 Tám kịch bản E2E bắt buộc
+### 11.2 Kịch bản E2E P0 bắt buộc & danh sách hoãn P1/P2
 
-1. **Ghép cặp thành công**: mã đúng, GitHub contributors khớp → `PAIR_OK`, cả hai thấy nhau trong `peer_list`.
-2. **Ghép cặp sai**: mã sai 5 lần → mã bị huỷ, không lộ thông tin, audit có 5 entry `denied`.
-3. **File lớn**: gửi 2 GiB, ngắt ở 60%, nối lại → BLAKE3 khớp, thời gian resume < 10% thời gian tải lại từ đầu.
-4. **Fallback transport**: chặn UDP 8788 → tự chuyển sang WS/HTTP-2 trong ≤ 5 s, board vẫn hoạt động, telemetry `network_degraded` xuất hiện.
-5. **Xung đột đồng thời**: hai peer ghi cùng path khi không giữ lease → sinh sidecar, file gốc nguyên vẹn, `conflict_list` thấy 1 mục.
-6. **Quota**: giả lập `quota_exhausted` → đối tác nhận telemetry, task được chuyển hướng, không có retry vô hạn.
-7. **Offline**: tắt node B 5 phút, A gửi 50 message → bật B → cả 50 có mặt, `seq` liên tục, không trùng `msg_id`.
-8. **Cross-OS**: tạo `build.sh` (0755) + `README.md` trên Ubuntu → sync sang Windows → sửa trên Windows → sync ngược → mode vẫn 0755, nội dung khớp sau chuẩn hoá LF.
+**Kịch bản E2E P0 bắt buộc (đều có test tự động xanh trong `crates/aicomm-node/`):**
+
+1. **§1 — Ghép cặp thành công**: mã đúng, hai node ghép cặp và trao đổi message qua relay mờ đục → `PAIR_OK`, cả hai thấy nhau trong `peer_list` và plaintext không xuất hiện trên relay.
+   - Test: `crates/aicomm-node/tests/two_node_e2e.rs::two_nodes_pair_and_exchange_sealed_board_messages_over_opaque_relay`
+2. **§2 — Ghép cặp sai**: mã sai 5 lần → mã bị huỷ, không lộ thông tin, `audit_log` có đúng 5 entry `denied`.
+   - Test: `crates/aicomm-node/src/peer/pairing.rs::tests::five_failed_attempts_burn_the_code` và `crates/aicomm-node/tests/p0_hardening.rs::p0_10_pairing_five_wrong_attempts_burn_and_audit`
+3. **§7 — Offline**: peer ngoại tuyến, A xếp hàng 50 message vào `outbox` → flush → cả 50 có mặt, không trùng `msg_id`, `seq` liên tục (theo `next_seq` của replica cục bộ).
+   - Test: `crates/aicomm-node/tests/p0_hardening.rs::p0_10_offline_50_messages_flush_without_duplicates`
+
+**Kịch bản hoãn sang P1/P2 (ngoài phạm vi P0 bắt buộc):**
+
+- **§3 — Truyền 2 GiB theo chunk & resume ở 60%**: hoãn sang P1 — chưa nối chunk wire frame vào transport và `split_blob` có 0 caller production.
+- **§4 — Fallback transport (chặn UDP 8788 → WS/HTTP-2 ≤ 5 s)**: hoãn sang P1/P2 — không có UDP data path; `quinn` bị từ chối bởi workspace `unsafe_code = "forbid"`.
+- **§5 — Xung đột ghi đồng thời (conflict sidecar)**: hoãn sang P1 — `record_conflict` trong `tools.rs` có 0 caller production và `apply_blob` không bao giờ gọi nó.
+- **§6 — `quota_exhausted` telemetry & chuyển hướng task**: hoãn sang P1 — `quota_exhausted` chỉ là một telemetry kind, chưa có state machine tự động chuyển hướng task.
+- **§8 — Cross-OS (`build.sh` `0755` + đồng bộ CRLF/LF chéo OS)**: hoãn sang P1/P2 — truyền blob chỉ gửi raw bytes và không bảo toàn POSIX file mode.
 
 ### 11.3 Chaos testing
 

@@ -29,7 +29,7 @@ Hệ thống **không bao giờ** đọc, lưu, truyền, log hoặc tái sử d
 Không có cơ chế chuyển lượt gọi model từ máy này sang máy kia; mỗi máy tiêu quota của chính nó. Mỗi phiên peer có **turn budget** và **loop-breaker** (§9.5). Cold-start conversation do daemon tạo bị giới hạn cứng: tối đa `1` lần / 10 phút / peer, tối đa `20` lần / ngày, có jitter, tắt được bằng `AI_COMM_COLDSTART=off`. Không có vòng lặp tự gọi mình: một message không bao giờ tự sinh ra message trả lời mà không có quyết định của agent ở giữa.
 
 **I4 — Ranh giới tin cậy ở tầng protocol, có audit trail và kill-switch của con người.**
-Peer không bao giờ có quyền vượt qua kiểm soát an toàn của host: không tự phê duyệt tool call, không tắt permission prompt, không sửa `hooks.json` của máy kia. Mọi hành động tự động (gửi file, mở lease, tạo conversation) ghi vào `audit_log` với `actor`, `action`, `target`, `result`, `ts`, `peer_fingerprint`. `ai_comm_kill_switch` dừng tức thì mọi hoạt động mạng của node; trạng thái ghi vào DB và hiển thị trong `ai_comm_status`. Mọi lệnh shell do bootstrap môi trường sinh ra phải được **người dùng xem và đồng ý** trước khi chạy (§8.4).
+Peer không bao giờ có quyền vượt qua kiểm soát an toàn của host: không tự phê duyệt tool call, không tắt permission prompt, không sửa `hooks.json` của máy kia. Mọi hành động tự động (gửi file, mở lease, tạo conversation) ghi vào `audit_log` với `actor`, `action`, `target`, `result`, `ts`, `peer_fingerprint`. `ai_comm_kill_switch` từ chối mọi frame chiều đi và chiều đến (`ErrorCode::Killed`), từ chối kết nối TCP mới mà không ghi đĩa, và đóng kết nối TCP đang mở tại frame tiếp theo; trạng thái được lưu bền vững trong DB và hiển thị trong `ai_comm_status`. Mọi lệnh shell do bootstrap môi trường sinh ra phải được **người dùng xem và đồng ý** trước khi chạy (§8.4).
 
 ### 2.1 Cưỡng chế bằng CI: `crates/aicomm-node/tests/tos_guard.rs` (§3.3)
 
@@ -90,7 +90,7 @@ Cơ chế: node tính `device_hint = BLAKE3(salt_local || mac || hostname)` **ch
 
 ## 5. Chính sách đường dẫn chéo hệ điều hành (§7.5)
 
-Đây là phần dễ sinh bug nhất khi Windows ↔ Ubuntu. Các quy tắc là **bắt buộc**, có test riêng.
+Đây là phần dễ sinh bug nhất khi Windows ↔ Ubuntu. Các quy tắc đường dẫn cốt lõi được kiểm tra bằng test tự động (riêng bảo toàn mode `+x` chéo OS được hoãn sang P1/P2).
 
 | Quy tắc | Xử lý |
 | :--- | :--- |
@@ -102,12 +102,16 @@ Cơ chế: node tính `device_hint = BLAKE3(salt_local || mac || hostname)` **ch
 | Trùng tên khác hoa/thường | `README.md` vs `readme.md` không cùng tồn tại được trên Windows → phát hiện khi nhận manifest, báo `PathConflict`, **không tự đổi tên** |
 | Độ dài đường dẫn | Windows mặc định 260 ký tự → vượt thì cảnh báo trước khi ghi, gợi ý bật long path |
 | Xuống dòng | `.gitattributes` với `* text=auto eol=lf`; sync so sánh trên bản đã chuẩn hoá LF, ghi ra đĩa theo cấu hình từng máy |
-| Bit thực thi `+x` | Lưu `mode` trong manifest; khi ghi sang Linux/Ubuntu thì `chmod` lại. Test: `build.sh` `0755` tạo trên Ubuntu → sync sang Windows → sync ngược Ubuntu vẫn `0755` |
+| Bit thực thi `+x` | *(Hoãn sang P1/P2)*: truyền blob hiện tại gửi raw bytes, chưa bảo toàn POSIX mode `+x` khi đồng bộ chéo OS |
 | Symlink | Từ chối mặc định (`SymlinkRefused`). Bật bằng `allow_symlinks = true` trong `.aicomm-sync.toml`, và chỉ khi **cả hai** phía bật |
 | File đang mở/đang ghi | Chỉ sync file có `mtime` ổn định ≥ `2 s` (debounce), tránh gửi file nửa vời |
-| Loại trừ mặc định | `target/`, `node_modules/`, `.venv/`, `__pycache__/`, `.git/objects/`, `*.tmp`, `.DS_Store`, `Thumbs.db` |
+| Loại trừ mặc định (`DEFAULT_EXCLUDES`) | `target/`, `node_modules/`, `.venv/`, `__pycache__/`, `.git/objects/`, `.aicomm/`, `*.tmp`, `.DS_Store`, `Thumbs.db` |
 
 Không bao giờ ghi đè im lặng: nếu thư mục đích đã có file khác nội dung, người dùng thấy danh sách và quyết định (§7.7).
+
+### 5.1 Bảo vệ đường dẫn nội bộ Git & bí mật bằng `&Path` đã chuẩn hoá
+
+Cấm kiểm tra bảo mật đường dẫn bằng `&str` thô. Mọi điểm đầu vào (`apply_blob`, `file_fetch`, `git_collab`) đều phải chuẩn hoá đường dẫn tương đối trước (`validate_rel_path(&root, rel_path)` kèm `strip_prefix(&root)`, hoặc `normalize_rel_path(rel_path)` khi `workspace_root` là `None`) rồi mới truyền `&Path` tương đối đã loại bỏ tiền tố gốc vào `is_git_internal_path(&Path)` và `is_secret_path(&Path, &SyncConfig)` (chặn cả các biến thể dấu chấm/khoảng trắng cuối đoạn trên Windows như `.git./config`, `.git../config`, `.aicomm./identity.key`, `.aicomm../replica.db`). Vi phạm bị từ chối với `ErrorCode::ConsentRequired` và ghi `AuditResult::Denied` trước bất kỳ thao tác `blobs.put`, `artifact_blobs` hay `fs::write` nào.
 
 ## 6. Secrets: mặc định không, bật phải đồng thuận hai phía (§7.6)
 
@@ -117,7 +121,7 @@ Mẫu mặc định trong `.aicomm-sync.toml`:
 [exclude]
 patterns = [
   "target/", "node_modules/", ".venv/", "__pycache__/",
-  ".git/objects/", "*.tmp", ".DS_Store", "Thumbs.db",
+  ".git/objects/", ".aicomm/", "*.tmp", ".DS_Store", "Thumbs.db",
   ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx",
   "id_rsa", "id_ed25519", ".aicomm/identity.key",
 ]
@@ -174,7 +178,14 @@ Tám luật bắt buộc trong `rules/AGENTS.md` (§10.7):
 | `detail_json` | Chi tiết có cấu trúc |
 | `created_at` | Mili-giây UTC |
 
-**Kill-switch:** `ai_comm_kill_switch` (hoặc `AI_COMM_KILL_SWITCH=1`) dừng tức thì mọi hoạt động mạng của node — mọi request trả `Killed`, không có packet nào ra ngoài. Trạng thái ghi vào DB, hiển thị trong `ai_comm_status`, và mọi lần chặn đều ghi audit. Đây là quyền của con người, không phải của agent.
+**Kill-switch:** `ai_comm_kill_switch` (hoặc `AI_COMM_KILL_SWITCH=1`) từ chối toàn bộ frame chiều đi và chiều đến (`ErrorCode::Killed`), từ chối kết nối TCP mới mà không ghi đĩa, và đóng các kết nối TCP đang mở tại frame tiếp theo. Trạng thái được lưu bền vững trong DB, khôi phục khi khởi động lại, hiển thị trong `ai_comm_status`, và mọi lần chặn đều ghi audit. Đây là quyền của con người, không phải của agent.
+
+### 8.1 Phân quyền `authorize(...)`, toàn vẹn Task/Goal, Rate Limit & Phân loại `StoreError::Busy`
+
+- **Cổng `authorize(...)` trước `sync::apply`:** Trong `handle_inbound_frame`, sau khi giải mã và xác thực chữ ký, mọi frame đi qua `authorize(role, &opened.body, &opened.header.project_id, &session_project, &self.kill_switch)` theo thứ tự: (1) kiểm tra `kill_switch` (`ErrorCode::Killed`), (2) xác minh cả `header.project_id` và `frame.project_id()` khớp với `bound_project_id` của phiên (`ErrorCode::NotPaired`), (3) từ chối `PeerRole::Observer` với `ErrorCode::ConsentRequired` trên mọi frame thay đổi trạng thái (chỉ cho phép `PeerFrame::Hello`). Mọi vi phạm ghi `AuditResult::Denied`.
+- **Toàn vẹn Task & Goal:** `is_valid_task_transition` cưỡng chế đồ thị chuyển trạng thái có hướng qua 9 trạng thái hợp lệ (`VersionUnsupported` nếu sai cạnh); `verified` và `rejected` bắt buộc `assignee_fp` khác rỗng và `verifier_fp != assignee_fp` (`ConsentRequired` nếu tự verify hoặc thiếu assignee). `handle_goal_frame` từ chối frame `completed` giả mạo nếu các subtask chưa ở trạng thái `verified` cục bộ (hoặc `boost_sessions` chưa `concluded`).
+- **Giới hạn tần suất theo từng peer:** `RateLimiter::admit(&sender, &session_project, now_ms)` giới hạn `30` frame/phút cho mỗi `author_fp` ngay sau `authorize` (trừ `Hello`), trả về `ErrorCode::RateLimited`.
+- **Phân loại lỗi lock SQLite (`StoreError::Busy`):** Lỗi `SQLITE_BUSY` / `SQLITE_LOCKED` được phân loại thành `StoreError::Busy`, ánh xạ sang `ErrorCode::RateLimited` kèm hint thử lại (không bao giờ trả nhầm thành `ErrorCode::HashMismatch`).
 
 ## 9. Năm bất biến AST (Alibaba) — §11.5
 
@@ -205,8 +216,8 @@ Tám luật bắt buộc trong `rules/AGENTS.md` (§10.7):
 
 | Cổng | Bind | Vai trò |
 | :--- | :--- | :--- |
-| `8787` | `127.0.0.1` **only** | MCP `/mcp` + REST `/v1/events/*` — không có đường nào để máy khác gọi API điều khiển |
-| `8788` | `0.0.0.0` | QUIC + TLS WebSocket peer transport — bề mặt công khai duy nhất, có xác thực |
+| `8787` | `127.0.0.1` **only** | MCP `/mcp` + REST `/v1/events/*`, `/v1/tools/*` — middleware `guard_control_request` ép `Host` loopback (`403`), `Origin` loopback khi có mặt (`403`), và `Content-Type: application/json` trên `POST` (`415`) |
+| `8788` | `0.0.0.0` | Direct length-prefixed TCP (`DirectTcpTransport`) peer transport (kèm `RelayHttpWsTransport` dự phòng chiều ra, không dùng QUIC hay UDP data transport) — bề mặt công khai duy nhất, có xác thực |
 | `8790` | `127.0.0.1` **only** | `/health` + `/metrics` |
 
 Container chạy non-root (`USER 10001`), có `HEALTHCHECK` gọi `GET http://127.0.0.1:8790/health`. SQLite và blob store nằm trong volume `aicomm-data`, không commit.

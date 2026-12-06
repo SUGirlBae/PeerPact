@@ -1,53 +1,39 @@
-//! Transport selection: one trait, four paths, and the maths that picks one.
-//!
-//! The three real transports (QUIC direct, QUIC through the relay, TLS
-//! WebSocket/HTTP-2) are deliberately absent from this crate's dependency list:
-//! their wire libraries pull in a TLS stack and a QUIC stack, and everything
-//! that decides *which* path to use is pure arithmetic that must be testable
-//! without opening a socket. What lives here is the decision layer:
+//! Transport abstraction and concrete peer/relay paths.
 //!
 //! The concrete transports live in [`wire`]: they are the only code in this
-//! crate that opens a socket, and they exist because a decision layer nobody
-//! wires to a real path is a simulation.
-//!
-//! QUIC is deliberately absent. `quinn` requires `unsafe` in its TLS backend and
-//! the workspace forbids `unsafe_code`, so a QUIC path could not be added without
-//! weakening a hard invariant. TCP plus WebSocket covers the same fallback ladder
-//! the spec describes; the [`TransportKind`] names stay as they are because they
-//! are wire vocabulary, not an implementation promise.
+//! crate that opens a socket. Everything else in the crate is pure,
+//! deterministic logic:
 //!
 //! * [`Transport`] — the trait every concrete transport implements, so the
 //!   layers above never learn which path a frame took.
-//! * [`selector`] — the health score of spec §5.4 and the 1.25 hysteresis that
-//!   stops a marginal improvement from flapping the path.
 //! * [`backoff`] — the retry ladder (250 ms, ×2, ±30% jitter, 30 s cap) and the
 //!   circuit breaker (5 consecutive failures, 60 s open).
 //! * [`resume`] — the 256-frame resume window that decides whether a reconnect
 //!   can replay or must rehandshake.
 //! * [`heartbeat`] — the 6 s silence threshold and the 512-byte datagram guard.
 //! * [`wire`] — the relay HTTP/WebSocket path, direct TCP, and the UDP probe.
+//!
+//! QUIC is deliberately absent. `quinn` requires `unsafe` in its TLS backend and
+//! the workspace forbids `unsafe_code`, so a QUIC path could not be added without
+//! weakening a hard invariant. Direct length-prefixed TCP plus relay HTTP/WebSocket
+//! covers the transport ladder (`TunnelWsHttp` and `RelayWsHttp`).
 
 #![deny(missing_docs)]
 
 pub mod backoff;
 pub mod heartbeat;
 pub mod resume;
-pub mod selector;
 pub mod wire;
 
 pub use backoff::{BackoffPolicy, BreakerState, CircuitBreaker, Jitter, NoJitter, OsJitter};
 pub use heartbeat::{Datagram, DatagramTracker, HeartbeatEvent, HeartbeatMonitor};
 pub use resume::{is_resumable, resume_error, ResumeWindow, RESUME_WINDOW};
-pub use selector::{score, HealthSample, TransportSelector};
 pub use wire::{DirectTcpTransport, InboundFrame, RelayHttpWsTransport, UdpProbe, WireError};
 
 use aicomm_proto::ErrorCode;
 
 /// Interval between health samples, in milliseconds.
 pub const HEALTH_TICK_MS: u64 = 5_000;
-
-/// A candidate must beat the incumbent by this factor to take over.
-pub const HEALTH_HYSTERESIS: f64 = 1.25;
 
 /// A peer is presumed gone after this much silence, in milliseconds.
 pub const HEARTBEAT_TIMEOUT_MS: u64 = 6_000;
@@ -79,65 +65,46 @@ pub const BREAKER_OPEN_MS: u64 = 60_000;
 /// Which physical path a frame is travelling on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransportKind {
-    /// QUIC straight to the peer.
-    DirectQuic,
-    /// QUIC hop through the relay.
-    RelayQuic,
-    /// TLS WebSocket or HTTP/2 through a tunnel.
+    /// Direct length-prefixed TCP or TLS WebSocket / HTTP-2 through a tunnel.
     TunnelWsHttp,
-    /// TLS WebSocket through the relay: the last resort.
+    /// HTTP + WebSocket through the relay: the fallback path.
     RelayWsHttp,
 }
 
 impl TransportKind {
     /// Every kind, best path first.
-    pub const ALL: [Self; 4] = [
-        Self::DirectQuic,
-        Self::RelayQuic,
-        Self::TunnelWsHttp,
-        Self::RelayWsHttp,
-    ];
+    pub const ALL: [Self; 2] = [Self::TunnelWsHttp, Self::RelayWsHttp];
 
     /// The stable wire name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::DirectQuic => "direct_quic",
-            Self::RelayQuic => "relay_quic",
             Self::TunnelWsHttp => "tunnel_ws_http",
             Self::RelayWsHttp => "relay_ws_http",
         }
     }
 }
 
-/// The transport state machine of spec §5.2.
+/// The transport state machine.
 ///
 /// [`TransportState::OfflineOutbox`] is not an error state: messages are still
 /// accepted, written to the outbox and marked pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransportState {
-    /// No path has been proven yet.
-    Probing,
-    /// Direct QUIC is healthy.
-    DirectQuic,
-    /// QUIC is only reachable through the relay.
-    RelayQuic,
-    /// The tunnel path is in use.
+    /// The direct / tunnel path is in use.
     TunnelWsHttp,
-    /// The relay WebSocket path is in use.
+    /// The relay HTTP + WebSocket path is in use.
     RelayWsHttp,
     /// Every path is down; frames queue in the outbox.
     OfflineOutbox,
 }
 
 impl TransportState {
-    /// The transport the state is using, or `None` before a path is proven.
+    /// The transport the state is using, or `None` when offline.
     #[must_use]
     pub const fn kind(self) -> Option<TransportKind> {
         match self {
-            Self::Probing | Self::OfflineOutbox => None,
-            Self::DirectQuic => Some(TransportKind::DirectQuic),
-            Self::RelayQuic => Some(TransportKind::RelayQuic),
+            Self::OfflineOutbox => None,
             Self::TunnelWsHttp => Some(TransportKind::TunnelWsHttp),
             Self::RelayWsHttp => Some(TransportKind::RelayWsHttp),
         }
@@ -147,8 +114,6 @@ impl TransportState {
     #[must_use]
     pub const fn from_kind(kind: TransportKind) -> Self {
         match kind {
-            TransportKind::DirectQuic => Self::DirectQuic,
-            TransportKind::RelayQuic => Self::RelayQuic,
             TransportKind::TunnelWsHttp => Self::TunnelWsHttp,
             TransportKind::RelayWsHttp => Self::RelayWsHttp,
         }
@@ -200,13 +165,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn four_transport_kinds() {
-        assert_eq!(TransportKind::ALL.len(), 4);
+    fn two_transport_kinds() {
+        assert_eq!(TransportKind::ALL.len(), 2);
     }
 
     #[test]
-    fn every_state_except_probing_and_offline_has_a_kind() {
-        assert!(TransportState::Probing.kind().is_none());
+    fn every_state_except_offline_has_a_kind() {
         assert!(TransportState::OfflineOutbox.kind().is_none());
         for kind in TransportKind::ALL {
             assert_eq!(TransportState::from_kind(kind).kind(), Some(kind));
@@ -222,7 +186,6 @@ mod tests {
         assert_eq!(RETRY_CAP_MS, 30_000);
         assert_eq!(BREAKER_FAILS, 5);
         assert_eq!(BREAKER_OPEN_MS, 60_000);
-        assert!((HEALTH_HYSTERESIS - 1.25).abs() < f64::EPSILON);
     }
 
     #[test]

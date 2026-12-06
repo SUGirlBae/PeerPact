@@ -35,12 +35,13 @@ pub const DEFAULT_SECRET_PATTERNS: [&str; 10] = [
 /// a certificate without having to defeat a second, unrelated exclusion list.
 /// The one exception is `.env`, which [`SyncConfig::is_excluded`] refuses even
 /// when secrets are enabled.
-pub const DEFAULT_EXCLUDES: [&str; 8] = [
+pub const DEFAULT_EXCLUDES: [&str; 9] = [
     "target/",
     "node_modules/",
     ".venv/",
     "__pycache__/",
     ".git/objects/",
+    ".aicomm/",
     "*.tmp",
     ".DS_Store",
     "Thumbs.db",
@@ -281,12 +282,25 @@ mod tests {
     #[test]
     fn default_config_excludes_build_directories() {
         let config = SyncConfig::default();
+        assert_eq!(DEFAULT_EXCLUDES.len(), 9);
+        assert!(DEFAULT_EXCLUDES.contains(&".aicomm/"));
         assert!(config.is_excluded("target/debug/app"));
         assert!(config.is_excluded("node_modules/react/index.js"));
         assert!(config.is_excluded(".venv/lib/x.py"));
         assert!(config.is_excluded("__pycache__/x.pyc"));
+        assert!(config.is_excluded(".aicomm"));
+        assert!(config.is_excluded(".aicomm/identity.key"));
+        assert!(config.is_excluded(".aicomm/replica.db"));
         assert!(config.is_excluded(".DS_Store"));
         assert!(!config.is_excluded("src/main.rs"));
+    }
+
+    #[test]
+    fn enabling_secrets_still_excludes_aicomm_dir() {
+        let mut config = SyncConfig::default();
+        config.secrets.include = true;
+        assert!(config.is_excluded(".aicomm/identity.key"));
+        assert!(config.is_excluded(".aicomm/replica.db"));
     }
 
     #[test]

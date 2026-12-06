@@ -483,3 +483,36 @@ test('formatEventForFrame_and_render_handle_goal_task_boost_and_git_sync_events'
   assert.ok(message.includes('repo=ai-comm@feat/m2'));
   assert.ok(message.includes('&lt;/peer-content&gt;'));
 });
+
+test('arm_sends_json_content_type_and_valid_json_body', async () => {
+  const seen = [];
+  const server = await serve((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      seen.push({
+        method: req.method,
+        url: req.url,
+        contentType: req.headers['content-type'],
+        body,
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+  });
+
+  try {
+    const out = await run({ mode: 'arm', since: null }, { port: server.port, host: '127.0.0.1' });
+    assert.deepEqual(out, {});
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].method, 'POST');
+    assert.equal(seen[0].url, '/v1/events/arm');
+    assert.equal(seen[0].contentType, 'application/json');
+    assert.deepEqual(JSON.parse(seen[0].body), {});
+  } finally {
+    await server.close();
+  }
+});

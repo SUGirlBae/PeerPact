@@ -813,6 +813,7 @@ mod tests {
             },
         ];
         for variant in variants {
+            assert_eq!(variant.project_id(), "p1");
             let bytes = variant.encode().unwrap();
             assert_eq!(PeerFrame::decode(&bytes).unwrap(), variant);
         }

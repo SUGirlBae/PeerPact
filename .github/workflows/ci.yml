@@ -88,7 +88,8 @@ jobs:
   # Compose validation only: parsing both fixtures catches the class of defect
   # that costs a maintainer a whole `up --build` to discover (an undefined
   # variable, a `depends_on` pointing at a service that was renamed, a health
-  # condition Compose rejects). The real `up` is the e2e job below.
+  # condition Compose rejects). It does not run `docker compose up`; end-to-end
+  # two-node and hardening verification runs in the `e2e` job below.
   container:
     name: container (compose)
     runs-on: ubuntu-latest
@@ -102,6 +103,16 @@ jobs:
         run: |
           sh -n container/entrypoint.sh
           sh -n container/healthcheck.sh
+
+  e2e:
+    name: e2e (two-node + p0 hardening)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p aicomm-node --test two_node_e2e --locked
+      - run: cargo test -p aicomm-node --test p0_hardening --locked
 
   audit:
     name: cargo-audit

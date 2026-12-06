@@ -122,6 +122,7 @@ async fn get_pending_events(node: &Arc<Node>) -> Value {
         .oneshot(
             Request::builder()
                 .uri("/v1/events/pending?since=0")
+                .header("host", "127.0.0.1:8787")
                 .body(Body::empty())
                 .expect("request"),
         )
@@ -177,6 +178,20 @@ async fn two_nodes_pair_and_exchange_sealed_board_messages_over_opaque_relay() {
 
     let sealed_to_joiner: SealedFrame =
         serde_json::from_slice(&to_joiner[0].ciphertext).expect("decode sealed frame");
+    let (outsider, _outsider_dir) = make_node(&relay).await;
+    assert_ne!(sealed_to_joiner.ciphertext, host_secret.as_bytes());
+    assert!(!sealed_to_joiner
+        .ciphertext
+        .windows(host_secret.len())
+        .any(|w| w == host_secret.as_bytes()));
+    assert_eq!(
+        outsider
+            .handle_inbound_frame(&sealed_to_joiner)
+            .await
+            .unwrap_err(),
+        ErrorCode::NotPaired
+    );
+    assert!(outsider.events.pending(0).is_empty());
     let joiner_outcome = joiner
         .handle_inbound_frame(&sealed_to_joiner)
         .await

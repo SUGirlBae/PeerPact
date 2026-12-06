@@ -1,6 +1,6 @@
 //! The relay's HTTP + WebSocket transport, and the direct peer paths.
 //!
-//! Everything in [`crate::selector`], [`crate::backoff`], [`crate::resume`] and
+//! Everything in [`crate::backoff`], [`crate::resume`] and
 //! [`crate::heartbeat`] is arithmetic and has no I/O. This module is the opposite:
 //! it is the only place in the crate that opens a socket, and it exists because a
 //! decision layer nobody wires to a real path is a simulation.
@@ -22,9 +22,8 @@
 //!
 //! QUIC is deliberately absent. `quinn` needs `unsafe` in its TLS backend, and the
 //! workspace forbids `unsafe_code`, so a QUIC path could not be built here without
-//! weakening a hard invariant. TCP plus WebSocket covers the same fallback ladder
-//! the spec describes, and the `TransportKind` names stay as they are because they
-//! are wire vocabulary.
+//! weakening a hard invariant. Direct TCP plus relay HTTP/WebSocket covers the
+//! implemented fallback ladder.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -38,7 +37,6 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::backoff::{BackoffPolicy, CircuitBreaker, OsJitter};
 use crate::heartbeat::HeartbeatMonitor;
-use crate::selector::TransportSelector;
 use crate::{Transport, TransportKind};
 
 /// Timeout for one control-plane HTTP request, per spec §5.6.
@@ -216,7 +214,6 @@ pub struct RelayHttpWsTransport {
     retry: Mutex<RetryState>,
     heartbeat: Mutex<HeartbeatMonitor>,
     resume: Mutex<crate::resume::ResumeWindow>,
-    selector: Mutex<TransportSelector>,
     queued_for_us: Mutex<Vec<InboundFrame>>,
 }
 
@@ -259,7 +256,6 @@ impl RelayHttpWsTransport {
             retry: Mutex::new(RetryState::default()),
             heartbeat: Mutex::new(HeartbeatMonitor::new(now_ms())),
             resume: Mutex::new(crate::resume::ResumeWindow::new()),
-            selector: Mutex::new(TransportSelector::new(TransportKind::RelayWsHttp, 0.5)),
             queued_for_us: Mutex::new(Vec::new()),
         })
     }
@@ -469,17 +465,6 @@ impl RelayHttpWsTransport {
     pub async fn check_heartbeat(&self) -> crate::heartbeat::HeartbeatEvent {
         let mut heartbeat = self.heartbeat.lock().await;
         heartbeat.check(now_ms())
-    }
-
-    /// The path the selector currently prefers, given one health sample.
-    pub async fn observe_health(&self, sample: &crate::selector::HealthSample) -> TransportKind {
-        let mut selector = self.selector.lock().await;
-        selector.observe(sample)
-    }
-
-    /// The path the selector is on.
-    pub async fn selected(&self) -> TransportKind {
-        self.selector.lock().await.current()
     }
 
     /// Push one already-decoded frame back onto the queue, for a caller that

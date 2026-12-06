@@ -345,6 +345,7 @@ async fn http_tools_and_events_ack_endpoints_work() {
             Request::builder()
                 .method("GET")
                 .uri("/v1/tools")
+                .header("host", "127.0.0.1:8787")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -367,6 +368,7 @@ async fn http_tools_and_events_ack_endpoints_work() {
             Request::builder()
                 .method("POST")
                 .uri("/v1/tools/ai_comm_status")
+                .header("host", "127.0.0.1:8787")
                 .header("content-type", "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
@@ -385,6 +387,7 @@ async fn http_tools_and_events_ack_endpoints_work() {
             Request::builder()
                 .method("POST")
                 .uri("/v1/events/ack")
+                .header("host", "127.0.0.1:8787")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"seq":42}"#))
                 .unwrap(),

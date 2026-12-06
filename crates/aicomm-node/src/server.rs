@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -102,7 +103,83 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/events/ack", post(ack_handler))
         .route("/v1/tools", get(tools_list_handler))
         .route("/v1/tools/:name", post(tool_call_handler))
+        .layer(middleware::from_fn(guard_control_request))
         .with_state(state)
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn is_allowed_host_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    if let Some((host, port)) = trimmed.split_once(':') {
+        return (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+            && is_valid_port(port);
+    }
+    trimmed == "127.0.0.1" || trimmed.eq_ignore_ascii_case("localhost")
+}
+
+fn is_allowed_origin_value(raw: &str) -> bool {
+    let Some(host_port) = raw.trim().strip_prefix("http://") else {
+        return false;
+    };
+    is_allowed_host_value(host_port)
+}
+
+fn guard_error(status: StatusCode, error: &'static str) -> Response {
+    (status, Json(json!({"ok": false, "error": error}))).into_response()
+}
+
+async fn guard_control_request(req: Request, next: Next) -> Response {
+    let mut host_headers = req.headers().get_all(header::HOST).iter();
+    let Some(first_host) = host_headers.next() else {
+        return guard_error(StatusCode::FORBIDDEN, "forbidden_host");
+    };
+    if host_headers.next().is_some() {
+        return guard_error(StatusCode::FORBIDDEN, "forbidden_host");
+    }
+    let Ok(host_str) = first_host.to_str() else {
+        return guard_error(StatusCode::FORBIDDEN, "forbidden_host");
+    };
+    if !is_allowed_host_value(host_str) {
+        return guard_error(StatusCode::FORBIDDEN, "forbidden_host");
+    }
+
+    let mut origin_headers = req.headers().get_all(header::ORIGIN).iter();
+    if let Some(first_origin) = origin_headers.next() {
+        if origin_headers.next().is_some() {
+            return guard_error(StatusCode::FORBIDDEN, "forbidden_origin");
+        }
+        let Ok(origin_str) = first_origin.to_str() else {
+            return guard_error(StatusCode::FORBIDDEN, "forbidden_origin");
+        };
+        if !is_allowed_origin_value(origin_str) {
+            return guard_error(StatusCode::FORBIDDEN, "forbidden_origin");
+        }
+    }
+
+    if *req.method() == Method::POST {
+        let mut ct_headers = req.headers().get_all(header::CONTENT_TYPE).iter();
+        let Some(first_ct) = ct_headers.next() else {
+            return guard_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+        };
+        if ct_headers.next().is_some() {
+            return guard_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+        }
+        let Ok(ct_str) = first_ct.to_str() else {
+            return guard_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+        };
+        let essence = ct_str.split(';').next().map(str::trim).unwrap_or("");
+        if !essence.eq_ignore_ascii_case("application/json") {
+            return guard_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+        }
+    }
+
+    next.run(req).await
 }
 
 /// Build the loopback metrics router.
@@ -154,9 +231,14 @@ async fn pending_handler(
     let limit = query.limit.unwrap_or(32).clamp(1, 128);
     let mut events = state.node.events.pending(since);
     events.truncate(limit);
+    let dropped_events = state.node.events.dropped_events();
     (
         StatusCode::OK,
-        Json(json!({"events": events, "count": events.len()})),
+        Json(json!({
+            "events": events,
+            "count": events.len(),
+            "dropped_events": dropped_events,
+        })),
     )
 }
 
@@ -180,8 +262,20 @@ async fn next_handler(
         .min(MAX_LONG_POLL_S);
     let timeout = std::time::Duration::from_secs(timeout_s);
     match state.node.events.wait_for(since, timeout).await {
-        Some(event) => (StatusCode::OK, Json(json!({"event": event}))),
-        None => (StatusCode::OK, Json(json!({"event": null}))),
+        Some(event) => (
+            StatusCode::OK,
+            Json(json!({
+                "event": event,
+                "dropped_events": state.node.events.dropped_events(),
+            })),
+        ),
+        None => (
+            StatusCode::OK,
+            Json(json!({
+                "event": null,
+                "dropped_events": state.node.events.dropped_events(),
+            })),
+        ),
     }
 }
 
@@ -200,6 +294,16 @@ async fn ack_handler(
         .set_local("coldstart.cursor", &body.seq.to_string())
         .await
     {
+        if err.is_busy() {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(mcp::err_with_hint(
+                    aicomm_proto::ErrorCode::RateLimited,
+                    err.to_string(),
+                    "database is busy; retry shortly",
+                )),
+            );
+        }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(mcp::err(
@@ -406,5 +510,162 @@ mod tests {
     #[test]
     fn parse_loopback_rejects_garbage() {
         assert!(parse_loopback("not-an-addr").is_err());
+    }
+
+    #[test]
+    fn control_host_and_origin_allowlist_rules() {
+        assert!(is_allowed_host_value("127.0.0.1"));
+        assert!(is_allowed_host_value("127.0.0.1:8787"));
+        assert!(is_allowed_host_value("localhost"));
+        assert!(is_allowed_host_value("LOCALHOST:8787"));
+        assert!(is_allowed_host_value("[::1]"));
+        assert!(is_allowed_host_value("[::1]:8787"));
+
+        assert!(!is_allowed_host_value("evil.com:8787"));
+        assert!(!is_allowed_host_value("localhost.evil.com"));
+        assert!(!is_allowed_host_value("127.0.0.1:99999"));
+        assert!(!is_allowed_host_value("127.0.0.1:+80"));
+        assert!(!is_allowed_host_value("[::1]foo"));
+
+        assert!(is_allowed_origin_value("http://127.0.0.1"));
+        assert!(is_allowed_origin_value("http://127.0.0.1:8787"));
+        assert!(is_allowed_origin_value("http://localhost:3000"));
+        assert!(is_allowed_origin_value("http://[::1]:8787"));
+
+        assert!(!is_allowed_origin_value("https://evil"));
+        assert!(!is_allowed_origin_value("http://localhost.evil.com"));
+        assert!(!is_allowed_origin_value("http://user@localhost"));
+        assert!(!is_allowed_origin_value("http://localhost/path"));
+        assert!(!is_allowed_origin_value("null"));
+    }
+
+    #[tokio::test]
+    async fn control_guard_rejects_bad_host_origin_and_content_type() {
+        use axum::body::Body;
+        use axum::http::Request as HttpRequest;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = aicomm_store::Store::open(&dir.path().join("replica.db"))
+            .await
+            .unwrap();
+        let node = Node::new(
+            store,
+            crate::tools::Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+        let app = control_router(state_for(node));
+
+        // 0. Missing Host -> 403
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri("/v1/tools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body, json!({"ok": false, "error": "forbidden_host"}));
+
+        // 1. Forbidden Host
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri("/v1/tools")
+                    .header("host", "evil.example:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body, json!({"ok": false, "error": "forbidden_host"}));
+
+        // 2. Forbidden Origin
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri("/v1/tools")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "https://evil")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body, json!({"ok": false, "error": "forbidden_origin"}));
+
+        // 3. Missing Content-Type on POST -> 415
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/events/arm")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            body,
+            json!({"ok": false, "error": "unsupported_media_type"})
+        );
+
+        // 4. text/plain on POST -> 415
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/tools/ai_comm_status")
+                    .header("host", "127.0.0.1:8787")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // 5. Valid loopback Origin + Host + application/json; charset=utf-8 passes
+        let resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/events/arm")
+                    .header("host", "localhost:8787")
+                    .header("origin", "http://localhost:3000")
+                    .header("content-type", "application/json; charset=utf-8")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
     }
 }

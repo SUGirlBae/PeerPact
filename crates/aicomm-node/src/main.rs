@@ -15,10 +15,12 @@
 
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use aicomm_node::identity;
+use aicomm_node::mcp;
 use aicomm_node::server::{dispatch, serve_control, serve_metrics, ApiState};
 use aicomm_node::tools::{Node, Ports};
 use aicomm_node::workflow;
@@ -33,6 +35,10 @@ struct Cli {
     /// The subcommand. Absent means `serve`, so a bare invocation starts the node.
     #[command(subcommand)]
     command: Option<Command>,
+
+    /// Override the state directory (`replica.db`, identity, blobs).
+    #[arg(long, global = true, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
 
     /// Override the MCP port (8787).
     #[arg(long, global = true)]
@@ -344,11 +350,65 @@ enum PairCommand {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
     init_tracing();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if err.exit_code() == 0 {
+                if err.print().is_err() {
+                    return ExitCode::FAILURE;
+                }
+                return ExitCode::SUCCESS;
+            }
+            let wants_json = std::env::args_os().any(|arg| arg == "--json");
+            if wants_json {
+                let payload = json!({
+                    "ok": false,
+                    "error": {
+                        "code": "cli_error",
+                        "message": err.to_string(),
+                    },
+                });
+                if emit_json(&payload, true).is_err() {
+                    return ExitCode::FAILURE;
+                }
+            } else if err.print().is_err() {
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let wants_json = cli.json;
+    let is_mcp_stdio = matches!(cli.command, Some(Command::McpStdio { .. }));
+    match run_cli(cli).await {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            if wants_json && !is_mcp_stdio {
+                let payload = json!({
+                    "ok": false,
+                    "error": {
+                        "code": "cli_error",
+                        "message": err.to_string(),
+                    },
+                });
+                if emit_json(&payload, true).is_err() {
+                    print_stderr_error(&*err);
+                }
+            } else {
+                print_stderr_error(&*err);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     let ports = ports(&cli);
-    let data_dir = data_dir();
+    let data_dir = resolve_data_dir(cli.data_dir.as_deref());
+    let json_output = cli.json;
     std::fs::create_dir_all(&data_dir)?;
 
     let store = Store::open(&data_dir.join("replica.db")).await?;
@@ -388,23 +448,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let _ = cli.json;
     match cli.command.unwrap_or(Command::Serve) {
-        Command::Serve => serve(node, &ports, &device_fp).await,
-        Command::McpStdio { connect } => run_mcp_stdio(node, connect.as_deref()).await,
-        Command::Init { name } => run_init(&node, name.as_deref()).await,
-        Command::Status => run_status(&node).await,
+        Command::Serve => {
+            serve(node, &ports, &device_fp).await?;
+            Ok(true)
+        }
+        Command::McpStdio { connect } => {
+            run_mcp_stdio(node, connect.as_deref()).await?;
+            Ok(true)
+        }
+        Command::Init { name } => {
+            run_init(&node, name.as_deref(), json_output).await?;
+            Ok(true)
+        }
+        Command::Status => run_status(&node, json_output).await,
         Command::Pair { action } => match action {
             PairCommand::Create { project_id, role } => {
-                run_json(&node, "ai_comm_pair_create", &{
-                    serde_json::json!({"project_id": project_id, "role": role})
-                })
+                run_tool(
+                    &node,
+                    "ai_comm_pair_create",
+                    &json!({"project_id": project_id, "role": role}),
+                    json_output,
+                )
                 .await
             }
             PairCommand::Join { code, project_id } => {
-                run_json(&node, "ai_comm_pair_join", &{
-                    serde_json::json!({"code": code, "project_id": project_id})
-                })
+                run_tool(
+                    &node,
+                    "ai_comm_pair_join",
+                    &json!({"code": code, "project_id": project_id}),
+                    json_output,
+                )
                 .await
             }
         },
@@ -418,7 +492,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 assigned_to,
                 dispatch,
             } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_goal_create",
                     &json!({
@@ -430,17 +504,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "assigned_to": assigned_to,
                         "dispatch": dispatch,
                     }),
+                    json_output,
                 )
                 .await
             }
             GoalCommand::List { project_id, state } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_goal_list",
                     &json!({
                         "project_id": project_id,
                         "state": state,
                     }),
+                    json_output,
                 )
                 .await
             }
@@ -456,7 +532,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 turn_budget,
                 channel,
             } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_workflow_run",
                     &json!({
@@ -469,6 +545,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "turn_budget": turn_budget,
                         "channel": channel,
                     }),
+                    json_output,
                 )
                 .await
             }
@@ -476,23 +553,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 workflow_id,
                 project_id,
             } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_workflow_status",
                     &json!({
                         "workflow_id": workflow_id,
                         "project_id": project_id,
                     }),
+                    json_output,
                 )
                 .await
             }
         },
         Command::Git { action } => match action {
             GitCommand::Status { project_id } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_git_status",
                     &json!({"project_id": project_id}),
+                    json_output,
                 )
                 .await
             }
@@ -503,7 +582,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 paths,
                 max_bytes,
             } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_git_diff",
                     &json!({
@@ -513,6 +592,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "paths": paths,
                         "max_bytes": max_bytes,
                     }),
+                    json_output,
                 )
                 .await
             }
@@ -522,7 +602,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 start_point,
                 force,
             } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_git_branch",
                     &json!({
@@ -531,6 +611,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "start_point": start_point,
                         "force": force,
                     }),
+                    json_output,
                 )
                 .await
             }
@@ -541,7 +622,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 author_email,
                 allow_secret_consent,
             } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_git_commit",
                     &json!({
@@ -551,6 +632,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "author_email": author_email,
                         "allow_secret_consent": allow_secret_consent,
                     }),
+                    json_output,
                 )
                 .await
             }
@@ -563,7 +645,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 apply_patch,
                 bundle_hash,
             } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_git_sync",
                     &json!({
@@ -575,6 +657,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "apply_patch": apply_patch,
                         "bundle_hash": bundle_hash,
                     }),
+                    json_output,
                 )
                 .await
             }
@@ -591,7 +674,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 include_pair_code,
                 ttl_secs,
             } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_auth_export",
                     &json!({
@@ -605,6 +688,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "include_pair_code": include_pair_code,
                         "ttl_secs": ttl_secs,
                     }),
+                    json_output,
                 )
                 .await
             }
@@ -615,7 +699,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 role,
                 accept_pair,
             } => {
-                run_json(
+                run_tool(
                     &node,
                     "ai_comm_auth_import",
                     &json!({
@@ -625,6 +709,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "role": role,
                         "accept_pair": accept_pair,
                     }),
+                    json_output,
                 )
                 .await
             }
@@ -792,7 +877,13 @@ async fn run_mcp_stdio(
         let is_notification = request.get("id").is_none() || method.starts_with("notifications/");
 
         let response = if let (Some(url), Some(http)) = (connect_url.as_deref(), client.as_ref()) {
-            match http.post(url).json(&request).send().await {
+            match http
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .json(&request)
+                .send()
+                .await
+            {
                 Ok(resp) => match resp.json::<Value>().await {
                     Ok(val) => val,
                     Err(err) => json!({
@@ -845,41 +936,78 @@ fn normalise_mcp_connect_url(raw: &str) -> String {
 /// Re-writing is safe: the keys are the ones already on disk, so the fingerprint the
 /// node reports does not change. Only a missing file produces a new identity, which
 /// is why the file exists at all.
-async fn run_init(node: &Node, name: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_init(
+    node: &Node,
+    name: Option<&str>,
+    pretty: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(name) = name {
         node.store.set_local("alias", name).await?;
     }
-    print_json(&serde_json::json!({
-        "device_fp": node.device_fp,
-        "identity": node.public_identity(),
-        "alias": name,
-        "initialised": true,
-    }));
-    Ok(())
+    emit_json(
+        &serde_json::json!({
+            "device_fp": node.device_fp,
+            "identity": node.public_identity(),
+            "alias": name,
+            "initialised": true,
+        }),
+        pretty,
+    )
 }
 
-/// Print `ai_comm_status` as JSON.
-async fn run_status(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
-    let status = node.call("ai_comm_status", &serde_json::json!({})).await;
-    print_json(&status);
-    Ok(())
+/// Collect `ai_comm_status` and ensure `data.dropped_events` is populated.
+async fn collect_status(node: &Node) -> Value {
+    let mut status = node.call("ai_comm_status", &serde_json::json!({})).await;
+    if let Some(data) = status.get_mut("data").and_then(Value::as_object_mut) {
+        data.entry("dropped_events")
+            .or_insert_with(|| json!(node.events.dropped_events()));
+    }
+    status
 }
 
-/// Call one tool and print its result.
-async fn run_json(node: &Node, tool: &str, args: &Value) -> Result<(), Box<dyn std::error::Error>> {
+/// Print `ai_comm_status` as JSON and report whether it succeeded.
+async fn run_status(node: &Node, pretty: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    let status = collect_status(node).await;
+    emit_json(&status, pretty)?;
+    Ok(mcp::is_ok(&status))
+}
+
+/// Call one tool, emit its JSON result, and report whether it succeeded.
+async fn run_tool(
+    node: &Node,
+    tool: &str,
+    args: &Value,
+    pretty: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
     let result = node.call(tool, args).await;
-    print_json(&result);
-    Ok(())
+    emit_json(&result, pretty)?;
+    Ok(mcp::is_ok(&result))
 }
 
-/// Write one JSON value to stdout, one line, then a newline.
+fn format_json(value: &Value, pretty: bool) -> Result<String, serde_json::Error> {
+    if pretty {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    }
+}
+
+/// Write one JSON value to stdout (`pretty` multi-line when `--json` is set),
+/// followed by a trailing newline.
 ///
 /// `print_stdout` is a lint this crate keeps on for library code; a binary whose
 /// whole job is to report to a shell has to write to stdout, so the allow is scoped
 /// to this one function rather than the crate.
 #[allow(clippy::print_stdout)]
-fn print_json(value: &Value) {
-    println!("{value}");
+fn emit_json(value: &Value, pretty: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let rendered = format_json(value, pretty)?;
+    println!("{rendered}");
+    Ok(())
+}
+
+#[allow(clippy::print_stderr)]
+fn print_stderr_error(err: &dyn std::error::Error) {
+    eprintln!("error: {err}");
 }
 
 /// A loopback address, refusing a port that does not parse.
@@ -918,22 +1046,55 @@ fn init_tracing() {
         .try_init();
 }
 
-/// The state directory: `AI_COMM_DATA_DIR`, else `$HOME/.aicomm`.
-fn data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("AI_COMM_DATA_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
+/// Resolve the node state directory (`replica.db`, identity, blobs).
+///
+/// Precedence:
+/// 1. Explicit `--data-dir` path (trimmed if non-empty).
+/// 2. `AI_COMM_DATA_DIR` environment variable (trimmed if non-empty).
+/// 3. `AI_COMM_HOME` environment variable (trimmed if non-empty).
+/// 4. `USERPROFILE` or `HOME` joined with `".aicomm"` (trimmed if non-empty).
+/// 5. Fallback `.aicomm`.
+#[must_use]
+pub fn resolve_data_dir(explicit: Option<&Path>) -> PathBuf {
+    resolve_data_dir_with(explicit, |key| std::env::var(key).ok())
+}
+
+fn resolve_data_dir_with(
+    explicit: Option<&Path>,
+    mut get_env: impl FnMut(&str) -> Option<String>,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        match path.to_str() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed);
+                }
+            }
+            None => {
+                if !path.as_os_str().is_empty() {
+                    return path.to_path_buf();
+                }
+            }
         }
     }
-    if let Ok(home) = std::env::var("AI_COMM_HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home);
+    for var in ["AI_COMM_DATA_DIR", "AI_COMM_HOME"] {
+        if let Some(val) = get_env(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
     }
-    let base = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| ".".to_owned());
-    PathBuf::from(base).join(".aicomm")
+    for var in ["USERPROFILE", "HOME"] {
+        if let Some(base) = get_env(var) {
+            let trimmed = base.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".aicomm");
+            }
+        }
+    }
+    PathBuf::from(".aicomm")
 }
 
 #[cfg(test)]
@@ -1121,5 +1282,130 @@ mod tests {
             "--accept-pair"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn data_dir_flag_parses_globally() {
+        let before = Cli::try_parse_from(["aicomm-node", "--data-dir", "/tmp/node-a", "status"])
+            .expect("global --data-dir before subcommand");
+        assert_eq!(before.data_dir, Some(PathBuf::from("/tmp/node-a")));
+
+        let after =
+            Cli::try_parse_from(["aicomm-node", "init", "--data-dir", "/tmp/node-b", "--json"])
+                .expect("global --data-dir after subcommand");
+        assert_eq!(after.data_dir, Some(PathBuf::from("/tmp/node-b")));
+        assert!(after.json);
+    }
+
+    #[test]
+    fn resolve_data_dir_respects_precedence() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        // 1. Explicit --data-dir overrides all env vars.
+        assert_eq!(
+            resolve_data_dir_with(
+                Some(Path::new("  /explicit/dir  ")),
+                env(&[
+                    ("AI_COMM_DATA_DIR", "/env/data"),
+                    ("AI_COMM_HOME", "/env/home"),
+                    ("USERPROFILE", "/users/u"),
+                    ("HOME", "/home/u"),
+                ]),
+            ),
+            PathBuf::from("/explicit/dir")
+        );
+
+        // Blank explicit falls through to AI_COMM_DATA_DIR.
+        assert_eq!(
+            resolve_data_dir_with(
+                Some(Path::new("   ")),
+                env(&[
+                    ("AI_COMM_DATA_DIR", "/env/data"),
+                    ("AI_COMM_HOME", "/env/home"),
+                ]),
+            ),
+            PathBuf::from("/env/data")
+        );
+
+        // 2. AI_COMM_DATA_DIR -> 3. AI_COMM_HOME.
+        assert_eq!(
+            resolve_data_dir_with(
+                None,
+                env(&[("AI_COMM_DATA_DIR", ""), ("AI_COMM_HOME", "/env/home")]),
+            ),
+            PathBuf::from("/env/home")
+        );
+
+        // 4. USERPROFILE / HOME joined with ".aicomm".
+        assert_eq!(
+            resolve_data_dir_with(
+                None,
+                env(&[("USERPROFILE", "C:\\Users\\alice"), ("HOME", "/home/alice")]),
+            ),
+            PathBuf::from("C:\\Users\\alice").join(".aicomm")
+        );
+        assert_eq!(
+            resolve_data_dir_with(None, env(&[("HOME", "/home/alice")])),
+            PathBuf::from("/home/alice").join(".aicomm")
+        );
+
+        // 5. Fallback ".aicomm".
+        assert_eq!(
+            resolve_data_dir_with(None, env(&[])),
+            PathBuf::from(".aicomm")
+        );
+    }
+
+    #[test]
+    fn format_json_pretty_vs_compact() {
+        let val = json!({"ok": true, "data": {"count": 1}});
+        let pretty = format_json(&val, true).expect("pretty json");
+        assert!(pretty.contains('\n'));
+        assert_eq!(serde_json::from_str::<Value>(&pretty).unwrap(), val);
+
+        let compact = format_json(&val, false).expect("compact json");
+        assert!(!compact.contains('\n'));
+        assert_eq!(serde_json::from_str::<Value>(&compact).unwrap(), val);
+    }
+
+    #[tokio::test]
+    async fn run_status_includes_dropped_events_and_run_tool_reports_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().await.expect("in-memory store");
+        let node =
+            Node::new(store, Ports::default(), "", None, dir.path().join("blobs")).expect("node");
+
+        // Evict 2 events past EVENT_QUEUE_CAPACITY (512).
+        for seq in 1..=514 {
+            node.events.push(aicomm_node::Event {
+                seq,
+                project_id: "default".to_owned(),
+                channel_id: "default:general".to_owned(),
+                kind: "board.post".to_owned(),
+                author_fp: "fp".to_owned(),
+                author_name: "peer".to_owned(),
+                body: "msg".to_owned(),
+                received_at: seq,
+            });
+        }
+        assert_eq!(node.events.dropped_events(), 2);
+
+        let status = collect_status(&node).await;
+        assert_eq!(status["data"]["dropped_events"], 2);
+        assert!(mcp::is_ok(&status));
+
+        let ok = run_status(&node, true).await.expect("run_status");
+        assert!(ok);
+
+        let failed = run_tool(&node, "ai_comm_pair_join", &json!({"code": "BAD"}), true)
+            .await
+            .expect("run_tool");
+        assert!(!failed);
     }
 }

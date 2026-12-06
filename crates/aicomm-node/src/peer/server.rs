@@ -264,14 +264,13 @@ impl DirectTcpSink {
             return Ok(());
         }
         let code = ack.get("code").and_then(serde_json::Value::as_str);
-        Err(match code {
-            Some("peer_revoked") => ErrorCode::PeerRevoked,
-            Some("hash_mismatch") => {
-                transport.disconnect().await;
-                ErrorCode::HashMismatch
-            }
-            _ => ErrorCode::NotPaired,
-        })
+        let parsed = code
+            .and_then(|c| c.parse::<ErrorCode>().ok())
+            .unwrap_or(ErrorCode::NotPaired);
+        if matches!(parsed, ErrorCode::HashMismatch | ErrorCode::Killed) {
+            transport.disconnect().await;
+        }
+        Err(parsed)
     }
 }
 
@@ -288,6 +287,10 @@ impl FrameSink for DirectTcpSink {
                 Err(ErrorCode::HashMismatch) => {
                     transport.disconnect().await;
                     return Err(ErrorCode::HashMismatch);
+                }
+                Err(ErrorCode::Killed) => {
+                    transport.disconnect().await;
+                    return Err(ErrorCode::Killed);
                 }
                 Err(code) => return Err(code),
             }
@@ -419,6 +422,16 @@ pub fn relay_url() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+const KILLED_ACK: &str = r#"{"ok":false,"code":"killed"}"#;
+
+async fn write_ack(stream: &mut tokio::net::TcpStream, ack: &str) -> std::io::Result<()> {
+    let bytes = ack.as_bytes();
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(bytes).await?;
+    stream.flush().await
+}
+
 /// Bind `0.0.0.0:{peer}` and accept connections until the task is dropped.
 ///
 /// # Errors
@@ -430,11 +443,30 @@ pub async fn serve_peer(node: SharedNode) -> std::io::Result<tokio::task::JoinHa
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     Ok(tokio::spawn(async move {
         loop {
-            let Ok((stream, _peer_addr)) = listener.accept().await else {
+            let Ok((mut stream, _peer_addr)) = listener.accept().await else {
                 // A failed accept is a transient resource problem, not a reason to
                 // stop serving the peers already connected.
                 continue;
             };
+            if node.kill_switch.is_engaged() {
+                tokio::spawn(async move {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        write_ack(&mut stream, KILLED_ACK),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::debug!(error = %err, "kill-switch reject write failed");
+                        }
+                        Err(_) => {
+                            tracing::debug!("kill-switch reject write timed out");
+                        }
+                    }
+                });
+                continue;
+            }
             let node = Arc::clone(&node);
             tokio::spawn(async move {
                 handle_connection(node, stream).await;
@@ -450,6 +482,12 @@ pub async fn serve_peer(node: SharedNode) -> std::io::Result<tokio::task::JoinHa
 /// it could not already derive and a wrong peer does not get a useful probe back.
 async fn handle_connection(node: SharedNode, mut stream: tokio::net::TcpStream) {
     loop {
+        if node.kill_switch.guard().is_err() {
+            if let Err(err) = write_ack(&mut stream, KILLED_ACK).await {
+                tracing::debug!(error = %err, "kill-switch ack write failed");
+            }
+            break;
+        }
         let read = tokio::time::timeout(
             std::time::Duration::from_secs(PEER_READ_TIMEOUT_S),
             read_frame(&mut stream),
@@ -469,7 +507,15 @@ async fn handle_connection(node: SharedNode, mut stream: tokio::net::TcpStream) 
             }
         };
 
+        if node.kill_switch.guard().is_err() {
+            if let Err(err) = write_ack(&mut stream, KILLED_ACK).await {
+                tracing::debug!(error = %err, "kill-switch ack write failed");
+            }
+            break;
+        }
+
         let outcome = node.handle_inbound_frame(&frame).await;
+        let killed = matches!(outcome, Err(ErrorCode::Killed));
         let ack = match outcome {
             Ok(outcome) => format!(
                 "{{\"ok\":true,\"written\":{},\"by\":\"{}\"}}",
@@ -477,12 +523,7 @@ async fn handle_connection(node: SharedNode, mut stream: tokio::net::TcpStream) 
             ),
             Err(code) => format!("{{\"ok\":false,\"code\":\"{}\"}}", code.as_str()),
         };
-        let bytes = ack.into_bytes();
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        if stream.write_all(&len.to_be_bytes()).await.is_err()
-            || stream.write_all(&bytes).await.is_err()
-            || stream.flush().await.is_err()
-        {
+        if write_ack(&mut stream, &ack).await.is_err() || killed {
             return;
         }
     }
@@ -800,6 +841,131 @@ mod tests {
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].body, "first tcp frame");
         assert_eq!(pending[1].body, "second tcp frame");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_tcp_sink_parses_error_codes_and_disconnects_on_killed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for code in ["killed", "rate_limited", "consent_required"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut len = [0u8; 4];
+                stream.read_exact(&mut len).await.unwrap();
+                let n = u32::from_be_bytes(len) as usize;
+                let mut buf = vec![0u8; n];
+                stream.read_exact(&mut buf).await.unwrap();
+                let ack = format!("{{\"ok\":false,\"code\":\"{code}\"}}");
+                write_ack(&mut stream, &ack).await.unwrap();
+            }
+        });
+
+        let sink = DirectTcpSink::new();
+        sink.register_endpoint("peer1", &addr.to_string()).unwrap();
+
+        let err_killed = sink.submit("p1", "peer1", b"{}").await.unwrap_err();
+        assert_eq!(err_killed, ErrorCode::Killed);
+        assert!(!sink.transport_for("peer1").unwrap().is_connected().await);
+
+        let err_rate = sink.submit("p1", "peer1", b"{}").await.unwrap_err();
+        assert_eq!(err_rate, ErrorCode::RateLimited);
+
+        let err_consent = sink.submit("p1", "peer1", b"{}").await.unwrap_err();
+        assert_eq!(err_consent, ErrorCode::ConsentRequired);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_connection_rejects_mid_stream_when_kill_switch_engaged() {
+        use aicomm_crypto::session::{InitiatorHandshake, ResponderHandshake};
+        use aicomm_crypto::Identity;
+        use aicomm_store::Store;
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = Store::open(&dir_a.path().join("a.db")).await.unwrap();
+        let store_b = Store::open(&dir_b.path().join("b.db")).await.unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let pub_a = id_a.public();
+        let pub_b = id_b.public();
+        let fp_a = id_a.fingerprint();
+        let fp_b = id_b.fingerprint();
+
+        let init = InitiatorHandshake::start(&id_a, &fp_b);
+        let resp = ResponderHandshake::answer(&id_b, &fp_a, init.public_key()).unwrap();
+        let sess_a = init.finish(resp.public_key()).unwrap();
+        let sess_b = resp.finish().unwrap();
+
+        let node_a = Arc::new(
+            crate::tools::Node::with_identity(
+                store_a,
+                crate::tools::Ports::default(),
+                id_a,
+                None,
+                dir_a.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let node_b = Arc::new(
+            crate::tools::Node::with_identity(
+                store_b,
+                crate::tools::Ports::default(),
+                id_b,
+                None,
+                dir_b.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+
+        node_a.install_persisted_session(&pub_b, "p1", "collaborator", sess_a);
+        node_b.install_persisted_session(&pub_a, "p1", "collaborator", sess_b);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_node = Arc::clone(&node_b);
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let sn = Arc::clone(&server_node);
+                tokio::spawn(async move {
+                    handle_connection(sn, stream).await;
+                });
+            }
+        });
+
+        let tcp_sink = Arc::new(DirectTcpSink::new());
+        tcp_sink
+            .register_endpoint(&node_b.device_fp, &addr.to_string())
+            .unwrap();
+        node_a.set_sink(Arc::clone(&tcp_sink) as Arc<dyn FrameSink>);
+
+        let r1 = node_a
+            .call(
+                "ai_comm_board_post",
+                &serde_json::json!({"project_id": "p1", "text": "before kill"}),
+            )
+            .await;
+        assert!(crate::mcp::is_ok(&r1));
+        assert_eq!(node_b.events.pending(0).len(), 1);
+
+        node_b.kill_switch.engage();
+        let r2 = node_a
+            .call(
+                "ai_comm_board_post",
+                &serde_json::json!({"project_id": "p1", "text": "during kill"}),
+            )
+            .await;
+        assert!(crate::mcp::is_ok(&r2));
+        assert_eq!(node_b.events.pending(0).len(), 1);
+        let transport = tcp_sink.transport_for(&node_b.device_fp).unwrap();
+        assert!(!transport.is_connected().await);
+
+        node_b.kill_switch.release();
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        let _flushed = node_a.flush_outbox().await;
+        assert_eq!(node_b.events.pending(0).len(), 2);
         server_task.abort();
     }
 

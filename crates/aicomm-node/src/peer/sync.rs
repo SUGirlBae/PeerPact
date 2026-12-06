@@ -275,6 +275,31 @@ async fn apply_board(
     })
 }
 
+/// Validate whether a task state transition `from -> to` is permitted by the
+/// nine-state task lifecycle (`proposed`, `accepted`, `declined`, `active`,
+/// `blocked`, `submitted`, `verified`, `rejected`, `cancelled`).
+#[must_use]
+pub(crate) fn is_valid_task_transition(from: Option<&str>, to: &str) -> bool {
+    match from {
+        None => to == "proposed",
+        Some("proposed") => matches!(to, "accepted" | "declined" | "cancelled"),
+        Some("accepted") => {
+            matches!(
+                to,
+                "active" | "blocked" | "submitted" | "declined" | "cancelled"
+            )
+        }
+        Some("active") => matches!(to, "blocked" | "submitted" | "cancelled"),
+        Some("blocked") => matches!(to, "active" | "submitted" | "cancelled"),
+        Some("submitted") => matches!(to, "verified" | "rejected" | "cancelled"),
+        Some("rejected") => matches!(to, "proposed" | "accepted" | "active" | "cancelled"),
+        Some("declined") => matches!(to, "proposed" | "cancelled"),
+        Some("verified" | "cancelled") | Some(_) => false,
+    }
+}
+
+type ExistingTaskRow = (String, String, String, Option<String>, Option<String>);
+
 async fn apply_task(
     node: &Node,
     author_fp: &str,
@@ -284,27 +309,27 @@ async fn apply_task(
     state: &str,
     contract_json: &str,
 ) -> Result<InboundOutcome, ErrorCode> {
-    // Only the nine spec states may enter the table: the column has a CHECK
-    // constraint, and a peer must not be able to make an UPDATE fail by sending an
-    // invented state.
-    let legal = [
-        "proposed",
-        "accepted",
-        "declined",
-        "active",
-        "blocked",
-        "submitted",
-        "verified",
-        "rejected",
-        "cancelled",
-    ];
-    if !legal.contains(&state) {
+    // Only the nine spec states and directed transition edges may enter the
+    // table: a peer must not bypass `proposed -> ... -> submitted -> verified`
+    // or mutate terminal states.
+    let existing_row: Option<ExistingTaskRow> = sqlx::query_as(
+        "SELECT project_id, state, contract_json, assignee_fp, verifier_fp FROM tasks WHERE task_id = ?",
+    )
+    .bind(task_id)
+    .fetch_optional(node.store.pool())
+    .await
+    .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
+
+    if let Some((ref row_project_id, _, _, _, _)) = existing_row {
+        if row_project_id != project_id {
+            return Err(ErrorCode::NotPaired);
+        }
+    }
+
+    let existing_state = existing_row.as_ref().map(|(_, s, _, _, _)| s.as_str());
+    if !is_valid_task_transition(existing_state, state) {
         return Err(ErrorCode::VersionUnsupported);
     }
-    node.store
-        .upsert_project(project_id, project_id, None)
-        .await
-        .map_err(store_code)?;
 
     let now = aicomm_store::now_ms();
     let incoming_contract = if contract_json.is_empty() {
@@ -313,18 +338,11 @@ async fn apply_task(
         contract_json.to_owned()
     };
 
-    let existing_row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT contract_json, assignee_fp FROM tasks WHERE task_id = ?")
-            .bind(task_id)
-            .fetch_optional(node.store.pool())
-            .await
-            .map_err(|err| store_code(aicomm_store::StoreError::Sqlx(err)))?;
-
     let merged_contract = match existing_row {
-        Some((ref existing_contract, _)) if !contract_json.is_empty() => {
+        Some((_, _, ref existing_contract, _, _)) if !contract_json.is_empty() => {
             merge_contract_json(existing_contract, contract_json)
         }
-        Some((existing_contract, _)) => existing_contract,
+        Some((_, _, ref existing_contract, _, _)) => existing_contract.clone(),
         None => incoming_contract,
     };
 
@@ -342,6 +360,33 @@ async fn apply_task(
     } else {
         contract_assigned_to
     };
+    let existing_assignee = existing_row
+        .as_ref()
+        .and_then(|(_, _, _, assignee, _)| assignee.as_deref());
+    let effective_assignee = existing_assignee.or(incoming_assignee.as_deref());
+
+    if matches!(state, "verified" | "rejected") {
+        let Some(assignee) = effective_assignee else {
+            return Err(ErrorCode::ConsentRequired);
+        };
+        if author_fp.is_empty() || assignee == author_fp {
+            return Err(ErrorCode::ConsentRequired);
+        }
+    }
+
+    let verifier_fp: Option<&str> = if matches!(state, "verified" | "rejected") {
+        Some(author_fp)
+    } else {
+        incoming_assignee
+            .as_deref()
+            .filter(|fp| *fp != author_fp)
+            .map(|_| author_fp)
+    };
+
+    node.store
+        .upsert_project(project_id, project_id, None)
+        .await
+        .map_err(store_code)?;
 
     // An upsert, not an insert: a task proposal arrives once and a later state
     // change arrives as the same `task_id` with a new state.
@@ -349,10 +394,11 @@ async fn apply_task(
         "INSERT INTO tasks
            (task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
             verifier_fp, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET state = excluded.state,
                                             contract_json = excluded.contract_json,
                                             assignee_fp = COALESCE(tasks.assignee_fp, excluded.assignee_fp),
+                                            verifier_fp = COALESCE(excluded.verifier_fp, tasks.verifier_fp),
                                             updated_at = excluded.updated_at",
     )
     .bind(task_id)
@@ -362,13 +408,14 @@ async fn apply_task(
     .bind(state)
     .bind(author_fp)
     .bind(incoming_assignee.as_deref())
+    .bind(verifier_fp)
     .bind(now)
     .bind(now)
     .execute(node.store.pool())
     .await
-    .map_err(|err| store_code(aicomm_store::StoreError::Sqlx(err)))?;
+    .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
 
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -377,7 +424,10 @@ async fn apply_task(
             AuditResult::Ok,
             Some(&format!("{{\"state\":\"{state}\"}}")),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, task_id, "failed to record task audit");
+    }
 
     let _updated_goals =
         crate::workflow::handle_task_event(node, project_id, task_id, state, Some(author_fp))
@@ -428,6 +478,18 @@ async fn apply_boost(
     if !legal.contains(&state) {
         return Err(ErrorCode::VersionUnsupported);
     }
+    let existing_project: Option<String> =
+        sqlx::query_scalar("SELECT project_id FROM boost_sessions WHERE boost_id = ?")
+            .bind(boost_id)
+            .fetch_optional(node.store.pool())
+            .await
+            .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
+    if let Some(ref row_project_id) = existing_project {
+        if row_project_id != project_id {
+            return Err(ErrorCode::NotPaired);
+        }
+    }
+
     node.store
         .upsert_project(project_id, project_id, None)
         .await
@@ -452,7 +514,7 @@ async fn apply_boost(
     .bind(now)
     .execute(node.store.pool())
     .await
-    .map_err(|err| store_code(aicomm_store::StoreError::Sqlx(err)))?;
+    .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
 
     let kind = match state {
         "open" => "boost.request",
@@ -525,13 +587,41 @@ async fn apply_telemetry(
     .bind(aicomm_store::now_ms())
     .execute(node.store.pool())
     .await
-    .map_err(|err| store_code(aicomm_store::StoreError::Sqlx(err)))?;
+    .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
 
     Ok(InboundOutcome {
         written: usize::try_from(result.rows_affected()).unwrap_or(0),
         event: None,
         summary: format!("telemetry {kind} from {author_fp}"),
     })
+}
+
+async fn record_denied_blob_audit(
+    node: &Node,
+    hash: &str,
+    author_fp: &str,
+    rel_path: &str,
+    reason: &str,
+) {
+    let detail = serde_json::json!({
+        "from": author_fp,
+        "rel_path": rel_path,
+        "reason": reason,
+    })
+    .to_string();
+    if let Err(err) = node
+        .store
+        .audit(
+            "peer",
+            "blob.receive",
+            Some(hash),
+            AuditResult::Denied,
+            Some(&detail),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, hash, "failed to record denied blob audit");
+    }
 }
 
 async fn apply_blob(
@@ -543,6 +633,60 @@ async fn apply_blob(
     bytes_hex: &str,
     author_fp: &str,
 ) -> Result<InboundOutcome, ErrorCode> {
+    let workspace_root = node.workspace_root();
+    let (target_opt, rel_resolved) = if let Some(ref root) = workspace_root {
+        let target = match aicomm_sync::validate_rel_path(root, rel_path) {
+            Ok(path) => path,
+            Err(err) => {
+                record_denied_blob_audit(node, hash, author_fp, rel_path, &err.detail).await;
+                return Err(err.code);
+            }
+        };
+        let Ok(stripped) = target.strip_prefix(root) else {
+            record_denied_blob_audit(
+                node,
+                hash,
+                author_fp,
+                rel_path,
+                "path escaped workspace root",
+            )
+            .await;
+            return Err(ErrorCode::PathEscape);
+        };
+        let rel_buf = stripped.to_path_buf();
+        (Some(target), rel_buf)
+    } else {
+        let rel_buf = match aicomm_sync::normalize_rel_path(rel_path) {
+            Ok(path) => path,
+            Err(err) => {
+                record_denied_blob_audit(node, hash, author_fp, rel_path, &err.detail).await;
+                return Err(err.code);
+            }
+        };
+        (None, rel_buf)
+    };
+
+    let sync_config = workspace_root
+        .as_deref()
+        .and_then(|r| aicomm_sync::load_config(r).ok())
+        .unwrap_or_default();
+    let rel_str = rel_resolved
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(seg) => Some(seg.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+
+    if aicomm_sync::is_git_internal_path(&rel_resolved)
+        || aicomm_sync::is_secret_path(&rel_resolved, &sync_config)
+        || sync_config.is_excluded(&rel_str)
+    {
+        record_denied_blob_audit(node, hash, author_fp, &rel_str, "path blocked by policy").await;
+        return Err(ErrorCode::ConsentRequired);
+    }
+
     node.store
         .upsert_project(project_id, project_id, None)
         .await
@@ -557,7 +701,7 @@ async fn apply_blob(
         if !actual.eq_ignore_ascii_case(hash) {
             return Err(ErrorCode::HashMismatch);
         }
-        if bytes.len() as u64 != size_bytes {
+        if u64::try_from(bytes.len()).ok() != Some(size_bytes) {
             return Err(ErrorCode::HashMismatch);
         }
         node.blobs.put(&bytes).map_err(|err| err.code)?;
@@ -575,45 +719,78 @@ async fn apply_blob(
     )
     .bind(hash)
     .bind(i64::try_from(size_bytes).unwrap_or(i64::MAX))
-    .bind(rel_path)
+    .bind(&rel_str)
     .bind(complete)
     .bind(aicomm_store::now_ms())
     .execute(node.store.pool())
     .await
-    .map_err(|err| store_code(aicomm_store::StoreError::Sqlx(err)))?;
+    .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
     written += 1;
 
-    // A partial path on a blob is the one place a peer-supplied string reaches the
-    // filesystem, so it goes through the same path policy as every other write.
+    let mut event = None;
     if !bytes_hex.is_empty() {
-        if let Some(root) = node.workspace_root() {
-            if let Ok(target) = aicomm_sync::validate_rel_path(&root, rel_path) {
-                if let Some(parent) = target.parent() {
-                    let _created = std::fs::create_dir_all(parent);
+        if let Some(target) = target_opt {
+            let disk_bytes = match node.blobs.get(hash) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    record_denied_blob_audit(node, hash, author_fp, &rel_str, &err.detail).await;
+                    return Err(err.code);
                 }
-                let _written = node.blobs.get(hash).and_then(|bytes| {
-                    std::fs::write(&target, bytes).map_err(|err| {
-                        aicomm_proto::ProtoError::new(ErrorCode::HashMismatch, err.to_string())
-                    })
-                });
+            };
+            if let Some(parent) = target.parent() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    tracing::warn!(
+                        path = %parent.display(),
+                        error = %err,
+                        "failed to create parent directory for inbound blob"
+                    );
+                    record_denied_blob_audit(node, hash, author_fp, &rel_str, &err.to_string())
+                        .await;
+                    return Err(ErrorCode::HashMismatch);
+                }
             }
+            if let Err(err) = std::fs::write(&target, &disk_bytes) {
+                tracing::warn!(
+                    path = %target.display(),
+                    error = %err,
+                    "failed to write inbound blob to workspace"
+                );
+                record_denied_blob_audit(node, hash, author_fp, &rel_str, &err.to_string()).await;
+                return Err(ErrorCode::HashMismatch);
+            }
+            let now = aicomm_store::now_ms();
+            let file_event = Event {
+                seq: node.events.allocate_seq(),
+                project_id: project_id.to_owned(),
+                channel_id: format!("{project_id}:files"),
+                kind: "file.changed".to_owned(),
+                author_fp: author_fp.to_owned(),
+                author_name: author_fp.to_owned(),
+                body: rel_str.clone(),
+                received_at: now,
+            };
+            node.events.push(file_event.clone());
+            event = Some(file_event);
         }
     }
 
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
             "blob.receive",
             Some(hash),
             AuditResult::Ok,
-            Some(&format!("{{\"from\":\"{author_fp}\"}}")),
+            Some(&serde_json::json!({"from": author_fp, "rel_path": rel_str}).to_string()),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, hash, "failed to record blob audit");
+    }
 
     Ok(InboundOutcome {
         written,
-        event: None,
+        event,
         summary: format!("blob {hash} ({size_bytes} bytes)"),
     })
 }
@@ -631,7 +808,10 @@ async fn apply_hello(
         return Err(ErrorCode::HashMismatch);
     }
 
-    let (peer_pub, _role, _stored_project) = node.pinned_peer_identity(author_fp)?;
+    let (peer_pub, _role, stored_project) = node.pinned_peer_identity(author_fp)?;
+    if stored_project != project_id {
+        return Err(ErrorCode::NotPaired);
+    }
 
     if let Some(rest) = signature.strip_prefix("v2:") {
         let mut parts = rest.splitn(3, ':');
@@ -829,6 +1009,9 @@ fn merge_contract_json(existing: &str, incoming: &str) -> String {
 
 /// Map a store error to one of the twelve protocol codes.
 fn store_code(err: aicomm_store::StoreError) -> ErrorCode {
+    if err.is_busy() {
+        return ErrorCode::RateLimited;
+    }
     err.code().unwrap_or(ErrorCode::HashMismatch)
 }
 
@@ -1054,5 +1237,459 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn apply_blob_rejects_git_and_secret_paths_before_blob_or_db_writes() {
+        use sqlx::Row;
+
+        let ws_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&store_dir.path().join("replica.db"))
+            .await
+            .unwrap();
+        let node_unbound = Node::new(
+            store,
+            Ports::default(),
+            "11223344",
+            None,
+            store_dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        let payload = b"malicious".to_vec();
+        let hash = blake3::hash(&payload).to_hex().to_string();
+        let bytes_hex = hex::encode(&payload);
+
+        for bad_path in [
+            ".git/config",
+            ".git./config",
+            ".git../config",
+            ".aicomm./identity.key",
+            ".aicomm /replica.db",
+            ".env",
+        ] {
+            let err = apply(
+                &node_unbound,
+                "aabbccdd",
+                &PeerFrame::Blob {
+                    project_id: "p1".into(),
+                    hash: hash.clone(),
+                    rel_path: bad_path.into(),
+                    size_bytes: payload.len() as u64,
+                    bytes_hex: bytes_hex.clone(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, ErrorCode::ConsentRequired, "unbound {bad_path}");
+        }
+        assert!(node_unbound.blobs.list().unwrap().is_empty());
+        let count_unbound: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifact_blobs")
+            .fetch_one(node_unbound.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count_unbound, 0);
+
+        let (node_bound, _dir) = test_node().await;
+        node_bound.set_workspace_root(Some(ws_dir.path().to_path_buf()));
+
+        for bad_path in [
+            ".git/config",
+            ".git./config",
+            ".git../config",
+            ".aicomm./identity.key",
+            ".env.local",
+        ] {
+            let err = apply(
+                &node_bound,
+                "aabbccdd",
+                &PeerFrame::Blob {
+                    project_id: "p1".into(),
+                    hash: hash.clone(),
+                    rel_path: bad_path.into(),
+                    size_bytes: payload.len() as u64,
+                    bytes_hex: bytes_hex.clone(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, ErrorCode::ConsentRequired, "bound {bad_path}");
+        }
+        assert!(!ws_dir.path().join(".git/config").exists());
+        assert!(!ws_dir.path().join(".aicomm/identity.key").exists());
+        assert!(node_bound.blobs.list().unwrap().is_empty());
+        let count_bound: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifact_blobs")
+            .fetch_one(node_bound.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count_bound, 0);
+        let audit_rows = sqlx::query("SELECT result FROM audit_log WHERE action = 'blob.receive'")
+            .fetch_all(node_bound.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(audit_rows.len(), 5);
+        assert!(audit_rows
+            .iter()
+            .all(|r| r.get::<String, _>("result") == "denied"));
+    }
+
+    #[tokio::test]
+    async fn apply_blob_offer_only_and_inline_write_and_error_audit() {
+        use sqlx::Row;
+
+        let ws_dir = tempfile::tempdir().unwrap();
+        let (node, _dir) = test_node().await;
+        node.set_workspace_root(Some(ws_dir.path().to_path_buf()));
+
+        // Offer-only frame: writes artifact_blobs metadata + AuditResult::Ok without fs::write or event.
+        let offer_bytes = b"offer-content";
+        let offer_hash = blake3::hash(offer_bytes).to_hex().to_string();
+        let offer_out = apply(
+            &node,
+            "aabbccdd",
+            &PeerFrame::Blob {
+                project_id: "p1".into(),
+                hash: offer_hash.clone(),
+                rel_path: "docs/offer.txt".into(),
+                size_bytes: offer_bytes.len() as u64,
+                bytes_hex: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(offer_out.written, 1);
+        assert!(offer_out.event.is_none());
+        assert!(!ws_dir.path().join("docs/offer.txt").exists());
+
+        // Inline frame: writes workspace file, records Ok audit, emits file.changed.
+        let ok_bytes = b"hello world";
+        let ok_hash = blake3::hash(ok_bytes).to_hex().to_string();
+        let ok_out = apply(
+            &node,
+            "aabbccdd",
+            &PeerFrame::Blob {
+                project_id: "p1".into(),
+                hash: ok_hash.clone(),
+                rel_path: "src/hello.txt".into(),
+                size_bytes: ok_bytes.len() as u64,
+                bytes_hex: hex::encode(ok_bytes),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_out.written, 2);
+        assert_eq!(
+            ok_out.event.as_ref().map(|e| e.kind.as_str()),
+            Some("file.changed")
+        );
+        assert_eq!(
+            std::fs::read(ws_dir.path().join("src/hello.txt")).unwrap(),
+            ok_bytes
+        );
+
+        // Write failure (target is an existing directory): records Denied audit and returns HashMismatch.
+        std::fs::create_dir_all(ws_dir.path().join("blocked_dir")).unwrap();
+        let fail_bytes = b"cannot overwrite dir";
+        let fail_hash = blake3::hash(fail_bytes).to_hex().to_string();
+        let err = apply(
+            &node,
+            "aabbccdd",
+            &PeerFrame::Blob {
+                project_id: "p1".into(),
+                hash: fail_hash.clone(),
+                rel_path: "blocked_dir".into(),
+                size_bytes: fail_bytes.len() as u64,
+                bytes_hex: hex::encode(fail_bytes),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, ErrorCode::HashMismatch);
+        let row = sqlx::query(
+            "SELECT result FROM audit_log WHERE action = 'blob.receive' AND target = ? ORDER BY entry_id DESC LIMIT 1",
+        )
+        .bind(&fail_hash)
+        .fetch_one(node.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("result"), "denied");
+    }
+
+    #[tokio::test]
+    async fn apply_hello_rejects_mismatched_project_id() {
+        use aicomm_crypto::Identity;
+
+        let (node, _dir) = test_node().await;
+        let peer_id = Identity::generate();
+        let peer_fp = peer_id.fingerprint().to_hex();
+        let eph = hex::encode([7u8; 32]);
+        let msg = format!("aicomm-hello-v1:proj-b:{peer_fp}:{eph}");
+        let sig = hex::encode(peer_id.sign(msg.as_bytes()));
+
+        let snap = aicomm_crypto::session::SessionSnapshot {
+            initiator_to_responder: [1u8; 32],
+            responder_to_initiator: [2u8; 32],
+            send: aicomm_crypto::session::Direction::InitiatorToResponder,
+            send_counter: 0,
+            recv_counter: 0,
+        };
+        node.install_persisted_session(
+            &peer_id.public(),
+            "proj-a",
+            "collaborator",
+            aicomm_crypto::session::Session::from_snapshot(&snap),
+        );
+
+        let err = apply(
+            &node,
+            &peer_fp,
+            &PeerFrame::Hello {
+                project_id: "proj-b".into(),
+                ephemeral_key: eph,
+                signature: sig,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, ErrorCode::NotPaired);
+    }
+
+    #[tokio::test]
+    async fn apply_task_enforces_transitions_and_distinct_verifier() {
+        use sqlx::Row;
+
+        let (node, _dir) = test_node().await;
+
+        // New task must start in "proposed".
+        let err_new_verified = apply(
+            &node,
+            "author-fp",
+            &PeerFrame::Task {
+                project_id: "p1".into(),
+                task_id: "t-bad-new".into(),
+                title: "Bad".into(),
+                state: "verified".into(),
+                contract_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_new_verified, ErrorCode::VersionUnsupported);
+
+        // Propose task t-ok.
+        apply(
+            &node,
+            "author-fp",
+            &PeerFrame::Task {
+                project_id: "p1".into(),
+                task_id: "t-ok".into(),
+                title: "Good".into(),
+                state: "proposed".into(),
+                contract_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Direct proposed -> verified or proposed -> submitted must fail.
+        for illegal in ["submitted", "verified", "active"] {
+            let err = apply(
+                &node,
+                "other-fp",
+                &PeerFrame::Task {
+                    project_id: "p1".into(),
+                    task_id: "t-ok".into(),
+                    title: String::new(),
+                    state: illegal.into(),
+                    contract_json: String::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, ErrorCode::VersionUnsupported, "proposed -> {illegal}");
+        }
+
+        // Accept and submit by worker-fp.
+        apply(
+            &node,
+            "worker-fp",
+            &PeerFrame::Task {
+                project_id: "p1".into(),
+                task_id: "t-ok".into(),
+                title: String::new(),
+                state: "accepted".into(),
+                contract_json: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        apply(
+            &node,
+            "worker-fp",
+            &PeerFrame::Task {
+                project_id: "p1".into(),
+                task_id: "t-ok".into(),
+                title: String::new(),
+                state: "submitted".into(),
+                contract_json: r#"{"evidence":"ok"}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Self-verification by worker-fp must fail with ConsentRequired.
+        let self_verify = apply(
+            &node,
+            "worker-fp",
+            &PeerFrame::Task {
+                project_id: "p1".into(),
+                task_id: "t-ok".into(),
+                title: String::new(),
+                state: "verified".into(),
+                contract_json: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(self_verify, ErrorCode::ConsentRequired);
+
+        // Distinct verifier author-fp succeeds and sets verifier_fp.
+        apply(
+            &node,
+            "author-fp",
+            &PeerFrame::Task {
+                project_id: "p1".into(),
+                task_id: "t-ok".into(),
+                title: String::new(),
+                state: "verified".into(),
+                contract_json: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let row =
+            sqlx::query("SELECT state, assignee_fp, verifier_fp FROM tasks WHERE task_id = 't-ok'")
+                .fetch_one(node.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(row.get::<String, _>("state"), "verified");
+        assert_eq!(
+            row.get::<Option<String>, _>("assignee_fp").as_deref(),
+            Some("worker-fp")
+        );
+        assert_eq!(
+            row.get::<Option<String>, _>("verifier_fp").as_deref(),
+            Some("author-fp")
+        );
+
+        // Terminal state cannot transition backward.
+        let backward = apply(
+            &node,
+            "author-fp",
+            &PeerFrame::Task {
+                project_id: "p1".into(),
+                task_id: "t-ok".into(),
+                title: String::new(),
+                state: "active".into(),
+                contract_json: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(backward, ErrorCode::VersionUnsupported);
+    }
+
+    #[tokio::test]
+    async fn apply_task_and_boost_reject_duplicate_ids_across_projects() {
+        use sqlx::Row;
+
+        let (node, _dir) = test_node().await;
+
+        apply(
+            &node,
+            "author-a",
+            &PeerFrame::Task {
+                project_id: "proj-a".into(),
+                task_id: "shared-task".into(),
+                title: "Task A".into(),
+                state: "proposed".into(),
+                contract_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        for attempted_state in ["proposed", "accepted"] {
+            let err = apply(
+                &node,
+                "author-b",
+                &PeerFrame::Task {
+                    project_id: "proj-b".into(),
+                    task_id: "shared-task".into(),
+                    title: "Hijacked".into(),
+                    state: attempted_state.into(),
+                    contract_json: "{}".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, ErrorCode::NotPaired);
+        }
+
+        let task_row =
+            sqlx::query("SELECT project_id, title, state FROM tasks WHERE task_id = 'shared-task'")
+                .fetch_one(node.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(task_row.get::<String, _>("project_id"), "proj-a");
+        assert_eq!(task_row.get::<String, _>("title"), "Task A");
+        assert_eq!(task_row.get::<String, _>("state"), "proposed");
+
+        apply(
+            &node,
+            "author-a",
+            &PeerFrame::Boost {
+                project_id: "proj-a".into(),
+                boost_id: "shared-boost".into(),
+                text: "Boost A".into(),
+                state: "open".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let boost_err = apply(
+            &node,
+            "author-b",
+            &PeerFrame::Boost {
+                project_id: "proj-b".into(),
+                boost_id: "shared-boost".into(),
+                text: "Hijacked boost".into(),
+                state: "active".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(boost_err, ErrorCode::NotPaired);
+
+        let boost_row = sqlx::query(
+            "SELECT project_id, question, state FROM boost_sessions WHERE boost_id = 'shared-boost'",
+        )
+        .fetch_one(node.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(boost_row.get::<String, _>("project_id"), "proj-a");
+        assert_eq!(boost_row.get::<String, _>("question"), "Boost A");
+        assert_eq!(boost_row.get::<String, _>("state"), "open");
+    }
+
+    #[test]
+    fn store_code_maps_busy_to_rate_limited() {
+        assert_eq!(
+            store_code(aicomm_store::StoreError::Busy("database is locked".into())),
+            ErrorCode::RateLimited
+        );
     }
 }

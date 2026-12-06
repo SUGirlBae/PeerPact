@@ -22,6 +22,7 @@ pub const MSG_PER_HOUR_PER_PROJECT: u32 = 600;
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
+const MAX_TRACKED_BUCKETS: usize = 1024;
 
 /// Which limit was hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,11 +59,13 @@ pub struct RateLimited {
 #[derive(Debug, Default)]
 struct Window {
     started_at: i64,
+    last_seen_ms: i64,
     used: u32,
 }
 
 impl Window {
     fn admit(&mut self, now_ms: i64, width_ms: i64, limit: u32) -> Result<(), i64> {
+        self.last_seen_ms = now_ms;
         let start = now_ms.div_euclid(width_ms) * width_ms;
         if start != self.started_at {
             self.started_at = start;
@@ -119,6 +122,17 @@ impl RateLimiter {
             });
         };
 
+        if !inner.per_peer.contains_key(peer_fp) && inner.per_peer.len() >= MAX_TRACKED_BUCKETS {
+            inner
+                .per_peer
+                .retain(|_, window| now_ms.saturating_sub(window.last_seen_ms) <= HOUR_MS);
+            if inner.per_peer.len() >= MAX_TRACKED_BUCKETS {
+                inner
+                    .per_peer
+                    .retain(|_, window| now_ms.saturating_sub(window.last_seen_ms) <= MINUTE_MS);
+            }
+        }
+
         {
             let window = inner.per_peer.entry(peer_fp.to_owned()).or_default();
             if let Err(resets_at) = window.admit(now_ms, MINUTE_MS, MSG_PER_MIN_PER_PEER) {
@@ -128,6 +142,14 @@ impl RateLimiter {
                     window_resets_at: resets_at,
                 });
             }
+        }
+
+        if !inner.per_project.contains_key(project_id)
+            && inner.per_project.len() >= MAX_TRACKED_BUCKETS
+        {
+            inner
+                .per_project
+                .retain(|_, window| now_ms.saturating_sub(window.last_seen_ms) <= HOUR_MS);
         }
 
         let window = inner.per_project.entry(project_id.to_owned()).or_default();
@@ -233,5 +255,30 @@ mod tests {
         }
         limiter.reset();
         assert!(limiter.admit("peer1", "p1", T0).is_ok());
+    }
+
+    #[test]
+    fn stale_buckets_are_pruned_past_capacity() {
+        let limiter = RateLimiter::new();
+        for i in 0..MAX_TRACKED_BUCKETS {
+            limiter
+                .admit(&format!("stale-peer-{i}"), &format!("stale-proj-{i}"), T0)
+                .expect("allowed");
+        }
+        // Keep one peer fresh just before the stale threshold.
+        let t_later = T0 + HOUR_MS + 1;
+        limiter
+            .admit("recent-peer", "recent-proj", T0 + HOUR_MS)
+            .expect("allowed");
+        limiter
+            .admit("new-peer", "new-proj", t_later)
+            .expect("allowed");
+
+        let inner = limiter.inner.lock().unwrap();
+        assert!(inner.per_peer.len() <= 2);
+        assert!(inner.per_project.len() <= 2);
+        assert!(inner.per_peer.contains_key("recent-peer"));
+        assert!(inner.per_peer.contains_key("new-peer"));
+        assert!(!inner.per_peer.contains_key("stale-peer-0"));
     }
 }

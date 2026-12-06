@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Hybrid transport trait, health-based selector, backoff and resume window for ai-comm"
+description = "Hybrid transport trait, backoff, heartbeat and resume window for ai-comm"
 
 [dependencies]
 aicomm-proto = { workspace = true }

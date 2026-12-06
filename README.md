@@ -27,7 +27,7 @@ to run, or a turn you start.
 | `aicomm-proto` | Wire types, canonical encoding, envelope framing, 12 error codes |
 | `aicomm-crypto` | Ed25519 identity, SPAKE2 pairing, ChaCha20-Poly1305 AEAD, replay window |
 | `aicomm-store` | 13 STRICT SQLite tables, append-only log, leases, outbox, audit |
-| `aicomm-transport` | Relay HTTP+WS, direct TCP, UDP probe, health-weighted selector |
+| `aicomm-transport` | Relay HTTP+WS, direct TCP |
 | `aicomm-sync` | Anti-entropy, 1 MiB chunked transfer, resume, conflict sidecars, env doctor |
 | `aicomm-node` | Daemon: state machine, 50 MCP tools, loopback HTTP/REST/stdio API, CLI, kill switch |
 | `aicomm-relay` | Opaque ciphertext relay for peers that cannot reach each other |
@@ -101,7 +101,7 @@ That gives one node holding one project replica:
 | :--- | :--- | :--- |
 | `8787` | control API — MCP at `/mcp`, hooks at `/v1/events/*` | `127.0.0.1` only |
 | `8790` | `/health` and `/metrics` | `127.0.0.1` only |
-| `8788` | peer transport — TCP and UDP | published |
+| `8788` | peer transport — TCP | published |
 
 The two control ports are loopback-only in the compose file *and* the binaries refuse to bind
 them anywhere else, so a peer on the LAN can never drive your tool surface. Data lives in the
@@ -128,9 +128,9 @@ with the single-node stack above.
 ## CLI
 
 `aicomm-node` with no arguments starts the three surfaces — that is the form the container
-entrypoint runs, and it is stable. The subcommand surface below is the interface `net-core` is
-landing in `crates/aicomm-node`; until it is on disk, the same operations are available today
-as MCP tools, which is how the plugin drives them anyway.
+entrypoint runs, and it is stable. All subcommands below are implemented in `crates/aicomm-node`
+(with global `--data-dir` and `--json` flags) alongside the MCP tools, which is how the plugin
+drives them.
 
 | Command | What it does | MCP equivalent (works now) |
 | :--- | :--- | :--- |
@@ -267,7 +267,7 @@ Architectural constraints, not advice. Each has an enforcing mechanism and a tes
 | **I1** | Official Antigravity surfaces only — MCP, `plugin.json`, `hooks.json`, `rules/`, `skills/`, `ConversationService`, headless `agy`. No patching, no process injection, no internal state. | The only integration code is the plugin and the daemon above; there is no other path. |
 | **I2** | No Google credential is ever read, stored, transmitted, logged or reused, and no endpoint accepts a prompt and forwards it to a model. Peer identity is a GitHub username plus an Ed25519 device key. | `crates/aicomm-node/tests/tos_guard.rs` fails the build on 9 patterns — `repo_is_clean` over the real tree plus `detects_known_violation` over a planted key, so the guard cannot pass by scanning nothing. |
 | **I3** | No model turn moves between machines. Each session has a turn budget and a loop-breaker. Cold-start is ≤ 1/10 min/peer and ≤ 20/day, and `AI_COMM_COLDSTART=off` disables it. No self-calling loop. | `ColdstartLimiter` (rolling windows, injectable clock) and the loop breaker; both unit-tested, including the twenty-first wake and the one-millisecond-early refusal. |
-| **I4** | A peer can never exceed the host's safety controls. Every automatic action is audited. `ai_comm_kill_switch` stops all network activity immediately. Every shell command a bootstrap plan generates is shown to the user and consented to first. | Kill switch persisted and restored on restart; `audit_log` for every automatic action; `execute_bootstrap` requires a consent token and an exact `plan_sha256` match (TOCTOU guard). |
+| **I4** | A peer can never exceed the host's safety controls. Every automatic action is audited. `ai_comm_kill_switch` refuses all inbound and outbound frames (`ErrorCode::Killed`), rejects new TCP peer connections without writing to disk, and closes open TCP connections at the next frame. Every shell command a bootstrap plan generates is shown to the user and consented to first. | Kill switch persisted and restored on restart; `audit_log` for every automatic action; `execute_bootstrap` requires a consent token and an exact `plan_sha256` match (TOCTOU guard). |
 
 The full set of forbidden strings is in the plan's G6 section. The guard exempts exactly two
 places: files under `docs/` and the guard file itself.

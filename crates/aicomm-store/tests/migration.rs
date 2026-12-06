@@ -96,3 +96,61 @@ async fn message_index_exists() {
     .expect("index row");
     assert_eq!(row.0, "idx_messages_seq");
 }
+
+#[tokio::test]
+async fn reopen_skips_migrate_under_write_lock() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("replica.db");
+
+    let first = Store::open(&path).await?;
+    let recorded = first.get_local("schema_version").await?;
+    assert_eq!(recorded.as_deref(), Some(schema::SCHEMA_VERSION));
+    assert_eq!(recorded.as_deref(), Some("1"));
+
+    // Hold a competing write lock on replica.db. Skipping `schema::migrate`
+    // when `schema_version == "1"` allows reopening cleanly without waiting for
+    // the write lock.
+    let mut lock_conn = first.pool().acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *lock_conn)
+        .await?;
+
+    let reopened =
+        tokio::time::timeout(std::time::Duration::from_secs(3), Store::open(&path)).await??;
+    assert_eq!(
+        reopened.get_local("schema_version").await?.as_deref(),
+        Some(schema::SCHEMA_VERSION)
+    );
+
+    sqlx::query("ROLLBACK").execute(&mut *lock_conn).await?;
+    drop(lock_conn);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bad_or_missing_schema_version_remigrates() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("replica.db");
+
+    let store = Store::open(&path).await?;
+    store.set_local("schema_version", "0").await?;
+    drop(store);
+
+    let upgraded = Store::open(&path).await?;
+    assert_eq!(
+        upgraded.get_local("schema_version").await?.as_deref(),
+        Some(schema::SCHEMA_VERSION)
+    );
+
+    sqlx::query("DELETE FROM local_device WHERE k = 'schema_version'")
+        .execute(upgraded.pool())
+        .await?;
+    drop(upgraded);
+
+    let repaired = Store::open(&path).await?;
+    assert_eq!(
+        repaired.get_local("schema_version").await?.as_deref(),
+        Some(schema::SCHEMA_VERSION)
+    );
+    Ok(())
+}

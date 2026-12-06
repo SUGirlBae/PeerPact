@@ -4,7 +4,7 @@ Trạng thái: **chuẩn hoá**. Nguồn chân lý: `docs/superpowers/specs/2026
 
 ```text
 PROTOCOL_VERSION     = 1
-DATAGRAM_MAX_BYTES   = 512          # QUIC datagram, không retry
+DATAGRAM_MAX_BYTES   = 512          # Giới hạn payload cho probe liveness (không dùng cho data frame)
 CHUNK_BYTES          = 1_048_576    # 1 MiB mỗi chunk blob
 MAX_CONTROL_FRAME    = 1_048_576    # 1 MiB payload tối đa một frame control
 ```
@@ -33,55 +33,25 @@ Mọi frame control dùng tiền tố cố định 6 byte, payload theo sau:
 | Peer chưa pin trong project | `NotPaired` |
 | Peer đã bị thu hồi | `PeerRevoked` |
 
-## 2. Bản đồ stream QUIC (§5.3)
+## 2. Kênh truyền frame hiện thực (§5.3)
 
-| Stream/Datagram | Mục đích | Ghi chú |
+QUIC (`quinn`) **không** được sử dụng vì workspace bật `#![forbid(unsafe_code)]` (`unsafe_code = "forbid"`), và không có UDP data transport. Mọi `SealedFrame` (bao gồm `Board`, `Task`, `Boost`, `Telemetry`, `Blob`, `Hello`, `Goal`, `GitSync`) được đóng gói qua cùng lớp frame đã mã hoá ChaCha20-Poly1305 + chữ ký Ed25519 và truyền qua:
+
+| Đường truyền | Mục đích | Cơ chế |
 | :--- | :--- | :--- |
-| Datagram | Heartbeat + RTT probe + `ack` watermark | ≤ **512 byte**, không retry, mất thì thôi (idempotent) |
-| Stream 0 | Control: handshake, capability, sequencer, telemetry | Một message một frame, length-prefixed |
-| Stream 1 | Board: message, task, boost | Có `msg_id` UUIDv7 để dedupe |
-| Stream 2 | Sync: manifest diff, lease, conflict | Tái sử dụng được |
-| Stream 3..N | Blob chunk transfer | Mỗi blob một stream riêng, **1 MiB/chunk**, BLAKE3 rolling |
+| `DirectTcpTransport` | Kết nối trực tiếp giữa hai peer (cổng `8788`) | Luồng TCP có tiền tố độ dài `u32` big-endian (`TunnelWsHttp`) |
+| `RelayHttpWsTransport` | Đường qua relay khi bị NAT/firewall | `POST /v1/relay/submit` + push qua `GET /v1/relay/ws` (hoặc polling fallback `GET /v1/relay/drain`) |
+| `OfflineOutbox` | Khi không có đường truyền sống | Ghi write-ahead vào bảng `outbox` trong SQLite, flush khi có kết nối |
 
-Blob trên stream riêng nghĩa là file 2 GiB đang truyền **không** chặn board message. Chunk hash = BLAKE3-256 trên byte đã nén; bên nhận kiểm cả hash **và** `chunk_index` liên tục — trùng hoặc thiếu index → `HashMismatch`.
+## 3. Transport thực tế và chuyển mạch (§5.1, §5.4)
 
-## 3. Transport lai và health score (§5.1, §5.4)
+**TCP trực tiếp khi có endpoint, relay HTTP+WS làm dự phòng, outbox khi offline.** Cả `DirectTcpTransport` và `RelayHttpWsTransport` cùng hiện thực `trait Transport` (tại `aicomm-transport`), không có `Probing` hay `TransportSelector`. Ở tầng node (`aicomm-node`), `CompositeSink` điều phối gửi frame theo đúng hai bước:
 
-**QUIC chính, WS/HTTP-2 bảo hiểm, relay là cứu cánh.** Cả ba sau cùng một `trait Transport` nên tầng trên không biết đang đi đường nào.
-
-Máy trạng thái:
-
-```mermaid
-stateDiagram-v2
-  [*] --> Probing
-  Probing --> DirectQuic: QUIC handshake + E2EE thành công
-  Probing --> TunnelWsHttp: UDP bị chặn hoặc handshake timeout 3s
-  Probing --> RelayWsHttp: không có route trực tiếp
-  DirectQuic --> RelayQuic: mất 3 heartbeat liên tiếp
-  DirectQuic --> TunnelWsHttp: RTT p95 vượt 400ms trong 30s
-  DirectQuic --> OfflineOutbox: peer mất hơn 60s
-  RelayQuic --> DirectQuic: probe trực tiếp thành công
-  RelayQuic --> RelayWsHttp: UDP 443 bị chặn
-  TunnelWsHttp --> DirectQuic: probe UDP thành công
-  TunnelWsHttp --> RelayWsHttp: tunnel lỗi
-  TunnelWsHttp --> OfflineOutbox: peer mất hơn 60s
-  RelayWsHttp --> TunnelWsHttp: tunnel hồi phục
-  RelayWsHttp --> OfflineOutbox: relay lỗi hơn 120s
-  OfflineOutbox --> Probing: peer online lại hoặc backoff hết
-```
+1. **`DirectTcpTransport` (`TransportKind::TunnelWsHttp`):** Nếu đã đăng ký endpoint TCP trực tiếp cho peer đích, `CompositeSink` thử gửi qua `DirectTcpSink` trước.
+2. **`RelayHttpWsTransport` (`TransportKind::RelayWsHttp`):** Nếu chưa có endpoint trực tiếp hoặc gửi TCP thất bại, `CompositeSink` tự động fallback sang `RelayHttpSink` (`POST /v1/relay/submit`).
+3. **`OfflineOutbox` (`TransportState::OfflineOutbox`):** Nếu cả hai đường đều thất bại hoặc chưa cấu hình, frame nằm lại an toàn trong bảng `outbox` của SQLite (write-ahead) để `flush_outbox` thử lại theo lịch backoff.
 
 `OfflineOutbox` **không** phải trạng thái lỗi: message vẫn được nhận, ghi xuống đĩa, đánh dấu `pending`. Không message nào mất vì peer offline.
-
-**Health score** — `TransportSelector` chấm điểm mỗi đường mỗi **5 giây**:
-
-```text
-score = 0.45 * latency_score      // 1 / (1 + rtt_ms / 50)
-      + 0.25 * reliability_score  // 1 - loss_rate
-      + 0.20 * throughput_score   // min(1, measured_bps / 8_000_000)
-      + 0.10 * stability_score    // số lần chuyển đường trong 10 phút, âm
-```
-
-Chỉ chuyển đường khi `score_new > score_current * 1.25` (hysteresis **25 %**) để tránh flapping. Mỗi lần chuyển ghi `telemetry_events` loại `network_degraded` hoặc `peer_reconnected`.
 
 ## 4. Retry, backoff, circuit breaker (§5.6)
 
@@ -92,9 +62,9 @@ Chỉ chuyển đường khi `score_new > score_current * 1.25` (hysteresis **25
 | Jitter | `±30 %` (full jitter) | Tránh đồng bộ hoá đám đông khi cả team mất mạng |
 | Trần backoff | `30 s` | Không để peer "ngủ quên" |
 | Circuit breaker | `5` lỗi liên tiếp → open `60 s` → half-open `1` request | Tránh đập vào đường đã chết |
-| Timeout handshake QUIC | `3 s` | Chuyển ngay sang WS |
+| Timeout kết nối TCP / WS handshake | `3 s` | Ngắt sớm để fallback sang relay hoặc outbox |
 | Timeout request control | `10 s` | Board message không bao giờ treo vô hạn |
-| Heartbeat | `2 s` (datagram), khai tử sau `3` lần miss | Phát hiện chết trong ≤ `6 s` |
+| Heartbeat | `2 s` (`HeartbeatMonitor`), khai tử sau `3` lần miss | Phát hiện im lặng quá `6 s` |
 
 ## 5. Sequencer, resume, outbox (§5.5)
 
@@ -106,6 +76,16 @@ Chỉ chuyển đường khi `score_new > score_current * 1.25` (hysteresis **25
 - Resume khả dụng trong `RESUME_WINDOW = 256` frame. Vượt → phải bắt tay lại (ánh xạ `NotPaired`).
 - Chỉ xoá khỏi outbox khi có `ack` **và** replica thứ hai xác nhận, hoặc sau `OUTBOX_RETENTION = 7 ngày`.
 - Verify sau khi ghép file: hash toàn file phải khớp `blake3` trong manifest; sai → xoá, tải lại tối đa 3 lần, sau đó `task_error`.
+- **Phân loại lỗi lock SQLite (`StoreError::Busy`):** Lỗi `SQLITE_BUSY` / `SQLITE_LOCKED` được tách thành `StoreError::Busy` (trả về `ErrorCode::RateLimited` kèm gợi ý thử lại thay vì ánh xạ nhầm sang `HashMismatch`); `Store::init` chỉ chạy `schema::migrate` khi `schema_version != "1"`.
+
+### 5.1 Cổng phân quyền `authorize(...)` & kiểm soát đường dẫn trước `sync::apply`
+
+Mọi frame inbound đã giải mã và xác thực chữ ký trong `Node::handle_inbound_frame` đều phải đi qua cổng duy nhất `authorize(role, &opened.body, &opened.header.project_id, &session_project, &self.kill_switch)` **trước** khi gọi `sync::apply`:
+
+1. **Kill switch:** Nếu `kill_switch` đang bật → từ chối ngay ở đầu `handle_inbound_frame` và trong `authorize` với `ErrorCode::Killed`, không ghi DB hay đĩa.
+2. **Ràng buộc project:** Kiểm tra cả `header.project_id` và `frame.project_id()` phải khớp chính xác `bound_project_id` của phiên đã pin; sai lệch trả về `ErrorCode::NotPaired` (ngăn tạo project tuỳ ý qua `upsert_project`).
+3. **Phân quyền theo `PeerRole` (`Owner` | `Collaborator` | `Observer`):** `Observer` bị từ chối (`ErrorCode::ConsentRequired`) đối với mọi frame thay đổi trạng thái (`Board`, `Task`, `Boost`, `Telemetry`, `Blob`, `Goal`, `GitSync`), chỉ được phép gửi `PeerFrame::Hello`. Mọi lần `authorize` từ chối đều ghi `AuditResult::Denied` vào `audit_log`.
+4. **Kiểm tra đường dẫn & bí mật:** Trước khi ghi `blobs`, `artifact_blobs`, hoặc workspace trong `apply_blob` và `file_fetch`, đường dẫn tương đối bắt buộc đi qua `validate_rel_path` + `strip_prefix(&root)` (hoặc `normalize_rel_path`) để thành `&Path` tương đối đã chuẩn hoá trước khi kiểm tra `is_git_internal_path(&Path)` và `is_secret_path(&Path, &SyncConfig)` (cấm truyền `&str` thô). `.aicomm/` nằm trong `DEFAULT_EXCLUDES` mặc định.
 
 ## 6. Ghép cặp (§6)
 
@@ -218,12 +198,15 @@ Trạng thái peer: `waiting` (đang chờ event), `working` (đang trong một 
 }
 ```
 
-Vòng đời: `proposed → accepted | declined → active → submitted → verified | rejected`.
+Vòng đời 9 trạng thái có hướng (`proposed`, `accepted`, `declined`, `active`, `blocked`, `submitted`, `verified`, `rejected`, `cancelled`), cưỡng chế đồng nhất bởi `is_valid_task_transition` ở cả `apply_task` và `task_transition`:
 
+- Tạo mới (`from == None`) chỉ hợp lệ với `proposed`.
+- Các cạnh hợp lệ: `proposed → accepted | declined | cancelled`; `accepted → active | blocked | submitted | declined | cancelled`; `active → blocked | submitted | cancelled`; `blocked → active | submitted | cancelled`; `submitted → verified | rejected | cancelled`; `rejected → proposed | accepted | active | cancelled`; `declined → proposed | cancelled`; `verified` và `cancelled` là trạng thái kết thúc. Chuyển cạnh sai → `ErrorCode::VersionUnsupported`.
 - Người nhận phải `ai_comm_lease_acquire` cho từng `owned_paths` trước khi ghi.
 - Người giao **không** sửa path trong `owned_paths` khi task đang `active` (lease bảo vệ).
 - `submitted` kèm `evidence`: danh sách `(path, blake3)`, output test, hoặc `artifact_blobs`.
-- Người kiểm (`verifier_fp`) **khác** người làm.
+- Khi chuyển sang `verified` hoặc `rejected`, `assignee_fp` phải khác rỗng và người kiểm (`verifier_fp`) **bắt buộc khác** `assignee_fp` (tự kiểm hoặc thiếu assignee → `ErrorCode::ConsentRequired`).
+- `handle_goal_frame` không tin trạng thái `completed` giả mạo từ peer: chỉ chấp nhận khi mọi subtask tồn tại cục bộ với `tasks.state == 'verified'` (hoặc `boost_sessions` cục bộ đã `concluded`).
 - `rejected` phải kèm lý do cụ thể, không được rỗng.
 
 ### 8.3 Deep Escalation — tương đương `/boost` (§9.3)
@@ -232,7 +215,7 @@ Vòng đời: `proposed → accepted | declined → active → submitted → ver
 {
   "type": "boost.request",
   "boost_id": "018f3a2e-2222-7000-8000-000000000020",
-  "question": "Vì sao reconnect QUIC làm mất chunk cuối khi resume ở 100%?",
+  "question": "Vì sao reconnect TCP/relay làm mất trạng thái đồng bộ?",
   "context_refs": [17, 23, "b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2"],
   "max_rounds": 4,
   "turn_budget": 12,
@@ -267,7 +250,7 @@ Gửi tự động, không cần agent quyết định:
 
 | Giới hạn | Giá trị | Hành vi khi vượt |
 | :--- | :--- | :--- |
-| Message / phút / peer | `30` | Từ chối, `RateLimited`, ghi audit |
+| Message / phút / peer (`author_fp`) | `30` | Kiểm tra theo `(author_fp, project_id)` sau `authorize` và trước `sync::apply` (trừ `Hello`); vượt trả `RateLimited`, ghi audit |
 | Message / giờ / project | `600` | Từ chối, telemetry `task_stalled` |
 | Vòng boost | `max_rounds`, ≤ `8` | `BudgetExhausted` |
 | Lượt boost | `turn_budget`, ≤ `30` | `BudgetExhausted` |
@@ -416,7 +399,7 @@ Không có mã thứ 13. Lỗi tầng wire ánh xạ vào bảng ở §1.
 | Cổng | Bind | Giao thức | Ai gọi |
 | :--- | :--- | :--- | :--- |
 | `8787` | `127.0.0.1` **only** | MCP Streamable HTTP tại `/mcp`; REST nội bộ `/v1/events/{arm,pending,next,ack}`, `GET /v1/tools`, `POST /v1/tools/{name}` | Plugin, `mcp-stdio-bridge.mjs` & adapter trên cùng máy |
-| `8788` | `0.0.0.0` | QUIC (chính) + TLS WebSocket (bảo hiểm) — peer transport | Peer |
+| `8788` | `0.0.0.0` | Direct length-prefixed TCP (`DirectTcpTransport`) — peer transport | Peer |
 | `8790` | `127.0.0.1` **only** | `/health` + `/metrics` | Docker healthcheck, `ai_comm_diagnostics` |
 
 Ngoài HTTP loopback, `aicomm-node mcp-stdio` (Linux/WSL/native) và `node plugin/scripts/mcp-stdio-bridge.mjs` (Windows/Docker fallback) cung cấp giao tiếp MCP JSON-RPC 2.0 qua stdin/stdout cho các agent đa nền tảng (`antigravity`, `qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`) được khai báo trong `plugin/adapters/registry.json`.

@@ -33,7 +33,10 @@ use sqlx::{Row, SqlitePool};
 pub const OUTBOX_RETENTION_DAYS: u64 = 7;
 
 /// How long SQLite waits for a competing write lock before reporting busy.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum bounded retries on `SQLITE_BUSY` / `SQLITE_LOCKED` during open/init.
+const INIT_MAX_RETRIES: usize = 5;
 
 /// What happened to an audited action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +64,12 @@ impl AuditResult {
 /// A failure from the store.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    /// SQLite returned `SQLITE_BUSY` or `SQLITE_LOCKED`; the caller may retry.
+    #[error("store busy: {0}")]
+    Busy(String),
     /// The database rejected a statement.
     #[error("database error: {0}")]
-    Sqlx(#[from] sqlx::Error),
+    Sqlx(sqlx::Error),
     /// A protocol-level refusal, e.g. a revoked peer.
     #[error("{0}")]
     Protocol(#[from] aicomm_proto::ProtoError),
@@ -90,18 +96,73 @@ pub enum StoreError {
     Corrupt(String),
 }
 
+impl From<sqlx::Error> for StoreError {
+    fn from(err: sqlx::Error) -> Self {
+        if is_sqlite_busy(&err) {
+            Self::Busy(err.to_string())
+        } else {
+            Self::Sqlx(err)
+        }
+    }
+}
+
+/// Return `true` when `err` represents SQLite lock contention (`SQLITE_BUSY` or
+/// `SQLITE_LOCKED`).
+#[must_use]
+pub fn is_sqlite_busy(err: &sqlx::Error) -> bool {
+    if let sqlx::Error::Database(db_err) = err {
+        if let Some(code) = db_err.code() {
+            if code == "5" || code == "6" {
+                return true;
+            }
+            if let Ok(num) = code.parse::<u32>() {
+                let primary = num & 0xff;
+                if primary == 5 || primary == 6 {
+                    return true;
+                }
+            }
+        }
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("database is locked") || msg.contains("database table is locked")
+}
+
+fn is_missing_table_error(err: &sqlx::Error) -> bool {
+    if let sqlx::Error::Database(db_err) = err {
+        return db_err
+            .message()
+            .to_ascii_lowercase()
+            .contains("no such table");
+    }
+    false
+}
+
 impl StoreError {
+    /// Return `true` when this failure was caused by SQLite lock contention
+    /// (`SQLITE_BUSY` or `SQLITE_LOCKED`) and may succeed on retry.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        match self {
+            Self::Busy(_) => true,
+            Self::Sqlx(err) => is_sqlite_busy(err),
+            Self::Protocol(_)
+            | Self::LeaseHeld { .. }
+            | Self::Unknown { .. }
+            | Self::Corrupt(_) => false,
+        }
+    }
+
     /// The protocol error code this failure maps onto, when it has one.
     ///
-    /// Infrastructure failures (a disk error, a missing row) return `None`:
-    /// they are not part of the twelve-code wire vocabulary and must not be
-    /// dressed up as one.
+    /// Infrastructure failures (a disk error, lock contention, a missing row)
+    /// return `None`: they are not part of the twelve-code wire vocabulary and
+    /// must not be dressed up as one.
     #[must_use]
     pub fn code(&self) -> Option<ErrorCode> {
         match self {
             Self::LeaseHeld { .. } => Some(ErrorCode::LeaseHeld),
             Self::Protocol(e) => Some(e.code),
-            Self::Sqlx(_) | Self::Unknown { .. } | Self::Corrupt(_) => None,
+            Self::Busy(_) | Self::Sqlx(_) | Self::Unknown { .. } | Self::Corrupt(_) => None,
         }
     }
 }
@@ -199,20 +260,25 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open (or create) the replica at `path`, apply the schema, and return it.
+    /// Open (or create) the replica at `path`, apply the schema if needed, and
+    /// return it.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Sqlx`] when the file cannot be opened or the
-    /// schema cannot be applied.
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Busy`] when the file
+    /// cannot be opened or the schema cannot be applied.
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
         let opts = Self::connect_options()
             .filename(path)
             .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .connect_with(opts)
-            .await?;
+        let pool = retry_on_busy(|| async {
+            SqlitePoolOptions::new()
+                .max_connections(8)
+                .connect_with(opts.clone())
+                .await
+                .map_err(StoreError::from)
+        })
+        .await?;
         Self::init(pool).await
     }
 
@@ -221,7 +287,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Sqlx`] when the connection or schema fails.
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Busy`] when the
+    /// connection or schema fails.
     pub async fn open_in_memory() -> Result<Self, StoreError> {
         let opts = Self::connect_options().filename(":memory:");
         let pool = SqlitePoolOptions::new()
@@ -240,10 +307,34 @@ impl Store {
     }
 
     async fn init(pool: SqlitePool) -> Result<Self, StoreError> {
-        let mut conn = pool.acquire().await?;
-        schema::migrate(&mut conn).await?;
-        drop(conn);
+        retry_on_busy(|| Self::check_and_migrate(&pool)).await?;
         Ok(Self { pool })
+    }
+
+    async fn check_and_migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+        let mut conn = pool.acquire().await?;
+        let version: Result<Option<String>, sqlx::Error> =
+            sqlx::query_scalar("SELECT v FROM local_device WHERE k = 'schema_version'")
+                .fetch_optional(&mut *conn)
+                .await;
+        let needs_migrate = match version {
+            Ok(Some(v)) => v != schema::SCHEMA_VERSION,
+            Ok(None) => true,
+            Err(err) => {
+                if is_sqlite_busy(&err) {
+                    return Err(StoreError::from(err));
+                }
+                if is_missing_table_error(&err) {
+                    true
+                } else {
+                    return Err(StoreError::from(err));
+                }
+            }
+        };
+        if needs_migrate {
+            schema::migrate(&mut conn).await?;
+        }
+        Ok(())
     }
 
     /// The underlying pool, for callers that need a bespoke query.
@@ -907,6 +998,31 @@ impl Store {
             Some(text) => text
                 .parse()
                 .map_err(|_| StoreError::Corrupt(format!("sequence counter {text}"))),
+        }
+    }
+}
+
+async fn retry_on_busy<T, F, Fut>(mut op: F) -> Result<T, StoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, StoreError>>,
+{
+    const BACKOFF_MS: [u64; INIT_MAX_RETRIES] = [20, 40, 80, 120, 160];
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) if err.is_busy() && attempt < INIT_MAX_RETRIES => {
+                let base_ms = BACKOFF_MS.get(attempt).copied().unwrap_or(160);
+                let jitter_ms = u64::from(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |delta| delta.subsec_millis() % 17),
+                );
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
+            }
+            Err(err) => return Err(err),
         }
     }
 }

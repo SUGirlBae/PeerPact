@@ -79,9 +79,21 @@ impl fmt::Display for WorkflowError {
 
 impl std::error::Error for WorkflowError {}
 
+fn store_error_code(err: &StoreError) -> ErrorCode {
+    if err.is_busy() {
+        ErrorCode::RateLimited
+    } else {
+        err.code().unwrap_or(ErrorCode::HashMismatch)
+    }
+}
+
+fn sqlx_to_error_code(err: sqlx::Error) -> ErrorCode {
+    store_error_code(&StoreError::from(err))
+}
+
 impl From<StoreError> for WorkflowError {
     fn from(err: StoreError) -> Self {
-        let code = err.code().unwrap_or(ErrorCode::HashMismatch);
+        let code = store_error_code(&err);
         Self::new(code, err.to_string())
     }
 }
@@ -691,11 +703,17 @@ pub async fn workflow_run(
                 "author_fp": node.device_fp,
             })
             .to_string();
+            let verifier_fp = subtask
+                .assigned_to
+                .as_deref()
+                .map(str::trim)
+                .filter(|fp| !fp.is_empty() && *fp != node.device_fp.as_str())
+                .map(|_| node.device_fp.as_str());
             sqlx::query(
                 "INSERT INTO tasks
                    (task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
                     verifier_fp, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, 'proposed', ?, ?, NULL, ?, ?)",
+                 VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?)",
             )
             .bind(&task_id)
             .bind(&project_id)
@@ -703,6 +721,7 @@ pub async fn workflow_run(
             .bind(&contract_json)
             .bind(&node.device_fp)
             .bind(subtask.assigned_to.as_deref())
+            .bind(verifier_fp)
             .bind(now)
             .bind(now)
             .execute(node.store.pool())
@@ -738,11 +757,17 @@ pub async fn workflow_run(
                     "author_fp": node.device_fp,
                 })
                 .to_string();
+                let verifier_fp = subtask
+                    .assigned_to
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|fp| !fp.is_empty() && *fp != node.device_fp.as_str())
+                    .map(|_| node.device_fp.as_str());
                 sqlx::query(
                     "INSERT INTO tasks
                        (task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
                         verifier_fp, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, 'proposed', ?, ?, NULL, ?, ?)",
+                     VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?)",
                 )
                 .bind(&task_id)
                 .bind(&project_id)
@@ -750,6 +775,7 @@ pub async fn workflow_run(
                 .bind(&contract_json)
                 .bind(&node.device_fp)
                 .bind(subtask.assigned_to.as_deref())
+                .bind(verifier_fp)
                 .bind(now)
                 .bind(now)
                 .execute(node.store.pool())
@@ -1177,8 +1203,9 @@ pub async fn boost_advance_round(
 ///
 /// # Errors
 ///
-/// * [`ErrorCode::VersionUnsupported`] if `frame` is not [`PeerFrame::Goal`] or
-///   contains an invalid `workflow_mode`.
+/// * [`ErrorCode::VersionUnsupported`] if `frame` is not [`PeerFrame::Goal`],
+///   contains an invalid `workflow_mode` or `state`, or claims `"completed"`
+///   without locally verified subtasks (or a concluded `boost` session).
 /// * Store errors on database write failure.
 pub async fn handle_goal_frame(
     node: &Node,
@@ -1200,12 +1227,14 @@ pub async fn handle_goal_frame(
         return Err(ErrorCode::VersionUnsupported);
     };
     validate_mode(workflow_mode).map_err(|e| e.code)?;
-    node.store
-        .upsert_project(project_id, project_id, None)
-        .await
-        .map_err(|err| err.code().unwrap_or(ErrorCode::HashMismatch))?;
+    if !matches!(
+        state.as_str(),
+        "open" | "active" | "blocked" | "completed" | "failed" | "cancelled"
+    ) {
+        return Err(ErrorCode::VersionUnsupported);
+    }
 
-    let subtasks: Vec<SubtaskPlan> = if subtasks_json.trim().is_empty() {
+    let mut subtasks: Vec<SubtaskPlan> = if subtasks_json.trim().is_empty() {
         Vec::new()
     } else {
         serde_json::from_str(subtasks_json).map_err(|_| ErrorCode::HashMismatch)?
@@ -1215,8 +1244,115 @@ pub async fn handle_goal_frame(
         .store
         .get_local(&goal_key(project_id, goal_id))
         .await
-        .map_err(|err| err.code().unwrap_or(ErrorCode::HashMismatch))?
+        .map_err(|err| store_error_code(&err))?
         .and_then(|raw| parse_goal_json(&raw));
+
+    if state == "completed" {
+        if workflow_mode == "boost" && subtasks.is_empty() {
+            let mut matched_boost_id: Option<String> = None;
+            if let Some(ref wf_id) = existing.as_ref().and_then(|g| g.workflow_id.clone()) {
+                if let Some(raw_wf) = node
+                    .store
+                    .get_local(&workflow_key(wf_id))
+                    .await
+                    .map_err(|err| store_error_code(&err))?
+                {
+                    if let Ok(wf) = serde_json::from_str::<WorkflowStatus>(&raw_wf) {
+                        matched_boost_id = wf.boost.map(|b| b.boost_id);
+                    }
+                }
+            }
+            let concluded = if let Some(ref boost_id) = matched_boost_id {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM boost_sessions
+                     WHERE boost_id = ? AND project_id = ? AND state = 'concluded' LIMIT 1",
+                )
+                .bind(boost_id)
+                .bind(project_id)
+                .fetch_optional(node.store.pool())
+                .await
+                .map_err(sqlx_to_error_code)?
+                .is_some()
+            } else {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM boost_sessions
+                     WHERE project_id = ? AND state = 'concluded' LIMIT 1",
+                )
+                .bind(project_id)
+                .fetch_optional(node.store.pool())
+                .await
+                .map_err(sqlx_to_error_code)?
+                .is_some()
+            };
+            if !concluded {
+                return Err(ErrorCode::VersionUnsupported);
+            }
+        } else {
+            if subtasks.is_empty() {
+                return Err(ErrorCode::VersionUnsupported);
+            }
+            for sub in &mut subtasks {
+                let Some(ref task_id) = sub.task_id else {
+                    return Err(ErrorCode::VersionUnsupported);
+                };
+                let row = sqlx::query(
+                    "SELECT state, assignee_fp, verifier_fp
+                     FROM tasks
+                     WHERE task_id = ? AND project_id = ?",
+                )
+                .bind(task_id)
+                .bind(project_id)
+                .fetch_optional(node.store.pool())
+                .await
+                .map_err(sqlx_to_error_code)?;
+                let Some(row) = row else {
+                    return Err(ErrorCode::VersionUnsupported);
+                };
+                let task_state: String = row.try_get("state").map_err(sqlx_to_error_code)?;
+                let assignee_fp: Option<String> =
+                    row.try_get("assignee_fp").map_err(sqlx_to_error_code)?;
+                let verifier_fp: Option<String> =
+                    row.try_get("verifier_fp").map_err(sqlx_to_error_code)?;
+                let (Some(assignee), Some(verifier)) = (
+                    assignee_fp
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    verifier_fp
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) else {
+                    return Err(ErrorCode::VersionUnsupported);
+                };
+                if task_state != "verified" || verifier == assignee {
+                    return Err(ErrorCode::VersionUnsupported);
+                }
+                sub.state = task_state;
+            }
+        }
+    } else {
+        for sub in &mut subtasks {
+            let local_state = if let Some(ref task_id) = sub.task_id {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT state FROM tasks WHERE task_id = ? AND project_id = ?",
+                )
+                .bind(task_id)
+                .bind(project_id)
+                .fetch_optional(node.store.pool())
+                .await
+                .map_err(sqlx_to_error_code)?
+            } else {
+                None
+            };
+            sub.state = local_state.unwrap_or_else(|| "proposed".to_owned());
+        }
+    }
+
+    node.store
+        .upsert_project(project_id, project_id, None)
+        .await
+        .map_err(|err| store_error_code(&err))?;
 
     let record = GoalRecord {
         goal_id: goal_id.clone(),
@@ -1269,13 +1405,13 @@ pub async fn handle_task_event(
         .bind(pattern)
         .fetch_all(node.store.pool())
         .await
-        .map_err(|_| ErrorCode::HashMismatch)?;
+        .map_err(sqlx_to_error_code)?;
 
     let now = aicomm_store::now_ms();
     let mut updated_goals = Vec::new();
 
     for row in rows {
-        let raw: String = row.try_get("v").map_err(|_| ErrorCode::HashMismatch)?;
+        let raw: String = row.try_get("v").map_err(sqlx_to_error_code)?;
         let Some(mut goal) = parse_goal_json(&raw) else {
             continue;
         };
@@ -1307,7 +1443,7 @@ pub async fn handle_task_event(
                 .store
                 .get_local(&workflow_key(wf_id))
                 .await
-                .map_err(|_| ErrorCode::HashMismatch)?
+                .map_err(|err| store_error_code(&err))?
             {
                 if let Ok(mut wf) = serde_json::from_str::<WorkflowStatus>(&raw_wf) {
                     wf.subtasks = goal.subtasks.clone();
@@ -1751,34 +1887,6 @@ async fn reconcile_workflow(node: &Node, status: &mut WorkflowStatus) -> Result<
     let now = aicomm_store::now_ms();
     let mut dirty = false;
 
-    if let Some(raw_goal) = node
-        .store
-        .get_local(&goal_key(&status.project_id, &status.goal_id))
-        .await?
-    {
-        if let Some(mut goal) = parse_goal_json(&raw_goal) {
-            let goal_changed = refresh_goal_subtasks_from_db(node, &mut goal).await?;
-            if goal_changed {
-                goal.updated_at = now;
-                save_goal(node, &goal).await?;
-            }
-            if status.subtasks != goal.subtasks {
-                status.subtasks = goal.subtasks.clone();
-                dirty = true;
-            }
-            if goal.state == "completed" && status.state != "completed" {
-                status.state = "completed".to_owned();
-                dirty = true;
-            } else if goal.state == "blocked" && status.state != "blocked" {
-                status.state = "blocked".to_owned();
-                dirty = true;
-            } else if goal.state == "active" && status.state == "open" {
-                status.state = "active".to_owned();
-                dirty = true;
-            }
-        }
-    }
-
     if let Some(ref mut boost) = status.boost {
         let row = sqlx::query(
             "SELECT rounds_used, max_rounds, turn_budget, state, conclusion
@@ -1812,6 +1920,45 @@ async fn reconcile_workflow(node: &Node, status: &mut WorkflowStatus) -> Result<
                 status.state = "budget_exhausted".to_owned();
                 dirty = true;
             } else if state == "active" && status.state == "open" {
+                status.state = "active".to_owned();
+                dirty = true;
+            }
+        }
+    }
+
+    let boost_is_concluded = status.mode == "boost"
+        && status
+            .boost
+            .as_ref()
+            .is_some_and(|b| b.state == "concluded");
+
+    if let Some(raw_goal) = node
+        .store
+        .get_local(&goal_key(&status.project_id, &status.goal_id))
+        .await?
+    {
+        if let Some(mut goal) = parse_goal_json(&raw_goal) {
+            let goal_changed = refresh_goal_subtasks_from_db(node, &mut goal).await?;
+            if goal_changed {
+                goal.updated_at = now;
+                save_goal(node, &goal).await?;
+            }
+            if status.subtasks != goal.subtasks {
+                status.subtasks = goal.subtasks.clone();
+                dirty = true;
+            }
+            let subtasks_verified =
+                !goal.subtasks.is_empty() && goal.subtasks.iter().all(|s| s.state == "verified");
+            if goal.state == "completed"
+                && (boost_is_concluded || subtasks_verified)
+                && status.state != "completed"
+            {
+                status.state = "completed".to_owned();
+                dirty = true;
+            } else if goal.state == "blocked" && status.state != "blocked" {
+                status.state = "blocked".to_owned();
+                dirty = true;
+            } else if goal.state == "active" && status.state == "open" {
                 status.state = "active".to_owned();
                 dirty = true;
             }

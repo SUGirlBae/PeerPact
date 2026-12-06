@@ -5,7 +5,10 @@
 use std::path::Path;
 
 use aicomm_proto::ErrorCode;
-use aicomm_sync::{detect_case_collisions, validate_rel_path, validate_rel_path_with, PathPolicy};
+use aicomm_sync::{
+    detect_case_collisions, is_git_internal_path, is_secret_path, normalize_rel_path,
+    validate_rel_path, validate_rel_path_with, PathPolicy, SyncConfig,
+};
 
 fn root() -> &'static Path {
     Path::new("/tmp/ws")
@@ -193,4 +196,137 @@ fn symlink_escaping_the_root_is_refused_before_containment_matters() {
 
     let err = validate_rel_path(dir.path(), "escape/secret").unwrap_err();
     assert_eq!(err.code, ErrorCode::SymlinkRefused);
+}
+
+#[test]
+fn git_internal_paths_block_resolved_and_trailing_dot_space_bypasses() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = PathPolicy::default();
+
+    for blocked in [
+        ".git",
+        ".git/config",
+        ".git/hooks/pre-commit",
+        ".git./config",
+        ".git../config",
+        ".git.../config",
+        ".git.../hooks/pre-commit",
+        ".git /config",
+        ".GIT./hooks/pre-commit",
+        "nested/.git./config",
+        "./.git/HEAD",
+        "sub/.git/index",
+    ] {
+        let normalized = normalize_rel_path(blocked).unwrap();
+        assert!(
+            is_git_internal_path(&normalized),
+            "normalized '{blocked}' -> {} must be blocked as git-internal",
+            normalized.display()
+        );
+        let resolved = validate_rel_path_with(dir.path(), blocked, &policy).unwrap();
+        assert!(
+            is_git_internal_path(&resolved),
+            "resolved '{blocked}' -> {} must be blocked as git-internal",
+            resolved.display()
+        );
+        let rel = resolved.strip_prefix(dir.path()).unwrap();
+        assert!(
+            is_git_internal_path(rel),
+            "stripped '{blocked}' -> {} must be blocked as git-internal",
+            rel.display()
+        );
+    }
+
+    assert_eq!(
+        normalize_rel_path(".\\.git\\config").unwrap_err().code,
+        ErrorCode::PathConflict
+    );
+
+    for allowed in [
+        "src/main.rs",
+        "docs/git.md",
+        ".gitignore",
+        ".github/workflows/ci.yml",
+        "my.git",
+    ] {
+        let normalized = normalize_rel_path(allowed).unwrap();
+        assert!(
+            !is_git_internal_path(&normalized),
+            "{allowed} should not be flagged as git-internal"
+        );
+        let resolved = validate_rel_path(dir.path(), allowed).unwrap();
+        assert!(
+            !is_git_internal_path(&resolved),
+            "{allowed} should not be flagged as git-internal"
+        );
+    }
+}
+
+#[test]
+fn secret_paths_block_aicomm_bypasses_and_secret_globs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = SyncConfig::default();
+
+    for blocked in [
+        ".aicomm",
+        ".aicomm/identity.key",
+        ".aicomm/replica.db",
+        ".aicomm./identity.key",
+        ".aicomm../identity.key",
+        ".aicomm../replica.db",
+        ".aicomm /replica.db",
+        "sub/.aicomm/state.json",
+        ".env",
+        ".env.production",
+        "config/.env.local",
+        "keys/server.key",
+        "certs/ca.pem",
+        "id_ed25519",
+    ] {
+        let normalized = normalize_rel_path(blocked).unwrap();
+        assert!(
+            is_secret_path(&normalized, &config),
+            "normalized '{blocked}' -> {} must be blocked as secret/internal",
+            normalized.display()
+        );
+        let resolved = validate_rel_path(dir.path(), blocked).unwrap();
+        assert!(
+            is_secret_path(&resolved, &config),
+            "resolved '{blocked}' -> {} must be blocked as secret/internal",
+            resolved.display()
+        );
+        let rel = resolved.strip_prefix(dir.path()).unwrap();
+        assert!(
+            is_secret_path(rel, &config),
+            "stripped '{blocked}' -> {} must be blocked as secret/internal",
+            rel.display()
+        );
+    }
+
+    assert_eq!(
+        normalize_rel_path(".\\.aicomm\\identity.key")
+            .unwrap_err()
+            .code,
+        ErrorCode::PathConflict
+    );
+
+    for allowed in [
+        "src/lib.rs",
+        "src/main.rs",
+        "docs/git.md",
+        ".gitignore",
+        ".github/workflows/ci.yml",
+        "README.md",
+    ] {
+        let normalized = normalize_rel_path(allowed).unwrap();
+        assert!(
+            !is_secret_path(&normalized, &config),
+            "{allowed} must not be flagged as secret/internal"
+        );
+        let resolved = validate_rel_path(dir.path(), allowed).unwrap();
+        assert!(
+            !is_secret_path(&resolved, &config),
+            "{allowed} must not be flagged as secret/internal"
+        );
+    }
 }

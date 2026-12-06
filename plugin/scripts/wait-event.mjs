@@ -237,13 +237,22 @@ export function render(events) {
  *
  * @param {string} method HTTP method.
  * @param {string} path Path plus query string.
- * @param {{ host?: string, port?: number, timeoutMs?: number }} options Target and deadline.
+ * @param {{ host?: string, port?: number, timeoutMs?: number, body?: unknown }} options Target and deadline.
  * @returns {Promise<unknown>} Parsed JSON body.
  */
 export function request(method, path, options = {}) {
   const host = options.host || HOST;
   const port = Number.isInteger(options.port) && options.port > 0 ? options.port : resolvePort(process.env.AI_COMM_PORT_MCP);
   const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : HOOK_TIMEOUT_MS;
+  const isPost = method.toUpperCase() === 'POST';
+  const payload = options.body !== undefined
+    ? (typeof options.body === 'string' ? options.body : JSON.stringify(options.body))
+    : (isPost ? '{}' : null);
+  const headers = { accept: 'application/json' };
+  if (payload !== null) {
+    headers['content-type'] = 'application/json';
+    headers['content-length'] = String(Buffer.byteLength(payload, 'utf8'));
+  }
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -254,7 +263,7 @@ export function request(method, path, options = {}) {
     };
 
     const req = http.request(
-      { host, port, method, path, headers: { accept: 'application/json' } },
+      { host, port, method, path, headers },
       (res) => {
         let raw = '';
         res.setEncoding('utf8');
@@ -281,7 +290,7 @@ export function request(method, path, options = {}) {
       req.destroy();
     });
     req.on('error', (err) => finish(reject, err));
-    req.end();
+    req.end(payload ?? undefined);
   });
 }
 

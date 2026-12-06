@@ -47,5 +47,6 @@ pub use manifest::{
     ManifestEntry,
 };
 pub use path_policy::{
-    detect_case_collisions, validate_rel_path, validate_rel_path_with, PathPolicy,
+    detect_case_collisions, is_git_internal_path, is_secret_path, normalize_rel_path,
+    validate_rel_path, validate_rel_path_with, PathPolicy,
 };

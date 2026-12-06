@@ -581,6 +581,7 @@ impl Node {
             "peers_online": self.peers_online(),
             "workspace_bound": self.workspace_root().is_some(),
             "listening": self.peer.listening.load(Ordering::SeqCst),
+            "dropped_events": self.events.dropped_events(),
             "ports": {
                 "mcp": self.ports.mcp_addr(),
                 "peer": self.ports.peer_addr(),
@@ -806,11 +807,26 @@ impl Node {
                     "note": "send `proof` to the host's /v1/pair/proof to finish",
                 }))
             }
-            Err(code) => mcp::err_with_hint(
-                code,
-                "the host's response did not complete the exchange",
-                "re-check the code: a wrong one fails the signature, never silently",
-            ),
+            Err(code) => {
+                if let Err(err) = self
+                    .store
+                    .audit(
+                        "user",
+                        "pair.join",
+                        Some(&response.identity.fingerprint.to_hex()),
+                        AuditResult::Denied,
+                        Some(&json!({ "code": code.as_str() }).to_string()),
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %err, "failed to record pair_join denial audit");
+                }
+                mcp::err_with_hint(
+                    code,
+                    "the host's response did not complete the exchange",
+                    "re-check the code: a wrong one fails the signature, never silently",
+                )
+            }
         }
     }
 
@@ -1288,27 +1304,64 @@ impl Node {
         if title.is_empty() {
             return mcp::err(ErrorCode::ConsentRequired, "title is required");
         }
+        let assigned_to = str_arg(args, "assigned_to")
+            .map(str::trim)
+            .filter(|fp| !fp.is_empty())
+            .map(str::to_owned);
+        let explicit_verifier = str_arg(args, "verifier_fp")
+            .map(str::trim)
+            .filter(|fp| !fp.is_empty())
+            .map(str::to_owned);
+        if let (Some(verifier), Some(assignee)) = (&explicit_verifier, &assigned_to) {
+            if verifier == assignee {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "verifier_fp must differ from assigned_to",
+                );
+            }
+        }
+        let verifier_fp: Option<String> = if let Some(verifier) = explicit_verifier {
+            Some(verifier)
+        } else {
+            assigned_to
+                .as_deref()
+                .filter(|fp| *fp != self.device_fp.as_str())
+                .map(|_| self.device_fp.clone())
+        };
         let task_id = format!("{}-{}", self.device_fp, aicomm_store::now_ms());
-        let contract = json!({
-            "task_id": task_id,
-            "title": title,
-            "owned_paths": args.get("owned_paths").cloned().unwrap_or(json!([])),
-            "acceptance": args.get("acceptance").cloned().unwrap_or(json!([])),
-            "author_fp": self.device_fp,
-        })
-        .to_string();
+        let mut contract_map = serde_json::Map::new();
+        contract_map.insert("task_id".to_owned(), json!(task_id));
+        contract_map.insert("title".to_owned(), json!(title));
+        contract_map.insert(
+            "owned_paths".to_owned(),
+            args.get("owned_paths").cloned().unwrap_or(json!([])),
+        );
+        contract_map.insert(
+            "acceptance".to_owned(),
+            args.get("acceptance").cloned().unwrap_or(json!([])),
+        );
+        if let Some(ref assignee) = assigned_to {
+            contract_map.insert("assigned_to".to_owned(), json!(assignee));
+        }
+        if let Some(ref verifier) = verifier_fp {
+            contract_map.insert("verifier_fp".to_owned(), json!(verifier));
+        }
+        contract_map.insert("author_fp".to_owned(), json!(self.device_fp));
+        let contract = Value::Object(contract_map).to_string();
         let now = aicomm_store::now_ms();
         let result = sqlx::query(
             "INSERT INTO tasks
                (task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
                 verifier_fp, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 'proposed', ?, NULL, NULL, ?, ?)",
+             VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?)",
         )
         .bind(&task_id)
         .bind(&project_id)
         .bind(&title)
         .bind(&contract)
         .bind(&self.device_fp)
+        .bind(assigned_to.as_deref())
+        .bind(verifier_fp.as_deref())
         .bind(now)
         .bind(now)
         .execute(self.store.pool())
@@ -1352,22 +1405,66 @@ impl Node {
         if next == "submitted" && evidence_val.is_none() {
             return mcp::err(ErrorCode::ConsentRequired, "evidence is required");
         }
-        let existing: Option<(String, String)> =
-            match sqlx::query_as("SELECT project_id, contract_json FROM tasks WHERE task_id = ?")
+        let requested_project = str_arg(args, "project_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let existing: Option<(String, String, String, Option<String>)> =
+            if let Some(pid) = requested_project {
+                match sqlx::query_as(
+                    "SELECT project_id, contract_json, state, assignee_fp
+                     FROM tasks WHERE project_id = ? AND task_id = ?",
+                )
+                .bind(pid)
                 .bind(&task_id)
                 .fetch_optional(self.store.pool())
                 .await
-            {
-                Ok(row) => row,
-                Err(err) => return store_error(StoreError::Sqlx(err)),
+                {
+                    Ok(row) => row,
+                    Err(err) => return store_error(StoreError::Sqlx(err)),
+                }
+            } else {
+                match sqlx::query_as(
+                    "SELECT project_id, contract_json, state, assignee_fp
+                     FROM tasks WHERE task_id = ?",
+                )
+                .bind(&task_id)
+                .fetch_optional(self.store.pool())
+                .await
+                {
+                    Ok(row) => row,
+                    Err(err) => return store_error(StoreError::Sqlx(err)),
+                }
             };
-        let Some((project_id, existing_contract_json)) = existing else {
+        let Some((project_id, existing_contract_json, current_state, assignee_fp)) = existing
+        else {
             return mcp::err_with_hint(
                 ErrorCode::NotPaired,
                 format!("no task {task_id} on this replica"),
                 "propose the task first with ai_comm_task_propose",
             );
         };
+
+        if !sync::is_valid_task_transition(Some(&current_state), next) {
+            return mcp::err(
+                ErrorCode::VersionUnsupported,
+                format!("invalid task transition {current_state} -> {next}"),
+            );
+        }
+
+        if matches!(next, "verified" | "rejected") {
+            let Some(ref assignee) = assignee_fp else {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "cannot verify or reject an unassigned task",
+                );
+            };
+            if assignee == &self.device_fp {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "verifier_fp must differ from assignee_fp",
+                );
+            }
+        }
 
         let updated_contract_json = if let Some(ev) = evidence_val {
             let mut map =
@@ -1398,6 +1495,16 @@ impl Node {
             )
             .bind(next)
             .bind(&updated_contract_json)
+            .bind(now)
+            .bind(&task_id)
+            .execute(self.store.pool())
+            .await
+        } else if matches!(next, "verified" | "rejected") {
+            sqlx::query(
+                "UPDATE tasks SET state = ?, verifier_fp = ?, updated_at = ? WHERE task_id = ?",
+            )
+            .bind(next)
+            .bind(Some(&self.device_fp))
             .bind(now)
             .bind(&task_id)
             .execute(self.store.pool())
@@ -1613,17 +1720,31 @@ impl Node {
             Ok(path) => path,
             Err(err) => return mcp::err(err.code, err.detail),
         };
+        let Ok(rel_resolved) = path.strip_prefix(&root) else {
+            return mcp::err(ErrorCode::PathEscape, "path escapes workspace root");
+        };
+        let rel_posix = rel_resolved
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(seg) => Some(seg.to_string_lossy()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
         let Ok(config) = load_config(&root) else {
             return mcp::err(
                 ErrorCode::VersionUnsupported,
                 "the workspace .aicomm-sync.toml is unreadable",
             );
         };
-        if config.is_excluded(&rel_path) {
+        if aicomm_sync::is_git_internal_path(rel_resolved)
+            || aicomm_sync::is_secret_path(rel_resolved, &config)
+            || config.is_excluded(&rel_posix)
+        {
             return mcp::err_with_hint(
                 ErrorCode::ConsentRequired,
-                format!("{rel_path} is excluded by .aicomm-sync.toml"),
-                "secrets are excluded by default; both peers must opt in",
+                format!("{rel_posix} is excluded or secret"),
+                "git internals and secrets are excluded by default",
             );
         }
         let bytes = match std::fs::read(&path) {
@@ -1631,7 +1752,7 @@ impl Node {
             Err(err) => {
                 return mcp::err(
                     ErrorCode::HashMismatch,
-                    format!("cannot read {rel_path}: {err}"),
+                    format!("cannot read {rel_posix}: {err}"),
                 )
             }
         };
@@ -1644,7 +1765,7 @@ impl Node {
             .audit(
                 "user",
                 "file.send",
-                Some(&rel_path),
+                Some(&rel_posix),
                 AuditResult::Ok,
                 Some(&format!("{{\"blake3\":\"{hash}\"}}")),
             )
@@ -1659,7 +1780,7 @@ impl Node {
         let frame = PeerFrame::Blob {
             project_id: self.active_project(),
             hash: hash.clone(),
-            rel_path: rel_path.clone(),
+            rel_path: rel_posix.clone(),
             size_bytes: bytes.len() as u64,
             bytes_hex: String::new(),
         };
@@ -1668,7 +1789,7 @@ impl Node {
             tracing::debug!(code = code.as_str(), "file offer stayed in the outbox");
         }
         mcp::ok(json!({
-            "rel_path": rel_path,
+            "rel_path": rel_posix,
             "blake3": hash,
             "size_bytes": bytes.len(),
         }))
@@ -1689,6 +1810,28 @@ impl Node {
             Ok(path) => path,
             Err(err) => return mcp::err(err.code, err.detail),
         };
+        let Ok(rel_resolved) = target.strip_prefix(&root) else {
+            return mcp::err(ErrorCode::PathEscape, "path escaped workspace root");
+        };
+        let cfg = load_config(&root).unwrap_or_default();
+        let rel_posix = rel_resolved
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(seg) => Some(seg.to_string_lossy()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if aicomm_sync::is_git_internal_path(rel_resolved)
+            || aicomm_sync::is_secret_path(rel_resolved, &cfg)
+            || cfg.is_excluded(&rel_posix)
+        {
+            return mcp::err_with_hint(
+                ErrorCode::ConsentRequired,
+                format!("{rel_posix} is blocked by workspace path policy"),
+                "git internals, secrets, and excluded paths cannot be fetched",
+            );
+        }
         let bytes = match self.blobs.get(&hash) {
             Ok(bytes) => bytes,
             Err(err) => return mcp::err(err.code, err.detail),
@@ -2230,6 +2373,7 @@ impl Node {
             "health": "ok",
             "killed": self.kill_switch.is_engaged(),
             "queue_depth": self.events.len(),
+            "dropped_events": self.events.dropped_events(),
             "blobs": self.blobs.list().map(|list| list.len()).unwrap_or(0),
             "peers_online": self.peers_online(),
             "transport": kind.map(TransportKind::as_str),
@@ -3326,18 +3470,25 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns the codes above, plus whatever [`sync::apply`] reports when a body is
-    /// malformed or its blob escapes the workspace.
+    /// Returns [`ErrorCode::Killed`] when the kill switch is engaged,
+    /// [`ErrorCode::ConsentRequired`] when the sender's role is invalid or
+    /// forbidden for the frame kind, [`ErrorCode::RateLimited`] when the peer
+    /// exceeds the per-minute or per-hour quota, the session errors above, and
+    /// whatever [`sync::apply`] reports when a body is malformed or its blob
+    /// escapes the workspace.
     pub async fn handle_inbound_frame(
         &self,
         frame: &SealedFrame,
     ) -> Result<InboundOutcome, ErrorCode> {
+        if self.kill_switch.is_engaged() {
+            return Err(ErrorCode::Killed);
+        }
         let sender = frame.header.sender.clone();
         let own = self.fingerprint();
         // The cipher and the pin are read under the lock, then the lock is dropped
         // before any await. `Session` is not `Clone`, so the opened result is what
         // leaves the critical section — never the guard.
-        let opened = {
+        let (opened, role_str, session_project) = {
             let Ok(mut state) = self.peer.state.lock() else {
                 return Err(ErrorCode::NotPaired);
             };
@@ -3346,15 +3497,63 @@ impl Node {
             };
             let peer_identity = session.identity.clone();
             let session_state = session.state;
+            let role_str = session.role.clone();
+            let session_project = session.project_id.clone();
             let Some(cipher) = session.session.as_mut() else {
                 return Err(match session_state {
                     SessionState::Revoked => ErrorCode::PeerRevoked,
                     _ => ErrorCode::NotPaired,
                 });
             };
-            open_frame(cipher, session_state, &peer_identity, &own, frame)?
+            let opened = open_frame(cipher, session_state, &peer_identity, &own, frame)?;
+            (opened, role_str, session_project)
         };
-        let _saved = self.save_peer_session(&sender).await;
+        if let Err(code) = self.save_peer_session(&sender).await {
+            tracing::debug!(
+                code = code.as_str(),
+                sender = %sender,
+                "failed to persist peer session after opening frame"
+            );
+        }
+        let auth_res = PeerRole::parse(&role_str).and_then(|role| {
+            authorize(
+                role,
+                &opened.body,
+                &opened.header.project_id,
+                &session_project,
+                &self.kill_switch,
+            )
+        });
+        if let Err(code) = auth_res {
+            let detail = json!({
+                "sender": sender,
+                "role": role_str,
+                "session_project": session_project,
+                "header_project": opened.header.project_id,
+                "frame_project": opened.body.project_id(),
+                "code": code.as_str(),
+            })
+            .to_string();
+            if let Err(err) = self
+                .store
+                .audit(
+                    "peer",
+                    "frame.authorize",
+                    Some(&sender),
+                    AuditResult::Denied,
+                    Some(&detail),
+                )
+                .await
+            {
+                tracing::warn!(error = %err, sender = %sender, "failed to record denied frame audit");
+            }
+            return Err(code);
+        }
+        if !matches!(opened.body, PeerFrame::Hello { .. }) {
+            self.rate_limiter
+                .admit(&sender, &session_project, aicomm_store::now_ms())
+                .map_err(|_| ErrorCode::RateLimited)?;
+        }
         sync::apply(self, &sender, &opened.body).await
     }
 
@@ -3511,6 +3710,22 @@ impl Node {
             state.host_request = Some(request.clone());
             state.pending = Some(pending);
         }
+        if let Err(code) = answered {
+            if let Err(err) = self
+                .store
+                .audit(
+                    "peer",
+                    "pair.host",
+                    Some(&request.identity.fingerprint.to_hex()),
+                    AuditResult::Denied,
+                    Some(&json!({ "code": code.as_str() }).to_string()),
+                )
+                .await
+            {
+                tracing::warn!(error = %err, "failed to record host_pair_answer denial audit");
+            }
+            return Err(code);
+        }
         answered
     }
 
@@ -3610,6 +3825,19 @@ impl Node {
                 if let Ok(mut state) = self.peer.state.lock() {
                     state.host_request = None;
                 }
+                if let Err(err) = self
+                    .store
+                    .audit(
+                        "peer",
+                        "pair.host",
+                        Some(&request.identity.fingerprint.to_hex()),
+                        AuditResult::Denied,
+                        Some(&json!({ "code": code.as_str() }).to_string()),
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %err, "failed to audit host_pair_complete denial");
+                }
                 Err(code)
             }
         }
@@ -3674,17 +3902,71 @@ fn github_endpoints() -> GithubEndpoints {
     }
 }
 
-/// The stable name of a transport state.
+/// Role granted to a paired peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerRole {
+    /// Full control over the bound project.
+    Owner,
+    /// Can collaborate (post, manage tasks, write workspace files).
+    Collaborator,
+    /// Read-only participant; may only exchange `Hello` re-key frames.
+    Observer,
+}
+
+impl PeerRole {
+    /// Parse a role string (`"owner"`, `"collaborator"`, or `"observer"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::ConsentRequired`] if `raw` is not a recognized role.
+    pub fn parse(raw: &str) -> Result<Self, ErrorCode> {
+        match raw {
+            "owner" => Ok(Self::Owner),
+            "collaborator" => Ok(Self::Collaborator),
+            "observer" => Ok(Self::Observer),
+            _ => Err(ErrorCode::ConsentRequired),
+        }
+    }
+}
+
+impl std::str::FromStr for PeerRole {
+    type Err = ErrorCode;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Authorize an opened inbound frame against the session's bound
+/// project, role, and kill switch before [`sync::apply`].
 ///
-/// `TransportState::kind()` is `None` for both `Probing` and `OfflineOutbox`, so it
-/// cannot name them; `ai_comm_status` must distinguish "no path proven yet" from
-/// "every path is down", which is the difference between a start-up and an outage.
+/// # Errors
+///
+/// * [`ErrorCode::Killed`] if the kill switch is engaged.
+/// * [`ErrorCode::NotPaired`] if `header_project_id` or `frame.project_id()`
+///   does not match `bound_project_id`.
+/// * [`ErrorCode::ConsentRequired`] if `role` is not permitted to send `frame`.
+pub fn authorize(
+    role: PeerRole,
+    frame: &PeerFrame,
+    header_project_id: &str,
+    bound_project_id: &str,
+    kill_switch: &KillSwitch,
+) -> Result<(), ErrorCode> {
+    kill_switch.guard().map_err(|_| ErrorCode::Killed)?;
+    if header_project_id != bound_project_id || frame.project_id() != bound_project_id {
+        return Err(ErrorCode::NotPaired);
+    }
+    if role == PeerRole::Observer && !matches!(frame, PeerFrame::Hello { .. }) {
+        return Err(ErrorCode::ConsentRequired);
+    }
+    Ok(())
+}
+
+/// The stable name of a transport state.
 #[must_use]
 fn transport_name(state: TransportState) -> &'static str {
     match state {
-        TransportState::Probing => "probing",
-        TransportState::DirectQuic => "direct_quic",
-        TransportState::RelayQuic => "relay_quic",
         TransportState::TunnelWsHttp => "tunnel_ws_http",
         TransportState::RelayWsHttp => "relay_ws_http",
         TransportState::OfflineOutbox => "offline_outbox",
@@ -3719,6 +4001,13 @@ fn bootstrap_json(outcome: &BootstrapOutcome, telemetry: &str) -> Value {
 
 /// A stored error rendered as a tool result.
 fn store_error(err: StoreError) -> Value {
+    if err.is_busy() {
+        return mcp::err_with_hint(
+            ErrorCode::RateLimited,
+            err.to_string(),
+            "database is busy; retry shortly",
+        );
+    }
     match err.code() {
         Some(code) => mcp::err(code, err.to_string()),
         None => mcp::err(ErrorCode::HashMismatch, err.to_string()),
@@ -4137,5 +4426,297 @@ mod tests {
             std::fs::read(ws_b.join("hello.txt")).unwrap(),
             b"sync-body-v1"
         );
+    }
+
+    #[tokio::test]
+    async fn authorize_and_inbound_frame_enforce_kill_project_role_and_rate_limit() {
+        use aicomm_crypto::session::{InitiatorHandshake, ResponderHandshake};
+
+        assert_eq!(PeerRole::parse("owner"), Ok(PeerRole::Owner));
+        assert_eq!(PeerRole::parse("collaborator"), Ok(PeerRole::Collaborator));
+        assert_eq!(PeerRole::parse("observer"), Ok(PeerRole::Observer));
+        assert_eq!(PeerRole::parse("admin"), Err(ErrorCode::ConsentRequired));
+
+        let ks = KillSwitch::new();
+        let board = PeerFrame::Board {
+            project_id: "p1".into(),
+            channel: "general".into(),
+            msg_id: "m1".into(),
+            text: "hi".into(),
+            seq: Some(1),
+        };
+        let hello = PeerFrame::Hello {
+            project_id: "p1".into(),
+            ephemeral_key: "11".repeat(32),
+            signature: "aa".repeat(64),
+        };
+        assert_eq!(
+            authorize(PeerRole::Observer, &hello, "p1", "p1", &ks),
+            Ok(())
+        );
+        assert_eq!(
+            authorize(PeerRole::Observer, &board, "p1", "p1", &ks),
+            Err(ErrorCode::ConsentRequired)
+        );
+        assert_eq!(
+            authorize(PeerRole::Collaborator, &board, "p2", "p1", &ks),
+            Err(ErrorCode::NotPaired)
+        );
+        ks.engage();
+        assert_eq!(
+            authorize(PeerRole::Owner, &board, "p1", "p1", &ks),
+            Err(ErrorCode::Killed)
+        );
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = Store::open(&dir_a.path().join("a.db")).await.unwrap();
+        let store_b = Store::open(&dir_b.path().join("b.db")).await.unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let pub_a = id_a.public();
+        let pub_b = id_b.public();
+        let fp_a = id_a.fingerprint();
+        let fp_b = id_b.fingerprint();
+
+        let init = InitiatorHandshake::start(&id_a, &fp_b);
+        let resp = ResponderHandshake::answer(&id_b, &fp_a, init.public_key()).unwrap();
+        let mut sess_a = init.finish(resp.public_key()).unwrap();
+        let sess_b = resp.finish().unwrap();
+
+        let node_b = Node::with_identity(
+            store_b,
+            Ports::default(),
+            id_b,
+            None,
+            dir_b.path().join("blobs"),
+        )
+        .unwrap();
+        let _keep_store_a = store_a;
+        node_b.install_persisted_session(&pub_a, "p1", "observer", sess_b);
+
+        // 1. Kill switch rejects before decrypt/audit (without advancing receiver counter).
+        let snap_before_kill = sess_a.snapshot();
+        node_b.kill_switch.engage();
+        let sealed_obs = seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 1, 1000, &board).unwrap();
+        assert_eq!(
+            node_b.handle_inbound_frame(&sealed_obs).await.unwrap_err(),
+            ErrorCode::Killed
+        );
+        assert!(node_b.store.audit_tail(10).await.unwrap().is_empty());
+
+        // 2. Observer cannot post Board; audit records Denied.
+        let mut sess_a = Session::from_snapshot(&snap_before_kill);
+        node_b.kill_switch.release();
+        let sealed_obs2 = seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 1, 1001, &board).unwrap();
+        assert_eq!(
+            node_b.handle_inbound_frame(&sealed_obs2).await.unwrap_err(),
+            ErrorCode::ConsentRequired
+        );
+        let audits = node_b.store.audit_tail(10).await.unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].result, AuditResult::Denied.as_str());
+
+        // 3. Collaborator mismatched project is rejected; 31st post is RateLimited.
+        {
+            let mut state = node_b.peer.state.lock().unwrap();
+            state
+                .sessions
+                .get_mut(&pub_a.fingerprint.to_hex())
+                .unwrap()
+                .role = "collaborator".into();
+        }
+        let wrong_proj = PeerFrame::Board {
+            project_id: "p-other".into(),
+            channel: "general".into(),
+            msg_id: "m-bad".into(),
+            text: "bad".into(),
+            seq: Some(1),
+        };
+        let sealed_bad_proj =
+            seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 2, 1002, &wrong_proj).unwrap();
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&sealed_bad_proj)
+                .await
+                .unwrap_err(),
+            ErrorCode::NotPaired
+        );
+
+        for i in 0..MSG_PER_MIN_PER_PEER {
+            let msg = PeerFrame::Board {
+                project_id: "p1".into(),
+                channel: "general".into(),
+                msg_id: format!("m-{i}"),
+                text: "ok".into(),
+                seq: Some(i64::from(i) + 1),
+            };
+            let s = seal_frame(
+                &mut sess_a,
+                &id_a,
+                &fp_b,
+                "p1",
+                u64::from(i) + 3,
+                1003 + i64::from(i),
+                &msg,
+            )
+            .unwrap();
+            node_b.handle_inbound_frame(&s).await.unwrap();
+        }
+        let msg_31 = PeerFrame::Board {
+            project_id: "p1".into(),
+            channel: "general".into(),
+            msg_id: "m-31".into(),
+            text: "too-many".into(),
+            seq: Some(31),
+        };
+        let s31 = seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 33, 2000, &msg_31).unwrap();
+        assert_eq!(
+            node_b.handle_inbound_frame(&s31).await.unwrap_err(),
+            ErrorCode::RateLimited
+        );
+        let _ = pub_b;
+    }
+
+    #[tokio::test]
+    async fn task_propose_and_verify_enforce_transitions_and_distinct_verifier() {
+        let node = node().await;
+
+        let bad_propose = node
+            .call(
+                "ai_comm_task_propose",
+                &json!({
+                    "project_id": "p1",
+                    "title": "bad",
+                    "assigned_to": "peer-x",
+                    "verifier_fp": "peer-x"
+                }),
+            )
+            .await;
+        assert_eq!(
+            mcp::error_code(&bad_propose),
+            Some(ErrorCode::ConsentRequired)
+        );
+
+        let proposed = node
+            .call(
+                "ai_comm_task_propose",
+                &json!({"project_id": "p1", "title": "work", "assigned_to": "peer-b"}),
+            )
+            .await;
+        assert!(mcp::is_ok(&proposed));
+        let task_id = proposed["data"]["task_id"].as_str().unwrap().to_owned();
+        let verifier: Option<String> =
+            sqlx::query_scalar("SELECT verifier_fp FROM tasks WHERE task_id = ?")
+                .bind(&task_id)
+                .fetch_one(node.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(verifier.as_deref(), Some(node.device_fp.as_str()));
+
+        // Direct proposed -> verified is rejected.
+        let skip = node
+            .call("ai_comm_task_verify", &json!({"task_id": task_id}))
+            .await;
+        assert_eq!(mcp::error_code(&skip), Some(ErrorCode::VersionUnsupported));
+
+        // Self-accept + submit + self-verify is rejected.
+        let p2 = node
+            .call(
+                "ai_comm_task_propose",
+                &json!({"project_id": "p1", "title": "self-work"}),
+            )
+            .await;
+        let t2 = p2["data"]["task_id"].as_str().unwrap().to_owned();
+        assert!(mcp::is_ok(
+            &node
+                .call("ai_comm_task_accept", &json!({"task_id": t2}))
+                .await
+        ));
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "ai_comm_task_submit",
+                    &json!({"task_id": t2, "evidence": "ok"})
+                )
+                .await
+        ));
+        let self_verify = node
+            .call("ai_comm_task_verify", &json!({"task_id": t2}))
+            .await;
+        assert_eq!(
+            mcp::error_code(&self_verify),
+            Some(ErrorCode::ConsentRequired)
+        );
+    }
+
+    #[tokio::test]
+    async fn file_fetch_enforces_relative_policy_without_false_positive_on_target_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("target").join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open(&dir.path().join("replica.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            Some(ws.clone()),
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+        let hash = node.blobs.put(b"hello-ok").unwrap();
+
+        let ok_res = node
+            .call(
+                "ai_comm_file_fetch",
+                &json!({"hash": hash, "rel_path": "src/main.rs"}),
+            )
+            .await;
+        assert!(mcp::is_ok(&ok_res), "{ok_res}");
+        assert_eq!(std::fs::read(ws.join("src/main.rs")).unwrap(), b"hello-ok");
+
+        for blocked in [
+            ".git/config",
+            ".git./config",
+            ".aicomm./identity.key",
+            ".env",
+        ] {
+            let res = node
+                .call(
+                    "ai_comm_file_fetch",
+                    &json!({"hash": hash, "rel_path": blocked}),
+                )
+                .await;
+            assert_eq!(
+                mcp::error_code(&res),
+                Some(ErrorCode::ConsentRequired),
+                "expected ConsentRequired for {blocked}, got {res}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_and_diagnostics_surface_dropped_events_and_store_busy_maps_to_rate_limited() {
+        let node = node().await;
+        for i in 0..(crate::events::EVENT_QUEUE_CAPACITY + 3) {
+            node.events.push(Event {
+                seq: i64::try_from(i + 1).unwrap(),
+                project_id: "p1".into(),
+                channel_id: "p1:general".into(),
+                kind: "board.post".into(),
+                author_fp: "peer-a".into(),
+                author_name: "peer-a".into(),
+                body: "x".into(),
+                received_at: 1000,
+            });
+        }
+        let st = node.call("ai_comm_status", &json!({})).await;
+        assert_eq!(st["data"]["dropped_events"], 3);
+        let diag = node.call("ai_comm_diagnostics", &json!({})).await;
+        assert_eq!(diag["data"]["dropped_events"], 3);
+
+        let busy_val = store_error(StoreError::Busy("database is locked".into()));
+        assert_eq!(mcp::error_code(&busy_val), Some(ErrorCode::RateLimited));
+        assert_eq!(busy_val["error"]["hint"], "database is busy; retry shortly");
     }
 }

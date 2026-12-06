@@ -12,7 +12,7 @@
 //! `ai_comm_board_read(since_seq)` instead.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,7 @@ struct Inner {
     events: std::sync::Mutex<VecDeque<Event>>,
     notify: Notify,
     seq: AtomicI64,
+    dropped_events: AtomicU64,
 }
 
 impl Default for EventQueue {
@@ -71,6 +72,7 @@ impl EventQueue {
                 events: std::sync::Mutex::new(VecDeque::new()),
                 notify: Notify::new(),
                 seq: AtomicI64::new(0),
+                dropped_events: AtomicU64::new(0),
             }),
         }
     }
@@ -93,12 +95,20 @@ impl EventQueue {
     /// Push an event and wake every waiter.
     pub fn push(&self, event: Event) {
         if let Ok(mut queue) = self.inner.events.lock() {
-            if queue.len() >= EVENT_QUEUE_CAPACITY {
+            while queue.len() >= EVENT_QUEUE_CAPACITY {
                 queue.pop_front();
+                self.inner.dropped_events.fetch_add(1, Ordering::Relaxed);
             }
             queue.push_back(event);
         }
         self.inner.notify.notify_waiters();
+    }
+
+    /// Total number of oldest events evicted because the queue reached
+    /// [`EVENT_QUEUE_CAPACITY`].
+    #[must_use]
+    pub fn dropped_events(&self) -> u64 {
+        self.inner.dropped_events.load(Ordering::Relaxed)
     }
 
     /// Every event queued after `since_seq`, oldest first, without removing them.
@@ -206,6 +216,17 @@ mod tests {
         }
         assert_eq!(queue.len(), EVENT_QUEUE_CAPACITY);
         assert_eq!(queue.pending(0).first().map(|e| e.seq), Some(6));
+    }
+
+    #[test]
+    fn dropped_events_counts_evictions() {
+        let queue = EventQueue::new();
+        assert_eq!(queue.dropped_events(), 0);
+        for seq in 1..=(EVENT_QUEUE_CAPACITY as i64 + 5) {
+            queue.push(event(seq));
+        }
+        assert_eq!(queue.len(), EVENT_QUEUE_CAPACITY);
+        assert_eq!(queue.dropped_events(), 5);
     }
 
     #[test]

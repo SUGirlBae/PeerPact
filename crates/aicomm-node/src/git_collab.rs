@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use aicomm_proto::{ErrorCode, ProtoError, MAX_CONTROL_FRAME_BYTES};
 use aicomm_store::AuditResult;
-use aicomm_sync::{load_config, validate_rel_path, SyncConfig};
+use aicomm_sync::{
+    is_git_internal_path, is_secret_path, load_config, normalize_rel_path, validate_rel_path,
+    SyncConfig,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::peer::frame::PeerFrame;
@@ -447,46 +450,27 @@ fn ensure_git_repo(root: &Path) -> Result<(), ProtoError> {
     Ok(())
 }
 
-/// Whether `rel_path` refers to internal `.git` metadata (such as `.git/config`).
-fn is_git_internal_path(rel_path: &str) -> bool {
-    let trimmed = rel_path.trim_start_matches("./");
-    trimmed == ".git" || trimmed.starts_with(".git/") || trimmed.contains("/.git/")
-}
-
-/// Whether `rel_path` matches default or configured secret patterns.
-fn is_secret_path(rel_path: &str, config: &SyncConfig) -> bool {
-    let trimmed = rel_path.trim_start_matches("./");
-    let default_cfg = SyncConfig::default();
-    if default_cfg.is_excluded(trimmed) {
-        return true;
-    }
-    let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if basename == ".env" || basename.starts_with(".env.") {
-        return true;
-    }
-    config.secrets.patterns.iter().any(|pat| {
-        aicomm_sync::config::glob_match(pat.trim(), basename)
-            || aicomm_sync::config::glob_match(pat.trim(), trimmed)
-    })
-}
-
-/// Validate a relative path before committing.
+/// Validate a resolved relative path before committing.
 fn check_commit_path(
-    rel_path: &str,
+    rel_resolved: &Path,
     config: &SyncConfig,
     allow_secret_consent: bool,
 ) -> Result<(), ProtoError> {
-    if is_git_internal_path(rel_path) {
-        return Err(ProtoError::new(
-            ErrorCode::ConsentRequired,
-            format!("refusing to stage internal git path '{rel_path}'"),
-        ));
-    }
-    if !allow_secret_consent && is_secret_path(rel_path, config) {
+    if is_git_internal_path(rel_resolved) {
         return Err(ProtoError::new(
             ErrorCode::ConsentRequired,
             format!(
-                "refusing to stage secret/excluded path '{rel_path}' without allow_secret_consent=true"
+                "refusing to stage internal git path '{}'",
+                rel_resolved.display()
+            ),
+        ));
+    }
+    if !allow_secret_consent && is_secret_path(rel_resolved, config) {
+        return Err(ProtoError::new(
+            ErrorCode::ConsentRequired,
+            format!(
+                "refusing to stage secret/excluded path '{}' without allow_secret_consent=true",
+                rel_resolved.display()
             ),
         ));
     }
@@ -611,14 +595,23 @@ pub fn git_diff(root: &Path, opts: GitDiffOpts) -> Result<GitDiff, ProtoError> {
 
     let mut validated_paths = Vec::with_capacity(opts.paths.len());
     for rel in &opts.paths {
-        let _abs = validate_rel_path(root, rel)?;
-        let clean = rel.trim_start_matches("./").to_owned();
-        if is_git_internal_path(&clean) {
+        let abs = validate_rel_path(root, rel)?;
+        let rel_resolved = abs.strip_prefix(root).map_err(|_| {
+            ProtoError::new(
+                ErrorCode::PathEscape,
+                format!("path '{rel}' escapes workspace root"),
+            )
+        })?;
+        if is_git_internal_path(rel_resolved) {
             return Err(ProtoError::new(
                 ErrorCode::ConsentRequired,
-                format!("refusing to diff internal git path '{clean}'"),
+                format!(
+                    "refusing to diff internal git path '{}'",
+                    rel_resolved.display()
+                ),
             ));
         }
+        let clean = rel.trim_start_matches("./").to_owned();
         validated_paths.push(clean);
     }
 
@@ -849,11 +842,13 @@ pub fn git_commit(root: &Path, opts: GitCommitOpts) -> Result<GitCommitResult, P
         // Check tracked modified files and already-staged files before mutating the index.
         let tracked_mod = list_nul_paths(root, &["diff", "--name-only", "-z"])?;
         for path in &tracked_mod {
-            check_commit_path(path, &config, opts.allow_secret_consent)?;
+            let rel_resolved = normalize_rel_path(path)?;
+            check_commit_path(&rel_resolved, &config, opts.allow_secret_consent)?;
         }
         let already_staged = list_nul_paths(root, &["diff", "--cached", "--name-only", "-z"])?;
         for path in &already_staged {
-            check_commit_path(path, &config, opts.allow_secret_consent)?;
+            let rel_resolved = normalize_rel_path(path)?;
+            check_commit_path(&rel_resolved, &config, opts.allow_secret_consent)?;
         }
 
         let stage_out = run_git(root, &["add", "-u"])?;
@@ -866,9 +861,15 @@ pub fn git_commit(root: &Path, opts: GitCommitOpts) -> Result<GitCommitResult, P
     } else {
         let mut clean_paths = Vec::with_capacity(opts.paths.len());
         for rel in &opts.paths {
-            let _abs = validate_rel_path(root, rel)?;
+            let abs = validate_rel_path(root, rel)?;
+            let rel_resolved = abs.strip_prefix(root).map_err(|_| {
+                ProtoError::new(
+                    ErrorCode::PathEscape,
+                    format!("path '{rel}' escapes workspace root"),
+                )
+            })?;
+            check_commit_path(rel_resolved, &config, opts.allow_secret_consent)?;
             let clean = rel.trim_start_matches("./").to_owned();
-            check_commit_path(&clean, &config, opts.allow_secret_consent)?;
             clean_paths.push(clean);
         }
         let mut args: Vec<&str> = Vec::with_capacity(2 + clean_paths.len());
@@ -888,7 +889,8 @@ pub fn git_commit(root: &Path, opts: GitCommitOpts) -> Result<GitCommitResult, P
 
     let committed_paths = list_nul_paths(root, &["diff", "--cached", "--name-only", "-z"])?;
     for path in &committed_paths {
-        check_commit_path(path, &config, opts.allow_secret_consent)?;
+        let rel_resolved = normalize_rel_path(path)?;
+        check_commit_path(&rel_resolved, &config, opts.allow_secret_consent)?;
     }
     if committed_paths.is_empty() {
         return Err(ProtoError::new(
@@ -1885,8 +1887,14 @@ fn check_patch_rel_path(root: &Path, rel: &str, config: &SyncConfig) -> Result<(
     if rel == "/dev/null" {
         return Ok(());
     }
-    let _abs = validate_rel_path(root, rel)?;
-    if is_git_internal_path(rel) || is_secret_path(rel, config) {
+    let abs = validate_rel_path(root, rel)?;
+    let rel_resolved = abs.strip_prefix(root).map_err(|_| {
+        ProtoError::new(
+            ErrorCode::PathEscape,
+            format!("path '{rel}' escapes workspace root"),
+        )
+    })?;
+    if is_git_internal_path(rel_resolved) || is_secret_path(rel_resolved, config) {
         return Err(ProtoError::new(
             ErrorCode::ConsentRequired,
             format!("patch references excluded/secret path '{rel}'"),

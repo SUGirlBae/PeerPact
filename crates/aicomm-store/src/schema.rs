@@ -8,6 +8,9 @@ use sqlx::{Connection, Executor};
 
 use crate::StoreError;
 
+/// Current schema version recorded in `local_device` under `'schema_version'`.
+pub const SCHEMA_VERSION: &str = "1";
+
 /// The embedded `schema.sql` text.
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
@@ -32,11 +35,19 @@ pub const TABLES: [&str; 13] = [
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::Sqlx`] if any statement fails. The whole script runs in
-/// one transaction, so a partial schema is never left behind.
+/// Returns [`StoreError::Sqlx`] or [`StoreError::Busy`] if any statement fails.
+/// The whole script runs in one transaction, so a partial schema is never left
+/// behind.
 pub async fn migrate(conn: &mut sqlx::SqliteConnection) -> Result<(), StoreError> {
     let mut tx = conn.begin().await?;
     tx.execute(SCHEMA_SQL).await?;
+    sqlx::query(
+        "INSERT INTO local_device (k, v) VALUES ('schema_version', ?)
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+    )
+    .bind(SCHEMA_VERSION)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

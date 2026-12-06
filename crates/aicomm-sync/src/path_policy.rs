@@ -24,6 +24,8 @@ use std::path::{Component, Path, PathBuf};
 
 use aicomm_proto::{ErrorCode, ProtoError};
 
+use crate::config::{glob_match, SyncConfig};
+
 /// The seven characters Windows forbids in a filename.
 pub const WINDOWS_FORBIDDEN: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
@@ -296,6 +298,66 @@ pub fn is_plain_relative(rel_path: &str) -> bool {
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// Normalize a relative POSIX path using the cross-OS path policy (trimming
+/// trailing dots and spaces per segment without checking symlinks on disk).
+///
+/// # Errors
+///
+/// See [`validate_rel_path_with`].
+pub fn normalize_rel_path(rel_path: &str) -> Result<PathBuf, ProtoError> {
+    validate_rel_path_with(
+        Path::new(""),
+        rel_path,
+        &PathPolicy {
+            refuse_symlinks: false,
+            trim_trailing: true,
+        },
+    )
+}
+
+/// Return `true` if `resolved_path` targets `.git` or anything inside `.git/`.
+#[must_use]
+pub fn is_git_internal_path(resolved_path: &Path) -> bool {
+    resolved_path.components().any(|component| match component {
+        Component::Normal(seg) => seg.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git")),
+        _ => false,
+    })
+}
+
+/// Return `true` if `resolved_path` targets `.aicomm/` internal state paths or
+/// matches a secret-file pattern in `config`.
+#[must_use]
+pub fn is_secret_path(resolved_path: &Path, config: &SyncConfig) -> bool {
+    let mut segments = Vec::new();
+    for component in resolved_path.components() {
+        if let Component::Normal(seg) = component {
+            if seg
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(".aicomm"))
+            {
+                return true;
+            }
+            segments.push(seg.to_string_lossy());
+        }
+    }
+    if segments.is_empty() {
+        return false;
+    }
+    let rel_str = segments.join("/");
+    let default_cfg = SyncConfig::default();
+    if default_cfg.is_excluded(&rel_str) {
+        return true;
+    }
+    let basename = rel_str.rsplit('/').next().unwrap_or(&rel_str);
+    if basename == ".env" || basename.starts_with(".env.") {
+        return true;
+    }
+    config.secrets.patterns.iter().any(|pat| {
+        let pat = pat.trim();
+        !pat.is_empty() && (glob_match(pat, basename) || glob_match(pat, &rel_str))
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -420,5 +482,98 @@ mod tests {
         assert!(!is_plain_relative("/abs"));
         assert!(!is_plain_relative("a\\b"));
         assert!(!is_plain_relative(""));
+    }
+
+    #[test]
+    fn git_internal_path_blocks_git_and_trailing_dot_space_bypasses() {
+        let root = Path::new("/tmp/ws");
+        for raw in [
+            ".git",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".git./config",
+            ".git../config",
+            ".git.../config",
+            ".git.../hooks/pre-commit",
+            ".git /config",
+            ".GIT./hooks/pre-commit",
+            "nested/.git./config",
+            "./.git/config",
+        ] {
+            let normalized = normalize_rel_path(raw).unwrap();
+            assert!(
+                is_git_internal_path(&normalized),
+                "normalized '{raw}' -> {} must be blocked",
+                normalized.display()
+            );
+            let resolved = validate_rel_path_with(root, raw, &PathPolicy::default()).unwrap();
+            assert!(
+                is_git_internal_path(&resolved),
+                "resolved '{raw}' -> {} must be blocked",
+                resolved.display()
+            );
+            let stripped = resolved.strip_prefix(root).unwrap();
+            assert!(is_git_internal_path(stripped));
+        }
+
+        for safe in [
+            "src/main.rs",
+            "docs/git.md",
+            ".gitignore",
+            ".github/workflows/ci.yml",
+        ] {
+            let normalized = normalize_rel_path(safe).unwrap();
+            assert!(!is_git_internal_path(&normalized), "{safe} must be allowed");
+            let resolved = validate_rel_path(root, safe).unwrap();
+            assert!(!is_git_internal_path(&resolved), "{safe} must be allowed");
+        }
+    }
+
+    #[test]
+    fn secret_path_blocks_aicomm_trailing_dot_space_and_patterns() {
+        let root = Path::new("/tmp/ws");
+        let mut cfg = SyncConfig::default();
+        cfg.secrets.patterns.push("*.secret".to_owned());
+
+        for raw in [
+            ".aicomm",
+            ".aicomm/identity.key",
+            ".aicomm./identity.key",
+            ".aicomm../identity.key",
+            ".aicomm../replica.db",
+            ".aicomm /replica.db",
+            "nested/.aicomm/replica.db",
+            ".env",
+            "sub/.env.local",
+            "certs/server.pem",
+            "tokens/app.secret",
+        ] {
+            let normalized = normalize_rel_path(raw).unwrap();
+            assert!(
+                is_secret_path(&normalized, &cfg),
+                "normalized '{raw}' -> {} must be blocked",
+                normalized.display()
+            );
+            let resolved = validate_rel_path(root, raw).unwrap();
+            assert!(
+                is_secret_path(&resolved, &cfg),
+                "resolved '{raw}' -> {} must be blocked",
+                resolved.display()
+            );
+            let stripped = resolved.strip_prefix(root).unwrap();
+            assert!(is_secret_path(stripped, &cfg));
+        }
+
+        for safe in [
+            "src/main.rs",
+            "docs/git.md",
+            ".gitignore",
+            ".github/workflows/ci.yml",
+        ] {
+            let normalized = normalize_rel_path(safe).unwrap();
+            assert!(!is_secret_path(&normalized, &cfg), "{safe} must be allowed");
+            let resolved = validate_rel_path(root, safe).unwrap();
+            assert!(!is_secret_path(&resolved, &cfg), "{safe} must be allowed");
+        }
     }
 }
