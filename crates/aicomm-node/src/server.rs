@@ -220,6 +220,39 @@ struct PendingQuery {
     since: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    consumer: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    mentions_only: Option<bool>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+}
+
+fn cursor_key(consumer: Option<&str>) -> String {
+    match consumer.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => format!("hook.cursor.{c}"),
+        None => "coldstart.cursor".to_owned(),
+    }
+}
+
+async fn cursor_from_store(store: &aicomm_store::Store, consumer: Option<&str>) -> i64 {
+    let key = cursor_key(consumer);
+    store
+        .get_local(&key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&n| n >= 0)
+        .unwrap_or(0)
 }
 
 async fn pending_handler(
@@ -227,10 +260,56 @@ async fn pending_handler(
     Query(query): Query<PendingQuery>,
 ) -> impl IntoResponse {
     state.metrics.hook_drains.fetch_add(1, Ordering::Relaxed);
-    let since = query.since.unwrap_or(0);
+    let since = match (query.since, query.cursor.as_deref()) {
+        (Some(s), _) => s,
+        (None, Some("auto")) => {
+            cursor_from_store(&state.node.store, query.consumer.as_deref()).await
+        }
+        (None, _) => 0,
+    };
     let limit = query.limit.unwrap_or(32).clamp(1, 128);
-    let mut events = state.node.events.pending(since);
-    events.truncate(limit);
+    let filter = crate::tools::EventFilter {
+        mentions_only: query.mentions_only.unwrap_or(false),
+        project_id: query
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        channel: query
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        thread_id: query
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        tags: query
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|t| vec![t.to_owned()]),
+        kinds: None,
+    };
+    let has_filters = filter.mentions_only
+        || filter.project_id.is_some()
+        || filter.channel.is_some()
+        || filter.thread_id.is_some()
+        || filter.tags.is_some();
+    let mut events = Vec::new();
+    for ev in state.node.events.pending(since) {
+        if !has_filters || state.node.event_matches_filter(&ev, &filter).await {
+            events.push(ev);
+            if events.len() >= limit {
+                break;
+            }
+        }
+    }
     let dropped_events = state.node.events.dropped_events();
     (
         StatusCode::OK,
@@ -282,24 +361,32 @@ async fn next_handler(
 #[derive(Debug, Deserialize)]
 struct AckBody {
     seq: i64,
+    #[serde(default)]
+    consumer: Option<String>,
 }
 
 async fn ack_handler(
     State(state): State<ApiState>,
     Json(body): Json<AckBody>,
 ) -> impl IntoResponse {
-    if let Err(err) = state
-        .node
-        .store
-        .set_local("coldstart.cursor", &body.seq.to_string())
-        .await
-    {
-        if err.is_busy() {
+    let key = cursor_key(body.consumer.as_deref());
+    let sql_res = sqlx::query(
+        "INSERT INTO local_device (k, v) VALUES (?, ?)
+         ON CONFLICT(k) DO UPDATE
+         SET v = CAST(MAX(CAST(local_device.v AS INTEGER), CAST(excluded.v AS INTEGER)) AS TEXT)",
+    )
+    .bind(&key)
+    .bind(body.seq.to_string())
+    .execute(state.node.store.pool())
+    .await;
+    if let Err(err) = sql_res {
+        let store_err = aicomm_store::StoreError::Sqlx(err);
+        if store_err.is_busy() {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(mcp::err_with_hint(
                     aicomm_proto::ErrorCode::RateLimited,
-                    err.to_string(),
+                    store_err.to_string(),
                     "database is busy; retry shortly",
                 )),
             );
@@ -308,7 +395,7 @@ async fn ack_handler(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(mcp::err(
                 aicomm_proto::ErrorCode::HashMismatch,
-                err.to_string(),
+                store_err.to_string(),
             )),
         );
     }

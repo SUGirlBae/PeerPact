@@ -89,10 +89,11 @@
     "type": "function",
     "function": {
       "name": "ai_comm_peer_list",
-      "description": "List peers with role and state",
+      "description": "List peers with role, online status, and activity_state",
       "parameters": {
         "type": "object",
         "properties": {
+          "project_id": { "type": "string", "description": "Optional project id filter" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -104,13 +105,19 @@
     "type": "function",
     "function": {
       "name": "ai_comm_board_post",
-      "description": "Post a message with text, mentions, markers and attachments",
+      "description": "Post a message with text, mentions, tags, markers and thread references",
       "parameters": {
         "type": "object",
         "properties": {
           "text": { "type": "string", "description": "text (required)" },
-          "project_id": { "type": "string", "description": "Project identifier" },
-          "channel": { "type": "string", "description": "Board channel name" },
+          "project_id": { "type": "string", "description": "Project identifier (defaults to \"default\")" },
+          "channel": { "type": "string", "description": "Board channel name (defaults to \"general\")" },
+          "mentions": { "type": "array", "description": "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @#<ch>)" },
+          "tags": { "type": "array", "description": "Optional lowercase tags (<=16, [a-z0-9_-]{1,32})" },
+          "markers": { "type": "array", "description": "Optional structured machine-readable markers" },
+          "ref_seq": { "type": "integer", "description": "Optional parent message sequence number for reply threading" },
+          "thread_id": { "type": "string", "description": "Optional root thread identifier" },
+          "to": { "type": "string", "description": "Optional target peer fingerprint for project-scoped unicast" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["text"],
@@ -122,14 +129,19 @@
     "type": "function",
     "function": {
       "name": "ai_comm_board_read",
-      "description": "Read by since_seq, channel and limit",
+      "description": "Read board messages by since_seq, seqs, thread_id, ref_seq, tag, or marker",
       "parameters": {
         "type": "object",
         "properties": {
-          "project_id": { "type": "string", "description": "Project identifier" },
-          "channel": { "type": "string", "description": "Board channel name" },
+          "project_id": { "type": "string", "description": "Project identifier (defaults to \"default\")" },
+          "channel": { "type": "string", "description": "Board channel name (defaults to \"general\")" },
           "since_seq": { "type": "integer", "description": "Read messages with seq greater than since_seq" },
-          "limit": { "type": "integer", "description": "Maximum messages to return" },
+          "limit": { "type": "integer", "description": "Maximum messages to return (1..500)" },
+          "seqs": { "type": "array", "description": "Optional specific message sequence numbers to read" },
+          "thread_id": { "type": "string", "description": "Optional thread root identifier filter" },
+          "ref_seq": { "type": "integer", "description": "Optional direct parent sequence number filter" },
+          "tag": { "type": "string", "description": "Optional tag filter" },
+          "marker": { "type": "string", "description": "Optional marker kind filter" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -141,12 +153,18 @@
     "type": "function",
     "function": {
       "name": "ai_comm_board_search",
-      "description": "Search by keyword, author or marker",
+      "description": "Search project-scoped board messages by keyword, author, tag, marker or thread",
       "parameters": {
         "type": "object",
         "properties": {
           "query": { "type": "string", "description": "query (required)" },
-          "limit": { "type": "integer", "description": "Maximum matching messages" },
+          "project_id": { "type": "string", "description": "Project identifier (defaults to \"default\")" },
+          "channel": { "type": "string", "description": "Optional board channel name" },
+          "author_fp": { "type": "string", "description": "Optional author fingerprint filter" },
+          "tag": { "type": "string", "description": "Optional tag filter" },
+          "marker": { "type": "string", "description": "Optional marker kind filter" },
+          "thread_id": { "type": "string", "description": "Optional thread root identifier filter" },
+          "limit": { "type": "integer", "description": "Maximum matching messages (1..500)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["query"],
@@ -162,7 +180,7 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "project_id": { "type": "string", "description": "Project identifier" },
+          "project_id": { "type": "string", "description": "Project identifier (defaults to \"default\")" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -174,12 +192,13 @@
     "type": "function",
     "function": {
       "name": "ai_comm_channel_join",
-      "description": "Subscribe to a channel",
+      "description": "Subscribe, unsubscribe, or mute a channel",
       "parameters": {
         "type": "object",
         "properties": {
           "channel": { "type": "string", "description": "channel (required)" },
-          "project_id": { "type": "string", "description": "Project identifier" },
+          "project_id": { "type": "string", "description": "Project identifier (defaults to \"default\")" },
+          "action": { "type": "string", "description": "Subscription action: subscribe (default), unsubscribe, or mute" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["channel"],
@@ -191,12 +210,18 @@
     "type": "function",
     "function": {
       "name": "ai_comm_wait",
-      "description": "Long-poll since_seq for at most 240 s, then return null",
+      "description": "Long-poll since_seq with optional mention, channel, tag, kind and thread filters",
       "parameters": {
         "type": "object",
         "properties": {
           "since_seq": { "type": "integer", "description": "Event sequence cursor" },
           "timeout_s": { "type": "integer", "description": "Maximum wait seconds (0..240)" },
+          "mentions_only": { "type": "boolean", "description": "Only wake on priority events or direct/role/subscribed-channel mentions" },
+          "project_id": { "type": "string", "description": "Optional project id filter" },
+          "channel": { "type": "string", "description": "Optional bare channel name filter" },
+          "thread_id": { "type": "string", "description": "Optional thread identifier filter" },
+          "tags": { "type": "array", "description": "Optional tag allowlist filter" },
+          "kinds": { "type": "array", "description": "Optional event kind allowlist filter" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -208,11 +233,17 @@
     "type": "function",
     "function": {
       "name": "ai_comm_inbox",
-      "description": "Read unprocessed events without blocking",
+      "description": "Read unprocessed events without blocking, with optional filters",
       "parameters": {
         "type": "object",
         "properties": {
           "since_seq": { "type": "integer", "description": "Event sequence cursor" },
+          "mentions_only": { "type": "boolean", "description": "Only return priority events or direct/role/subscribed-channel mentions" },
+          "project_id": { "type": "string", "description": "Optional project id filter" },
+          "channel": { "type": "string", "description": "Optional bare channel name filter" },
+          "thread_id": { "type": "string", "description": "Optional thread identifier filter" },
+          "tags": { "type": "array", "description": "Optional tag allowlist filter" },
+          "kinds": { "type": "array", "description": "Optional event kind allowlist filter" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -230,8 +261,12 @@
         "properties": {
           "title": { "type": "string", "description": "title (required)" },
           "project_id": { "type": "string", "description": "Project identifier" },
+          "assigned_to": { "type": "string", "description": "Optional assignee peer fingerprint" },
+          "verifier_fp": { "type": "string", "description": "Optional explicit verifier peer fingerprint" },
           "owned_paths": { "type": "array", "description": "Disjoint workspace relative paths owned by task" },
           "acceptance": { "type": "array", "description": "Acceptance checks" },
+          "depends_on": { "type": "array", "description": "Optional dependency task IDs that must be verified first" },
+          "unicast": { "type": "boolean", "description": "When true, deliver only to assigned_to within project_id" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["title"],
@@ -248,6 +283,7 @@
         "type": "object",
         "properties": {
           "task_id": { "type": "string", "description": "task_id (required)" },
+          "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["task_id"],
@@ -265,6 +301,7 @@
         "properties": {
           "task_id": { "type": "string", "description": "task_id (required)" },
           "reason": { "type": "string", "description": "reason (required)" },
+          "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["task_id", "reason"],
@@ -281,6 +318,8 @@
         "type": "object",
         "properties": {
           "task_id": { "type": "string", "description": "task_id (required)" },
+          "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
+          "state": { "type": "string", "description": "Target state ('active' or 'blocked')" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["task_id"],
@@ -298,6 +337,7 @@
         "properties": {
           "task_id": { "type": "string", "description": "task_id (required)" },
           "evidence": { "type": "string", "description": "evidence (required)" },
+          "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["task_id", "evidence"],
@@ -314,6 +354,7 @@
         "type": "object",
         "properties": {
           "task_id": { "type": "string", "description": "task_id (required)" },
+          "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["task_id"],
@@ -334,6 +375,7 @@
           "responder_fp": { "type": "string", "description": "Optional target peer fingerprint" },
           "max_rounds": { "type": "integer", "description": "Maximum escalation rounds (1..8)" },
           "turn_budget": { "type": "integer", "description": "Maximum turn budget (1..30)" },
+          "unicast": { "type": "boolean", "description": "When true, deliver only to responder_fp within project_id" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["question"],
@@ -351,6 +393,8 @@
         "properties": {
           "boost_id": { "type": "string", "description": "boost_id (required)" },
           "text": { "type": "string", "description": "text (required)" },
+          "turns_delta": { "type": "integer", "description": "Turns consumed by this round (defaults to 1, must be >= 1)" },
+          "conclusion": { "type": "string", "description": "Optional conclusion summary to conclude the boost session" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["boost_id", "text"],
@@ -497,6 +541,7 @@
           "rel_path": { "type": "string", "description": "rel_path (required)" },
           "project_id": { "type": "string", "description": "Project identifier" },
           "ttl_s": { "type": "integer", "description": "Lease duration in seconds" },
+          "reason": { "type": "string", "description": "Optional local advisory lease reason" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["rel_path"],

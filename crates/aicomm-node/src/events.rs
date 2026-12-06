@@ -41,6 +41,21 @@ pub struct Event {
     pub body: String,
     /// When it arrived, milliseconds since the Unix epoch.
     pub received_at: i64,
+    /// Extracted or explicit resolved mentions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    /// Message tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Parent sequence number this message replies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_seq: Option<i64>,
+    /// Root thread identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Whether the local node is subscribed to the bare channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_subscribed: Option<bool>,
 }
 
 /// The queue plus its wakeup signal.
@@ -194,6 +209,11 @@ mod tests {
             author_name: "Mai-Laptop".into(),
             body: format!("message {seq}"),
             received_at: 0,
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
+            channel_subscribed: None,
         }
     }
 

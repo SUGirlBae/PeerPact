@@ -42,7 +42,9 @@ use crate::manual_auth::{self, AuthExportOptions, AuthFormat, AuthImportOptions}
 use crate::mcp::{self, TOOLS};
 use crate::peer::exchange;
 use crate::peer::exchange::{GithubCheckWire, PairingProof, PairingRequest, PairingResponse};
-use crate::peer::frame::{open_frame, seal_frame, PeerFrame, SealedFrame, SessionState};
+use crate::peer::frame::{
+    open_frame, seal_frame, BoardMarker, PeerFrame, SealedFrame, SessionState,
+};
 use crate::peer::github::{GithubContext, GithubEndpoints};
 use crate::peer::pairing::{PairingSession, PairingSessions, PendingPairing};
 use crate::peer::server::{DirectTcpSink, FrameSink};
@@ -338,6 +340,42 @@ impl Node {
             .and_then(|guard| guard.clone())
     }
 
+    /// Validate `raw` against workspace path policy (when bound) and return its
+    /// canonical forward-slash lease key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::PathEscape`], [`ErrorCode::PathConflict`],
+    /// [`ErrorCode::SymlinkRefused`], or [`ErrorCode::ConsentRequired`] when
+    /// `raw` violates workspace or protocol lease-key policy.
+    pub fn canonical_lease_path(&self, raw: &str) -> Result<String, aicomm_proto::ProtoError> {
+        if let Some(root) = self.workspace_root() {
+            let target = validate_rel_path(&root, raw)?;
+            let rel_resolved = target.strip_prefix(&root).map_err(|_| {
+                aicomm_proto::ProtoError::new(ErrorCode::PathEscape, "path escaped workspace root")
+            })?;
+            let cfg = load_config(&root).unwrap_or_default();
+            let rel_posix = rel_resolved
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(seg) => Some(seg.to_string_lossy()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if aicomm_sync::is_git_internal_path(rel_resolved)
+                || aicomm_sync::is_secret_path(rel_resolved, &cfg)
+                || cfg.is_excluded(&rel_posix)
+            {
+                return Err(aicomm_proto::ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    format!("{rel_posix} is blocked by workspace path policy"),
+                ));
+            }
+        }
+        aicomm_proto::canonical_lease_key(raw)
+    }
+
     /// The workspace root persisted in `workspace_bindings`, if it still exists.
     ///
     /// # Errors
@@ -518,18 +556,18 @@ impl Node {
             "ai_comm_pair_join" => self.pair_join(args).await,
             "ai_comm_pair_approve" => self.pair_approve(args).await,
             "ai_comm_pair_revoke" => self.pair_revoke(args).await,
-            "ai_comm_peer_list" => self.peer_list().await,
+            "ai_comm_peer_list" => self.peer_list(args).await,
             "ai_comm_board_post" => self.board_post(args).await,
             "ai_comm_board_read" => self.board_read(args).await,
             "ai_comm_board_search" => self.board_search(args).await,
             "ai_comm_channel_list" => self.channel_list(args).await,
             "ai_comm_channel_join" => self.channel_join(args).await,
             "ai_comm_wait" => self.wait(args).await,
-            "ai_comm_inbox" => self.inbox(args),
+            "ai_comm_inbox" => self.inbox(args).await,
             "ai_comm_task_propose" => self.task_propose(args).await,
             "ai_comm_task_accept" => self.task_transition(args, "accepted").await,
             "ai_comm_task_decline" => self.task_transition(args, "declined").await,
-            "ai_comm_task_update" => self.task_transition(args, "active").await,
+            "ai_comm_task_update" => self.task_update(args).await,
             "ai_comm_task_submit" => self.task_transition(args, "submitted").await,
             "ai_comm_task_verify" => self.task_transition(args, "verified").await,
             "ai_comm_boost_request" => self.boost_request(args).await,
@@ -981,23 +1019,35 @@ impl Node {
         }
     }
 
-    async fn peer_list(&self) -> Value {
-        let rows = sqlx::query(
-            "SELECT fingerprint, display_name, role, trust_state, os_arch, github_username,
-                    project_id
-             FROM peers ORDER BY fingerprint",
-        )
-        .fetch_all(self.store.pool())
-        .await;
+    async fn peer_list(&self, args: &Value) -> Value {
+        let filter_project = str_arg(args, "project_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let rows = if let Some(pid) = filter_project {
+            sqlx::query(
+                "SELECT fingerprint, display_name, role, trust_state, os_arch, github_username,
+                        project_id
+                 FROM peers WHERE project_id = ? ORDER BY fingerprint",
+            )
+            .bind(pid)
+            .fetch_all(self.store.pool())
+            .await
+        } else {
+            sqlx::query(
+                "SELECT fingerprint, display_name, role, trust_state, os_arch, github_username,
+                        project_id
+                 FROM peers ORDER BY fingerprint",
+            )
+            .fetch_all(self.store.pool())
+            .await
+        };
         match rows {
             Ok(rows) => {
                 use sqlx::Row;
                 let online = self.peers_online();
-                let online_fps: std::collections::HashSet<String> = self
-                    .online_sessions()
-                    .into_iter()
-                    .map(|(fingerprint, _project)| fingerprint)
-                    .collect();
+                let online_sessions: HashSet<(String, String)> =
+                    self.online_sessions().into_iter().collect();
+                let now = aicomm_store::now_ms();
                 let mut peers = Vec::with_capacity(rows.len());
                 for row in rows {
                     let fingerprint: String = match row.try_get("fingerprint") {
@@ -1012,7 +1062,44 @@ impl Node {
                     let project_id: String = row.try_get("project_id").unwrap_or_default();
                     // A row can exist while the peer is offline: the pin outlives the
                     // session, so `online` is a property of the process, not the table.
-                    let is_online = online_fps.contains(&fingerprint);
+                    let is_online =
+                        online_sessions.contains(&(fingerprint.clone(), project_id.clone()));
+                    let activity_state = if !is_online {
+                        "offline"
+                    } else {
+                        let has_active_task: Option<i64> = sqlx::query_scalar(
+                            "SELECT 1 FROM tasks
+                             WHERE project_id = ? AND assignee_fp = ? AND state = 'active'
+                             LIMIT 1",
+                        )
+                        .bind(&project_id)
+                        .bind(&fingerprint)
+                        .fetch_optional(self.store.pool())
+                        .await
+                        .ok()
+                        .flatten();
+                        let has_live_lease: Option<i64> = if has_active_task.is_some() {
+                            None
+                        } else {
+                            sqlx::query_scalar(
+                                "SELECT 1 FROM file_leases
+                                 WHERE project_id = ? AND holder_fp = ? AND expires_at > ?
+                                 LIMIT 1",
+                            )
+                            .bind(&project_id)
+                            .bind(&fingerprint)
+                            .bind(now)
+                            .fetch_optional(self.store.pool())
+                            .await
+                            .ok()
+                            .flatten()
+                        };
+                        if has_active_task.is_some() || has_live_lease.is_some() {
+                            "working"
+                        } else {
+                            "waiting"
+                        }
+                    };
                     peers.push(json!({
                         "fingerprint": fingerprint,
                         "display_name": display_name,
@@ -1022,6 +1109,7 @@ impl Node {
                         "github_username": github_username,
                         "project_id": project_id,
                         "online": is_online,
+                        "activity_state": activity_state,
                     }));
                 }
                 mcp::ok(json!({"peers": peers, "peers_online": online}))
@@ -1084,6 +1172,33 @@ impl Node {
             );
         }
 
+        let tags = string_vec_arg(args, "tags").unwrap_or_default();
+        if let Err(err) = validate_tags(&tags) {
+            return mcp::err(err.code, err.detail);
+        }
+        let markers = match parse_markers_arg(args) {
+            Ok(m) => m,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let explicit_mentions = string_vec_arg(args, "mentions").unwrap_or_default();
+        let ref_seq = i64_arg(args, "ref_seq");
+        let explicit_thread_id = str_arg(args, "thread_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let to = str_arg(args, "to")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref target_fp) = to {
+            if let Err(code) = self.ensure_unicast_session(&project_id, target_fp) {
+                return mcp::err(
+                    code,
+                    format!("peer {target_fp} is not paired for project {project_id}"),
+                );
+            }
+        }
+
         if let Err(err) = self
             .store
             .upsert_project(&project_id, &project_id, None)
@@ -1098,12 +1213,37 @@ impl Node {
         {
             return store_error(err);
         }
+
+        let mentions = self
+            .extract_and_resolve_mentions(&project_id, &text, &explicit_mentions)
+            .await;
+        let thread_id = if let Some(parent_seq) = ref_seq {
+            self.resolve_thread_id_for_ref_seq(&project_id, &channel_id, parent_seq)
+                .await
+                .or(explicit_thread_id)
+        } else {
+            explicit_thread_id
+        };
+
         let seq = match self.store.next_seq(&project_id, &channel_id).await {
             Ok(seq) => seq,
             Err(err) => return store_error(err),
         };
         let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
-        let body = json!({"type": "board", "text": text}).to_string();
+        let mut body_obj = serde_json::Map::new();
+        body_obj.insert("type".to_owned(), json!("board"));
+        body_obj.insert("text".to_owned(), json!(text));
+        body_obj.insert("mentions".to_owned(), json!(mentions));
+        if !tags.is_empty() {
+            body_obj.insert("tags".to_owned(), json!(tags));
+        }
+        if !markers.is_empty() {
+            body_obj.insert("markers".to_owned(), json!(markers));
+        }
+        if let Some(ref tid) = thread_id {
+            body_obj.insert("thread_id".to_owned(), json!(tid));
+        }
+        let body = Value::Object(body_obj).to_string();
         let msg_id = format!("{}-{}-{seq}", self.device_fp, aicomm_store::now_ms());
 
         if let Err(err) = self
@@ -1116,7 +1256,7 @@ impl Node {
                 author_fp: &self.device_fp,
                 kind: "board",
                 body_json: &body,
-                ref_seq: None,
+                ref_seq,
                 created_at: aicomm_store::now_ms(),
             })
             .await
@@ -1142,8 +1282,17 @@ impl Node {
             msg_id: msg_id.clone(),
             text: text.clone(),
             seq: Some(seq_i64),
+            mentions: mentions.clone(),
+            tags,
+            markers,
+            ref_seq,
+            thread_id: thread_id.clone(),
         };
-        if let Err(code) = self.send_frame(&project_id, &frame).await {
+        if let Some(ref target_fp) = to {
+            if let Err(code) = self.send_frame_to(&project_id, target_fp, &frame).await {
+                return mcp::err(code, format!("unicast delivery to {target_fp} failed"));
+            }
+        } else if let Err(code) = self.send_frame(&project_id, &frame).await {
             tracing::debug!(code = code.as_str(), "board frame stayed in the outbox");
         }
 
@@ -1152,6 +1301,8 @@ impl Node {
             "seq": seq_i64,
             "channel": channel,
             "project_id": project_id,
+            "mentions": mentions,
+            "thread_id": thread_id,
         }))
     }
 
@@ -1161,30 +1312,159 @@ impl Node {
         let channel_id = format!("{project_id}:{channel}");
         let since_seq = i64_arg(args, "since_seq").unwrap_or(0);
         let limit = i64_arg(args, "limit").unwrap_or(50).clamp(1, 500);
+        let seqs = i64_vec_arg(args, "seqs");
+        let thread_id = str_arg(args, "thread_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ref_seq = i64_arg(args, "ref_seq");
+        let tag = str_arg(args, "tag")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let marker = str_arg(args, "marker")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        match self
-            .store
-            .messages_since(&project_id, &channel_id, since_seq, limit)
-            .await
+        if seqs.is_none()
+            && thread_id.is_none()
+            && ref_seq.is_none()
+            && tag.is_none()
+            && marker.is_none()
         {
-            Ok(messages) => {
-                let items: Vec<Value> = messages
-                    .into_iter()
-                    .map(|message| {
-                        json!({
-                            "msg_id": message.msg_id,
-                            "seq": message.seq,
-                            "author_fp": message.author_fp,
-                            "kind": message.kind,
-                            "body": message.body_json,
-                            "ref_seq": message.ref_seq,
-                            "created_at": message.created_at,
+            return match self
+                .store
+                .messages_since(&project_id, &channel_id, since_seq, limit)
+                .await
+            {
+                Ok(messages) => {
+                    let items: Vec<Value> = messages
+                        .into_iter()
+                        .map(|message| {
+                            json!({
+                                "msg_id": message.msg_id,
+                                "seq": message.seq,
+                                "author_fp": message.author_fp,
+                                "kind": message.kind,
+                                "body": message.body_json,
+                                "ref_seq": message.ref_seq,
+                                "created_at": message.created_at,
+                            })
                         })
-                    })
-                    .collect();
+                        .collect();
+                    mcp::ok(json!({"messages": items, "channel": channel}))
+                }
+                Err(err) => store_error(err),
+            };
+        }
+
+        if let Some(ref list) = seqs {
+            if list.is_empty() {
+                return mcp::ok(json!({"messages": [], "channel": channel}));
+            }
+        }
+
+        let thread_root_num = thread_id.and_then(|tid| tid.parse::<i64>().ok());
+        let mut qb = if let Some(root_num) = thread_root_num {
+            let mut b = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "WITH RECURSIVE thread_msgs(seq) AS (
+                   SELECT seq FROM messages
+                   WHERE project_id = ",
+            );
+            b.push_bind(&project_id);
+            b.push(" AND channel_id = ");
+            b.push_bind(&channel_id);
+            b.push(" AND seq = ");
+            b.push_bind(root_num);
+            b.push(
+                " UNION ALL
+                   SELECT m.seq FROM messages m
+                   JOIN thread_msgs t ON m.ref_seq = t.seq
+                   WHERE m.project_id = ",
+            );
+            b.push_bind(&project_id);
+            b.push(" AND m.channel_id = ");
+            b.push_bind(&channel_id);
+            b.push(
+                " )
+                  SELECT msg_id, seq, author_fp, kind, body_json, ref_seq, created_at
+                  FROM messages WHERE project_id = ",
+            );
+            b
+        } else {
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT msg_id, seq, author_fp, kind, body_json, ref_seq, created_at
+                 FROM messages WHERE project_id = ",
+            )
+        };
+        qb.push_bind(&project_id);
+        qb.push(" AND channel_id = ");
+        qb.push_bind(&channel_id);
+        qb.push(" AND seq IS NOT NULL AND seq > ");
+        qb.push_bind(since_seq);
+
+        if let Some(ref list) = seqs {
+            qb.push(" AND seq IN (");
+            let mut sep = qb.separated(", ");
+            for s in list {
+                sep.push_bind(*s);
+            }
+            qb.push(")");
+        }
+        if let Some(r) = ref_seq {
+            qb.push(" AND ref_seq = ");
+            qb.push_bind(r);
+        }
+        if let Some(t) = tag {
+            qb.push(
+                " AND CASE WHEN json_valid(body_json) AND json_type(body_json, '$.tags') = 'array'
+                  THEN EXISTS (SELECT 1 FROM json_each(body_json, '$.tags') WHERE value = ",
+            );
+            qb.push_bind(t);
+            qb.push(") ELSE 0 END = 1");
+        }
+        if let Some(m) = marker {
+            qb.push(
+                " AND CASE WHEN json_valid(body_json) AND json_type(body_json, '$.markers') = 'array'
+                  THEN EXISTS (
+                    SELECT 1 FROM json_each(body_json, '$.markers')
+                    WHERE CASE WHEN json_type(value) = 'object' THEN json_extract(value, '$.kind') ELSE value END = ",
+            );
+            qb.push_bind(m);
+            qb.push(") ELSE 0 END = 1");
+        }
+        if let Some(tid) = thread_id {
+            if thread_root_num.is_some() {
+                qb.push(
+                    " AND (seq IN (SELECT seq FROM thread_msgs)
+                      OR CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.thread_id') END = ",
+                );
+                qb.push_bind(tid);
+                qb.push(")");
+            } else {
+                qb.push(" AND CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.thread_id') END = ");
+                qb.push_bind(tid);
+            }
+        }
+        qb.push(" ORDER BY seq ASC LIMIT ");
+        qb.push_bind(limit);
+
+        match qb.build().fetch_all(self.store.pool()).await {
+            Ok(rows) => {
+                use sqlx::Row;
+                let mut items = Vec::with_capacity(rows.len());
+                for row in rows {
+                    items.push(json!({
+                        "msg_id": row.try_get::<String, _>("msg_id").unwrap_or_default(),
+                        "seq": row.try_get::<Option<i64>, _>("seq").ok().flatten(),
+                        "author_fp": row.try_get::<String, _>("author_fp").unwrap_or_default(),
+                        "kind": row.try_get::<String, _>("kind").unwrap_or_default(),
+                        "body": row.try_get::<String, _>("body_json").unwrap_or_default(),
+                        "ref_seq": row.try_get::<Option<i64>, _>("ref_seq").ok().flatten(),
+                        "created_at": row.try_get::<i64, _>("created_at").unwrap_or(0),
+                    }));
+                }
                 mcp::ok(json!({"messages": items, "channel": channel}))
             }
-            Err(err) => store_error(err),
+            Err(err) => store_error(StoreError::Sqlx(err)),
         }
     }
 
@@ -1193,6 +1473,25 @@ impl Node {
         if query.is_empty() {
             return mcp::err(ErrorCode::ConsentRequired, "query is required");
         }
+        let project_id = str_arg(args, "project_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let channel = str_arg(args, "channel")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let author_fp = str_arg(args, "author_fp")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tag = str_arg(args, "tag")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let marker = str_arg(args, "marker")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let thread_id = str_arg(args, "thread_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let limit = i64_arg(args, "limit").unwrap_or(50).clamp(1, 500);
         // Bind the pattern; never interpolate it into SQL. The escape characters
         // are the ones SQLite's LIKE honours.
@@ -1203,15 +1502,85 @@ impl Node {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
-        let rows = sqlx::query(
-            "SELECT msg_id, seq, author_fp, body_json FROM messages
-             WHERE body_json LIKE ? ESCAPE '\\'
-             ORDER BY seq DESC LIMIT ?",
-        )
-        .bind(pattern)
-        .bind(limit)
-        .fetch_all(self.store.pool())
-        .await;
+        let channel_id = channel.map(|ch| format!("{project_id}:{ch}"));
+        let thread_root_num = thread_id.and_then(|tid| tid.parse::<i64>().ok());
+
+        let mut qb = if let Some(root_num) = thread_root_num {
+            let mut b = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "WITH RECURSIVE thread_msgs(channel_id, seq) AS (
+                   SELECT channel_id, seq FROM messages
+                   WHERE project_id = ",
+            );
+            b.push_bind(project_id);
+            b.push(" AND seq = ");
+            b.push_bind(root_num);
+            if let Some(ref cid) = channel_id {
+                b.push(" AND channel_id = ");
+                b.push_bind(cid.as_str());
+            }
+            b.push(
+                " UNION ALL
+                   SELECT m.channel_id, m.seq FROM messages m
+                   JOIN thread_msgs t ON m.channel_id = t.channel_id AND m.ref_seq = t.seq
+                   WHERE m.project_id = ",
+            );
+            b.push_bind(project_id);
+            b.push(" ) SELECT msg_id, seq, author_fp, body_json FROM messages WHERE project_id = ");
+            b
+        } else {
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT msg_id, seq, author_fp, body_json FROM messages WHERE project_id = ",
+            )
+        };
+        qb.push_bind(project_id);
+        qb.push(" AND body_json LIKE ");
+        qb.push_bind(pattern);
+        qb.push(" ESCAPE '\\'");
+        if let Some(ref cid) = channel_id {
+            qb.push(" AND channel_id = ");
+            qb.push_bind(cid.as_str());
+        } else {
+            qb.push(" AND kind = 'board'");
+        }
+        if let Some(author) = author_fp {
+            qb.push(" AND author_fp = ");
+            qb.push_bind(author);
+        }
+        if let Some(t) = tag {
+            qb.push(
+                " AND CASE WHEN json_valid(body_json) AND json_type(body_json, '$.tags') = 'array'
+                  THEN EXISTS (SELECT 1 FROM json_each(body_json, '$.tags') WHERE value = ",
+            );
+            qb.push_bind(t);
+            qb.push(") ELSE 0 END = 1");
+        }
+        if let Some(m) = marker {
+            qb.push(
+                " AND CASE WHEN json_valid(body_json) AND json_type(body_json, '$.markers') = 'array'
+                  THEN EXISTS (
+                    SELECT 1 FROM json_each(body_json, '$.markers')
+                    WHERE CASE WHEN json_type(value) = 'object' THEN json_extract(value, '$.kind') ELSE value END = ",
+            );
+            qb.push_bind(m);
+            qb.push(") ELSE 0 END = 1");
+        }
+        if let Some(tid) = thread_id {
+            if thread_root_num.is_some() {
+                qb.push(
+                    " AND (EXISTS (SELECT 1 FROM thread_msgs t WHERE t.channel_id = messages.channel_id AND t.seq = messages.seq)
+                      OR CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.thread_id') END = ",
+                );
+                qb.push_bind(tid);
+                qb.push(")");
+            } else {
+                qb.push(" AND CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.thread_id') END = ");
+                qb.push_bind(tid);
+            }
+        }
+        qb.push(" ORDER BY seq DESC LIMIT ");
+        qb.push_bind(limit);
+
+        let rows = qb.build().fetch_all(self.store.pool()).await;
         match rows {
             Ok(rows) => {
                 use sqlx::Row;
@@ -1258,6 +1627,18 @@ impl Node {
         if channel.is_empty() {
             return mcp::err(ErrorCode::ConsentRequired, "channel is required");
         }
+        let action = str_arg(args, "action").unwrap_or("subscribe").trim();
+        let sub_state = match action {
+            "subscribe" => "subscribed",
+            "unsubscribe" => "unsubscribed",
+            "mute" => "muted",
+            other => {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    format!("invalid channel_join action '{other}'; expected subscribe, unsubscribe, or mute"),
+                );
+            }
+        };
         let channel_id = format!("{project_id}:{channel}");
         if let Err(err) = self
             .store
@@ -1266,14 +1647,23 @@ impl Node {
         {
             return store_error(err);
         }
-        match self
+        if let Err(err) = self
             .store
             .ensure_channel(&channel_id, &project_id, &channel)
             .await
         {
-            Ok(()) => mcp::ok(json!({"channel": channel, "subscribed": true})),
-            Err(err) => store_error(err),
+            return store_error(err);
         }
+        let sub_key = format!("channel_sub.{project_id}.{channel}");
+        if let Err(err) = self.store.set_local(&sub_key, sub_state).await {
+            return store_error(err);
+        }
+        mcp::ok(json!({
+            "channel": channel,
+            "project_id": project_id,
+            "action": action,
+            "subscribed": sub_state == "subscribed",
+        }))
     }
 
     async fn wait(&self, args: &Value) -> Value {
@@ -1283,15 +1673,35 @@ impl Node {
         let since_seq = i64_arg(args, "since_seq").unwrap_or(0);
         let timeout_s = i64_arg(args, "timeout_s").unwrap_or(240).clamp(0, 240);
         let timeout = std::time::Duration::from_secs(u64::try_from(timeout_s).unwrap_or(240));
-        match self.events.wait_for(since_seq, timeout).await {
-            Some(event) => mcp::ok(json!({"event": event})),
-            None => mcp::ok(json!({"event": null})),
+        let filter = EventFilter::from_args(args);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut scan_seq = since_seq;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let candidate = self.events.wait_for(scan_seq, remaining).await;
+            let Some(event) = candidate else {
+                return mcp::ok(json!({"event": null}));
+            };
+            scan_seq = scan_seq.max(event.seq);
+            if self.event_matches_filter(&event, &filter).await {
+                return mcp::ok(json!({"event": event}));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return mcp::ok(json!({"event": null}));
+            }
         }
     }
 
-    fn inbox(&self, args: &Value) -> Value {
+    async fn inbox(&self, args: &Value) -> Value {
         let since_seq = i64_arg(args, "since_seq").unwrap_or(0);
-        let events = self.events.pending(since_seq);
+        let filter = EventFilter::from_args(args);
+        let candidates = self.events.pending(since_seq);
+        let mut events = Vec::with_capacity(candidates.len());
+        for event in candidates {
+            if self.event_matches_filter(&event, &filter).await {
+                events.push(event);
+            }
+        }
         mcp::ok(json!({"events": events, "count": events.len()}))
     }
 
@@ -1308,6 +1718,21 @@ impl Node {
             .map(str::trim)
             .filter(|fp| !fp.is_empty())
             .map(str::to_owned);
+        let unicast = bool_arg(args, "unicast").unwrap_or(false);
+        if unicast {
+            let Some(ref target_fp) = assigned_to else {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "assigned_to is required when unicast is true",
+                );
+            };
+            if let Err(code) = self.ensure_unicast_session(&project_id, target_fp) {
+                return mcp::err(
+                    code,
+                    format!("peer {target_fp} is not paired for project {project_id}"),
+                );
+            }
+        }
         let explicit_verifier = str_arg(args, "verifier_fp")
             .map(str::trim)
             .filter(|fp| !fp.is_empty())
@@ -1328,6 +1753,36 @@ impl Node {
                 .filter(|fp| *fp != self.device_fp.as_str())
                 .map(|_| self.device_fp.clone())
         };
+        let depends_on: Vec<String> = string_vec_arg(args, "depends_on")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for dep_id in &depends_on {
+            let exists: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM tasks WHERE project_id = ? AND task_id = ? LIMIT 1",
+            )
+            .bind(&project_id)
+            .bind(dep_id)
+            .fetch_optional(self.store.pool())
+            .await
+            .ok()
+            .flatten();
+            if exists.is_none() {
+                return mcp::err(
+                    ErrorCode::PathConflict,
+                    format!("missing dependency '{dep_id}' in project '{project_id}'"),
+                );
+            }
+        }
+        if let Err(err) = self
+            .store
+            .upsert_project(&project_id, &project_id, None)
+            .await
+        {
+            return store_error(err);
+        }
         let task_id = format!("{}-{}", self.device_fp, aicomm_store::now_ms());
         let mut contract_map = serde_json::Map::new();
         contract_map.insert("task_id".to_owned(), json!(task_id));
@@ -1340,6 +1795,9 @@ impl Node {
             "acceptance".to_owned(),
             args.get("acceptance").cloned().unwrap_or(json!([])),
         );
+        if !depends_on.is_empty() {
+            contract_map.insert("depends_on".to_owned(), json!(depends_on));
+        }
         if let Some(ref assignee) = assigned_to {
             contract_map.insert("assigned_to".to_owned(), json!(assignee));
         }
@@ -1378,12 +1836,151 @@ impl Node {
                     state: "proposed".to_owned(),
                     contract_json: contract.clone(),
                 };
-                if let Err(code) = self.send_frame(&project_id, &frame).await {
+                if unicast {
+                    if let Some(ref target_fp) = assigned_to {
+                        if let Err(code) = self.send_frame_to(&project_id, target_fp, &frame).await
+                        {
+                            return mcp::err(
+                                code,
+                                format!("unicast task delivery to {target_fp} failed"),
+                            );
+                        }
+                    }
+                } else if let Err(code) = self.send_frame(&project_id, &frame).await {
                     tracing::debug!(code = code.as_str(), "task frame stayed in the outbox");
                 }
                 mcp::ok(json!({"task_id": task_id, "state": "proposed"}))
             }
             Err(err) => store_error(StoreError::Sqlx(err)),
+        }
+    }
+
+    async fn task_update(&self, args: &Value) -> Value {
+        let requested = str_arg(args, "state")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target: &'static str = match requested {
+            None | Some("active") => "active",
+            Some("blocked") => "blocked",
+            Some("proposed") => {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "task_update cannot transition a task to 'proposed'",
+                );
+            }
+            Some(other) => {
+                return mcp::err(
+                    ErrorCode::VersionUnsupported,
+                    format!("task_update supports only 'active' or 'blocked', got '{other}'"),
+                );
+            }
+        };
+        self.task_transition(args, target).await
+    }
+
+    pub(crate) async fn unverified_blocking_deps(
+        &self,
+        project_id: &str,
+        contract_json: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let Ok(val) = serde_json::from_str::<Value>(contract_json) else {
+            return Ok(Vec::new());
+        };
+        let Some(deps) = val.get("depends_on").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        let mut blocking = Vec::new();
+        for dep in deps {
+            let Some(dep_id) = dep.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let dep_state: Option<String> =
+                sqlx::query_scalar("SELECT state FROM tasks WHERE project_id = ? AND task_id = ?")
+                    .bind(project_id)
+                    .bind(dep_id)
+                    .fetch_optional(self.store.pool())
+                    .await?;
+            if dep_state.as_deref() != Some("verified") {
+                blocking.push(dep_id.to_owned());
+            }
+        }
+        Ok(blocking)
+    }
+
+    pub(crate) async fn emit_ready_dependents(&self, project_id: &str, verified_task_id: &str) {
+        let Ok(rows) = sqlx::query(
+            "SELECT task_id, title, assignee_fp, contract_json
+             FROM tasks
+             WHERE project_id = ? AND state = 'proposed'",
+        )
+        .bind(project_id)
+        .fetch_all(self.store.pool())
+        .await
+        else {
+            return;
+        };
+        use sqlx::Row;
+        for row in rows {
+            let Ok(dep_task_id) = row.try_get::<String, _>("task_id") else {
+                continue;
+            };
+            let title: String = row.try_get("title").unwrap_or_default();
+            let assignee_fp: Option<String> = row.try_get("assignee_fp").ok().flatten();
+            let contract_json: String = row.try_get("contract_json").unwrap_or_default();
+            let Ok(val) = serde_json::from_str::<Value>(&contract_json) else {
+                continue;
+            };
+            let Some(deps) = val.get("depends_on").and_then(Value::as_array) else {
+                continue;
+            };
+            let depends_on_verified = deps
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .any(|d| d == verified_task_id);
+            if !depends_on_verified {
+                continue;
+            }
+            let Ok(blocking) = self
+                .unverified_blocking_deps(project_id, &contract_json)
+                .await
+            else {
+                continue;
+            };
+            if !blocking.is_empty() {
+                continue;
+            }
+            let contract_assignee = val
+                .get("assigned_to")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let target_fp = assignee_fp
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(contract_assignee);
+            let mentions = target_fp
+                .map(|fp| vec![format!("@{fp}")])
+                .unwrap_or_default();
+            let ev = Event {
+                seq: self.events.allocate_seq(),
+                project_id: project_id.to_owned(),
+                channel_id: format!("{project_id}:tasks"),
+                kind: "task.ready".to_owned(),
+                author_fp: self.device_fp.clone(),
+                author_name: self.device_fp.clone(),
+                body: format!("task {dep_task_id} ({title}) is ready (dependencies verified)"),
+                received_at: aicomm_store::now_ms(),
+                mentions,
+                tags: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
+                channel_subscribed: None,
+            };
+            self.events.push(ev);
         }
     }
 
@@ -1451,6 +2048,26 @@ impl Node {
             );
         }
 
+        if matches!(next, "accepted" | "active" | "submitted") {
+            match self
+                .unverified_blocking_deps(&project_id, &existing_contract_json)
+                .await
+            {
+                Ok(blocking) if !blocking.is_empty() => {
+                    return mcp::err_with_hint(
+                        ErrorCode::ConsentRequired,
+                        format!(
+                            "task {task_id} is blocked by unverified dependencies: {}",
+                            blocking.join(", ")
+                        ),
+                        format!("blocking_deps: {}", blocking.join(", ")),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => return store_error(err),
+            }
+        }
+
         if matches!(next, "verified" | "rejected") {
             let Some(ref assignee) = assignee_fp else {
                 return mcp::err(
@@ -1481,48 +2098,69 @@ impl Node {
             sqlx::query(
                 "UPDATE tasks
                  SET state = ?, assignee_fp = COALESCE(assignee_fp, ?), updated_at = ?
-                 WHERE task_id = ?",
+                 WHERE task_id = ? AND state = ?",
             )
             .bind(next)
             .bind(&self.device_fp)
             .bind(now)
             .bind(&task_id)
+            .bind(&current_state)
             .execute(self.store.pool())
             .await
         } else if next == "submitted" {
             sqlx::query(
-                "UPDATE tasks SET state = ?, contract_json = ?, updated_at = ? WHERE task_id = ?",
+                "UPDATE tasks SET state = ?, contract_json = ?, updated_at = ? WHERE task_id = ? AND state = ?",
             )
             .bind(next)
             .bind(&updated_contract_json)
             .bind(now)
             .bind(&task_id)
+            .bind(&current_state)
             .execute(self.store.pool())
             .await
         } else if matches!(next, "verified" | "rejected") {
             sqlx::query(
-                "UPDATE tasks SET state = ?, verifier_fp = ?, updated_at = ? WHERE task_id = ?",
+                "UPDATE tasks SET state = ?, verifier_fp = ?, updated_at = ? WHERE task_id = ? AND state = ?",
             )
             .bind(next)
             .bind(Some(&self.device_fp))
             .bind(now)
             .bind(&task_id)
+            .bind(&current_state)
             .execute(self.store.pool())
             .await
         } else {
-            sqlx::query("UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ?")
-                .bind(next)
-                .bind(now)
-                .bind(&task_id)
-                .execute(self.store.pool())
-                .await
+            sqlx::query(
+                "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+            )
+            .bind(next)
+            .bind(now)
+            .bind(&task_id)
+            .bind(&current_state)
+            .execute(self.store.pool())
+            .await
         };
         match result {
-            Ok(outcome) if outcome.rows_affected() == 0 => mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                format!("no task {task_id} on this replica"),
-                "propose the task first with ai_comm_task_propose",
-            ),
+            Ok(outcome) if outcome.rows_affected() == 0 => {
+                let observed: Result<Option<String>, sqlx::Error> =
+                    sqlx::query_scalar("SELECT state FROM tasks WHERE task_id = ?")
+                        .bind(&task_id)
+                        .fetch_optional(self.store.pool())
+                        .await;
+                match observed {
+                    Ok(None) => mcp::err_with_hint(
+                        ErrorCode::NotPaired,
+                        format!("no task {task_id} on this replica"),
+                        "propose the task first with ai_comm_task_propose",
+                    ),
+                    Ok(Some(observed_state)) => mcp::err_with_hint(
+                        ErrorCode::VersionUnsupported,
+                        format!("task {task_id} is now {observed_state}, not {current_state}"),
+                        "the task changed since this call read it; re-read and retry once",
+                    ),
+                    Err(err) => store_error(StoreError::Sqlx(err)),
+                }
+            }
             Ok(_) => {
                 let frame_contract = if next == "submitted" {
                     updated_contract_json
@@ -1547,6 +2185,9 @@ impl Node {
                     Some(&self.device_fp),
                 )
                 .await;
+                if next == "verified" {
+                    self.emit_ready_dependents(&project_id, &task_id).await;
+                }
                 mcp::ok(json!({"task_id": task_id, "state": next}))
             }
             Err(err) => store_error(StoreError::Sqlx(err)),
@@ -1578,7 +2219,33 @@ impl Node {
             );
         }
         let project_id = str_arg(args, "project_id").unwrap_or("default").to_owned();
+        let responder_fp = str_arg(args, "responder_fp")
+            .map(str::trim)
+            .filter(|fp| !fp.is_empty())
+            .map(str::to_owned);
+        let unicast = bool_arg(args, "unicast").unwrap_or(false);
+        if unicast {
+            let Some(ref target_fp) = responder_fp else {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "responder_fp is required when unicast is true",
+                );
+            };
+            if let Err(code) = self.ensure_unicast_session(&project_id, target_fp) {
+                return mcp::err(
+                    code,
+                    format!("peer {target_fp} is not paired for project {project_id}"),
+                );
+            }
+        }
         let boost_id = format!("{}-boost-{}", self.device_fp, aicomm_store::now_ms());
+        if let Err(err) = self
+            .store
+            .upsert_project(&project_id, &project_id, None)
+            .await
+        {
+            return store_error(err);
+        }
         let now = aicomm_store::now_ms();
         let result = sqlx::query(
             "INSERT INTO boost_sessions
@@ -1589,7 +2256,7 @@ impl Node {
         .bind(&boost_id)
         .bind(&project_id)
         .bind(&self.device_fp)
-        .bind(str_arg(args, "responder_fp").unwrap_or(""))
+        .bind(responder_fp.as_deref().unwrap_or(""))
         .bind(&question)
         .bind(max_rounds)
         .bind(turn_budget)
@@ -1604,8 +2271,23 @@ impl Node {
                     boost_id: boost_id.clone(),
                     text: question.clone(),
                     state: "open".to_owned(),
+                    round_index: None,
+                    max_rounds: Some(max_rounds),
+                    turn_budget: Some(turn_budget),
+                    turns_used: Some(0),
+                    conclusion: None,
                 };
-                if let Err(code) = self.send_frame(&project_id, &frame).await {
+                if unicast {
+                    if let Some(ref target_fp) = responder_fp {
+                        if let Err(code) = self.send_frame_to(&project_id, target_fp, &frame).await
+                        {
+                            return mcp::err(
+                                code,
+                                format!("unicast boost delivery to {target_fp} failed"),
+                            );
+                        }
+                    }
+                } else if let Err(code) = self.send_frame(&project_id, &frame).await {
                     tracing::debug!(code = code.as_str(), "boost frame stayed in the outbox");
                 }
                 mcp::ok(json!({
@@ -1624,38 +2306,271 @@ impl Node {
             return mcp::err(code, "kill switch is engaged");
         }
         let boost_id = str_arg(args, "boost_id").unwrap_or_default().to_owned();
-        let result = sqlx::query(
+        if boost_id.is_empty() {
+            return mcp::err(ErrorCode::ConsentRequired, "boost_id is required");
+        }
+        let text = str_arg(args, "text").unwrap_or_default().to_owned();
+        let turns_delta = i64_arg(args, "turns_delta").unwrap_or(1);
+        if turns_delta < 1 {
+            return mcp::err(ErrorCode::ConsentRequired, "turns_delta must be >= 1");
+        }
+        let conclusion = str_arg(args, "conclusion")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let row: Option<(String, i64, i64, i64, String, Option<String>)> = match sqlx::query_as(
+            "SELECT project_id, rounds_used, max_rounds, turn_budget, state, conclusion
+             FROM boost_sessions WHERE boost_id = ?",
+        )
+        .bind(&boost_id)
+        .fetch_optional(self.store.pool())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return store_error(StoreError::Sqlx(err)),
+        };
+        let Some((project_id, rounds_used, max_rounds, turn_budget, cur_state, cur_conclusion)) =
+            row
+        else {
+            return mcp::err_with_hint(
+                ErrorCode::NotPaired,
+                format!("no boost {boost_id}"),
+                "open one with ai_comm_boost_request",
+            );
+        };
+
+        if !matches!(cur_state.as_str(), "open" | "active") || rounds_used >= max_rounds {
+            return mcp::err_with_hint(
+                ErrorCode::BudgetExhausted,
+                format!("boost {boost_id} is not open or is already concluded"),
+                "conclude with what you have",
+            );
+        }
+
+        let used_turns = self.read_boost_turns(&boost_id).await;
+        let next_turns = used_turns.saturating_add(turns_delta);
+        if next_turns > turn_budget {
+            let now = aicomm_store::now_ms();
+            if let Err(err) = sqlx::query(
+                "UPDATE boost_sessions SET state = 'budget_exhausted', updated_at = ?
+                 WHERE boost_id = ? AND state IN ('open','active')",
+            )
+            .bind(now)
+            .bind(&boost_id)
+            .execute(self.store.pool())
+            .await
+            {
+                return store_error(StoreError::Sqlx(err));
+            }
+            let exhausted_frame = PeerFrame::Boost {
+                project_id: project_id.clone(),
+                boost_id: boost_id.clone(),
+                text: format!(
+                    "turn budget exhausted ({used_turns} + {turns_delta} > {turn_budget})"
+                ),
+                state: "budget_exhausted".to_owned(),
+                round_index: Some(rounds_used),
+                max_rounds: Some(max_rounds),
+                turn_budget: Some(turn_budget),
+                turns_used: Some(used_turns),
+                conclusion: cur_conclusion,
+            };
+            if let Err(code) = self.send_frame(&project_id, &exhausted_frame).await {
+                tracing::debug!(
+                    code = code.as_str(),
+                    "boost budget_exhausted frame stayed in outbox"
+                );
+            }
+            return mcp::err_with_hint(
+                ErrorCode::BudgetExhausted,
+                format!(
+                    "boost {boost_id} turn budget exhausted ({used_turns} + {turns_delta} > {turn_budget})"
+                ),
+                "conclude with what you have",
+            );
+        }
+
+        if let Err(err) = self.record_boost_turns_max(&boost_id, next_turns).await {
+            return store_error(err);
+        }
+
+        let next_rounds = rounds_used + 1;
+        let will_conclude = conclusion.is_some() || next_rounds >= max_rounds;
+        let stored_conclusion = conclusion
+            .clone()
+            .or_else(|| will_conclude.then(|| text.trim().to_owned()));
+        let now = aicomm_store::now_ms();
+        let update_res = sqlx::query(
             "UPDATE boost_sessions
              SET rounds_used = rounds_used + 1,
-                 state = CASE WHEN rounds_used + 1 >= max_rounds THEN 'concluded' ELSE 'active' END,
+                 state = CASE WHEN ? OR rounds_used + 1 >= max_rounds THEN 'concluded' ELSE 'active' END,
+                 conclusion = COALESCE(?, conclusion),
                  updated_at = ?
              WHERE boost_id = ? AND state IN ('open','active')",
         )
-        .bind(aicomm_store::now_ms())
+        .bind(conclusion.is_some())
+        .bind(stored_conclusion.as_deref())
+        .bind(now)
         .bind(&boost_id)
         .execute(self.store.pool())
         .await;
-        match result {
+        match update_res {
             Ok(outcome) if outcome.rows_affected() == 0 => mcp::err_with_hint(
                 ErrorCode::BudgetExhausted,
                 format!("boost {boost_id} is not open or is already concluded"),
                 "conclude with what you have",
             ),
             Ok(_) => {
-                let frame = PeerFrame::Boost {
-                    project_id: self.project_of_boost(&boost_id).await,
-                    boost_id: boost_id.clone(),
-                    text: str_arg(args, "text").unwrap_or_default().to_owned(),
-                    state: "active".to_owned(),
+                let updated_row: Option<(i64, i64, i64, String, Option<String>)> =
+                    match sqlx::query_as(
+                        "SELECT rounds_used, max_rounds, turn_budget, state, conclusion
+                         FROM boost_sessions WHERE boost_id = ?",
+                    )
+                    .bind(&boost_id)
+                    .fetch_optional(self.store.pool())
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => return store_error(StoreError::Sqlx(err)),
+                    };
+                let (actual_rounds, actual_max, actual_budget, actual_state, actual_conclusion) =
+                    updated_row.unwrap_or((
+                        next_rounds,
+                        max_rounds,
+                        turn_budget,
+                        if will_conclude {
+                            "concluded".to_owned()
+                        } else {
+                            "active".to_owned()
+                        },
+                        stored_conclusion,
+                    ));
+
+                if let Err(err) = self
+                    .record_boost_round_transcript(
+                        &project_id,
+                        &boost_id,
+                        actual_rounds,
+                        &text,
+                        &actual_state,
+                        actual_conclusion.as_deref(),
+                    )
+                    .await
+                {
+                    return store_error(err);
+                }
+
+                let frame_text = if text.is_empty() {
+                    actual_conclusion.clone().unwrap_or_default()
+                } else {
+                    text
                 };
-                let project_id = frame.project_id().to_owned();
+                let frame = PeerFrame::Boost {
+                    project_id: project_id.clone(),
+                    boost_id: boost_id.clone(),
+                    text: frame_text,
+                    state: actual_state.clone(),
+                    round_index: Some(actual_rounds),
+                    max_rounds: Some(actual_max),
+                    turn_budget: Some(actual_budget),
+                    turns_used: Some(next_turns),
+                    conclusion: actual_conclusion.clone(),
+                };
                 if let Err(code) = self.send_frame(&project_id, &frame).await {
                     tracing::debug!(code = code.as_str(), "boost frame stayed in the outbox");
                 }
-                mcp::ok(json!({"boost_id": boost_id, "advanced": true}))
+                mcp::ok(json!({
+                    "boost_id": boost_id,
+                    "advanced": true,
+                    "rounds_used": actual_rounds,
+                    "turns_used": next_turns,
+                    "state": actual_state,
+                    "conclusion": actual_conclusion,
+                }))
             }
             Err(err) => store_error(StoreError::Sqlx(err)),
         }
+    }
+
+    pub(crate) async fn read_boost_turns(&self, boost_id: &str) -> i64 {
+        self.store
+            .get_local(&format!("boost_turns.{boost_id}"))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    pub(crate) async fn record_boost_turns_max(
+        &self,
+        boost_id: &str,
+        turns: i64,
+    ) -> Result<(), StoreError> {
+        let key = format!("boost_turns.{boost_id}");
+        sqlx::query(
+            "INSERT INTO local_device (k, v) VALUES (?, ?)
+             ON CONFLICT(k) DO UPDATE
+             SET v = CAST(MAX(CAST(local_device.v AS INTEGER), CAST(excluded.v AS INTEGER)) AS TEXT)",
+        )
+        .bind(&key)
+        .bind(turns.max(0).to_string())
+        .execute(self.store.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn record_boost_round_transcript(
+        &self,
+        project_id: &str,
+        boost_id: &str,
+        round_idx: i64,
+        text: &str,
+        state: &str,
+        conclusion: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let channel_id = format!("{project_id}:boost");
+        self.store
+            .upsert_project(project_id, project_id, None)
+            .await?;
+        self.store
+            .ensure_channel(&channel_id, project_id, "boost")
+            .await?;
+        let msg_id = format!("boost-{boost_id}-r{round_idx}-{}", self.device_fp);
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM messages WHERE msg_id = ? LIMIT 1")
+                .bind(&msg_id)
+                .fetch_optional(self.store.pool())
+                .await?;
+        if exists.is_some() {
+            return Ok(());
+        }
+        let seq = self.store.next_seq(project_id, &channel_id).await?;
+        let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+        let body_json = json!({
+            "type": "boost.round",
+            "boost_id": boost_id,
+            "round_index": round_idx,
+            "text": text,
+            "state": state,
+            "conclusion": conclusion,
+        })
+        .to_string();
+        self.store
+            .insert_message(&NewMessage {
+                msg_id: &msg_id,
+                project_id,
+                channel_id: &channel_id,
+                seq: Some(seq_i64),
+                author_fp: &self.device_fp,
+                kind: "boost.round",
+                body_json: &body_json,
+                ref_seq: None,
+                created_at: aicomm_store::now_ms(),
+            })
+            .await?;
+        Ok(())
     }
 
     async fn boost_conclude(&self, args: &Value) -> Value {
@@ -1686,12 +2601,30 @@ impl Node {
                 "open one with ai_comm_boost_request",
             ),
             Ok(_) => {
-                let project_id = self.project_of_boost(&boost_id).await;
+                let meta: Option<(String, i64, i64, i64)> = sqlx::query_as(
+                    "SELECT project_id, rounds_used, max_rounds, turn_budget
+                     FROM boost_sessions WHERE boost_id = ?",
+                )
+                .bind(&boost_id)
+                .fetch_optional(self.store.pool())
+                .await
+                .ok()
+                .flatten();
+                let (project_id, rounds_used, max_rounds, turn_budget) = match meta {
+                    Some(m) => m,
+                    None => (self.project_of_boost(&boost_id).await, 0, 4, 12),
+                };
+                let turns_used = self.read_boost_turns(&boost_id).await;
                 let frame = PeerFrame::Boost {
                     project_id: project_id.clone(),
                     boost_id: boost_id.clone(),
                     text: conclusion.clone(),
                     state: "concluded".to_owned(),
+                    round_index: Some(rounds_used),
+                    max_rounds: Some(max_rounds),
+                    turn_budget: Some(turn_budget),
+                    turns_used: Some(turns_used),
+                    conclusion: Some(conclusion),
                 };
                 if let Err(code) = self.send_frame(&project_id, &frame).await {
                     tracing::debug!(code = code.as_str(), "boost frame stayed in the outbox");
@@ -2049,18 +2982,20 @@ impl Node {
         }
         let rel_path = str_arg(args, "rel_path").unwrap_or_default().to_owned();
         let project_id = str_arg(args, "project_id").unwrap_or("default").to_owned();
+        let reason = str_arg(args, "reason")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let ttl_s = i64_arg(args, "ttl_s").unwrap_or(900);
         let Ok(ttl) = u64::try_from(ttl_s.max(0)) else {
             return mcp::err(ErrorCode::VersionUnsupported, "ttl_s does not fit");
         };
-        if let Some(root) = self.workspace_root() {
-            if let Err(err) = validate_rel_path(&root, &rel_path) {
-                return mcp::err(err.code, err.detail);
-            }
-        }
+        let canonical = match self.canonical_lease_path(&rel_path) {
+            Ok(path) => path,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
         match self
             .store
-            .lease_acquire(&project_id, &rel_path, &self.device_fp, ttl)
+            .lease_acquire_with_reason(&project_id, &canonical, &self.device_fp, ttl, reason)
             .await
         {
             Ok(lease) => {
@@ -2069,7 +3004,7 @@ impl Node {
                     .audit(
                         "user",
                         "lease.acquire",
-                        Some(&rel_path),
+                        Some(&lease.rel_path),
                         AuditResult::Ok,
                         None,
                     )
@@ -2099,9 +3034,13 @@ impl Node {
         }
         let rel_path = str_arg(args, "rel_path").unwrap_or_default().to_owned();
         let project_id = str_arg(args, "project_id").unwrap_or("default").to_owned();
+        let canonical = match self.canonical_lease_path(&rel_path) {
+            Ok(path) => path,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
         match self
             .store
-            .lease_release(&project_id, &rel_path, &self.device_fp)
+            .lease_release(&project_id, &canonical, &self.device_fp)
             .await
         {
             Ok(()) => {
@@ -2110,12 +3049,12 @@ impl Node {
                     .audit(
                         "user",
                         "lease.release",
-                        Some(&rel_path),
+                        Some(&canonical),
                         AuditResult::Ok,
                         None,
                     )
                     .await;
-                mcp::ok(json!({"rel_path": rel_path, "released": true}))
+                mcp::ok(json!({"rel_path": canonical, "released": true}))
             }
             Err(err) => store_error(err),
         }
@@ -3136,18 +4075,38 @@ impl Node {
         }
     }
 
+    fn ensure_unicast_session(&self, project_id: &str, to: &str) -> Result<(), ErrorCode> {
+        let Ok(state) = self.peer.state.lock() else {
+            return Err(ErrorCode::NotPaired);
+        };
+        let Some(session) = state.sessions.get(to) else {
+            return Err(ErrorCode::NotPaired);
+        };
+        match session.state {
+            SessionState::Revoked => return Err(ErrorCode::PeerRevoked),
+            SessionState::Unpaired => return Err(ErrorCode::NotPaired),
+            SessionState::Established => {}
+        }
+        if session.project_id != project_id || session.session.is_none() {
+            return Err(ErrorCode::NotPaired);
+        }
+        Fingerprint::parse(to).map_err(|_| ErrorCode::NotPaired)?;
+        Ok(())
+    }
+
     /// Seal `body` for one peer, synchronously.
     ///
     /// Synchronous on purpose: the session's counters live behind the peer lock, and
     /// a `std::sync::MutexGuard` held across an await is how a runtime deadlocks.
-    /// `Ok(None)` means there is no established session, which is not an error — the
-    /// frame is simply not addressed to anybody yet.
+    /// `Ok(None)` means there is no established session for `(project_id, to)`, which
+    /// is not an error — the frame is simply not addressed to anybody yet.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorCode::PeerRevoked`] when the peer was revoked, and whatever
-    /// [`seal_frame`] reports when the counter is exhausted.
-    fn seal_for(
+    /// Returns [`ErrorCode::PeerRevoked`] when the peer was revoked,
+    /// [`ErrorCode::NotPaired`] when the peer lock fails or `to` is invalid, and
+    /// whatever [`seal_frame`] reports when the counter is exhausted.
+    pub fn seal_for(
         &self,
         project_id: &str,
         to: &str,
@@ -3163,6 +4122,9 @@ impl Node {
             SessionState::Revoked => return Err(ErrorCode::PeerRevoked),
             SessionState::Unpaired => return Ok(None),
             SessionState::Established => {}
+        }
+        if session.project_id != project_id {
+            return Ok(None);
         }
         let Some(cipher) = session.session.as_mut() else {
             return Ok(None);
@@ -3198,7 +4160,27 @@ impl Node {
             .unwrap_or_default()
     }
 
-    /// Seal `body` once per established peer and queue each copy in the outbox.
+    /// The fingerprints of every peer with an established session scoped to `project_id`.
+    #[must_use]
+    pub fn established_peers_for(&self, project_id: &str) -> Vec<String> {
+        self.peer
+            .state
+            .lock()
+            .map(|state| {
+                state
+                    .sessions
+                    .iter()
+                    .filter(|(_, session)| {
+                        session.state == SessionState::Established
+                            && session.project_id == project_id
+                    })
+                    .map(|(fingerprint, _)| fingerprint.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Seal `body` once per established peer in `project_id` and queue each copy in the outbox.
     ///
     /// The outbox is the durability point: a frame that is sealed but not queued is
     /// lost on a crash, while a queued frame is retried by [`Node::flush_outbox`]
@@ -3211,7 +4193,7 @@ impl Node {
     ///
     /// Returns [`ErrorCode::PeerRevoked`] when every candidate peer was revoked.
     pub async fn send_frame(&self, project_id: &str, body: &PeerFrame) -> Result<usize, ErrorCode> {
-        let peers = self.established_peers();
+        let peers = self.established_peers_for(project_id);
         let mut queued = 0usize;
         for peer in peers {
             let sealed = match self.seal_for(project_id, &peer, body) {
@@ -3855,8 +4837,469 @@ impl Node {
             author_name: "local".to_owned(),
             body: body.to_owned(),
             received_at: aicomm_store::now_ms(),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
+            channel_subscribed: None,
         }
     }
+
+    pub(crate) async fn local_role_for_project(&self, project_id: &str) -> Option<String> {
+        if let Ok(Some(role)) = self
+            .store
+            .get_local(&format!("local_role.{project_id}"))
+            .await
+        {
+            let trimmed = role.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        std::env::var("AI_COMM_LOCAL_ROLE")
+            .ok()
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())
+    }
+
+    pub(crate) async fn channel_subscription_state(
+        &self,
+        project_id: &str,
+        channel: &str,
+    ) -> Option<String> {
+        self.store
+            .get_local(&format!("channel_sub.{project_id}.{channel}"))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) async fn resolve_thread_id_for_ref_seq(
+        &self,
+        project_id: &str,
+        channel_id: &str,
+        start_ref_seq: i64,
+    ) -> Option<String> {
+        let mut cur = start_ref_seq;
+        let mut seen = HashSet::new();
+        for _ in 0..64 {
+            if !seen.insert(cur) {
+                break;
+            }
+            let row: Option<(Option<i64>, String)> = sqlx::query_as(
+                "SELECT ref_seq, body_json FROM messages
+                 WHERE project_id = ? AND channel_id = ? AND seq = ?
+                 ORDER BY rowid DESC LIMIT 1",
+            )
+            .bind(project_id)
+            .bind(channel_id)
+            .bind(cur)
+            .fetch_optional(self.store.pool())
+            .await
+            .ok()
+            .flatten();
+            let (parent_opt, body_json) = row?;
+            match parent_opt {
+                Some(parent) => cur = parent,
+                None => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&body_json) {
+                        if let Some(tid) = val
+                            .get("thread_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(tid.to_owned());
+                        }
+                    }
+                    return Some(cur.to_string());
+                }
+            }
+        }
+        Some(cur.to_string())
+    }
+
+    pub(crate) async fn extract_and_resolve_mentions(
+        &self,
+        project_id: &str,
+        text: &str,
+        explicit: &[String],
+    ) -> Vec<String> {
+        let mut candidates: Vec<String> = Vec::new();
+        for raw in explicit {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                candidates.push(trimmed.to_owned());
+            }
+        }
+        for tok in extract_raw_mention_tokens(text) {
+            candidates.push(tok);
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let online_for_project: HashSet<String> = self
+            .online_sessions()
+            .into_iter()
+            .filter(|(_, proj)| proj == project_id)
+            .map(|(fp, _)| fp.to_ascii_lowercase())
+            .collect();
+        let local_alias = self
+            .store
+            .get_local("alias")
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let local_role = self.local_role_for_project(project_id).await;
+
+        let mut resolved = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |val: String| {
+            if seen.insert(val.clone()) {
+                resolved.push(val);
+            }
+        };
+
+        for raw in candidates {
+            if raw.eq_ignore_ascii_case("@all") || raw.eq_ignore_ascii_case("all") {
+                push_unique("@all".to_owned());
+                continue;
+            }
+            if let Some(role_raw) = raw
+                .strip_prefix("@role:")
+                .or_else(|| raw.strip_prefix("role:"))
+            {
+                let role = role_raw.trim();
+                if role.is_empty() {
+                    continue;
+                }
+                if local_role.as_deref() == Some(role) {
+                    push_unique(format!("@{}", self.device_fp));
+                }
+                if let Ok(fps) = sqlx::query_scalar::<_, String>(
+                    "SELECT fingerprint FROM peers
+                     WHERE project_id = ? AND role = ? AND trust_state != 'revoked'",
+                )
+                .bind(project_id)
+                .bind(role)
+                .fetch_all(self.store.pool())
+                .await
+                {
+                    for fp in fps {
+                        if online_for_project.contains(&fp.to_ascii_lowercase()) {
+                            push_unique(format!("@{fp}"));
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(ch_raw) = raw.strip_prefix("@#").or_else(|| raw.strip_prefix('#')) {
+                let ch = ch_raw.trim();
+                if ch.is_empty() {
+                    continue;
+                }
+                let exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM channels WHERE project_id = ? AND name = ? LIMIT 1",
+                )
+                .bind(project_id)
+                .bind(ch)
+                .fetch_optional(self.store.pool())
+                .await
+                .ok()
+                .flatten();
+                if exists.is_some() {
+                    push_unique(format!("@#{ch}"));
+                }
+                continue;
+            }
+
+            let ident = raw.strip_prefix('@').unwrap_or(&raw).trim();
+            if ident.is_empty() {
+                continue;
+            }
+            if ident.eq_ignore_ascii_case(&self.device_fp) {
+                push_unique(format!("@{}", self.device_fp));
+                continue;
+            }
+            if let Ok(Some(fp)) = sqlx::query_scalar::<_, String>(
+                "SELECT fingerprint FROM peers
+                 WHERE project_id = ? AND LOWER(fingerprint) = LOWER(?) AND trust_state != 'revoked'
+                 LIMIT 1",
+            )
+            .bind(project_id)
+            .bind(ident)
+            .fetch_optional(self.store.pool())
+            .await
+            {
+                push_unique(format!("@{fp}"));
+                continue;
+            }
+            if local_alias.as_deref() == Some(ident) {
+                push_unique(format!("@{}", self.device_fp));
+                continue;
+            }
+            if let Ok(fps) = sqlx::query_scalar::<_, String>(
+                "SELECT fingerprint FROM peers
+                 WHERE project_id = ? AND display_name = ?
+                   AND LOWER(display_name) != LOWER(fingerprint)
+                   AND trust_state != 'revoked'",
+            )
+            .bind(project_id)
+            .bind(ident)
+            .fetch_all(self.store.pool())
+            .await
+            {
+                for fp in fps {
+                    push_unique(format!("@{fp}"));
+                }
+            }
+        }
+        resolved
+    }
+
+    pub(crate) async fn event_matches_filter(&self, event: &Event, filter: &EventFilter) -> bool {
+        if let Some(ref pid) = filter.project_id {
+            if &event.project_id != pid {
+                return false;
+            }
+        }
+        let prefix = format!("{}:", event.project_id);
+        let bare_channel = event
+            .channel_id
+            .strip_prefix(&prefix)
+            .unwrap_or(&event.channel_id);
+        if let Some(ref ch) = filter.channel {
+            if bare_channel != ch {
+                return false;
+            }
+        }
+        if self
+            .channel_subscription_state(&event.project_id, bare_channel)
+            .await
+            .as_deref()
+            == Some("muted")
+        {
+            return false;
+        }
+        if let Some(ref tid) = filter.thread_id {
+            if event.thread_id.as_deref() != Some(tid.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref req_tags) = filter.tags {
+            if !req_tags.is_empty() && !req_tags.iter().any(|t| event.tags.contains(t)) {
+                return false;
+            }
+        }
+        if let Some(ref req_kinds) = filter.kinds {
+            if !req_kinds.is_empty() && !req_kinds.iter().any(|k| &event.kind == k) {
+                return false;
+            }
+        }
+        if !filter.mentions_only {
+            return true;
+        }
+        if is_priority_event_kind(&event.kind) {
+            return true;
+        }
+
+        let local_alias = self
+            .store
+            .get_local("alias")
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let local_role = self.local_role_for_project(&event.project_id).await;
+        let self_fp_mention = format!("@{}", self.device_fp);
+
+        for m in &event.mentions {
+            if m.eq_ignore_ascii_case("@all") || m.eq_ignore_ascii_case(&self_fp_mention) {
+                return true;
+            }
+            if let Some(ref alias) = local_alias {
+                if m.eq_ignore_ascii_case(&format!("@{alias}")) {
+                    return true;
+                }
+            }
+            if let Some(ref role) = local_role {
+                if m.eq_ignore_ascii_case(&format!("@role:{role}")) {
+                    return true;
+                }
+            }
+            if let Some(ch) = m.strip_prefix("@#") {
+                if self
+                    .channel_subscription_state(&event.project_id, ch)
+                    .await
+                    .as_deref()
+                    == Some("subscribed")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+pub(crate) struct EventFilter {
+    pub(crate) mentions_only: bool,
+    pub(crate) project_id: Option<String>,
+    pub(crate) channel: Option<String>,
+    pub(crate) thread_id: Option<String>,
+    pub(crate) tags: Option<Vec<String>>,
+    pub(crate) kinds: Option<Vec<String>>,
+}
+
+impl EventFilter {
+    fn from_args(args: &Value) -> Self {
+        Self {
+            mentions_only: bool_arg(args, "mentions_only").unwrap_or(false),
+            project_id: str_arg(args, "project_id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            channel: str_arg(args, "channel")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            thread_id: str_arg(args, "thread_id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            tags: string_vec_arg(args, "tags"),
+            kinds: string_vec_arg(args, "kinds"),
+        }
+    }
+}
+
+fn is_priority_event_kind(kind: &str) -> bool {
+    kind.starts_with("task.")
+        || kind.starts_with("boost.")
+        || kind.starts_with("goal.")
+        || kind == "git.sync"
+}
+
+pub(crate) fn validate_tags(tags: &[String]) -> Result<(), aicomm_proto::ProtoError> {
+    if tags.len() > 16 {
+        return Err(aicomm_proto::ProtoError::new(
+            ErrorCode::ConsentRequired,
+            format!("too many tags ({}, maximum 16)", tags.len()),
+        ));
+    }
+    for tag in tags {
+        let valid = !tag.is_empty()
+            && tag.len() <= 32
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !valid {
+            return Err(aicomm_proto::ProtoError::new(
+                ErrorCode::ConsentRequired,
+                format!("invalid tag '{tag}'; must match ^[a-z0-9_-]{{1,32}}$"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_raw_mention_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let valid_boundary = if i == 0 {
+                true
+            } else {
+                let prev = text[..i].chars().next_back().unwrap_or(' ');
+                prev.is_whitespace()
+                    || matches!(prev, '(' | '[' | '{' | '"' | '\'' | ',' | ';' | '!' | '?')
+            };
+            if valid_boundary {
+                let start = i;
+                let mut end = i + 1;
+                while end < bytes.len() {
+                    let b = bytes[end];
+                    if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'#' | b'.') {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let raw = text[start..end].trim_end_matches('.');
+                if raw.len() > 1 {
+                    out.push(raw.to_owned());
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_markers_arg(args: &Value) -> Result<Vec<BoardMarker>, aicomm_proto::ProtoError> {
+    let raw = args
+        .get("markers")
+        .or_else(|| args.get("args").and_then(|inner| inner.get("markers")));
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(aicomm_proto::ProtoError::new(
+            ErrorCode::ConsentRequired,
+            "markers must be an array",
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(aicomm_proto::ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "marker kind must not be empty",
+                ));
+            }
+            out.push(BoardMarker {
+                kind: trimmed.to_owned(),
+                goal_id: None,
+                task_id: None,
+            });
+        } else {
+            let marker: BoardMarker = serde_json::from_value(item.clone()).map_err(|err| {
+                aicomm_proto::ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    format!("invalid marker object: {err}"),
+                )
+            })?;
+            if marker.kind.trim().is_empty() {
+                return Err(aicomm_proto::ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "marker kind must not be empty",
+                ));
+            }
+            out.push(marker);
+        }
+    }
+    Ok(out)
+}
+
+fn i64_vec_arg(args: &Value, name: &str) -> Option<Vec<i64>> {
+    let arr = args.get(name).and_then(Value::as_array).or_else(|| {
+        args.get("args")
+            .and_then(|inner| inner.get(name))
+            .and_then(Value::as_array)
+    })?;
+    Some(arr.iter().filter_map(Value::as_i64).collect())
 }
 
 /// What a completed host-side pairing reports.
@@ -4282,6 +5725,11 @@ mod tests {
                         msg_id: "m0".into(),
                         text: "msg0".into(),
                         seq: Some(1),
+                        mentions: Vec::new(),
+                        tags: Vec::new(),
+                        markers: Vec::new(),
+                        ref_seq: None,
+                        thread_id: None,
                     },
                 )
                 .await
@@ -4340,6 +5788,11 @@ mod tests {
                     msg_id: "m1".into(),
                     text: "msg1-after-restart".into(),
                     seq: Some(2),
+                    mentions: Vec::new(),
+                    tags: Vec::new(),
+                    markers: Vec::new(),
+                    ref_seq: None,
+                    thread_id: None,
                 },
             )
             .await
@@ -4444,6 +5897,11 @@ mod tests {
             msg_id: "m1".into(),
             text: "hi".into(),
             seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         };
         let hello = PeerFrame::Hello {
             project_id: "p1".into(),
@@ -4532,6 +5990,11 @@ mod tests {
             msg_id: "m-bad".into(),
             text: "bad".into(),
             seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         };
         let sealed_bad_proj =
             seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 2, 1002, &wrong_proj).unwrap();
@@ -4550,6 +6013,11 @@ mod tests {
                 msg_id: format!("m-{i}"),
                 text: "ok".into(),
                 seq: Some(i64::from(i) + 1),
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                markers: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
             };
             let s = seal_frame(
                 &mut sess_a,
@@ -4569,6 +6037,11 @@ mod tests {
             msg_id: "m-31".into(),
             text: "too-many".into(),
             seq: Some(31),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         };
         let s31 = seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 33, 2000, &msg_31).unwrap();
         assert_eq!(
@@ -4708,6 +6181,11 @@ mod tests {
                 author_name: "peer-a".into(),
                 body: "x".into(),
                 received_at: 1000,
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
+                channel_subscribed: None,
             });
         }
         let st = node.call("ai_comm_status", &json!({})).await;

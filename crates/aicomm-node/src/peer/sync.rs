@@ -18,7 +18,7 @@ use aicomm_proto::ErrorCode;
 use aicomm_store::{AuditResult, NewMessage};
 
 use crate::events::Event;
-use crate::peer::frame::PeerFrame;
+use crate::peer::frame::{BoardMarker, PeerFrame};
 use crate::tools::Node;
 
 /// What applying an inbound frame did.
@@ -98,7 +98,28 @@ pub async fn apply(
             msg_id,
             text,
             seq,
-        } => apply_board(node, author_fp, project_id, channel, msg_id, text, *seq).await,
+            mentions,
+            tags,
+            markers,
+            ref_seq,
+            thread_id,
+        } => {
+            apply_board(
+                node,
+                author_fp,
+                project_id,
+                channel,
+                msg_id,
+                text,
+                *seq,
+                mentions,
+                tags,
+                markers,
+                *ref_seq,
+                thread_id.as_deref(),
+            )
+            .await
+        }
         PeerFrame::Task {
             project_id,
             task_id,
@@ -122,7 +143,27 @@ pub async fn apply(
             boost_id,
             text,
             state,
-        } => apply_boost(node, author_fp, project_id, boost_id, text, state).await,
+            round_index,
+            max_rounds,
+            turn_budget,
+            turns_used,
+            conclusion,
+        } => {
+            apply_boost(
+                node,
+                author_fp,
+                project_id,
+                boost_id,
+                text,
+                state,
+                *round_index,
+                *max_rounds,
+                *turn_budget,
+                *turns_used,
+                conclusion.as_deref(),
+            )
+            .await
+        }
         PeerFrame::Telemetry {
             project_id,
             kind,
@@ -186,6 +227,7 @@ pub async fn apply(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_board(
     node: &Node,
     author_fp: &str,
@@ -194,10 +236,20 @@ async fn apply_board(
     msg_id: &str,
     text: &str,
     seq: Option<i64>,
+    mentions: &[String],
+    tags: &[String],
+    markers: &[BoardMarker],
+    ref_seq: Option<i64>,
+    thread_id: Option<&str>,
 ) -> Result<InboundOutcome, ErrorCode> {
     if text.is_empty() {
         return Ok(InboundOutcome::ignored("empty board body"));
     }
+    crate::tools::validate_tags(tags).map_err(|err| err.code)?;
+    if markers.iter().any(|m| m.kind.trim().is_empty()) {
+        return Err(ErrorCode::ConsentRequired);
+    }
+
     node.store
         .upsert_project(project_id, project_id, None)
         .await
@@ -207,6 +259,20 @@ async fn apply_board(
         .ensure_channel(&channel_id, project_id, channel)
         .await
         .map_err(store_code)?;
+
+    let resolved_mentions = node
+        .extract_and_resolve_mentions(project_id, text, mentions)
+        .await;
+    let resolved_ref_seq =
+        resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await;
+    let resolved_thread_id = if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid.to_owned())
+    } else if let Some(r) = resolved_ref_seq {
+        node.resolve_thread_id_for_ref_seq(project_id, &channel_id, r)
+            .await
+    } else {
+        None
+    };
 
     // The remote author assigned its own sequence number. Record the local one too
     // so `messages_since` orders a mixed-author channel with no gaps: the local
@@ -219,14 +285,23 @@ async fn apply_board(
         .map_err(store_code)?;
     let local_seq = i64::try_from(local_seq).unwrap_or(i64::MAX);
 
-    let body_json = serde_json::json!({
-        "type": "board",
-        "text": text,
-        "author_seq": seq,
-        "board_seq": local_seq,
-        "peer": true,
-    })
-    .to_string();
+    let mut body_obj = serde_json::Map::new();
+    body_obj.insert("type".to_owned(), serde_json::json!("board"));
+    body_obj.insert("text".to_owned(), serde_json::json!(text));
+    body_obj.insert("author_seq".to_owned(), serde_json::json!(seq));
+    body_obj.insert("board_seq".to_owned(), serde_json::json!(local_seq));
+    body_obj.insert("peer".to_owned(), serde_json::json!(true));
+    body_obj.insert("mentions".to_owned(), serde_json::json!(resolved_mentions));
+    if !tags.is_empty() {
+        body_obj.insert("tags".to_owned(), serde_json::json!(tags));
+    }
+    if !markers.is_empty() {
+        body_obj.insert("markers".to_owned(), serde_json::json!(markers));
+    }
+    if let Some(ref tid) = resolved_thread_id {
+        body_obj.insert("thread_id".to_owned(), serde_json::json!(tid));
+    }
+    let body_json = serde_json::Value::Object(body_obj).to_string();
 
     node.store
         .insert_message(&NewMessage {
@@ -237,11 +312,16 @@ async fn apply_board(
             author_fp,
             kind: "board",
             body_json: &body_json,
-            ref_seq: None,
+            ref_seq: resolved_ref_seq,
             created_at: aicomm_store::now_ms(),
         })
         .await
         .map_err(store_code)?;
+
+    let channel_subscribed = node
+        .channel_subscription_state(project_id, channel)
+        .await
+        .map(|s| s == "subscribed");
 
     let event_seq = node.events.allocate_seq();
     let event = Event {
@@ -253,6 +333,11 @@ async fn apply_board(
         author_name: author_fp.to_owned(),
         body: text.to_owned(),
         received_at: aicomm_store::now_ms(),
+        mentions: resolved_mentions,
+        tags: tags.to_vec(),
+        ref_seq: resolved_ref_seq,
+        thread_id: resolved_thread_id,
+        channel_subscribed,
     };
     // Push after the row is durable: a woken host must find the message.
     node.events.push(event.clone());
@@ -275,6 +360,66 @@ async fn apply_board(
     })
 }
 
+async fn resolve_inbound_ref_seq(
+    node: &Node,
+    project_id: &str,
+    channel_id: &str,
+    author_fp: &str,
+    incoming_ref_seq: Option<i64>,
+    incoming_thread_id: Option<&str>,
+) -> Option<i64> {
+    let raw_ref = incoming_ref_seq?;
+    if let Ok(Some(local_match)) = sqlx::query_scalar::<_, i64>(
+        "SELECT seq FROM messages
+         WHERE project_id = ? AND channel_id = ? AND author_fp = ? AND seq IS NOT NULL
+           AND CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.author_seq') END = ?
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(channel_id)
+    .bind(author_fp)
+    .bind(raw_ref)
+    .fetch_optional(node.store.pool())
+    .await
+    {
+        return Some(local_match);
+    }
+
+    let row: Option<(Option<i64>, String)> = sqlx::query_as(
+        "SELECT ref_seq, body_json FROM messages
+         WHERE project_id = ? AND channel_id = ? AND seq = ?
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(channel_id)
+    .bind(raw_ref)
+    .fetch_optional(node.store.pool())
+    .await
+    .ok()
+    .flatten();
+    let (_parent_ref, body_json) = row?;
+
+    if let Some(tid) = incoming_thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let derived = node
+            .resolve_thread_id_for_ref_seq(project_id, channel_id, raw_ref)
+            .await;
+        let body_tid = serde_json::from_str::<serde_json::Value>(&body_json)
+            .ok()
+            .and_then(|v| {
+                v.get("thread_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+        if derived.as_deref() != Some(tid)
+            && body_tid.as_deref() != Some(tid)
+            && raw_ref.to_string() != tid
+        {
+            return None;
+        }
+    }
+    Some(raw_ref)
+}
+
 /// Validate whether a task state transition `from -> to` is permitted by the
 /// nine-state task lifecycle (`proposed`, `accepted`, `declined`, `active`,
 /// `blocked`, `submitted`, `verified`, `rejected`, `cancelled`).
@@ -289,7 +434,7 @@ pub(crate) fn is_valid_task_transition(from: Option<&str>, to: &str) -> bool {
                 "active" | "blocked" | "submitted" | "declined" | "cancelled"
             )
         }
-        Some("active") => matches!(to, "blocked" | "submitted" | "cancelled"),
+        Some("active") => matches!(to, "proposed" | "blocked" | "submitted" | "cancelled"), // reachable only from the M6 reclaim CAS; no MCP tool exposes it
         Some("blocked") => matches!(to, "active" | "submitted" | "cancelled"),
         Some("submitted") => matches!(to, "verified" | "rejected" | "cancelled"),
         Some("rejected") => matches!(to, "proposed" | "accepted" | "active" | "cancelled"),
@@ -298,7 +443,63 @@ pub(crate) fn is_valid_task_transition(from: Option<&str>, to: &str) -> bool {
     }
 }
 
-type ExistingTaskRow = (String, String, String, Option<String>, Option<String>);
+type ExistingTaskRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaimInfo {
+    ts_ms: i64,
+    fp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReclaimInfo {
+    pass: i64,
+    dead_owner_fp: String,
+    reason: String,
+}
+
+fn extract_claim(contract_json: &str) -> Option<ClaimInfo> {
+    let val: serde_json::Value = serde_json::from_str(contract_json).ok()?;
+    let claim = val.get("claim")?.as_object()?;
+    let ts_ms = claim.get("ts_ms")?.as_i64()?;
+    let fp = claim
+        .get("fp")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    Some(ClaimInfo { ts_ms, fp })
+}
+
+fn extract_reclaim(contract_json: &str) -> Option<ReclaimInfo> {
+    let val: serde_json::Value = serde_json::from_str(contract_json).ok()?;
+    let reclaim = val.get("reclaim")?.as_object()?;
+    let pass = reclaim.get("pass")?.as_i64()?;
+    let dead_owner_fp = reclaim
+        .get("dead_owner_fp")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let reason = reclaim
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    Some(ReclaimInfo {
+        pass,
+        dead_owner_fp,
+        reason,
+    })
+}
 
 async fn apply_task(
     node: &Node,
@@ -313,59 +514,219 @@ async fn apply_task(
     // table: a peer must not bypass `proposed -> ... -> submitted -> verified`
     // or mutate terminal states.
     let existing_row: Option<ExistingTaskRow> = sqlx::query_as(
-        "SELECT project_id, state, contract_json, assignee_fp, verifier_fp FROM tasks WHERE task_id = ?",
+        "SELECT project_id, state, contract_json, assignee_fp, verifier_fp, author_fp
+         FROM tasks WHERE task_id = ?",
     )
     .bind(task_id)
     .fetch_optional(node.store.pool())
     .await
     .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
 
-    if let Some((ref row_project_id, _, _, _, _)) = existing_row {
+    if let Some((ref row_project_id, _, _, _, _, _)) = existing_row {
         if row_project_id != project_id {
             return Err(ErrorCode::NotPaired);
         }
     }
 
-    let existing_state = existing_row.as_ref().map(|(_, s, _, _, _)| s.as_str());
-    if !is_valid_task_transition(existing_state, state) {
-        return Err(ErrorCode::VersionUnsupported);
+    let now = aicomm_store::now_ms();
+    let in_reclaim = extract_reclaim(contract_json);
+
+    // C4 idempotent proposed -> proposed reclaim handling.
+    if let Some((_, ref ex_state, ref ex_contract, _, _, _)) = existing_row {
+        if ex_state == "proposed" && state == "proposed" {
+            if let Some(ref in_r) = in_reclaim {
+                let ex_pass = extract_reclaim(ex_contract).map_or(0, |r| r.pass);
+                if in_r.pass <= ex_pass {
+                    return Ok(InboundOutcome {
+                        written: 0,
+                        event: None,
+                        summary: format!("duplicate reclaim for {task_id} ignored"),
+                    });
+                }
+            }
+            return Err(ErrorCode::VersionUnsupported);
+        }
     }
 
-    let now = aicomm_store::now_ms();
+    // C4 active -> proposed inbound reclaim validation.
+    let mut is_lease_expired_reclaim = false;
+    let mut is_quota_exhausted_reclaim = false;
+    let mut clear_quota_reclaim_assignee = false;
+    if let Some((_, ref ex_state, ref ex_contract, ref ex_assignee, _, ref row_author_fp)) =
+        existing_row
+    {
+        if ex_state == "active" && state == "proposed" {
+            let Some(ref in_r) = in_reclaim else {
+                return Err(ErrorCode::ConsentRequired);
+            };
+            let ex_pass = extract_reclaim(ex_contract).map_or(0, |r| r.pass);
+            if in_r.pass != ex_pass + 1 {
+                return Err(ErrorCode::ConsentRequired);
+            }
+            if ex_assignee.as_deref() != Some(in_r.dead_owner_fp.as_str()) {
+                return Err(ErrorCode::ConsentRequired);
+            }
+            let has_unexpired_local_lease = if in_r.reason == "lease_expired" {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM file_leases
+                     WHERE project_id = ? AND holder_fp = ? AND expires_at > ? LIMIT 1",
+                )
+                .bind(project_id)
+                .bind(&in_r.dead_owner_fp)
+                .bind(now)
+                .fetch_optional(node.store.pool())
+                .await
+                .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?
+                .is_some()
+            } else {
+                false
+            };
+            let authorized = author_fp == in_r.dead_owner_fp
+                || author_fp == row_author_fp
+                || (in_r.reason == "lease_expired" && !has_unexpired_local_lease)
+                || (in_r.reason == "quota_exhausted"
+                    && (author_fp == row_author_fp || author_fp == in_r.dead_owner_fp));
+            if !authorized {
+                return Err(ErrorCode::ConsentRequired);
+            }
+            is_lease_expired_reclaim = in_r.reason == "lease_expired";
+            is_quota_exhausted_reclaim = in_r.reason == "quota_exhausted";
+            if is_quota_exhausted_reclaim {
+                let incoming_has_replacement = !contract_json.is_empty()
+                    && serde_json::from_str::<serde_json::Value>(contract_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("assigned_to")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != in_r.dead_owner_fp.as_str())
+                                .map(|_| ())
+                        })
+                        .is_some();
+                clear_quota_reclaim_assignee = !incoming_has_replacement;
+            }
+        }
+    }
+
+    let tie_break = if let Some((_, ref ex_state, ref ex_contract, _, _, _)) = existing_row {
+        if matches!(ex_state.as_str(), "accepted" | "active")
+            && matches!(state, "accepted" | "active")
+        {
+            match (extract_claim(ex_contract), extract_claim(contract_json)) {
+                (Some(ex_claim), Some(in_claim)) => {
+                    Some((ex_state.clone(), ex_contract.clone(), ex_claim, in_claim))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let is_valid_swarm_claim = existing_row
+        .as_ref()
+        .is_some_and(|(_, s, _, _, _, _)| s == "proposed")
+        && state == "active"
+        && extract_claim(contract_json).is_some_and(|c| author_fp.is_empty() || c.fp == author_fp);
+
+    if tie_break.is_none() && !is_valid_swarm_claim {
+        let existing_state = existing_row.as_ref().map(|(_, s, _, _, _, _)| s.as_str());
+        if !is_valid_task_transition(existing_state, state) {
+            return Err(ErrorCode::VersionUnsupported);
+        }
+    }
+
     let incoming_contract = if contract_json.is_empty() {
         serde_json::json!({"task_id": task_id, "title": title, "author_fp": author_fp}).to_string()
     } else {
         contract_json.to_owned()
     };
 
-    let merged_contract = match existing_row {
-        Some((_, _, ref existing_contract, _, _)) if !contract_json.is_empty() => {
-            merge_contract_json(existing_contract, contract_json)
-        }
-        Some((_, _, ref existing_contract, _, _)) => existing_contract.clone(),
-        None => incoming_contract,
-    };
-
-    let contract_assigned_to = serde_json::from_str::<serde_json::Value>(&merged_contract)
-        .ok()
-        .and_then(|v| {
-            v.get("assigned_to")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
-    let incoming_assignee = if matches!(state, "accepted" | "active") && !author_fp.is_empty() {
-        Some(author_fp.to_owned())
-    } else {
-        contract_assigned_to
-    };
+    let (effective_state, merged_contract, incoming_assignee, is_tie_break, conflict_winner_fp) =
+        if let Some((ref ex_state, ref ex_contract, ref ex_claim, ref in_claim)) = tie_break {
+            let incoming_wins =
+                (in_claim.ts_ms, in_claim.fp.as_str()) < (ex_claim.ts_ms, ex_claim.fp.as_str());
+            let (winner_fp, winner_claim) = if incoming_wins {
+                (in_claim.fp.clone(), in_claim.clone())
+            } else {
+                (ex_claim.fp.clone(), ex_claim.clone())
+            };
+            let eff_state = if ex_state == "active" || state == "active" {
+                "active"
+            } else {
+                state
+            };
+            let base_merged = if incoming_wins {
+                merge_contract_json(ex_contract, contract_json)
+            } else {
+                ex_contract.clone()
+            };
+            let mut val = serde_json::from_str::<serde_json::Value>(&base_merged)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "claim".to_owned(),
+                    serde_json::json!({
+                        "ts_ms": winner_claim.ts_ms,
+                        "fp": winner_fp,
+                    }),
+                );
+                obj.insert("assigned_to".to_owned(), serde_json::json!(winner_fp));
+            }
+            let conflict = if in_claim.fp != ex_claim.fp {
+                Some(winner_fp.clone())
+            } else {
+                None
+            };
+            (eff_state, val.to_string(), Some(winner_fp), true, conflict)
+        } else {
+            let mut merged = match existing_row {
+                Some((_, _, ref existing_contract, _, _, _)) if !contract_json.is_empty() => {
+                    merge_contract_json(existing_contract, contract_json)
+                }
+                Some((_, _, ref existing_contract, _, _, _)) => existing_contract.clone(),
+                None => incoming_contract,
+            };
+            let clear_assignee =
+                state == "cancelled" || is_lease_expired_reclaim || clear_quota_reclaim_assignee;
+            if clear_assignee {
+                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&merged) {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.remove("assigned_to");
+                    }
+                    merged = val.to_string();
+                }
+            }
+            let contract_assigned_to = serde_json::from_str::<serde_json::Value>(&merged)
+                .ok()
+                .and_then(|v| {
+                    v.get("assigned_to")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+            let assignee = if clear_assignee {
+                None
+            } else if matches!(state, "accepted" | "active") && !author_fp.is_empty() {
+                Some(author_fp.to_owned())
+            } else {
+                contract_assigned_to
+            };
+            (state, merged, assignee, false, None)
+        };
     let existing_assignee = existing_row
         .as_ref()
-        .and_then(|(_, _, _, assignee, _)| assignee.as_deref());
-    let effective_assignee = existing_assignee.or(incoming_assignee.as_deref());
+        .and_then(|(_, _, _, assignee, _, _)| assignee.as_deref());
+    let effective_assignee = if is_tie_break {
+        incoming_assignee.as_deref()
+    } else {
+        existing_assignee.or(incoming_assignee.as_deref())
+    };
 
-    if matches!(state, "verified" | "rejected") {
+    if matches!(effective_state, "verified" | "rejected") {
         let Some(assignee) = effective_assignee else {
             return Err(ErrorCode::ConsentRequired);
         };
@@ -374,7 +735,7 @@ async fn apply_task(
         }
     }
 
-    let verifier_fp: Option<&str> = if matches!(state, "verified" | "rejected") {
+    let verifier_fp: Option<&str> = if matches!(effective_state, "verified" | "rejected") {
         Some(author_fp)
     } else {
         incoming_assignee
@@ -397,7 +758,12 @@ async fn apply_task(
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET state = excluded.state,
                                             contract_json = excluded.contract_json,
-                                            assignee_fp = COALESCE(tasks.assignee_fp, excluded.assignee_fp),
+                                            assignee_fp = CASE
+                                                WHEN ? THEN excluded.assignee_fp
+                                                WHEN excluded.state IN ('proposed', 'cancelled') THEN excluded.assignee_fp
+                                                ELSE COALESCE(tasks.assignee_fp, excluded.assignee_fp)
+                                            END,
+                                            -- Keep verifier_fp sticky once set so inbound updates without a verifier never clear or invert it.
                                             verifier_fp = COALESCE(excluded.verifier_fp, tasks.verifier_fp),
                                             updated_at = excluded.updated_at",
     )
@@ -405,12 +771,13 @@ async fn apply_task(
     .bind(project_id)
     .bind(title)
     .bind(&merged_contract)
-    .bind(state)
+    .bind(effective_state)
     .bind(author_fp)
     .bind(incoming_assignee.as_deref())
     .bind(verifier_fp)
     .bind(now)
     .bind(now)
+    .bind(is_tie_break)
     .execute(node.store.pool())
     .await
     .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
@@ -422,20 +789,51 @@ async fn apply_task(
             "task.receive",
             Some(task_id),
             AuditResult::Ok,
-            Some(&format!("{{\"state\":\"{state}\"}}")),
+            Some(&format!("{{\"state\":\"{effective_state}\"}}")),
         )
         .await
     {
         tracing::warn!(error = %err, task_id, "failed to record task audit");
     }
 
-    let _updated_goals =
-        crate::workflow::handle_task_event(node, project_id, task_id, state, Some(author_fp))
-            .await?;
+    let actor_for_goal = if is_tie_break
+        || state == "cancelled"
+        || is_lease_expired_reclaim
+        || is_quota_exhausted_reclaim
+    {
+        incoming_assignee.as_deref()
+    } else {
+        Some(author_fp)
+    };
+    let _updated_goals = crate::workflow::handle_task_event(
+        node,
+        project_id,
+        task_id,
+        effective_state,
+        actor_for_goal,
+    )
+    .await?;
 
-    let kind = match state {
-        "proposed" => "task.propose".to_owned(),
-        other => format!("task.{other}"),
+    if effective_state == "verified" {
+        node.emit_ready_dependents(project_id, task_id).await;
+    }
+
+    let (kind, body) = if let Some(ref winner_fp) = conflict_winner_fp {
+        (
+            "task.claim_conflict".to_owned(),
+            format!("task {task_id} claim conflict: winner {winner_fp}"),
+        )
+    } else {
+        let kind = match effective_state {
+            "proposed" => "task.propose".to_owned(),
+            other => format!("task.{other}"),
+        };
+        let body = if title.is_empty() {
+            format!("task {task_id}: {effective_state}")
+        } else {
+            format!("task {task_id} ({title}): {effective_state}")
+        };
+        (kind, body)
     };
     let event = Event {
         seq: node.events.allocate_seq(),
@@ -444,22 +842,24 @@ async fn apply_task(
         kind,
         author_fp: author_fp.to_owned(),
         author_name: author_fp.to_owned(),
-        body: if title.is_empty() {
-            format!("task {task_id}: {state}")
-        } else {
-            format!("task {task_id} ({title}): {state}")
-        },
+        body,
         received_at: now,
+        mentions: Vec::new(),
+        tags: Vec::new(),
+        ref_seq: None,
+        thread_id: None,
+        channel_subscribed: None,
     };
     node.events.push(event.clone());
 
     Ok(InboundOutcome {
         written: usize::try_from(result.rows_affected()).unwrap_or(0),
         event: Some(event),
-        summary: format!("task {task_id} is now {state}"),
+        summary: format!("task {task_id} is now {effective_state}"),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_boost(
     node: &Node,
     author_fp: &str,
@@ -467,6 +867,11 @@ async fn apply_boost(
     boost_id: &str,
     text: &str,
     state: &str,
+    round_index: Option<i64>,
+    max_rounds: Option<i64>,
+    turn_budget: Option<i64>,
+    turns_used: Option<i64>,
+    conclusion: Option<&str>,
 ) -> Result<InboundOutcome, ErrorCode> {
     let legal = [
         "open",
@@ -478,43 +883,138 @@ async fn apply_boost(
     if !legal.contains(&state) {
         return Err(ErrorCode::VersionUnsupported);
     }
-    let existing_project: Option<String> =
-        sqlx::query_scalar("SELECT project_id FROM boost_sessions WHERE boost_id = ?")
+    let existing_row: Option<(String, String)> =
+        sqlx::query_as("SELECT project_id, state FROM boost_sessions WHERE boost_id = ?")
             .bind(boost_id)
             .fetch_optional(node.store.pool())
             .await
             .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
-    if let Some(ref row_project_id) = existing_project {
+    if let Some((ref row_project_id, _)) = existing_row {
         if row_project_id != project_id {
             return Err(ErrorCode::NotPaired);
         }
     }
+    let existing_terminal = existing_row.as_ref().is_some_and(|(_, st)| {
+        matches!(st.as_str(), "concluded" | "budget_exhausted" | "declined")
+    });
 
     node.store
         .upsert_project(project_id, project_id, None)
         .await
         .map_err(store_code)?;
 
+    let clamped_max_rounds = max_rounds.map(|v| v.clamp(1, 8));
+    let clamped_turn_budget = turn_budget.map(|v| v.clamp(1, 30));
+    let insert_max_rounds = clamped_max_rounds.unwrap_or(4);
+    let insert_turn_budget = clamped_turn_budget.unwrap_or(12);
+    let normalized_round = round_index.map(|r| r.max(0));
+    let insert_rounds_used = normalized_round.unwrap_or(0);
+    let clean_conclusion = conclusion
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let insert_conclusion = clean_conclusion.clone().or_else(|| {
+        (state == "concluded" && !text.trim().is_empty()).then(|| text.trim().to_owned())
+    });
+
     let now = aicomm_store::now_ms();
     let result = sqlx::query(
         "INSERT INTO boost_sessions
            (boost_id, project_id, requester_fp, responder_fp, question, max_rounds,
             turn_budget, rounds_used, state, conclusion, created_at, updated_at)
-         VALUES (?, ?, ?, '', ?, 4, 12, 0, ?, NULL, ?, ?)
-         ON CONFLICT(boost_id) DO UPDATE SET state = excluded.state,
-                                              question = excluded.question,
-                                              updated_at = excluded.updated_at",
+         VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(boost_id) DO UPDATE SET
+           state = CASE
+               WHEN boost_sessions.state IN ('concluded', 'budget_exhausted', 'declined')
+                    AND excluded.state IN ('open', 'active')
+               THEN boost_sessions.state
+               ELSE excluded.state
+           END,
+           max_rounds = COALESCE(?, boost_sessions.max_rounds),
+           turn_budget = COALESCE(?, boost_sessions.turn_budget),
+           rounds_used = MAX(boost_sessions.rounds_used, COALESCE(?, boost_sessions.rounds_used)),
+           conclusion = COALESCE(excluded.conclusion, boost_sessions.conclusion),
+           updated_at = excluded.updated_at",
     )
     .bind(boost_id)
     .bind(project_id)
     .bind(author_fp)
     .bind(text)
+    .bind(insert_max_rounds)
+    .bind(insert_turn_budget)
+    .bind(insert_rounds_used)
     .bind(state)
+    .bind(insert_conclusion.as_deref())
     .bind(now)
     .bind(now)
+    .bind(clamped_max_rounds)
+    .bind(clamped_turn_budget)
+    .bind(normalized_round)
     .execute(node.store.pool())
     .await
     .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
+
+    if let Some(tu) = turns_used.map(|v| v.max(0)) {
+        let turns_key = format!("boost_turns.{boost_id}");
+        sqlx::query(
+            "INSERT INTO local_device (k, v) VALUES (?, ?)
+             ON CONFLICT(k) DO UPDATE
+             SET v = CAST(MAX(CAST(local_device.v AS INTEGER), CAST(excluded.v AS INTEGER)) AS TEXT)",
+        )
+        .bind(&turns_key)
+        .bind(tu.to_string())
+        .execute(node.store.pool())
+        .await
+        .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
+    }
+
+    let is_late_regression = existing_terminal && matches!(state, "open" | "active");
+    if !is_late_regression && (state == "active" || (round_index.is_some() && state != "open")) {
+        let round_idx = normalized_round.unwrap_or(0);
+        let channel_id = format!("{project_id}:boost");
+        node.store
+            .ensure_channel(&channel_id, project_id, "boost")
+            .await
+            .map_err(store_code)?;
+        let msg_id = format!("boost-{boost_id}-r{round_idx}-{author_fp}");
+        let already_exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM messages WHERE msg_id = ? LIMIT 1")
+                .bind(&msg_id)
+                .fetch_optional(node.store.pool())
+                .await
+                .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
+        if already_exists.is_none() {
+            let seq = node
+                .store
+                .next_seq(project_id, &channel_id)
+                .await
+                .map_err(store_code)?;
+            let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+            let body_json = serde_json::json!({
+                "type": "boost.round",
+                "boost_id": boost_id,
+                "round_index": round_idx,
+                "text": text,
+                "state": state,
+                "conclusion": insert_conclusion,
+            })
+            .to_string();
+            node.store
+                .insert_message(&NewMessage {
+                    msg_id: &msg_id,
+                    project_id,
+                    channel_id: &channel_id,
+                    seq: Some(seq_i64),
+                    author_fp,
+                    kind: "boost.round",
+                    body_json: &body_json,
+                    ref_seq: None,
+                    created_at: now,
+                })
+                .await
+                .map_err(store_code)?;
+        }
+    }
 
     let kind = match state {
         "open" => "boost.request",
@@ -534,6 +1034,11 @@ async fn apply_boost(
         author_name: author_fp.to_owned(),
         body: text.to_owned(),
         received_at: now,
+        mentions: Vec::new(),
+        tags: Vec::new(),
+        ref_seq: None,
+        thread_id: None,
+        channel_subscribed: None,
     };
     node.events.push(event.clone());
 
@@ -589,9 +1094,97 @@ async fn apply_telemetry(
     .await
     .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?;
 
+    let mut emitted_event = None;
+    if kind == "quota_exhausted" {
+        let target_task_id = serde_json::from_str::<serde_json::Value>(detail_json)
+            .ok()
+            .and_then(|v| {
+                v.get("task_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let rows: Vec<(String, String, String, Option<String>)> =
+            if let Some(ref tid) = target_task_id {
+                sqlx::query_as(
+                    "SELECT task_id, state, author_fp, assignee_fp
+                 FROM tasks WHERE project_id = ? AND task_id = ? AND assignee_fp = ?",
+                )
+                .bind(project_id)
+                .bind(tid)
+                .bind(author_fp)
+                .fetch_all(node.store.pool())
+                .await
+                .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?
+            } else {
+                sqlx::query_as(
+                    "SELECT task_id, state, author_fp, assignee_fp
+                 FROM tasks
+                 WHERE project_id = ? AND state = 'active' AND assignee_fp = ?",
+                )
+                .bind(project_id)
+                .bind(author_fp)
+                .fetch_all(node.store.pool())
+                .await
+                .map_err(|err| store_code(aicomm_store::StoreError::from(err)))?
+            };
+
+        let replacement = node
+            .established_peers_for(project_id)
+            .into_iter()
+            .filter(|fp| fp != author_fp && fp != &node.device_fp)
+            .min();
+
+        for (tid, t_state, t_author_fp, t_assignee) in rows {
+            if t_assignee.as_deref() != Some(author_fp) {
+                continue;
+            }
+            if t_author_fp == node.device_fp && t_state == "active" {
+                if let Ok((_, Some(ev))) = crate::workflow::reclaim_stale_task_with_event(
+                    node,
+                    project_id,
+                    &tid,
+                    "quota_exhausted",
+                    replacement.as_deref(),
+                )
+                .await
+                {
+                    emitted_event = Some(ev);
+                }
+            } else {
+                // Non-author replicas emit task.reclaimable locally without mutating tasks
+                // or picking divergent replacement assignees.
+                let ev = Event {
+                    seq: node.events.allocate_seq(),
+                    project_id: project_id.to_owned(),
+                    channel_id: format!("{project_id}:tasks"),
+                    kind: "task.reclaimable".to_owned(),
+                    author_fp: author_fp.to_owned(),
+                    author_name: author_fp.to_owned(),
+                    body: serde_json::json!({
+                        "task_id": tid,
+                        "project_id": project_id,
+                        "reason": "quota_exhausted",
+                        "dead_owner_fp": author_fp,
+                    })
+                    .to_string(),
+                    received_at: aicomm_store::now_ms(),
+                    mentions: Vec::new(),
+                    tags: Vec::new(),
+                    ref_seq: None,
+                    thread_id: None,
+                    channel_subscribed: None,
+                };
+                node.events.push(ev.clone());
+                emitted_event = Some(ev);
+            }
+        }
+    }
+
     Ok(InboundOutcome {
         written: usize::try_from(result.rows_affected()).unwrap_or(0),
-        event: None,
+        event: emitted_event,
         summary: format!("telemetry {kind} from {author_fp}"),
     })
 }
@@ -768,6 +1361,11 @@ async fn apply_blob(
                 author_name: author_fp.to_owned(),
                 body: rel_str.clone(),
                 received_at: now,
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
+                channel_subscribed: None,
             };
             node.events.push(file_event.clone());
             event = Some(file_event);
@@ -891,6 +1489,11 @@ async fn apply_goal(
         author_name: author_fp.to_owned(),
         body: format!("goal {goal_id} ({title}): {state}"),
         received_at: now,
+        mentions: Vec::new(),
+        tags: Vec::new(),
+        ref_seq: None,
+        thread_id: None,
+        channel_subscribed: None,
     };
     node.events.push(event.clone());
 
@@ -979,6 +1582,11 @@ async fn apply_git_sync(
         author_name: author_fp.to_owned(),
         body: format!("git sync {repo_name}@{branch} ({head_commit}): {patch_summary}"),
         received_at: now,
+        mentions: Vec::new(),
+        tags: Vec::new(),
+        ref_seq: None,
+        thread_id: None,
+        channel_subscribed: None,
     };
     node.events.push(event.clone());
 
@@ -1051,6 +1659,11 @@ mod tests {
                 msg_id: "m1".into(),
                 text: "hello".into(),
                 seq: Some(1),
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                markers: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
             },
         )
         .await
@@ -1076,6 +1689,11 @@ mod tests {
                 boost_id: "b1".into(),
                 text: "help?".into(),
                 state: "open".into(),
+                round_index: None,
+                max_rounds: None,
+                turn_budget: None,
+                turns_used: None,
+                conclusion: None,
             },
         )
         .await
@@ -1655,6 +2273,11 @@ mod tests {
                 boost_id: "shared-boost".into(),
                 text: "Boost A".into(),
                 state: "open".into(),
+                round_index: None,
+                max_rounds: None,
+                turn_budget: None,
+                turns_used: None,
+                conclusion: None,
             },
         )
         .await
@@ -1668,6 +2291,11 @@ mod tests {
                 boost_id: "shared-boost".into(),
                 text: "Hijacked boost".into(),
                 state: "active".into(),
+                round_index: None,
+                max_rounds: None,
+                turn_budget: None,
+                turns_used: None,
+                conclusion: None,
             },
         )
         .await

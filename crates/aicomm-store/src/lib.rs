@@ -540,8 +540,10 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::LeaseHeld`] when another live holder has the path,
-    /// and [`StoreError::Sqlx`] if the transaction fails.
+    /// Returns [`StoreError::Protocol`] when `rel_path` fails lease-key
+    /// canonicalization or policy checks, [`StoreError::LeaseHeld`] when
+    /// another live holder has the path, and [`StoreError::Sqlx`] if the
+    /// transaction fails.
     pub async fn lease_acquire(
         &self,
         project_id: &str,
@@ -549,6 +551,27 @@ impl Store {
         holder_fp: &str,
         ttl_s: u64,
     ) -> Result<Lease, StoreError> {
+        self.lease_acquire_with_reason(project_id, rel_path, holder_fp, ttl_s, None)
+            .await
+    }
+
+    /// Acquire or renew a single-holder file lease with an optional `reason`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Protocol`] when `rel_path` fails lease-key
+    /// canonicalization or policy checks, [`StoreError::LeaseHeld`] when
+    /// another live holder has the path, and [`StoreError::Sqlx`] if the
+    /// transaction fails.
+    pub async fn lease_acquire_with_reason(
+        &self,
+        project_id: &str,
+        rel_path: &str,
+        holder_fp: &str,
+        ttl_s: u64,
+        reason: Option<&str>,
+    ) -> Result<Lease, StoreError> {
+        let canonical = aicomm_proto::canonical_lease_key(rel_path)?;
         let now = now_ms();
         let ttl_ms = i64::try_from(ttl_s)
             .map_err(|_| StoreError::Corrupt("ttl overflow".to_owned()))?
@@ -557,8 +580,10 @@ impl Store {
 
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        let outcome =
-            Self::acquire_in_tx(&mut conn, project_id, rel_path, holder_fp, now, expires_at).await;
+        let outcome = Self::acquire_in_tx(
+            &mut conn, project_id, &canonical, holder_fp, now, expires_at, reason,
+        )
+        .await;
         match outcome {
             Ok(lease) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
@@ -579,6 +604,7 @@ impl Store {
         holder_fp: &str,
         now: i64,
         expires_at: i64,
+        reason: Option<&str>,
     ) -> Result<Lease, StoreError> {
         let existing = sqlx::query(
             "SELECT holder_fp, acquired_at, expires_at FROM file_leases
@@ -594,13 +620,14 @@ impl Store {
                 sqlx::query(
                     "INSERT INTO file_leases
                        (project_id, rel_path, holder_fp, acquired_at, expires_at, reason)
-                     VALUES (?, ?, ?, ?, ?, NULL)",
+                     VALUES (?, ?, ?, ?, ?, ?)",
                 )
                 .bind(project_id)
                 .bind(rel_path)
                 .bind(holder_fp)
                 .bind(now)
                 .bind(expires_at)
+                .bind(reason)
                 .execute(&mut *conn)
                 .await?;
                 now
@@ -620,12 +647,13 @@ impl Store {
                 let acquired_at = if same_holder { current_acquired } else { now };
                 sqlx::query(
                     "UPDATE file_leases
-                     SET holder_fp = ?, acquired_at = ?, expires_at = ?
+                     SET holder_fp = ?, acquired_at = ?, expires_at = ?, reason = ?
                      WHERE project_id = ? AND rel_path = ?",
                 )
                 .bind(holder_fp)
                 .bind(acquired_at)
                 .bind(expires_at)
+                .bind(reason)
                 .bind(project_id)
                 .bind(rel_path)
                 .execute(&mut *conn)
@@ -650,18 +678,21 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::LeaseHeld`] when another holder owns the path, and
-    /// [`StoreError::Sqlx`] if the transaction fails.
+    /// Returns [`StoreError::Protocol`] when `rel_path` fails lease-key
+    /// canonicalization or policy checks, [`StoreError::LeaseHeld`] when
+    /// another holder owns the path, and [`StoreError::Sqlx`] if the
+    /// transaction fails.
     pub async fn lease_release(
         &self,
         project_id: &str,
         rel_path: &str,
         holder_fp: &str,
     ) -> Result<(), StoreError> {
+        let canonical = aicomm_proto::canonical_lease_key(rel_path)?;
         let now = now_ms();
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        let outcome = Self::release_in_tx(&mut conn, project_id, rel_path, holder_fp, now).await;
+        let outcome = Self::release_in_tx(&mut conn, project_id, &canonical, holder_fp, now).await;
         match outcome {
             Ok(()) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
@@ -715,25 +746,28 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Sqlx`] when the query fails.
+    /// Returns [`StoreError::Protocol`] when `rel_path` fails lease-key
+    /// canonicalization or policy checks, and [`StoreError::Sqlx`] when the
+    /// query fails.
     pub async fn lease_get(
         &self,
         project_id: &str,
         rel_path: &str,
     ) -> Result<Option<Lease>, StoreError> {
+        let canonical = aicomm_proto::canonical_lease_key(rel_path)?;
         let row = sqlx::query(
             "SELECT holder_fp, acquired_at, expires_at FROM file_leases
              WHERE project_id = ? AND rel_path = ?",
         )
         .bind(project_id)
-        .bind(rel_path)
+        .bind(&canonical)
         .fetch_optional(&self.pool)
         .await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(Some(Lease {
                 project_id: project_id.to_owned(),
-                rel_path: rel_path.to_owned(),
+                rel_path: canonical,
                 holder_fp: row.try_get("holder_fp")?,
                 acquired_at: row.try_get("acquired_at")?,
                 expires_at: row.try_get("expires_at")?,

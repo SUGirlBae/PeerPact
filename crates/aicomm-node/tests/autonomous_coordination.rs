@@ -148,6 +148,7 @@ async fn teamwork_autonomous_division_handoff_and_completion_across_two_nodes() 
                     assigned_to: Some(worker.device_fp.clone()),
                     state: "proposed".into(),
                     evidence: None,
+                    depends_on: Vec::new(),
                 },
                 SubtaskPlan {
                     task_id: None,
@@ -158,6 +159,7 @@ async fn teamwork_autonomous_division_handoff_and_completion_across_two_nodes() 
                     assigned_to: Some(worker.device_fp.clone()),
                     state: "proposed".into(),
                     evidence: None,
+                    depends_on: Vec::new(),
                 },
             ],
             max_rounds: None,
@@ -303,6 +305,7 @@ async fn teamwork_rejects_overlapping_owned_paths_and_respects_kill_switch() {
                     assigned_to: None,
                     state: "proposed".into(),
                     evidence: None,
+                    depends_on: Vec::new(),
                 },
                 SubtaskPlan {
                     task_id: None,
@@ -313,6 +316,7 @@ async fn teamwork_rejects_overlapping_owned_paths_and_respects_kill_switch() {
                     assigned_to: None,
                     state: "proposed".into(),
                     evidence: None,
+                    depends_on: Vec::new(),
                 },
             ],
             max_rounds: None,

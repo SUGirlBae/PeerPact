@@ -521,6 +521,11 @@ mod tests {
             msg_id: "m1".into(),
             text: "over the wire".into(),
             seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         };
         let frame = seal_frame(
             &mut joiner_session,

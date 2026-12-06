@@ -1457,3 +1457,277 @@ test('f3_env_ai_comm_cursor_file_persists_when_options_env_is_omitted', async ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// M3 Priority Kinds, Structured @role/@#channel Mentions & Active Workflow Cooldown
+// ---------------------------------------------------------------------------
+
+test('gate_b_m3_priority_kinds_and_structured_role_channel_mentions', () => {
+  for (const kind of ['task.ready', 'task.claim_conflict', 'task.reclaimable', 'task.reassigned']) {
+    const decision = shouldWake(event({ kind, body: 'no mention' }), { env: BASE_ENV });
+    assert.equal(decision.wake, true, `${kind} must wake`);
+    assert.equal(decision.reason, `priority-kind:${kind}`);
+
+    const selfWake = shouldWake(
+      event({ kind, author_fp: BASE_ENV.AI_COMM_LOCAL_FP, body: '@all' }),
+      { env: BASE_ENV },
+    );
+    assert.equal(selfWake.wake, false, `self-authored ${kind} must never wake`);
+  }
+
+  const roleEnv = {
+    ...BASE_ENV,
+    AI_COMM_LOCAL_ROLE: 'reviewer',
+    AI_COMM_SUBSCRIBED_CHANNELS: 'ops,alerts',
+  };
+
+  assert.equal(
+    shouldWake(event({ body: 'please check @role:reviewer' }), { env: roleEnv }).wake,
+    true,
+  );
+  assert.equal(
+    shouldWake(event({ body: 'hi', mentions: ['@role:reviewer'] }), { env: roleEnv }).wake,
+    true,
+  );
+  assert.equal(
+    shouldWake(event({ body: 'please check @role:owner' }), { env: roleEnv }).wake,
+    false,
+  );
+  assert.equal(
+    shouldWake(event({ body: 'please check @role:' }), { env: roleEnv }).wake,
+    false,
+  );
+  assert.equal(
+    shouldWake(event({ body: 'please check @role:reviewer' }), { env: BASE_ENV }).wake,
+    false,
+    'unset AI_COMM_LOCAL_ROLE must not wake on @role:<r>',
+  );
+
+  assert.equal(
+    shouldWake(event({ body: 'deploy notice @#ops' }), { env: roleEnv }).wake,
+    true,
+  );
+  assert.equal(
+    shouldWake(event({ body: 'deploy notice @#nope' }), { env: roleEnv }).wake,
+    false,
+  );
+
+  // event.channel_subscribed === true resolves ONLY @#<event_bare_channel>, never @#other.
+  assert.equal(
+    shouldWake(
+      event({
+        channel_id: 'proj-1:ops',
+        channel_subscribed: true,
+        body: 'status @#ops',
+      }),
+      { env: BASE_ENV },
+    ).wake,
+    true,
+  );
+  assert.equal(
+    shouldWake(
+      event({
+        channel_id: 'proj-1:ops',
+        channel_subscribed: true,
+        body: 'status @#other',
+      }),
+      { env: BASE_ENV },
+    ).wake,
+    false,
+  );
+  assert.equal(
+    shouldWake(
+      event({
+        channel_id: 'proj-1:ops',
+        channel_subscribed: false,
+        body: 'status @#ops',
+      }),
+      { env: BASE_ENV },
+    ).wake,
+    false,
+  );
+});
+
+test('gate_c_active_workflow_cooldown_scopes_workflow_events_without_raising_day_limit', async () => {
+  assert.equal(PER_DAY_LIMIT, 20);
+  let nowMs = 1_700_000_000_000;
+  const limiter = new ColdstartLimiter({ now: () => nowMs });
+  const env = {
+    ...BASE_ENV,
+    AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+    AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS: '120000',
+  };
+  const dispatch = () => ({ ok: true, reason: 'created', status: 200 });
+
+  // First task.ready wakes at t=0.
+  const first = await runOnce({
+    event: event({ kind: 'task.ready', author_fp: PEER_FP, body: 'ready 1' }),
+    env,
+    limiter,
+    dispatch,
+  });
+  assert.equal(first.status, 'woken');
+
+  // Inside 2-minute active-workflow cooldown (t=+60s), second task.ready is rate-limited.
+  nowMs += 60_000;
+  const duringCooldown = await runOnce({
+    event: event({ kind: 'task.ready', author_fp: PEER_FP, body: 'ready 2' }),
+    env,
+    limiter,
+    dispatch,
+  });
+  assert.equal(duringCooldown.status, 'skipped');
+  assert.equal(duringCooldown.reason, 'rate-limited:peer');
+
+  // At t=+125s (> 2 min cooldown, < 10 min PER_PEER_WINDOW_MS):
+  // task.ready wakes, while board.post from same peer STILL enforces full 10-min PER_PEER_WINDOW_MS!
+  nowMs += 65_000;
+  const boardTooSoon = await runOnce({
+    event: event({ kind: 'board.post', author_fp: PEER_FP, body: '@all ping' }),
+    env,
+    limiter,
+    dispatch,
+  });
+  assert.equal(boardTooSoon.status, 'skipped');
+  assert.equal(boardTooSoon.reason, 'rate-limited:peer');
+
+  const workflowAfterCooldown = await runOnce({
+    event: event({ kind: 'task.ready', author_fp: PEER_FP, body: 'ready 3' }),
+    env,
+    limiter,
+    dispatch,
+  });
+  assert.equal(workflowAfterCooldown.status, 'woken');
+
+  // PER_DAY_LIMIT = 20/24h is NEVER raised by AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS.
+  // 2 wakes already recorded; fill remaining 18 wakes across distinct peers.
+  for (let i = 0; i < 18; i += 1) {
+    const res = await runOnce({
+      event: event({ kind: 'goal.updated', author_fp: `peer-day-${i}`, body: 'progress' }),
+      env,
+      limiter,
+      dispatch,
+    });
+    assert.equal(res.status, 'woken', `day wake ${i + 3} must succeed`);
+  }
+
+  const twentyFirst = await runOnce({
+    event: event({ kind: 'task.ready', author_fp: 'peer-day-21', body: 'ready 21' }),
+    env,
+    limiter,
+    dispatch,
+  });
+  assert.equal(twentyFirst.status, 'skipped');
+  assert.equal(twentyFirst.reason, 'rate-limited:day');
+});
+
+test('gate_b_unresolvable_role_and_channel_tokens_never_wake', () => {
+  const env = {
+    ...BASE_ENV,
+    AI_COMM_LOCAL_ROLE: 'reviewer',
+    AI_COMM_SUBSCRIBED_CHANNELS: 'ops',
+  };
+  for (const body of [
+    'check @role:nonexistent',
+    'check @role:',
+    'check @#missing',
+    'prose role:reviewer without at',
+    'prose #ops without at',
+  ]) {
+    const res = shouldWake(event({ body }), { env });
+    assert.equal(res.wake, false, `unexpected wake for "${body}"`);
+  }
+});
+
+test('gate_b_channel_subscribed_matches_only_own_bare_channel', () => {
+  assert.equal(
+    shouldWake(
+      event({ channel_id: 'p1:deploy', channel_subscribed: true, body: 'go @#deploy' }),
+      { env: BASE_ENV },
+    ).wake,
+    true,
+  );
+  assert.equal(
+    shouldWake(
+      event({ channel_id: 'p1:deploy', channel_subscribed: true, body: 'go @#ops' }),
+      { env: BASE_ENV },
+    ).wake,
+    false,
+  );
+  assert.equal(
+    shouldWake(
+      event({ channel_id: 'p1:deploy', body: 'go @#deploy' }),
+      { env: BASE_ENV },
+    ).wake,
+    false,
+  );
+});
+
+test('gate_c_active_workflow_cooldown_applies_to_goal_and_boost_and_rejects_invalid_env', async () => {
+  let nowMs = 1_700_000_000_000;
+  const limiter = new ColdstartLimiter({ now: () => nowMs });
+  const dispatch = () => ({ ok: true, reason: 'created', status: 200 });
+  const env = {
+    ...BASE_ENV,
+    AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+    AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS: '60000',
+  };
+
+  assert.equal(
+    (await runOnce({ event: event({ kind: 'goal.created', author_fp: 'p-goal' }), env, limiter, dispatch })).status,
+    'woken',
+  );
+  nowMs += 65_000;
+  assert.equal(
+    (await runOnce({ event: event({ kind: 'boost.round', author_fp: 'p-goal' }), env, limiter, dispatch })).status,
+    'woken',
+  );
+
+  // Invalid negative/non-numeric cooldown falls back to full PER_PEER_WINDOW_MS.
+  const invalidEnv = {
+    ...BASE_ENV,
+    AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+    AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS: '-5',
+  };
+  nowMs += 65_000;
+  const blocked = await runOnce({
+    event: event({ kind: 'task.ready', author_fp: 'p-goal' }),
+    env: invalidEnv,
+    limiter,
+    dispatch,
+  });
+  assert.equal(blocked.status, 'skipped');
+  assert.equal(blocked.reason, 'rate-limited:peer');
+});
+
+test('gate_c_day_limit_remains_20_even_with_tiny_active_workflow_cooldown', async () => {
+  let nowMs = 1_700_000_000_000;
+  const limiter = new ColdstartLimiter({ now: () => nowMs });
+  const dispatch = () => ({ ok: true, reason: 'created', status: 200 });
+  const env = {
+    ...BASE_ENV,
+    AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+    AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS: '1',
+  };
+
+  for (let i = 0; i < 20; i += 1) {
+    nowMs += 10;
+    const res = await runOnce({
+      event: event({ kind: 'task.ready', author_fp: PEER_FP, body: `ready ${i}` }),
+      env,
+      limiter,
+      dispatch,
+    });
+    assert.equal(res.status, 'woken', `wake ${i + 1} must succeed`);
+  }
+
+  nowMs += 10;
+  const twentyFirst = await runOnce({
+    event: event({ kind: 'task.ready', author_fp: PEER_FP, body: 'ready 21' }),
+    env,
+    limiter,
+    dispatch,
+  });
+  assert.equal(twentyFirst.status, 'skipped');
+  assert.equal(twentyFirst.reason, 'rate-limited:day');
+});

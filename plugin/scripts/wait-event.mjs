@@ -57,13 +57,15 @@ export function resolvePort(value) {
 }
 
 /**
- * Parse argv into a mode and an optional cursor.
+ * Parse argv into a mode, an optional cursor, and optional drain filters.
  *
  * An unusable `--since` yields `null`, which means "do not send one". Treating
- * it as 0 would silently rewind the node's cursor.
+ * it as 0 would silently rewind the node's cursor. Optional drain filter keys
+ * (`mentionsOnly`, `channel`, `consumer`) are omitted when absent so
+ * `parseArgs(['--drain'])` keeps `{ mode: 'drain', since: null }`.
  *
  * @param {string[]} argv Arguments after the script name.
- * @returns {{ mode: string, since: number | null }} Parsed options.
+ * @returns {{ mode: string, since: number | null, mentionsOnly?: boolean, channel?: string, consumer?: string }} Parsed options.
  */
 export function parseArgs(argv) {
   const args = Array.isArray(argv) ? argv : [];
@@ -80,18 +82,39 @@ export function parseArgs(argv) {
     const parsed = Number(args[at + 1]);
     if (Number.isInteger(parsed) && parsed >= 0) since = parsed;
   }
-  return { mode, since };
+  const out = { mode, since };
+  if (args.includes('--mentions-only')) out.mentionsOnly = true;
+  const chAt = args.indexOf('--channel');
+  if (chAt !== -1 && typeof args[chAt + 1] === 'string' && args[chAt + 1].trim() !== '' && !args[chAt + 1].startsWith('--')) {
+    out.channel = args[chAt + 1].trim();
+  }
+  const conAt = args.indexOf('--consumer');
+  if (conAt !== -1 && typeof args[conAt + 1] === 'string' && args[conAt + 1].trim() !== '' && !args[conAt + 1].startsWith('--')) {
+    out.consumer = args[conAt + 1].trim();
+  }
+  return out;
 }
 
 /**
  * Build the query string, omitting `since` when the caller did not supply one.
  *
- * @param {{ since?: number | null, timeout?: number }} params Query parameters.
+ * @param {{ since?: number | null, timeout?: number, cursor?: string, consumer?: string,
+ *   mentionsOnly?: boolean, channel?: string }} params Query parameters.
  * @returns {string} Query string beginning with `?`, or the empty string.
  */
 export function buildQuery(params = {}) {
   const parts = [];
   if (Number.isInteger(params.since) && params.since >= 0) parts.push(`since=${params.since}`);
+  if (typeof params.cursor === 'string' && params.cursor.trim() !== '') {
+    parts.push(`cursor=${encodeURIComponent(params.cursor.trim())}`);
+  }
+  if (typeof params.consumer === 'string' && params.consumer.trim() !== '') {
+    parts.push(`consumer=${encodeURIComponent(params.consumer.trim())}`);
+  }
+  if (params.mentionsOnly === true) parts.push('mentions_only=true');
+  if (typeof params.channel === 'string' && params.channel.trim() !== '') {
+    parts.push(`channel=${encodeURIComponent(params.channel.trim())}`);
+  }
   if (Number.isInteger(params.timeout) && params.timeout > 0) parts.push(`timeout=${params.timeout}`);
   return parts.length === 0 ? '' : `?${parts.join('&')}`;
 }
@@ -312,11 +335,39 @@ export async function run(parsed, target = {}) {
   }
 
   if (mode === 'drain') {
-    const payload = await request('GET', `/v1/events/pending${buildQuery({ since })}`, {
+    const hasExplicitSince = Number.isInteger(since) && since >= 0;
+    const consumer = parsed && typeof parsed.consumer === 'string' && parsed.consumer.trim() !== ''
+      ? parsed.consumer.trim()
+      : undefined;
+    const channel = parsed && typeof parsed.channel === 'string' && parsed.channel.trim() !== ''
+      ? parsed.channel.trim()
+      : undefined;
+    const query = buildQuery({
+      since,
+      ...(hasExplicitSince ? {} : { cursor: 'auto', consumer: consumer ?? 'hook' }),
+      ...(hasExplicitSince && consumer ? { consumer } : {}),
+      ...(parsed?.mentionsOnly === true ? { mentionsOnly: true } : {}),
+      ...(channel ? { channel } : {}),
+    });
+    const payload = await request('GET', `/v1/events/pending${query}`, {
       ...base,
       timeoutMs: HOOK_TIMEOUT_MS,
     });
-    return render(eventsOf(payload));
+    const events = eventsOf(payload);
+    const seqs = events.map((e) => e.seq).filter((s) => Number.isInteger(s) && s >= 0);
+    if (seqs.length > 0) {
+      const maxSeq = Math.max(...seqs);
+      try {
+        await request('POST', '/v1/events/ack', {
+          ...base,
+          timeoutMs: Math.min(1_500, HOOK_TIMEOUT_MS),
+          body: { seq: maxSeq, consumer: consumer ?? 'hook' },
+        });
+      } catch {
+        // Best-effort fail-open ack: transient failure must not drop injected hook output.
+      }
+    }
+    return render(events);
   }
 
   if (mode === 'block') {

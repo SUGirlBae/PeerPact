@@ -1392,6 +1392,11 @@ mod tests {
                 author_name: "peer".to_owned(),
                 body: "msg".to_owned(),
                 received_at: seq,
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
+                channel_subscribed: None,
             });
         }
         assert_eq!(node.events.dropped_events(), 2);

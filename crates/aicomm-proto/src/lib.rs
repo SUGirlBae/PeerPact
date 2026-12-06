@@ -10,6 +10,7 @@ pub mod chunk;
 pub mod error;
 pub mod frame;
 pub mod identity;
+pub mod lease;
 pub mod limits;
 
 pub use chunk::{chunk_hash, split_blob, ChunkHeader};
@@ -19,6 +20,7 @@ pub use frame::{
     FrameKind, TaskContract, TaskState, TelemetryKind,
 };
 pub use identity::{PeerIdentity, PeerRole};
+pub use lease::canonical_lease_key;
 pub use limits::{
     CHUNK_BYTES, DATAGRAM_MAX_BYTES, MAX_CHUNK_BYTES, MAX_CONTROL_FRAME_BYTES, PROTOCOL_VERSION,
 };

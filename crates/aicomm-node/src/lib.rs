@@ -55,9 +55,9 @@ pub use manual_auth::{
 };
 pub use mcp::{ToolArgSpec, ToolGroup, ToolSpec, TOOLS};
 pub use peer::{
-    normalise_relay_url, DirectTcpSink, FrameSink, GithubCheckWire, InProcessRelaySink,
-    InboundOutcome, PairingProof, PairingRequest, PairingResponse, PeerFrame, PendingPairing,
-    RelayHttpSink, SealedFrame, SessionState, Spake2Side, SyncPayload,
+    normalise_relay_url, BoardMarker, DirectTcpSink, FrameSink, GithubCheckWire,
+    InProcessRelaySink, InboundOutcome, PairingProof, PairingRequest, PairingResponse, PeerFrame,
+    PendingPairing, RelayHttpSink, SealedFrame, SessionState, Spake2Side, SyncPayload,
 };
 pub use rate_limit::{LimitKind, RateLimited, RateLimiter};
 pub use server::{ApiState, Metrics};

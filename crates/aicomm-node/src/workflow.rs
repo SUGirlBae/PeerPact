@@ -130,6 +130,9 @@ pub struct SubtaskPlan {
     /// Optional verification evidence recorded on submission/verification.
     #[serde(default)]
     pub evidence: Option<String>,
+    /// Optional task dependencies (sibling task_id, sibling title, 0-based index, or existing task_id).
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 fn default_subtask_state() -> String {
@@ -220,7 +223,7 @@ pub struct WorkflowRunParams {
     /// Target project id (defaults to `"default"`).
     #[serde(default = "default_project_id")]
     pub project_id: String,
-    /// Candidate peer fingerprints; defaults to `node.established_peers()`.
+    /// Candidate peer fingerprints; defaults to `node.established_peers_for(&params.project_id)`.
     #[serde(default)]
     pub peers: Vec<String>,
     /// Workspace-relative paths to partition across subtasks (disjointly).
@@ -629,7 +632,7 @@ pub async fn workflow_run(
         .to_owned();
 
     let peers = if params.peers.is_empty() {
-        node.established_peers()
+        node.established_peers_for(&project_id)
     } else {
         params
             .peers
@@ -673,6 +676,10 @@ pub async fn workflow_run(
     )?;
     validate_subtask_paths(node, &subtasks)?;
 
+    let workflow_id = next_unique_id("wf", &node.device_fp);
+    let goal_id = next_unique_id("goal", &node.device_fp);
+    resolve_and_validate_subtask_dag(node, &project_id, &mode, &mut subtasks).await?;
+
     node.store
         .upsert_project(&project_id, &project_id, None)
         .await?;
@@ -682,13 +689,14 @@ pub async fn workflow_run(
         .await?;
 
     let now = aicomm_store::now_ms();
-    let workflow_id = next_unique_id("wf", &node.device_fp);
-    let goal_id = next_unique_id("goal", &node.device_fp);
     let mut boost_progress: Option<BoostProgress> = None;
 
     if mode == "teamwork" {
         for subtask in &mut subtasks {
-            let task_id = next_unique_id("task", &node.device_fp);
+            let task_id = subtask
+                .task_id
+                .clone()
+                .unwrap_or_else(|| next_unique_id("task", &node.device_fp));
             subtask.task_id = Some(task_id.clone());
             subtask.state = "proposed".to_owned();
             let contract_json = json!({
@@ -699,6 +707,7 @@ pub async fn workflow_run(
                 "description": subtask.description,
                 "owned_paths": subtask.owned_paths,
                 "acceptance": subtask.acceptance,
+                "depends_on": subtask.depends_on,
                 "assigned_to": subtask.assigned_to,
                 "author_fp": node.device_fp,
             })
@@ -741,50 +750,77 @@ pub async fn workflow_run(
         }
     } else if mode == "swarm" {
         for subtask in &mut subtasks {
-            if subtask.task_id.is_none() {
-                let task_id = next_unique_id("swarm", &node.device_fp);
-                subtask.task_id = Some(task_id.clone());
-                subtask.state = "proposed".to_owned();
-                let contract_json = json!({
-                    "task_id": task_id,
-                    "goal_id": goal_id,
-                    "workflow_id": workflow_id,
-                    "mode": "swarm",
-                    "title": subtask.title,
-                    "owned_paths": subtask.owned_paths,
-                    "acceptance": subtask.acceptance,
-                    "assigned_to": subtask.assigned_to,
-                    "author_fp": node.device_fp,
-                })
-                .to_string();
-                let verifier_fp = subtask
-                    .assigned_to
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|fp| !fp.is_empty() && *fp != node.device_fp.as_str())
-                    .map(|_| node.device_fp.as_str());
-                sqlx::query(
-                    "INSERT INTO tasks
-                       (task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
-                        verifier_fp, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?)",
-                )
-                .bind(&task_id)
-                .bind(&project_id)
-                .bind(&subtask.title)
-                .bind(&contract_json)
-                .bind(&node.device_fp)
-                .bind(subtask.assigned_to.as_deref())
-                .bind(verifier_fp)
-                .bind(now)
-                .bind(now)
-                .execute(node.store.pool())
-                .await
-                .map_err(StoreError::Sqlx)?;
+            let task_id = subtask
+                .task_id
+                .clone()
+                .unwrap_or_else(|| next_unique_id("swarm", &node.device_fp));
+            subtask.task_id = Some(task_id.clone());
+            subtask.state = "proposed".to_owned();
+            let contract_json = json!({
+                "task_id": task_id,
+                "goal_id": goal_id,
+                "workflow_id": workflow_id,
+                "mode": "swarm",
+                "title": subtask.title,
+                "owned_paths": subtask.owned_paths,
+                "acceptance": subtask.acceptance,
+                "depends_on": subtask.depends_on,
+                "assigned_to": subtask.assigned_to,
+                "author_fp": node.device_fp,
+            })
+            .to_string();
+            let verifier_fp = subtask
+                .assigned_to
+                .as_deref()
+                .map(str::trim)
+                .filter(|fp| !fp.is_empty() && *fp != node.device_fp.as_str())
+                .map(|_| node.device_fp.as_str());
+            sqlx::query(
+                "INSERT INTO tasks
+                   (task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
+                    verifier_fp, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?)",
+            )
+            .bind(&task_id)
+            .bind(&project_id)
+            .bind(&subtask.title)
+            .bind(&contract_json)
+            .bind(&node.device_fp)
+            .bind(subtask.assigned_to.as_deref())
+            .bind(verifier_fp)
+            .bind(now)
+            .bind(now)
+            .execute(node.store.pool())
+            .await
+            .map_err(StoreError::Sqlx)?;
+
+            let frame = PeerFrame::Task {
+                project_id: project_id.clone(),
+                task_id,
+                title: subtask.title.clone(),
+                state: "proposed".to_owned(),
+                contract_json,
+            };
+            if let Err(code) = node.send_frame(&project_id, &frame).await {
+                tracing::debug!(
+                    code = code.as_str(),
+                    "swarm task frame stayed in the outbox"
+                );
             }
         }
 
-        let brief = format_swarm_brief(&goal_id, &goal_title, &peers, &subtasks);
+        let peer_handles = resolve_swarm_peer_handles(node, &project_id, &peers).await;
+        let brief = format_swarm_brief(&goal_id, &goal_title, &peer_handles, &subtasks);
+        let brief_mentions = if peers.is_empty() {
+            vec!["@all".to_owned()]
+        } else {
+            peers.iter().map(|fp| format!("@{fp}")).collect()
+        };
+        let brief_markers = vec![crate::peer::frame::BoardMarker {
+            kind: "swarm_brief".to_owned(),
+            goal_id: Some(goal_id.clone()),
+            task_id: None,
+        }];
         let seq = node.store.next_seq(&project_id, &channel_id).await?;
         let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
         let msg_id = next_unique_id("msg", &node.device_fp);
@@ -793,6 +829,8 @@ pub async fn workflow_run(
             "workflow_id": workflow_id,
             "goal_id": goal_id,
             "text": brief,
+            "mentions": brief_mentions,
+            "markers": brief_markers,
         })
         .to_string();
         node.store
@@ -814,6 +852,11 @@ pub async fn workflow_run(
             msg_id,
             text: brief,
             seq: Some(seq_i64),
+            mentions: brief_mentions,
+            tags: Vec::new(),
+            markers: brief_markers,
+            ref_seq: None,
+            thread_id: None,
         };
         if let Err(code) = node.send_frame(&project_id, &board_frame).await {
             tracing::debug!(code = code.as_str(), "swarm brief stayed in the outbox");
@@ -845,6 +888,11 @@ pub async fn workflow_run(
             boost_id: boost_id.clone(),
             text: goal_title.clone(),
             state: "open".to_owned(),
+            round_index: None,
+            max_rounds: Some(max_rounds),
+            turn_budget: Some(turn_budget),
+            turns_used: Some(0),
+            conclusion: None,
         };
         if let Err(code) = node.send_frame(&project_id, &boost_frame).await {
             tracing::debug!(code = code.as_str(), "boost frame stayed in the outbox");
@@ -1004,16 +1052,95 @@ pub async fn swarm_claim_subgoal(
         }
     }
 
-    let paths = subtask.owned_paths.clone();
-    for rel_path in &paths {
-        if let Some(root) = node.workspace_root() {
-            aicomm_sync::validate_rel_path(&root, rel_path)
-                .map_err(|err| WorkflowError::new(err.code, err.detail))?;
+    let existing_task_contract = if let Some(ref task_id) = subtask.task_id {
+        let existing_row: Option<(String, Option<String>, String)> = sqlx::query_as(
+            "SELECT state, assignee_fp, contract_json FROM tasks WHERE task_id = ? AND project_id = ?",
+        )
+        .bind(task_id)
+        .bind(project_id)
+        .fetch_optional(node.store.pool())
+        .await
+        .map_err(StoreError::Sqlx)?;
+        if let Some((ex_state, ex_assignee, raw_contract)) = existing_row {
+            if ex_state != "proposed" {
+                if matches!(ex_state.as_str(), "accepted" | "active")
+                    && ex_assignee.as_deref() != Some(node.device_fp.as_str())
+                {
+                    return Err(WorkflowError::new(
+                        ErrorCode::LeaseHeld,
+                        format!(
+                            "subtask {task_id} is already {ex_state} by {}",
+                            ex_assignee.as_deref().unwrap_or("unknown")
+                        ),
+                    ));
+                }
+                return Err(WorkflowError::new(
+                    ErrorCode::VersionUnsupported,
+                    format!("subtask {task_id} is in state '{ex_state}' and cannot be claimed"),
+                ));
+            }
+            let blocking_deps = node
+                .unverified_blocking_deps(project_id, &raw_contract)
+                .await?;
+            if !blocking_deps.is_empty() {
+                return Err(WorkflowError::with_hint(
+                    ErrorCode::ConsentRequired,
+                    format!(
+                        "subtask {task_id} blocked by unverified dependencies: {}",
+                        blocking_deps.join(", ")
+                    ),
+                    format!("blocking_deps: {}", blocking_deps.join(", ")),
+                ));
+            }
+            Some(raw_contract)
+        } else {
+            if !subtask.depends_on.is_empty() {
+                let synth = json!({"depends_on": subtask.depends_on}).to_string();
+                let blocking_deps = node.unverified_blocking_deps(project_id, &synth).await?;
+                if !blocking_deps.is_empty() {
+                    return Err(WorkflowError::with_hint(
+                        ErrorCode::ConsentRequired,
+                        format!(
+                            "subtask {task_id} blocked by unverified dependencies: {}",
+                            blocking_deps.join(", ")
+                        ),
+                        format!("blocking_deps: {}", blocking_deps.join(", ")),
+                    ));
+                }
+            }
+            None
         }
+    } else {
+        if !subtask.depends_on.is_empty() {
+            let synth = json!({"depends_on": subtask.depends_on}).to_string();
+            let blocking_deps = node.unverified_blocking_deps(project_id, &synth).await?;
+            if !blocking_deps.is_empty() {
+                return Err(WorkflowError::with_hint(
+                    ErrorCode::ConsentRequired,
+                    format!(
+                        "subtask blocked by unverified dependencies: {}",
+                        blocking_deps.join(", ")
+                    ),
+                    format!("blocking_deps: {}", blocking_deps.join(", ")),
+                ));
+            }
+        }
+        None
+    };
+
+    let paths = subtask.owned_paths.clone();
+    let mut canonical_paths = Vec::with_capacity(paths.len());
+    for rel_path in &paths {
+        let canonical = node
+            .canonical_lease_path(rel_path)
+            .map_err(|err| WorkflowError::new(err.code, err.detail))?;
+        canonical_paths.push(canonical);
+    }
+    for canonical in &canonical_paths {
         node.store
             .lease_acquire(
                 project_id,
-                rel_path,
+                canonical,
                 &node.device_fp,
                 u64::try_from(MAINTENANCE_LEASE_TTL_S).unwrap_or(900),
             )
@@ -1023,15 +1150,85 @@ pub async fn swarm_claim_subgoal(
     let now = aicomm_store::now_ms();
     subtask.assigned_to = Some(node.device_fp.clone());
     subtask.state = "active".to_owned();
+    let mut task_frame_to_send: Option<PeerFrame> = None;
     if let Some(ref task_id) = subtask.task_id {
-        let _updated = sqlx::query(
-            "UPDATE tasks SET state = 'active', assignee_fp = ?, updated_at = ? WHERE task_id = ?",
+        node.store
+            .upsert_project(project_id, project_id, None)
+            .await?;
+        let mut contract_map = existing_task_contract
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(raw).ok())
+            .unwrap_or_else(|| {
+                let mut base = serde_json::Map::new();
+                base.insert("task_id".to_owned(), json!(task_id));
+                base.insert("goal_id".to_owned(), json!(goal.goal_id));
+                if let Some(ref wf_id) = goal.workflow_id {
+                    base.insert("workflow_id".to_owned(), json!(wf_id));
+                }
+                base.insert("mode".to_owned(), json!("swarm"));
+                base.insert("title".to_owned(), json!(subtask.title));
+                base.insert("owned_paths".to_owned(), json!(subtask.owned_paths));
+                base.insert("acceptance".to_owned(), json!(subtask.acceptance));
+                base.insert("author_fp".to_owned(), json!(goal.author_fp));
+                base
+            });
+        contract_map.insert("assigned_to".to_owned(), json!(node.device_fp));
+        contract_map.insert(
+            "claim".to_owned(),
+            json!({
+                "ts_ms": now,
+                "fp": node.device_fp,
+            }),
+        );
+        let contract_json = Value::Object(contract_map).to_string();
+        let verifier_fp = (goal.author_fp != node.device_fp).then_some(goal.author_fp.as_str());
+        let res = sqlx::query(
+            "INSERT INTO tasks
+               (task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
+                verifier_fp, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+             ON CONFLICT(task_id) DO UPDATE SET
+               state = 'active',
+               assignee_fp = excluded.assignee_fp,
+               contract_json = excluded.contract_json,
+               updated_at = excluded.updated_at
+             WHERE tasks.state = 'proposed'",
         )
-        .bind(&node.device_fp)
-        .bind(now)
         .bind(task_id)
+        .bind(project_id)
+        .bind(&subtask.title)
+        .bind(&contract_json)
+        .bind(&goal.author_fp)
+        .bind(&node.device_fp)
+        .bind(verifier_fp)
+        .bind(now)
+        .bind(now)
         .execute(node.store.pool())
-        .await;
+        .await
+        .map_err(StoreError::Sqlx)?;
+        if res.rows_affected() == 0 {
+            for canonical in &canonical_paths {
+                if let Err(err) = node
+                    .store
+                    .lease_release(project_id, canonical, &node.device_fp)
+                    .await
+                {
+                    tracing::debug!(error = %err, "failed to release local lease after lost claim race");
+                }
+            }
+            return Err(WorkflowError::new(
+                ErrorCode::VersionUnsupported,
+                format!("subtask {task_id} is no longer proposed"),
+            ));
+        }
+
+        task_frame_to_send = Some(PeerFrame::Task {
+            project_id: goal.project_id.clone(),
+            task_id: task_id.clone(),
+            title: subtask.title.clone(),
+            state: "active".to_owned(),
+            contract_json,
+        });
     }
     goal.state = "active".to_owned();
     goal.updated_at = now;
@@ -1045,6 +1242,15 @@ pub async fn swarm_claim_subgoal(
                 wf.updated_at = now;
                 save_workflow(node, &wf).await?;
             }
+        }
+    }
+
+    if let Some(ref task_frame) = task_frame_to_send {
+        if let Err(code) = node.send_frame(project_id, task_frame).await {
+            tracing::debug!(
+                code = code.as_str(),
+                "swarm task claim frame stayed in outbox"
+            );
         }
     }
 
@@ -1113,8 +1319,15 @@ pub async fn boost_advance_round(
     let max_rounds: i64 = row.try_get("max_rounds").map_err(StoreError::Sqlx)?;
     let turn_budget: i64 = row.try_get("turn_budget").map_err(StoreError::Sqlx)?;
     let current_state: String = row.try_get("state").map_err(StoreError::Sqlx)?;
+    let current_conclusion: Option<String> = row.try_get("conclusion").map_err(StoreError::Sqlx)?;
 
-    if !matches!(current_state.as_str(), "open" | "active") || rounds_used >= max_rounds {
+    let used_turns = node.read_boost_turns(&boost.boost_id).await;
+    let next_turns = used_turns.saturating_add(1);
+
+    if !matches!(current_state.as_str(), "open" | "active")
+        || rounds_used >= max_rounds
+        || next_turns > turn_budget
+    {
         let _exhausted = sqlx::query(
             "UPDATE boost_sessions SET state = 'budget_exhausted', updated_at = ?
              WHERE boost_id = ? AND state IN ('open','active')",
@@ -1123,15 +1336,38 @@ pub async fn boost_advance_round(
         .bind(&boost.boost_id)
         .execute(node.store.pool())
         .await;
+        let exhausted_frame = PeerFrame::Boost {
+            project_id: status.project_id.clone(),
+            boost_id: boost.boost_id.clone(),
+            text: format!(
+                "boost '{}' exhausted ({rounds_used}/{max_rounds} rounds, {used_turns}/{turn_budget} turns)",
+                boost.boost_id
+            ),
+            state: "budget_exhausted".to_owned(),
+            round_index: Some(rounds_used),
+            max_rounds: Some(max_rounds),
+            turn_budget: Some(turn_budget),
+            turns_used: Some(used_turns),
+            conclusion: current_conclusion,
+        };
+        if let Err(code) = node.send_frame(&status.project_id, &exhausted_frame).await {
+            tracing::debug!(
+                code = code.as_str(),
+                "boost budget_exhausted frame stayed in outbox"
+            );
+        }
         return Err(WorkflowError::with_hint(
             ErrorCode::BudgetExhausted,
             format!(
-                "boost '{}' exhausted ({rounds_used}/{max_rounds} rounds)",
+                "boost '{}' exhausted ({rounds_used}/{max_rounds} rounds, {used_turns}/{turn_budget} turns)",
                 boost.boost_id
             ),
             "conclude with available evidence; never extend boost budgets",
         ));
     }
+
+    node.record_boost_turns_max(&boost.boost_id, next_turns)
+        .await?;
 
     let now = aicomm_store::now_ms();
     let next_rounds = rounds_used + 1;
@@ -1159,25 +1395,69 @@ pub async fn boost_advance_round(
     .await
     .map_err(StoreError::Sqlx)?;
 
+    let post_row = sqlx::query(
+        "SELECT rounds_used, max_rounds, turn_budget, state, conclusion
+         FROM boost_sessions WHERE boost_id = ?",
+    )
+    .bind(&boost.boost_id)
+    .fetch_optional(node.store.pool())
+    .await
+    .map_err(StoreError::Sqlx)?;
+    let (actual_rounds, actual_max, actual_budget, actual_state, actual_conclusion) =
+        if let Some(r) = post_row {
+            (
+                r.try_get("rounds_used").map_err(StoreError::Sqlx)?,
+                r.try_get("max_rounds").map_err(StoreError::Sqlx)?,
+                r.try_get("turn_budget").map_err(StoreError::Sqlx)?,
+                r.try_get("state").map_err(StoreError::Sqlx)?,
+                r.try_get("conclusion").map_err(StoreError::Sqlx)?,
+            )
+        } else {
+            (
+                next_rounds,
+                max_rounds,
+                turn_budget,
+                next_state.to_owned(),
+                stored_conclusion,
+            )
+        };
+
+    node.record_boost_round_transcript(
+        &status.project_id,
+        &boost.boost_id,
+        actual_rounds,
+        text.trim(),
+        &actual_state,
+        actual_conclusion.as_deref(),
+    )
+    .await?;
+
     let frame = PeerFrame::Boost {
         project_id: status.project_id.clone(),
         boost_id: boost.boost_id.clone(),
-        text: stored_conclusion
-            .clone()
-            .unwrap_or_else(|| text.trim().to_owned()),
-        state: next_state.to_owned(),
+        text: if text.trim().is_empty() {
+            actual_conclusion.clone().unwrap_or_default()
+        } else {
+            text.trim().to_owned()
+        },
+        state: actual_state.clone(),
+        round_index: Some(actual_rounds),
+        max_rounds: Some(actual_max),
+        turn_budget: Some(actual_budget),
+        turns_used: Some(next_turns),
+        conclusion: actual_conclusion.clone(),
     };
     if let Err(code) = node.send_frame(&status.project_id, &frame).await {
         tracing::debug!(code = code.as_str(), "boost frame stayed in outbox");
     }
 
-    boost.rounds_used = next_rounds;
-    boost.max_rounds = max_rounds;
-    boost.turn_budget = turn_budget;
-    boost.state = next_state.to_owned();
-    boost.conclusion = stored_conclusion;
+    boost.rounds_used = actual_rounds;
+    boost.max_rounds = actual_max;
+    boost.turn_budget = actual_budget;
+    boost.state = actual_state.clone();
+    boost.conclusion = actual_conclusion;
 
-    if next_state == "concluded" {
+    if actual_state == "concluded" {
         status.state = "completed".to_owned();
         if let Some(raw_goal) = node
             .store
@@ -1419,7 +1699,12 @@ pub async fn handle_task_event(
         for subtask in &mut goal.subtasks {
             if subtask.task_id.as_deref() == Some(task_id) {
                 subtask.state = new_state.to_owned();
-                if let Some(fp) = actor_fp.filter(|s| !s.is_empty()) {
+                if matches!(new_state, "proposed" | "cancelled") {
+                    subtask.assigned_to = actor_fp
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                } else if let Some(fp) = actor_fp.filter(|s| !s.is_empty()) {
                     if subtask.assigned_to.is_none() || matches!(new_state, "accepted" | "active") {
                         subtask.assigned_to = Some(fp.to_owned());
                     }
@@ -1535,20 +1820,108 @@ pub async fn maintenance_tick(node: &Node) -> Result<MaintenanceReport, Workflow
             continue;
         };
         for path in paths.iter().filter_map(Value::as_str) {
+            let Ok(canonical) = aicomm_proto::canonical_lease_key(path) else {
+                continue;
+            };
             let updated = sqlx::query(
                 "UPDATE file_leases
                  SET expires_at = ?
-                 WHERE project_id = ? AND rel_path = ? AND holder_fp = ?",
+                 WHERE project_id = ? AND rel_path = ? AND holder_fp = ? AND expires_at > ?",
             )
             .bind(new_expiry)
             .bind(&project_id)
-            .bind(path)
+            .bind(&canonical)
             .bind(&node.device_fp)
+            .bind(now)
             .execute(node.store.pool())
             .await
             .map_err(StoreError::Sqlx)?;
             if updated.rows_affected() > 0 {
                 renewed_leases += usize::try_from(updated.rows_affected()).unwrap_or(1);
+            }
+        }
+    }
+
+    // 1.5. Snapshot live leases, record active tasks with expired advisory leases,
+    // purge expired leases, and reclaim qualifying tasks whose paths lack live leases.
+    let live_lease_rows = sqlx::query(
+        "SELECT project_id, rel_path, holder_fp
+         FROM file_leases
+         WHERE expires_at > ?",
+    )
+    .bind(now)
+    .fetch_all(node.store.pool())
+    .await
+    .map_err(StoreError::Sqlx)?;
+    let mut live_leases: HashSet<(String, String, String)> =
+        HashSet::with_capacity(live_lease_rows.len());
+    for row in live_lease_rows {
+        let pid: String = row.try_get("project_id").map_err(StoreError::Sqlx)?;
+        let rel_path: String = row.try_get("rel_path").map_err(StoreError::Sqlx)?;
+        let holder: String = row.try_get("holder_fp").map_err(StoreError::Sqlx)?;
+        let canonical = aicomm_proto::canonical_lease_key(&rel_path).unwrap_or(rel_path);
+        live_leases.insert((pid, canonical, holder));
+    }
+
+    let expired_lease_rows = sqlx::query(
+        "SELECT project_id, holder_fp
+         FROM file_leases
+         WHERE expires_at <= ?",
+    )
+    .bind(now)
+    .fetch_all(node.store.pool())
+    .await
+    .map_err(StoreError::Sqlx)?;
+    let mut expired_holders: HashSet<(String, String)> =
+        HashSet::with_capacity(expired_lease_rows.len());
+    for row in expired_lease_rows {
+        let pid: String = row.try_get("project_id").map_err(StoreError::Sqlx)?;
+        let holder: String = row.try_get("holder_fp").map_err(StoreError::Sqlx)?;
+        expired_holders.insert((pid, holder));
+    }
+    if !expired_holders.is_empty() {
+        sqlx::query("DELETE FROM file_leases WHERE expires_at <= ?")
+            .bind(now)
+            .execute(node.store.pool())
+            .await
+            .map_err(StoreError::Sqlx)?;
+
+        let reclaim_on_lease_expiry_env = std::env::var("AI_COMM_RECLAIM_EXPIRED_LEASES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        let reclaim_candidates = sqlx::query(
+            "SELECT task_id, project_id, assignee_fp, contract_json, updated_at
+             FROM tasks
+             WHERE state = 'active' AND assignee_fp IS NOT NULL",
+        )
+        .fetch_all(node.store.pool())
+        .await
+        .map_err(StoreError::Sqlx)?;
+        for row in reclaim_candidates {
+            let tid: String = row.try_get("task_id").map_err(StoreError::Sqlx)?;
+            let pid: String = row.try_get("project_id").map_err(StoreError::Sqlx)?;
+            let asg: String = row.try_get("assignee_fp").map_err(StoreError::Sqlx)?;
+            let c_json: String = row.try_get("contract_json").map_err(StoreError::Sqlx)?;
+            let updated_at: i64 = row.try_get("updated_at").map_err(StoreError::Sqlx)?;
+            if !expired_holders.contains(&(pid.clone(), asg.clone())) {
+                continue;
+            }
+            let has_live_lease = serde_json::from_str::<Value>(&c_json)
+                .ok()
+                .and_then(|c| c.get("owned_paths").and_then(Value::as_array).cloned())
+                .is_some_and(|paths| {
+                    paths.iter().filter_map(Value::as_str).any(|p| {
+                        aicomm_proto::canonical_lease_key(p).is_ok_and(|canon| {
+                            live_leases.contains(&(pid.clone(), canon, asg.clone()))
+                        })
+                    })
+                });
+            if has_live_lease {
+                continue;
+            }
+            if reclaim_on_lease_expiry_env || now.saturating_sub(updated_at) >= STALL_IDLE_MS {
+                let _reclaimed =
+                    reclaim_stale_task(node, &pid, &tid, "lease_expired", None).await?;
             }
         }
     }
@@ -1649,6 +2022,324 @@ pub async fn maintenance_tick(node: &Node) -> Result<MaintenanceReport, Workflow
         killed,
         checked_at: now,
     })
+}
+
+/// Convergent optimistic-CAS reclaim for stalled or quota-exhausted active tasks.
+///
+/// `file_leases` is advisory coordination intent, never authority; this function
+/// transitions the authoritative `tasks` row via
+/// `WHERE task_id = ? AND state = 'active' AND assignee_fp = ? AND updated_at = ?`
+/// (checking the local replica's observed `updated_at` stamp, never comparing
+/// clocks across nodes) and increments unified `contract_json.reclaim.pass`
+/// (cancelling when `pass >= 3`).
+///
+/// # Errors
+///
+/// Returns [`WorkflowError`] if reading or updating SQLite fails.
+pub async fn reclaim_stale_task(
+    node: &Node,
+    project_id: &str,
+    task_id: &str,
+    reason: &str,
+    replacement_fp: Option<&str>,
+) -> Result<bool, WorkflowError> {
+    Ok(
+        reclaim_stale_task_with_event(node, project_id, task_id, reason, replacement_fp)
+            .await?
+            .0,
+    )
+}
+
+pub(crate) async fn reclaim_stale_task_with_event(
+    node: &Node,
+    project_id: &str,
+    task_id: &str,
+    reason: &str,
+    replacement_fp: Option<&str>,
+) -> Result<(bool, Option<crate::events::Event>), WorkflowError> {
+    let row = sqlx::query(
+        "SELECT state, assignee_fp, contract_json, updated_at
+         FROM tasks WHERE task_id = ? AND project_id = ?",
+    )
+    .bind(task_id)
+    .bind(project_id)
+    .fetch_optional(node.store.pool())
+    .await
+    .map_err(StoreError::Sqlx)?;
+    let Some(row) = row else {
+        return Ok((false, None));
+    };
+    let state: String = row.try_get("state").map_err(StoreError::Sqlx)?;
+    if state != "active" {
+        return Ok((false, None));
+    }
+    let assignee_fp: Option<String> = row.try_get("assignee_fp").map_err(StoreError::Sqlx)?;
+    let Some(dead_owner_fp) = assignee_fp
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((false, None));
+    };
+    let contract_json: String = row.try_get("contract_json").map_err(StoreError::Sqlx)?;
+    let observed_updated_at: i64 = row.try_get("updated_at").map_err(StoreError::Sqlx)?;
+
+    let mut contract_map =
+        serde_json::from_str::<serde_json::Map<String, Value>>(&contract_json).unwrap_or_default();
+    let observed_pass = contract_map
+        .get("reclaim")
+        .and_then(|r| r.get("pass"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let next_pass = observed_pass + 1;
+    let target_state = if next_pass >= 3 {
+        "cancelled"
+    } else {
+        "proposed"
+    };
+    let target_assignee: Option<String> = if next_pass >= 3 {
+        None
+    } else {
+        replacement_fp
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    contract_map.remove("attempt");
+    if let Some(ref rep) = target_assignee {
+        contract_map.insert("assigned_to".to_owned(), json!(rep));
+    } else {
+        contract_map.remove("assigned_to");
+    }
+    contract_map.insert(
+        "reclaim".to_owned(),
+        json!({
+            "pass": next_pass,
+            "dead_owner_fp": dead_owner_fp,
+            "reason": reason,
+        }),
+    );
+    let frame_contract = Value::Object(contract_map).to_string();
+    let now = aicomm_store::now_ms();
+
+    // CAS checks observed local `updated_at` (never `<= now()` or cross-node compare).
+    let cas = sqlx::query(
+        "UPDATE tasks
+         SET state = ?,
+             assignee_fp = ?,
+             contract_json = ?,
+             updated_at = ?
+         WHERE task_id = ? AND state = 'active' AND assignee_fp = ? AND updated_at = ?",
+    )
+    .bind(target_state)
+    .bind(target_assignee.as_deref())
+    .bind(&frame_contract)
+    .bind(now)
+    .bind(task_id)
+    .bind(&dead_owner_fp)
+    .bind(observed_updated_at)
+    .execute(node.store.pool())
+    .await
+    .map_err(StoreError::Sqlx)?;
+    if cas.rows_affected() == 0 {
+        return Ok((false, None));
+    }
+
+    let ref_seq: Option<i64> = sqlx::query_scalar(
+        "SELECT seq FROM messages
+         WHERE project_id = ? AND author_fp = ? AND seq IS NOT NULL
+         ORDER BY seq DESC, rowid DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(&dead_owner_fp)
+    .fetch_optional(node.store.pool())
+    .await
+    .map_err(StoreError::Sqlx)?;
+
+    let detail_json = json!({
+        "project_id": project_id,
+        "reason": reason,
+        "pass": next_pass,
+        "dead_owner_fp": dead_owner_fp,
+        "new_state": target_state,
+        "replacement_fp": target_assignee,
+        "ref_seq": ref_seq,
+    })
+    .to_string();
+    let _audit = node
+        .store
+        .audit(
+            "system",
+            "task.reclaim",
+            Some(task_id),
+            AuditResult::Ok,
+            Some(&detail_json),
+        )
+        .await;
+
+    let _goals = handle_task_event(
+        node,
+        project_id,
+        task_id,
+        target_state,
+        target_assignee.as_deref(),
+    )
+    .await;
+
+    if node.kill_switch.guard().is_ok() {
+        let frame = PeerFrame::Task {
+            project_id: project_id.to_owned(),
+            task_id: task_id.to_owned(),
+            title: String::new(),
+            state: target_state.to_owned(),
+            contract_json: frame_contract,
+        };
+        if let Err(code) = node.send_frame(project_id, &frame).await {
+            tracing::debug!(code = code.as_str(), "reclaim task frame stayed in outbox");
+        }
+    }
+
+    let dedup_key = format!("reclaim_event.{task_id}.{next_pass}");
+    let emitted = if node.store.get_local(&dedup_key).await?.is_none() {
+        node.store.set_local(&dedup_key, &now.to_string()).await?;
+        let (kind, mentions) = if target_state == "proposed" {
+            if let Some(ref rep) = target_assignee {
+                ("task.reassigned".to_owned(), vec![format!("@{rep}")])
+            } else {
+                ("task.reclaimable".to_owned(), Vec::new())
+            }
+        } else {
+            ("task.reclaimable".to_owned(), Vec::new())
+        };
+        let ev = crate::events::Event {
+            seq: node.events.allocate_seq(),
+            project_id: project_id.to_owned(),
+            channel_id: format!("{project_id}:tasks"),
+            kind,
+            author_fp: node.device_fp.clone(),
+            author_name: node.device_fp.clone(),
+            body: json!({
+                "task_id": task_id,
+                "project_id": project_id,
+                "state": target_state,
+                "reason": reason,
+                "reclaim_pass": next_pass,
+                "dead_owner_fp": dead_owner_fp,
+                "replacement_fp": target_assignee,
+            })
+            .to_string(),
+            received_at: now,
+            mentions,
+            tags: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
+            channel_subscribed: None,
+        };
+        node.events.push(ev.clone());
+        Some(ev)
+    } else {
+        None
+    };
+
+    Ok((true, emitted))
+}
+
+async fn resolve_and_validate_subtask_dag(
+    node: &Node,
+    project_id: &str,
+    mode: &str,
+    subtasks: &mut [SubtaskPlan],
+) -> Result<(), WorkflowError> {
+    if subtasks.is_empty() {
+        return Ok(());
+    }
+    let prefix = if mode == "swarm" { "swarm" } else { "task" };
+    for sub in subtasks.iter_mut() {
+        if sub.task_id.is_none() {
+            sub.task_id = Some(next_unique_id(prefix, &node.device_fp));
+        }
+    }
+    let task_ids: Vec<String> = subtasks
+        .iter()
+        .map(|s| s.task_id.clone().unwrap_or_default())
+        .collect();
+    let titles: Vec<String> = subtasks.iter().map(|s| s.title.trim().to_owned()).collect();
+
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); subtasks.len()];
+    for idx in 0..subtasks.len() {
+        let mut resolved = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in &subtasks[idx].depends_on {
+            let dep = raw.trim();
+            if dep.is_empty() {
+                return Err(WorkflowError::new(
+                    ErrorCode::PathConflict,
+                    "dependency entry cannot be empty",
+                ));
+            }
+            let sibling_match = task_ids
+                .iter()
+                .position(|tid| tid == dep)
+                .or_else(|| titles.iter().position(|t| t == dep))
+                .or_else(|| dep.parse::<usize>().ok().filter(|&n| n < subtasks.len()));
+            if let Some(target_idx) = sibling_match {
+                if target_idx == idx {
+                    return Err(WorkflowError::new(
+                        ErrorCode::PathConflict,
+                        format!("subtask '{}' cannot depend on itself", subtasks[idx].title),
+                    ));
+                }
+                edges[idx].push(target_idx);
+                let tid = task_ids[target_idx].clone();
+                if seen.insert(tid.clone()) {
+                    resolved.push(tid);
+                }
+            } else {
+                let exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM tasks WHERE project_id = ? AND task_id = ? LIMIT 1",
+                )
+                .bind(project_id)
+                .bind(dep)
+                .fetch_optional(node.store.pool())
+                .await
+                .map_err(StoreError::Sqlx)?;
+                if exists.is_none() {
+                    return Err(WorkflowError::new(
+                        ErrorCode::PathConflict,
+                        format!("missing dependency '{dep}' in project '{project_id}'"),
+                    ));
+                }
+                if seen.insert(dep.to_owned()) {
+                    resolved.push(dep.to_owned());
+                }
+            }
+        }
+        subtasks[idx].depends_on = resolved;
+    }
+
+    // 3-color DFS cycle detection (0 = unvisited, 1 = visiting, 2 = visited).
+    fn has_cycle(u: usize, edges: &[Vec<usize>], color: &mut [u8]) -> bool {
+        color[u] = 1;
+        for &v in &edges[u] {
+            if color[v] == 1 || (color[v] == 0 && has_cycle(v, edges, color)) {
+                return true;
+            }
+        }
+        color[u] = 2;
+        false
+    }
+
+    let mut color = vec![0u8; subtasks.len()];
+    for i in 0..subtasks.len() {
+        if color[i] == 0 && has_cycle(i, &edges, &mut color) {
+            return Err(WorkflowError::with_hint(
+                ErrorCode::PathConflict,
+                "dependency cycle detected in subtask depends_on",
+                "break the dependency cycle so tasks form a DAG",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_subtask_paths(node: &Node, subtasks: &[SubtaskPlan]) -> Result<(), WorkflowError> {
@@ -1752,6 +2443,7 @@ fn build_subtasks(
                 assigned_to,
                 state: "proposed".to_owned(),
                 evidence: None,
+                depends_on: Vec::new(),
             });
         }
         return Ok(subtasks);
@@ -1783,21 +2475,58 @@ fn build_subtasks(
             assigned_to,
             state: "proposed".to_owned(),
             evidence: None,
+            depends_on: Vec::new(),
         });
     }
     Ok(subtasks)
 }
 
+async fn resolve_swarm_peer_handles(
+    node: &Node,
+    project_id: &str,
+    peers: &[String],
+) -> Vec<String> {
+    let mut display_by_fp = std::collections::HashMap::<String, String>::new();
+    if let Ok(rows) = sqlx::query(
+        "SELECT fingerprint, display_name FROM peers WHERE project_id = ? AND trust_state != 'revoked'",
+    )
+    .bind(project_id)
+    .fetch_all(node.store.pool())
+    .await
+    {
+        for row in rows {
+            if let (Ok(fp), Ok(name)) = (
+                row.try_get::<String, _>("fingerprint"),
+                row.try_get::<String, _>("display_name"),
+            ) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&fp) {
+                    display_by_fp.insert(fp.to_ascii_lowercase(), trimmed.to_owned());
+                }
+            }
+        }
+    }
+    peers
+        .iter()
+        .map(|fp| {
+            display_by_fp
+                .get(&fp.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| fp.clone())
+        })
+        .collect()
+}
+
 fn format_swarm_brief(
     goal_id: &str,
     goal_title: &str,
-    peers: &[String],
+    peer_handles: &[String],
     subtasks: &[SubtaskPlan],
 ) -> String {
-    let mentions = if peers.is_empty() {
+    let mentions = if peer_handles.is_empty() {
         "@all".to_owned()
     } else {
-        peers
+        peer_handles
             .iter()
             .map(|p| format!("@{p}"))
             .collect::<Vec<_>>()
@@ -1967,7 +2696,8 @@ async fn reconcile_workflow(node: &Node, status: &mut WorkflowStatus) -> Result<
 
     if status.mode == "swarm" {
         let (done, stall) =
-            collect_board_markers(node, &status.project_id, &status.channel).await?;
+            collect_board_markers(node, &status.project_id, &status.channel, &status.goal_id)
+                .await?;
         if status.done_markers != done || status.stall_markers != stall {
             status.done_markers = done;
             status.stall_markers = stall;
@@ -2016,16 +2746,83 @@ async fn load_project_leases(
     Ok(leases)
 }
 
+async fn has_concurrent_swarm_goals(
+    node: &Node,
+    project_id: &str,
+    channel: &str,
+    goal_id: &str,
+) -> Result<bool, WorkflowError> {
+    let rows = sqlx::query("SELECT v FROM local_device WHERE k LIKE 'workflow.%'")
+        .fetch_all(node.store.pool())
+        .await
+        .map_err(StoreError::Sqlx)?;
+    for row in rows {
+        let raw: String = row.try_get("v").map_err(StoreError::Sqlx)?;
+        if let Ok(wf) = serde_json::from_str::<WorkflowStatus>(&raw) {
+            if wf.mode == "swarm"
+                && wf.project_id == project_id
+                && wf.channel == channel
+                && wf.goal_id != goal_id
+                && !matches!(wf.state.as_str(), "completed" | "cancelled" | "failed")
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn extract_swarm_tag_goals(text: &str) -> Vec<&str> {
+    let mut goals = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[swarm:") {
+        let after = &rest[start + "[swarm:".len()..];
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        let gid = after[..end].trim();
+        if !gid.is_empty() {
+            goals.push(gid);
+        }
+        rest = &after[end + 1..];
+    }
+    goals
+}
+
+fn line_starts_with_marker(line: &str, marker: &str) -> bool {
+    let mut rest = line.trim_start();
+    if rest.to_lowercase().starts_with(marker) {
+        return true;
+    }
+    while rest.starts_with("[swarm:") {
+        let Some(close) = rest.find(']') else {
+            break;
+        };
+        rest = rest[close + 1..].trim_start();
+        if rest.to_lowercase().starts_with(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn text_has_non_negated_marker(text: &str, marker: &str) -> bool {
+    text.lines()
+        .any(|line| line_starts_with_marker(line, marker))
+}
+
 async fn collect_board_markers(
     node: &Node,
     project_id: &str,
     channel: &str,
+    goal_id: &str,
 ) -> Result<(Vec<String>, Vec<String>), WorkflowError> {
     let channel_id = format!("{project_id}:{channel}");
     let messages = node
         .store
         .messages_since(project_id, &channel_id, 0, 500)
         .await?;
+    let concurrent_goals = has_concurrent_swarm_goals(node, project_id, channel, goal_id).await?;
     let mut done = Vec::new();
     let mut stall = Vec::new();
     for msg in messages {
@@ -2033,17 +2830,86 @@ async fn collect_board_markers(
         if parsed.as_ref().and_then(|v| v.get("workflow_id")).is_some() {
             continue;
         }
-        let text = parsed
-            .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or(msg.body_json);
-        if text.starts_with("[swarm:") {
+        let markers_arr = parsed
+            .as_ref()
+            .and_then(|v| v.get("markers"))
+            .and_then(Value::as_array);
+        if markers_arr.is_some_and(|ms| {
+            ms.iter()
+                .any(|m| m.get("kind").and_then(Value::as_str) == Some("swarm_brief"))
+        }) {
             continue;
         }
-        let lower = text.to_ascii_lowercase();
-        if lower.contains("[done]") {
+        let body_goal_id = parsed
+            .as_ref()
+            .and_then(|v| v.get("goal_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let text = parsed
+            .as_ref()
+            .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| msg.body_json.clone());
+        if text.starts_with("[swarm:") && text.contains("Goal:") {
+            continue;
+        }
+
+        // Prefer structured `body_json.markers` matching `goal_id`.
+        if let Some(ms) = markers_arr {
+            let mut had_structured_signal = false;
+            let mut matched_done = false;
+            let mut matched_stall = false;
+            for m in ms {
+                let kind = m.get("kind").and_then(Value::as_str).unwrap_or("");
+                if !matches!(kind, "done" | "stall") {
+                    continue;
+                }
+                had_structured_signal = true;
+                let marker_goal = m
+                    .get("goal_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(body_goal_id);
+                let belongs = match marker_goal {
+                    Some(mg) => mg == goal_id,
+                    None => !concurrent_goals,
+                };
+                if belongs {
+                    if kind == "done" {
+                        matched_done = true;
+                    } else if kind == "stall" {
+                        matched_stall = true;
+                    }
+                }
+            }
+            if had_structured_signal {
+                if matched_done {
+                    done.push(format!("{}: {text}", msg.author_fp));
+                }
+                if matched_stall {
+                    stall.push(format!("{}: {text}", msg.author_fp));
+                }
+                continue;
+            }
+        }
+
+        if body_goal_id.is_some_and(|gid| gid != goal_id) {
+            continue;
+        }
+        let swarm_tags = extract_swarm_tag_goals(&text);
+        if swarm_tags.iter().any(|&tag_gid| tag_gid != goal_id) {
+            continue;
+        }
+        let has_matching_tag = swarm_tags.contains(&goal_id) || body_goal_id == Some(goal_id);
+        if concurrent_goals && !has_matching_tag {
+            continue;
+        }
+
+        if text_has_non_negated_marker(&text, "[done]") {
             done.push(format!("{}: {text}", msg.author_fp));
         }
-        if lower.contains("[stall]") {
+        if text_has_non_negated_marker(&text, "[stall]") {
             stall.push(format!("{}: {text}", msg.author_fp));
         }
     }

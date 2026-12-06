@@ -1,6 +1,6 @@
 # PROTOCOL — PeerPact wire protocol v1
 
-Trạng thái: **chuẩn hoá**. Nguồn chân lý: `docs/superpowers/specs/2026-12-04-ai-communication-design.md` (§5, §6, §9, §11.5, Phụ lục A). Thay đổi phá vỡ tương thích phải tăng `PROTOCOL_VERSION`.
+Trạng thái: **chuẩn hoá**. Nguồn chân lý: `docs/superpowers/specs/2026-12-04-ai-communication-design.md` (§5, §6, §9, §11.5, Phụ lục A) và mở rộng P1 Orchestration tại `docs/superpowers/specs/2026-12-06-peerpact-p1-orchestration-design.md`. Thay đổi phá vỡ tương thích phải tăng `PROTOCOL_VERSION`.
 
 ```text
 PROTOCOL_VERSION     = 1
@@ -20,9 +20,15 @@ Mọi frame control dùng tiền tố cố định 6 byte, payload theo sau:
 | 2 | 4 | `len` — độ dài payload, big-endian `u32` |
 | 6 | `len` | payload |
 
-`FrameKind`: `Hello`, `Pair`, `PairAck`, `Board`, `Task`, `Boost`, `Telemetry`, `Chunk`, `ChunkAck`, `Resume`, `Heartbeat`, `Bye` (cố định 12 variant). Các frame mở rộng ánh xạ lên đúng 12 kind này: `PeerFrame::Hello` (tái tạo khoá phiên X25519 tạm thời có chữ ký Ed25519) dùng `FrameKind::Hello`; `PeerFrame::Goal` dùng `FrameKind::Task`; `PeerFrame::GitSync` dùng `FrameKind::Chunk`.
+`FrameKind`: `Hello`, `Pair`, `PairAck`, `Board`, `Task`, `Boost`, `Telemetry`, `Chunk`, `ChunkAck`, `Resume`, `Heartbeat`, `Bye` (cố định 12 variant). Các frame mở rộng ánh xạ lên đúng 12 kind này: `PeerFrame::Hello` (tái tạo khoá phiên X25519 tạm thời có chữ ký Ed25519) dùng `FrameKind::Hello`; `PeerFrame::Goal` dùng `FrameKind::Task`; `PeerFrame::GitSync` dùng `FrameKind::Chunk`. **Không** có `PeerFrame::Lease` (lease luôn là intent phối hợp cục bộ, chỉ đọc/ghi qua `file_leases`).
 
-`len > MAX_CONTROL_FRAME` → `VersionUnsupported` (không cấp phát). `version ≠ 1` → `VersionUnsupported`. Header hỏng hoặc payload không giải mã được → `HashMismatch`.
+`len > MAX_CONTROL_FRAME` → `VersionUnsupported` (không cấp phát). `header.version ≠ PROTOCOL_VERSION` → kiểm tra trước AEAD để trả `VersionUnsupported` mà không dịch chuyển `recv_counter`. Header hỏng hoặc payload không giải mã/giải tuần tự hoá được (`PeerFrame::decode` gặp variant lạ) → `HashMismatch`, đồng thời `open_frame` khôi phục `recv_counter` qua `Session::snapshot` / `Session::from_snapshot` để phiên không bị kẹt.
+
+### 1.1 Trường mở rộng P1 (tương thích ngược `#[serde(default)]`)
+
+- **`PeerFrame::Board`** (`FrameKind::Board`): bổ sung `mentions: Vec<String>`, `tags: Vec<String>`, `markers: Vec<BoardMarker>` (`{ kind, goal_id?, task_id? }`), `ref_seq: Option<i64>`, `thread_id: Option<String>`. Frame P0 cũ thiếu các trường này vẫn giải mã bình thường.
+- **`PeerFrame::Boost`** (`FrameKind::Boost`): bổ sung `round_index: Option<i64>`, `max_rounds: Option<i64>`, `turn_budget: Option<i64>`, `turns_used: Option<i64>`, `conclusion: Option<String>`.
+- **`Event` (`aicomm-node`)**: bổ sung `mentions: Vec<String>`, `tags: Vec<String>`, `ref_seq: Option<i64>`, `thread_id: Option<String>`, `channel_subscribed: Option<bool>`.
 
 Ánh xạ lỗi wire → mã Phụ lục A (bảng duy nhất, không có mã thứ 13):
 
@@ -47,9 +53,11 @@ QUIC (`quinn`) **không** được sử dụng vì workspace bật `#![forbid(un
 
 **TCP trực tiếp khi có endpoint, relay HTTP+WS làm dự phòng, outbox khi offline.** Cả `DirectTcpTransport` và `RelayHttpWsTransport` cùng hiện thực `trait Transport` (tại `aicomm-transport`), không có `Probing` hay `TransportSelector`. Ở tầng node (`aicomm-node`), `CompositeSink` điều phối gửi frame theo đúng hai bước:
 
-1. **`DirectTcpTransport` (`TransportKind::TunnelWsHttp`):** Nếu đã đăng ký endpoint TCP trực tiếp cho peer đích, `CompositeSink` thử gửi qua `DirectTcpSink` trước.
-2. **`RelayHttpWsTransport` (`TransportKind::RelayWsHttp`):** Nếu chưa có endpoint trực tiếp hoặc gửi TCP thất bại, `CompositeSink` tự động fallback sang `RelayHttpSink` (`POST /v1/relay/submit`).
+1. **`DirectTcpTransport` (`TransportKind::TunnelWsHttp`):** Nếu đã đăng ký endpoint TCP trực tiếp cho peer đích và endpoint không nằm trong thời gian cooldown, `CompositeSink` thử gửi qua `DirectTcpSink` trước (`MutexGuard` bảng cooldown được drop trước mọi `.await`). Khi TCP trực tiếp lỗi, endpoint được đánh dấu negative-cache cooldown mặc định **30 s** và tự động fallback sang relay; riêng `ErrorCode::Killed` trả về ngay lập tức, **không** fallback sang relay.
+2. **`RelayHttpWsTransport` (`TransportKind::RelayWsHttp`):** Nếu chưa có endpoint trực tiếp, đang trong cooldown 30 s, hoặc gửi TCP thất bại, `CompositeSink` tự động fallback sang `RelayHttpSink` (`POST /v1/relay/submit`).
 3. **`OfflineOutbox` (`TransportState::OfflineOutbox`):** Nếu cả hai đường đều thất bại hoặc chưa cấu hình, frame nằm lại an toàn trong bảng `outbox` của SQLite (write-ahead) để `flush_outbox` thử lại theo lịch backoff.
+
+Ở tầng `Node`, `established_peers_for(project_id)` chỉ chọn peer đã thiết lập phiên đúng `project_id`; `seal_for(project_id, to, body)` trả `Ok(None)` nếu phiên của `to` thuộc project khác (chống rò rỉ chéo project). `send_frame_to` hỗ trợ unicast tường minh qua `board_post(to=...)`, `task_propose(unicast=true, assigned_to=...)` và `boost_request(unicast=true, responder_fp=...)`.
 
 `OfflineOutbox` **không** phải trạng thái lỗi: message vẫn được nhận, ghi xuống đĩa, đánh dấu `pending`. Không message nào mất vì peer offline.
 
@@ -171,9 +179,9 @@ Body của board message:
 }
 ```
 
-Quy ước: `@peer` gọi một peer; `@#channel` gọi cả kênh; `@all` mọi peer trong project; `#42` tham chiếu message `seq = 42`; `[done]` đánh dấu hoàn thành đơn vị công việc; `[stall]` đánh dấu bế tắc kèm lý do. Brief **công khai** cho mọi peer trong project.
+Quy ước: `@peer` (`@<alias>`, `@<fp>`) gọi một peer; `@role:<r>` phân giải qua peer đang pin + online trên project (kết hợp `local_role` cục bộ); `@#<channel>` phân giải kênh đã subscribe; `@all` mọi peer trong project — token không phân giải được trả về `[]` (fail-closed, không đánh thức nhầm). Tag chuẩn hoá `^[a-z0-9_-]{1,32}$` (tối đa 16 tag/message, vi phạm trả `ConsentRequired`). Chuỗi trả lời lưu qua cột `messages.ref_seq` hiện hữu (không thêm cột `thread_id` vào 13 bảng STRICT), ánh xạ `thread_id` về `seq` gốc của cây trả lời (tối đa 64 hop).
 
-Trạng thái peer: `waiting` (đang chờ event), `working` (đang trong một lượt), `stopped` (không phản hồi > 5 phút), `offline`.
+`ai_comm_board_search` luôn lọc `WHERE project_id = ?`, mặc định `AND kind = 'board'` khi không chỉ định `channel` (tách khỏi lịch sử `boost.round`), và dùng `json_valid(body_json)` + `json_type(...) = 'array'` trước khi trích `tag`, `marker` hoặc `thread_id`. `ai_comm_channel_join` hỗ trợ `action` (`subscribe` | `unsubscribe` | `mute` lưu tại `local_device`), `ai_comm_wait` / `ai_comm_inbox` hỗ trợ `mentions_only` và lọc `project_id` / `channel` / `thread_id` / `tags` / `kinds`, còn `ai_comm_peer_list` trả `activity_state`: `"working"` | `"waiting"` | `"offline"`.
 
 ### 8.2 Structured Task Delegation — tương đương `/teamwork` (§9.2)
 
@@ -198,12 +206,13 @@ Trạng thái peer: `waiting` (đang chờ event), `working` (đang trong một 
 }
 ```
 
-Vòng đời 9 trạng thái có hướng (`proposed`, `accepted`, `declined`, `active`, `blocked`, `submitted`, `verified`, `rejected`, `cancelled`), cưỡng chế đồng nhất bởi `is_valid_task_transition` ở cả `apply_task` và `task_transition`:
+Vòng đời 9 trạng thái có hướng (`proposed`, `accepted`, `declined`, `active`, `blocked`, `submitted`, `verified`, `rejected`, `cancelled`), cưỡng chế đồng nhất bởi `is_valid_task_transition` và CAS `AND state = ?` ở `task_transition` (khi `rows_affected == 0`: không tồn tại → `NotPaired`, đã đổi trạng thái → `VersionUnsupported` kèm gợi ý đọc lại):
 
 - Tạo mới (`from == None`) chỉ hợp lệ với `proposed`.
-- Các cạnh hợp lệ: `proposed → accepted | declined | cancelled`; `accepted → active | blocked | submitted | declined | cancelled`; `active → blocked | submitted | cancelled`; `blocked → active | submitted | cancelled`; `submitted → verified | rejected | cancelled`; `rejected → proposed | accepted | active | cancelled`; `declined → proposed | cancelled`; `verified` và `cancelled` là trạng thái kết thúc. Chuyển cạnh sai → `ErrorCode::VersionUnsupported`.
-- Người nhận phải `ai_comm_lease_acquire` cho từng `owned_paths` trước khi ghi.
-- Người giao **không** sửa path trong `owned_paths` khi task đang `active` (lease bảo vệ).
+- Các cạnh hợp lệ: `proposed → accepted | declined | cancelled`; `accepted → active | blocked | submitted | declined | cancelled`; `active → blocked | submitted | cancelled` (**riêng cạnh thu hồi `active → proposed` chỉ mở qua `workflow::reclaim_stale_task` CAS và `apply_task` khi vượt qua kiểm tra C4 — không có MCP tool nào phơi cạnh này**); `blocked → active | submitted | cancelled`; `submitted → verified | rejected | cancelled`; `rejected → proposed | accepted | active | cancelled`; `declined → proposed | cancelled`; `verified` và `cancelled` là trạng thái kết thúc. Chuyển cạnh sai → `ErrorCode::VersionUnsupported`. `ai_comm_task_update` chỉ chấp nhận `state` thuộc `{"active", "blocked"}` (`"proposed"` → `ConsentRequired`).
+- **Task DAG (`depends_on`):** `task_propose` và `workflow_run` kiểm tra `depends_on` không trỏ thiếu/vòng lặp (`ErrorCode::PathConflict`). `task_accept`, `task_update(state="active")`, `task_submit`, và `swarm_claim_subgoal` bị chặn (`ConsentRequired` + `blocking_deps`) nếu còn dependency chưa `verified`; khi dependency chuyển `verified`, hệ thống phát `task.ready`.
+- **Advisory Lease & Chuẩn hoá key:** `file_leases` luôn mang tính chất **cục bộ, có TTL, advisory** (không phát `PeerFrame::Lease`; intent đường dẫn đi theo `Task.contract_json.owned_paths` / `Goal.subtasks_json[]`). Mọi đường dẫn lease qua Lớp 1 `aicomm_proto::canonical_lease_key` tại ranh giới `Store` (chặn `\`/`:` → `PathConflict`; traversal/rỗng/tuyệt đối → `PathEscape`; `.git`/`.aicomm`/`.env*` → `ConsentRequired`) kết hợp Lớp 2 policy tại `aicomm-node` (`validate_rel_path`, `is_git_internal_path`, `is_secret_path`, `SyncConfig::is_excluded`). Người nhận dùng `ai_comm_lease_acquire` trước khi ghi.
+- **Swarm claim tie-break & Reclaim CAS:** Trong `apply_task`, tranh chấp đồng thời ở `accepted`/`active` có `contract_json.claim = {ts_ms, fp}` chọn `(ts_ms, fp)` nhỏ hơn làm `assignee_fp` và phát `task.claim_conflict`. `workflow::reclaim_stale_task` chạy CAS `WHERE task_id = ? AND state = 'active' AND assignee_fp = ? AND updated_at = ?`, ghi thống nhất `contract_json.reclaim = { pass, dead_owner_fp, reason }` (tới `pass >= 3` chuyển `cancelled`, `assignee_fp = NULL`) và `audit_log.detail_json.ref_seq`. Ở `apply_task` (`ON CONFLICT`), `assignee_fp = CASE WHEN excluded.state IN ('proposed', 'cancelled') THEN excluded.assignee_fp ELSE COALESCE(tasks.assignee_fp, excluded.assignee_fp) END`, đồng thời chỉ xoá `assignee_fp` khi `cancelled` hoặc `lease_expired` (giữ `assigned_to` cho `task_propose` và chuyển tiếp `quota_exhausted`); khi `proposed -> proposed` với `incoming.reclaim.pass <= existing.pass` trả no-op.
 - `submitted` kèm `evidence`: danh sách `(path, blake3)`, output test, hoặc `artifact_blobs`.
 - Khi chuyển sang `verified` hoặc `rejected`, `assignee_fp` phải khác rỗng và người kiểm (`verifier_fp`) **bắt buộc khác** `assignee_fp` (tự kiểm hoặc thiếu assignee → `ErrorCode::ConsentRequired`).
 - `handle_goal_frame` không tin trạng thái `completed` giả mạo từ peer: chỉ chấp nhận khi mọi subtask tồn tại cục bộ với `tasks.state == 'verified'` (hoặc `boost_sessions` cục bộ đã `concluded`).
@@ -223,9 +232,8 @@ Vòng đời 9 trạng thái có hướng (`proposed`, `accepted`, `declined`, `
 }
 ```
 
-- `max_rounds ≤ 8`, `turn_budget ≤ 30`. Vượt → hệ thống từ chối tạo session.
-- Mỗi vòng tăng `rounds_used`; đến `max_rounds` → `state = concluded` với `conclusion` **bắt buộc**.
-- Hết `turn_budget` → `budget_exhausted`, trả về những gì đã có, **không** tự gia hạn.
+- `max_rounds ≤ 8`, `turn_budget ≤ 30`. Vượt hoặc cạn ngân sách qua `boost_turns.<boost_id>` trong `local_device` → `state = budget_exhausted` (`ErrorCode::BudgetExhausted`), đồng bộ qua `PeerFrame::Boost`, **không** tự gia hạn. `boost_round` từ chối `turns_delta < 1` (`ConsentRequired`).
+- Mỗi vòng tăng `rounds_used` (đồng bộ đơn điệu `MAX` ở `apply_boost`, bảo toàn `question` gốc, không mở lại trạng thái kết thúc `'concluded'`/`'budget_exhausted'`/`'declined'`) và ghi lịch sử vào bảng `messages` trên kênh `<project_id>:boost` với `kind = "boost.round"` (loại trừ khỏi tìm kiếm mặc định của `board_search`). Đến `max_rounds` → `state = concluded` với `conclusion` **bắt buộc**.
 - Bên nhận có thể `declined` kèm lý do (thường là `quota_low`) hoặc `counter_offer` giảm ngân sách.
 - Kết quả cuối là `boost.result` với `conclusion`, `evidence`, `patch_blobs`.
 
@@ -244,7 +252,7 @@ Gửi tự động, không cần agent quyết định:
 | `task_error` | Lỗi thực thi, verify fail 3 lần, chunk hỏng | error | `task_id`, `error_code`, `detail` |
 | `env_mismatch` | Doctor phát hiện thiếu/hỏng môi trường | info | `overall`, `missing` |
 
-`quota_exhausted` là quan trọng nhất: nó cho đối tác biết **đừng chờ**, hãy tự làm hoặc chuyển task.
+`quota_exhausted` là quan trọng nhất: nó cho đối tác biết **đừng chờ**. Trong `apply_telemetry("quota_exhausted")`, chỉ node điều phối (`task.author_fp == node.device_fp`) thực hiện CAS chuyển hướng sang peer online khác (`state = proposed`, gán `assigned_to` và phát `task.reassigned`) hoặc `cancelled` khi `reclaim.pass >= 3`; các replica không phải tác giả chỉ phát `task.reclaimable` cục bộ mà không tự đổi `tasks` để tránh split-brain. Trong `maintenance_tick`, lease chưa hết hạn (`AND expires_at > now`) mới được gia hạn, lease hết hạn bị dọn sạch và kích hoạt `reclaim_stale_task(..., "lease_expired")` cho task bị kẹt.
 
 ## 10. Loop-breaker và turn budget (§9.5)
 
@@ -404,6 +412,10 @@ Không có mã thứ 13. Lỗi tầng wire ánh xạ vào bảng ở §1.
 
 Ngoài HTTP loopback, `aicomm-node mcp-stdio` (Linux/WSL/native) và `node plugin/scripts/mcp-stdio-bridge.mjs` (Windows/Docker fallback) cung cấp giao tiếp MCP JSON-RPC 2.0 qua stdin/stdout cho các agent đa nền tảng (`antigravity`, `qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`) được khai báo trong `plugin/adapters/registry.json`.
 
+Endpoint event hook trên `8787`:
+- `GET /v1/events/pending`: đọc `since` tường minh (`since=0` luôn giữ nguyên, chỉ đọc), `cursor=auto&consumer=<name>` đọc cursor từ `local_device` (`hook.cursor.<consumer>` hoặc `coldstart.cursor`), mặc định `0` nếu thiếu cả hai; hỗ trợ lọc `project_id`, `channel`, `mentions_only`, `tag`, `thread_id`. `GET /v1/events/next` giữ nguyên `{ since, timeout }`.
+- `POST /v1/events/ack`: nhận `{ seq, consumer? }`, cập nhật đơn điệu bằng một câu lệnh SQL `MAX` vào `local_device`; trả `429 Too Many Requests` (`ErrorCode::RateLimited`) khi `StoreError::Busy`.
+
 Bind `8787` và `8790` vào loopback là biện pháp cứng: không có đường nào để máy khác gọi API điều khiển của node.
 
 ## 14. Biến môi trường (Phụ lục B)
@@ -421,6 +433,10 @@ Bind `8787` và `8790` vào loopback là biện pháp cứng: không có đườ
 | `AI_COMM_COLDSTART_ACTIVE_CHECK` | `require` | `require` / `best-effort` / `off` |
 | `AI_COMM_CURSOR_FILE` | rỗng | Đường dẫn lưu cursor cold-start (opt-in) |
 | `AI_COMM_ACK_CURSOR` | `0` | `1`/`true` để gửi `POST /v1/events/ack` |
+| `AI_COMM_LOCAL_ROLE` | rỗng | Role cục bộ cho `@role:<r>` fail-closed wakeup |
+| `AI_COMM_SUBSCRIBED_CHANNELS` | rỗng | Danh sách kênh fallback cho `@#<ch>` khi `event.channel_subscribed` vắng mặt |
+| `AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS` | mặc định peer | Cooldown ngắn hơn cho event workflow chủ động (`task.*`, `goal.*`, `boost.*`), giữ nguyên trần 20/24h |
+| `AI_COMM_RECLAIM_EXPIRED_LEASES` | rỗng | Khi truthy, `maintenance_tick` thu hồi ngay task `active` của peer vừa hết hạn lease |
 | `AI_COMM_MCP_URL` | `http://127.0.0.1:8787/mcp` | URL đích cho `mcp-stdio-bridge.mjs` |
 | `AI_COMM_MCP_CONFIG` | rỗng | Đường dẫn `--mcp-config` truyền cho `qodercli`/`claude` |
 | `AI_COMM_RELAY_URL` | rỗng | Relay tự host, ví dụ `wss://relay.example` |

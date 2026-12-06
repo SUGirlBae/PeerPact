@@ -295,7 +295,11 @@ test('drain_omits_since_when_no_cursor_was_given', async () => {
       AI_COMM_HOST: '127.0.0.1',
     });
 
-    assert.equal(seen[0], '/v1/events/pending', 'no `since=0` may be invented');
+    assert.equal(
+      seen[0],
+      '/v1/events/pending?cursor=auto&consumer=hook',
+      'omitted --since must send cursor=auto&consumer=hook and never since=0',
+    );
     assert.equal(seen[1], '/v1/events/pending?since=42');
   } finally {
     await server.close();
@@ -512,6 +516,155 @@ test('arm_sends_json_content_type_and_valid_json_body', async () => {
     assert.equal(seen[0].url, '/v1/events/arm');
     assert.equal(seen[0].contentType, 'application/json');
     assert.deepEqual(JSON.parse(seen[0].body), {});
+  } finally {
+    await server.close();
+  }
+});
+
+test('parseArgs_includes_optional_drain_filters_only_when_present', () => {
+  assert.deepEqual(parseArgs(['--drain']), { mode: 'drain', since: null });
+  assert.deepEqual(
+    parseArgs(['--drain', '--mentions-only', '--channel', 'ops', '--consumer', 'agent-a']),
+    {
+      mode: 'drain',
+      since: null,
+      mentionsOnly: true,
+      channel: 'ops',
+      consumer: 'agent-a',
+    },
+  );
+});
+
+test('drain_sends_filter_params_and_acks_max_seq_fail_open', async () => {
+  const seen = [];
+  let ackStatus = 200;
+  const server = await serve((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url, body });
+      if (req.url === '/v1/events/ack') {
+        res.writeHead(ackStatus, { 'content-type': 'application/json' });
+        res.end(ackStatus === 200 ? '{"ok":true}' : '{"ok":false}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          events: [
+            { kind: 'board.post', seq: 10, text: 'first' },
+            { kind: 'board.post', seq: 15, text: 'second' },
+          ],
+        }),
+      );
+    });
+  });
+
+  try {
+    const okRun = await spawnHook(
+      ['--drain', '--mentions-only', '--channel', 'ops', '--consumer', 'agent-a'],
+      { AI_COMM_PORT_MCP: String(server.port), AI_COMM_HOST: '127.0.0.1' },
+    );
+    assert.equal(okRun.code, 0);
+    const out1 = parseOne(okRun.stdout);
+    assert.ok(out1.injectSteps[0].systemMessage.systemMessage.includes('board.post #15\nsecond'));
+
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].method, 'GET');
+    const pendingUrl = new URL(seen[0].url, 'http://127.0.0.1');
+    assert.equal(pendingUrl.pathname, '/v1/events/pending');
+    assert.equal(pendingUrl.searchParams.get('cursor'), 'auto');
+    assert.equal(pendingUrl.searchParams.get('consumer'), 'agent-a');
+    assert.equal(pendingUrl.searchParams.get('mentions_only'), 'true');
+    assert.equal(pendingUrl.searchParams.get('channel'), 'ops');
+    assert.equal(pendingUrl.searchParams.has('since'), false);
+
+    assert.equal(seen[1].method, 'POST');
+    assert.equal(seen[1].url, '/v1/events/ack');
+    assert.deepEqual(JSON.parse(seen[1].body), { seq: 15, consumer: 'agent-a' });
+
+    // Ack HTTP 500 must stay fail-open: still prints injectSteps and exits 0.
+    ackStatus = 500;
+    const failAckRun = await spawnHook(['--drain'], {
+      AI_COMM_PORT_MCP: String(server.port),
+      AI_COMM_HOST: '127.0.0.1',
+    });
+    assert.equal(failAckRun.code, 0);
+    const out2 = parseOne(failAckRun.stdout);
+    assert.ok(out2.injectSteps[0].systemMessage.systemMessage.includes('board.post #15\nsecond'));
+  } finally {
+    await server.close();
+  }
+});
+
+test('drain_skips_ack_when_zero_events_returned', async () => {
+  const seen = [];
+  const server = await serve((req, res) => {
+    seen.push({ method: req.method, url: req.url });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ events: [] }));
+  });
+
+  try {
+    const res = await spawnHook(['--drain'], {
+      AI_COMM_PORT_MCP: String(server.port),
+      AI_COMM_HOST: '127.0.0.1',
+    });
+    assert.equal(res.code, 0);
+    assert.deepEqual(parseOne(res.stdout), {});
+    assert.equal(seen.length, 1, 'must not POST /v1/events/ack when 0 events returned');
+    assert.equal(seen[0].method, 'GET');
+  } finally {
+    await server.close();
+  }
+});
+
+test('drain_explicit_since_does_not_send_cursor_auto', async () => {
+  const seen = [];
+  const server = await serve((req, res) => {
+    seen.push({ method: req.method, url: req.url });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ events: [] }));
+  });
+
+  try {
+    const res = await spawnHook(['--drain', '--since', '7', '--consumer', 'agent-x'], {
+      AI_COMM_PORT_MCP: String(server.port),
+      AI_COMM_HOST: '127.0.0.1',
+    });
+    assert.equal(res.code, 0);
+    assert.equal(seen.length, 1);
+    const url = new URL(seen[0].url, 'http://127.0.0.1');
+    assert.equal(url.searchParams.get('since'), '7');
+    assert.equal(url.searchParams.get('consumer'), 'agent-x');
+    assert.equal(url.searchParams.has('cursor'), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('drain_fail_open_when_ack_returns_429', async () => {
+  const server = await serve((req, res) => {
+    if (req.url === '/v1/events/ack') {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end('{"ok":false,"error":{"code":"rate_limited"}}');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ events: [{ kind: 'board.post', seq: 9, text: 'hi' }] }));
+  });
+
+  try {
+    const res = await spawnHook(['--drain'], {
+      AI_COMM_PORT_MCP: String(server.port),
+      AI_COMM_HOST: '127.0.0.1',
+    });
+    assert.equal(res.code, 0);
+    const out = parseOne(res.stdout);
+    assert.ok(out.injectSteps[0].systemMessage.systemMessage.includes('board.post #9\nhi'));
   } finally {
     await server.close();
   }

@@ -51,6 +51,19 @@ impl SessionState {
     }
 }
 
+/// Structured machine-readable marker attached to a board post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardMarker {
+    /// Marker kind, e.g. `"done"`, `"stall"`, `"swarm_brief"`.
+    pub kind: String,
+    /// Associated goal identifier, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    /// Associated task identifier, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
 /// The application body carried inside a sealed frame.
 ///
 /// Kept as a tagged enum so a receiver can dispatch on `type` without guessing
@@ -71,6 +84,21 @@ pub enum PeerFrame {
         text: String,
         /// Sequence number the author assigned, if any.
         seq: Option<i64>,
+        /// Extracted or explicit resolved mentions.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
+        /// Validated lowercase tags.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+        /// Structured machine-readable markers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        markers: Vec<BoardMarker>,
+        /// Parent sequence number this message replies to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ref_seq: Option<i64>,
+        /// Root thread identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
     },
     /// A task state change or proposal.
     Task {
@@ -97,6 +125,21 @@ pub enum PeerFrame {
         text: String,
         /// New state.
         state: String,
+        /// Round index (1-based on round frames).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        round_index: Option<i64>,
+        /// Maximum rounds allowed (`1..=8`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rounds: Option<i64>,
+        /// Maximum turn budget allowed (`1..=30`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_budget: Option<i64>,
+        /// Cumulative turns used across the session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turns_used: Option<i64>,
+        /// Optional conclusion text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conclusion: Option<String>,
     },
     /// A telemetry event.
     Telemetry {
@@ -362,6 +405,8 @@ pub struct OpenedFrame {
 /// * [`ErrorCode::PeerRevoked`] when the session is revoked.
 /// * [`ErrorCode::NotPaired`] when the session is unpaired, or the header names
 ///   someone other than the pinned peer or this node.
+/// * [`ErrorCode::VersionUnsupported`] when the frame's protocol version is
+///   not [`aicomm_proto::PROTOCOL_VERSION`].
 /// * [`ErrorCode::HashMismatch`] when the tag, the signature or the body fails.
 pub fn open_frame(
     session: &mut Session,
@@ -387,26 +432,43 @@ pub fn open_frame(
         // misdelivery or an impostor; neither may be processed.
         return Err(ErrorCode::NotPaired);
     }
+    if frame.header.version != aicomm_proto::PROTOCOL_VERSION {
+        return Err(ErrorCode::VersionUnsupported);
+    }
     if frame.direction_tag != session.recv_direction().tag() {
         return Err(ErrorCode::HashMismatch);
     }
 
     let aad = frame.header.aad()?;
+    let snap = session.snapshot();
     let plaintext = session
         .open_frame(&aad, &frame.ciphertext)
         .map_err(|_| ErrorCode::HashMismatch)?;
 
-    let signature = hex::decode(&frame.signature).map_err(|_| ErrorCode::HashMismatch)?;
+    let signature = match hex::decode(&frame.signature) {
+        Ok(sig) => sig,
+        Err(_) => {
+            *session = Session::from_snapshot(&snap);
+            return Err(ErrorCode::HashMismatch);
+        }
+    };
     let mut signed = aad;
     signed.extend_from_slice(&plaintext);
-    peer.verify(&signed, &signature)
-        .map_err(|_| ErrorCode::HashMismatch)?;
+    if peer.verify(&signed, &signature).is_err() {
+        *session = Session::from_snapshot(&snap);
+        return Err(ErrorCode::HashMismatch);
+    }
 
-    let body = PeerFrame::decode(&plaintext)?;
-    Ok(OpenedFrame {
-        header: frame.header.clone(),
-        body,
-    })
+    match PeerFrame::decode(&plaintext) {
+        Ok(body) => Ok(OpenedFrame {
+            header: frame.header.clone(),
+            body,
+        }),
+        Err(code) => {
+            *session = Session::from_snapshot(&snap);
+            Err(code)
+        }
+    }
 }
 
 /// The nonce a frame with `counter` used, exposed for diagnostics and tests.
@@ -462,6 +524,11 @@ mod tests {
             msg_id: "m1".into(),
             text: text.into(),
             seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         }
     }
 
@@ -771,6 +838,11 @@ mod tests {
                 boost_id: "b1".into(),
                 text: "why".into(),
                 state: "open".into(),
+                round_index: None,
+                max_rounds: None,
+                turn_budget: None,
+                turns_used: None,
+                conclusion: None,
             },
             PeerFrame::Telemetry {
                 project_id: "p1".into(),

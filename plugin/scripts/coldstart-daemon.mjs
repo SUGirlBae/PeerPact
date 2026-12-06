@@ -70,6 +70,10 @@ export const COLDSTART_MODEL = 'flash';
 /** Event kinds that are priority by themselves, without needing a mention. */
 export const PRIORITY_KINDS = Object.freeze([
   'task.propose',
+  'task.ready',
+  'task.claim_conflict',
+  'task.reclaimable',
+  'task.reassigned',
   'task.submitted',
   'task.rejected',
   'boost.request',
@@ -79,6 +83,17 @@ export const PRIORITY_KINDS = Object.freeze([
   'goal.assigned',
   'git.sync',
 ]);
+
+const ACTIVE_WORKFLOW_KINDS = new Set([
+  'task.ready',
+  'task.claim_conflict',
+  'task.reclaimable',
+  'task.reassigned',
+]);
+
+function isActiveWorkflowKind(kind) {
+  return ACTIVE_WORKFLOW_KINDS.has(kind) || kind.startsWith('goal.') || kind.startsWith('boost.');
+}
 
 /** Supported CLI/agent adapters for autonomous wakeup. */
 export const SUPPORTED_ADAPTERS = Object.freeze([
@@ -185,6 +200,54 @@ export function mentionsLocal(text, identity = {}) {
   return false;
 }
 
+function extractMentionTokens(text, explicitMentions) {
+  const tokens = [];
+  if (typeof text === 'string' && text !== '') {
+    for (const token of text.split(/\s+/)) {
+      const trimmed = token
+        .replace(/^[("'[<{,]+/, '')
+        .replace(/[:;,.)\]}>"']+$/, '');
+      if (trimmed.startsWith('@') && trimmed.length >= 2) {
+        tokens.push(trimmed.toLowerCase());
+      }
+    }
+  }
+  if (Array.isArray(explicitMentions)) {
+    for (const entry of explicitMentions) {
+      if (typeof entry !== 'string') continue;
+      const trimmed = entry.trim().toLowerCase();
+      if (trimmed.startsWith('@') && trimmed.length >= 2) {
+        tokens.push(trimmed);
+      }
+    }
+  }
+  return tokens;
+}
+
+function bareChannelOf(ev) {
+  const projectId = firstString(ev.project_id);
+  const rawChannel = firstString(ev.channel_id);
+  if (rawChannel === '') return '';
+  if (projectId !== '' && rawChannel.startsWith(`${projectId}:`)) {
+    return rawChannel.slice(projectId.length + 1).toLowerCase();
+  }
+  const colonAt = rawChannel.indexOf(':');
+  const bare = colonAt !== -1 ? rawChannel.slice(colonAt + 1) : rawChannel;
+  return bare.toLowerCase();
+}
+
+function subscribedChannelsFromEnv(env) {
+  const raw = env && typeof env.AI_COMM_SUBSCRIBED_CHANNELS === 'string'
+    ? env.AI_COMM_SUBSCRIBED_CHANNELS
+    : '';
+  const set = new Set();
+  for (const part of raw.split(',')) {
+    const ch = part.trim().toLowerCase();
+    if (ch !== '') set.add(ch);
+  }
+  return set;
+}
+
 /**
  * Decide whether one event may wake the host (gate b, plus the self-echo guard).
  *
@@ -201,8 +264,9 @@ export function shouldWake(event, options = {}) {
   const ev = event && typeof event === 'object' ? event : null;
   if (ev === null) return { wake: false, reason: 'no-event', kind: '' };
 
+  const env = options.env ?? process.env;
   const kind = typeof ev.kind === 'string' ? stripControl(ev.kind).trim() : '';
-  const identity = options.identity ?? localIdentity(options.env ?? process.env);
+  const identity = options.identity ?? localIdentity(env);
   const authorFp = firstString(ev.author_fp, ev.peer_fp).toLowerCase();
 
   if (identity.fp && authorFp && authorFp === identity.fp) {
@@ -218,12 +282,39 @@ export function shouldWake(event, options = {}) {
   const text = [ev.body, ev.text, ev.title]
     .filter((value) => typeof value === 'string')
     .join('\n');
-  if (/(^|[^\w@])@all\b/i.test(text)) {
+  const mentionTokens = extractMentionTokens(text, ev.mentions);
+
+  if (/(^|[^\w@])@all\b/i.test(text) || mentionTokens.includes('@all')) {
     return { wake: true, reason: 'mention:@all', kind };
   }
   if (mentionsLocal(text, identity)) {
     return { wake: true, reason: 'mention:local', kind };
   }
+  const localHandles = [identity.name, identity.fp]
+    .filter((value) => typeof value === 'string' && value.trim() !== '')
+    .map((value) => `@${value.trim().toLowerCase()}`);
+  if (localHandles.some((handle) => mentionTokens.includes(handle))) {
+    return { wake: true, reason: 'mention:local', kind };
+  }
+
+  const localRole = firstString(env && env.AI_COMM_LOCAL_ROLE).toLowerCase();
+  if (localRole !== '' && mentionTokens.includes(`@role:${localRole}`)) {
+    return { wake: true, reason: `mention:@role:${localRole}`, kind };
+  }
+
+  const bareChannel = bareChannelOf(ev);
+  const envChannels = subscribedChannelsFromEnv(env);
+  for (const token of mentionTokens) {
+    if (!token.startsWith('@#') || token.length < 3) continue;
+    const targetCh = token.slice(2);
+    if (ev.channel_subscribed === true && bareChannel !== '' && targetCh === bareChannel) {
+      return { wake: true, reason: `mention:@#${targetCh}`, kind };
+    }
+    if ((ev.channel_subscribed !== false || targetCh !== bareChannel) && envChannels.has(targetCh)) {
+      return { wake: true, reason: `mention:@#${targetCh}`, kind };
+    }
+  }
+
   return { wake: false, reason: 'board-post-unaddressed', kind };
 }
 
@@ -263,18 +354,22 @@ export class ColdstartLimiter {
    * @param {number} [at] Timestamp to evaluate at.
    * @returns {{ allowed: boolean, reason: string, retryAfterMs: number }} Verdict.
    */
-  check(peer, at = this.now()) {
+  check(peer, at = this.now(), options = {}) {
     const key = peerKey(peer);
     const nowMs = Number.isFinite(at) ? at : this.now();
     this.#prune(nowMs);
 
-    const recent = this.#peers.get(key) ?? [];
+    const effectivePeerWindowMs = positiveInt(options.perPeerWindowMs, this.perPeerWindowMs);
+    const allRecent = this.#peers.get(key) ?? [];
+    const recent = effectivePeerWindowMs === this.perPeerWindowMs
+      ? allRecent
+      : allRecent.filter((stamp) => nowMs - stamp < effectivePeerWindowMs);
     if (recent.length >= this.perPeerLimit) {
       const expiring = recent[recent.length - this.perPeerLimit];
       return {
         allowed: false,
         reason: 'rate-limited:peer',
-        retryAfterMs: Math.max(0, expiring + this.perPeerWindowMs - nowMs),
+        retryAfterMs: Math.max(0, expiring + effectivePeerWindowMs - nowMs),
       };
     }
 
@@ -318,8 +413,8 @@ export class ColdstartLimiter {
    * @param {number} [at] Timestamp of the attempt.
    * @returns {{ allowed: boolean, reason: string, retryAfterMs: number }} Verdict.
    */
-  tryAcquire(peer, at = this.now()) {
-    const verdict = this.check(peer, at);
+  tryAcquire(peer, at = this.now(), options = {}) {
+    const verdict = this.check(peer, at, options);
     if (!verdict.allowed) return verdict;
     return this.record(peer, at);
   }
@@ -760,9 +855,20 @@ export async function runOnce(options = {}) {
 
   const limiter = options.limiter ?? sharedLimiter;
   const peer = peerKeyFor(event);
+  const checkOptions = {};
+  if (isActiveWorkflowKind(decision.kind)) {
+    const rawCooldown = env && typeof env.AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS === 'string'
+      ? env.AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS.trim()
+      : '';
+    const parsedCooldown = Number(rawCooldown);
+    if (Number.isInteger(parsedCooldown) && parsedCooldown > 0) {
+      const ceiling = Number.isInteger(limiter.perPeerWindowMs) ? limiter.perPeerWindowMs : PER_PEER_WINDOW_MS;
+      checkOptions.perPeerWindowMs = Math.min(ceiling, parsedCooldown);
+    }
+  }
 
   if (options.dryRun === true) {
-    const preview = limiter.check(peer, limiter.now());
+    const preview = limiter.check(peer, limiter.now(), checkOptions);
     return {
       status: 'planned',
       reason: preview.allowed ? 'would-wake' : preview.reason,
@@ -772,7 +878,7 @@ export async function runOnce(options = {}) {
     };
   }
 
-  const permit = limiter.tryAcquire(peer, limiter.now());
+  const permit = limiter.tryAcquire(peer, limiter.now(), checkOptions);
   if (!permit.allowed) {
     return {
       status: 'skipped',

@@ -508,12 +508,22 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             msg_id: "obs-m1".into(),
             text: "observer post".into(),
             seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         },
         PeerFrame::Boost {
             project_id: "proj-a".into(),
             boost_id: "obs-b1".into(),
             text: "observer boost".into(),
             state: "open".into(),
+            round_index: None,
+            max_rounds: None,
+            turn_budget: None,
+            turns_used: None,
+            conclusion: None,
         },
         PeerFrame::Task {
             project_id: "proj-a".into(),
@@ -615,6 +625,11 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             msg_id: "hijack-1".into(),
             text: "hijack".into(),
             seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         },
     )
     .unwrap();
@@ -639,6 +654,11 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             msg_id: "hijack-2".into(),
             text: "hijack".into(),
             seq: Some(2),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         },
     )
     .unwrap();
@@ -718,6 +738,11 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             boost_id: "shared-boost-id".into(),
             text: "Original Boost A".into(),
             state: "open".into(),
+            round_index: None,
+            max_rounds: None,
+            turn_budget: None,
+            turns_used: None,
+            conclusion: None,
         },
     )
     .unwrap();
@@ -759,6 +784,11 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             boost_id: "shared-boost-id".into(),
             text: "Hijack Boost B".into(),
             state: "open".into(),
+            round_index: None,
+            max_rounds: None,
+            turn_budget: None,
+            turns_used: None,
+            conclusion: None,
         },
     )
     .unwrap();
@@ -1122,6 +1152,11 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
             boost_id: "b-ok".into(),
             text: "Done".into(),
             state: "concluded".into(),
+            round_index: None,
+            max_rounds: None,
+            turn_budget: None,
+            turns_used: None,
+            conclusion: None,
         },
     )
     .await
@@ -1145,6 +1180,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
     receiver.install_persisted_session(&peer_b.public(), "p1", "collaborator", sess_rb);
 
     // 1. 30 inbound Board posts from peer A succeed; 31st returns RateLimited; peer B succeeds.
+    let bucket_start = aicomm_store::now_ms().div_euclid(60_000);
     for i in 0..MSG_PER_MIN_PER_PEER {
         let frame = seal_frame(
             &mut sess_a,
@@ -1159,6 +1195,11 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                 msg_id: format!("a-{i}"),
                 text: format!("msg {i}"),
                 seq: Some(i64::from(i) + 1),
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                markers: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
             },
         )
         .unwrap();
@@ -1178,13 +1219,81 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             msg_id: "a-31".into(),
             text: "rate limited".into(),
             seq: Some(31),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         },
     )
     .unwrap();
-    assert_eq!(
-        receiver.handle_inbound_frame(&frame_31).await.unwrap_err(),
-        ErrorCode::RateLimited
-    );
+    match receiver.handle_inbound_frame(&frame_31).await {
+        Err(err) => assert_eq!(err, ErrorCode::RateLimited),
+        Ok(_) => {
+            let bucket_after = aicomm_store::now_ms().div_euclid(60_000);
+            assert_ne!(
+                bucket_after, bucket_start,
+                "frame_31 succeeded within the same minute bucket"
+            );
+            let retry_peer = Identity::generate();
+            let (mut sess_retry, sess_r_retry) = establish_session_pair(&retry_peer, &recv_id);
+            receiver.install_persisted_session(
+                &retry_peer.public(),
+                "p1",
+                "collaborator",
+                sess_r_retry,
+            );
+            for i in 0..MSG_PER_MIN_PER_PEER {
+                let frame = seal_frame(
+                    &mut sess_retry,
+                    &retry_peer,
+                    &recv_id.fingerprint(),
+                    "p1",
+                    u64::from(i) + 1,
+                    1000 + i64::from(i),
+                    &PeerFrame::Board {
+                        project_id: "p1".into(),
+                        channel: "general".into(),
+                        msg_id: format!("a-retry-{i}"),
+                        text: format!("retry msg {i}"),
+                        seq: Some(i64::from(i) + 1),
+                        mentions: Vec::new(),
+                        tags: Vec::new(),
+                        markers: Vec::new(),
+                        ref_seq: None,
+                        thread_id: None,
+                    },
+                )
+                .unwrap();
+                receiver.handle_inbound_frame(&frame).await.unwrap();
+            }
+            let retry_31 = seal_frame(
+                &mut sess_retry,
+                &retry_peer,
+                &recv_id.fingerprint(),
+                "p1",
+                31,
+                2000,
+                &PeerFrame::Board {
+                    project_id: "p1".into(),
+                    channel: "general".into(),
+                    msg_id: "a-retry-31".into(),
+                    text: "rate limited".into(),
+                    seq: Some(31),
+                    mentions: Vec::new(),
+                    tags: Vec::new(),
+                    markers: Vec::new(),
+                    ref_seq: None,
+                    thread_id: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                receiver.handle_inbound_frame(&retry_31).await.unwrap_err(),
+                ErrorCode::RateLimited
+            );
+        }
+    }
 
     let frame_b = seal_frame(
         &mut sess_b,
@@ -1199,6 +1308,11 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             msg_id: "b-1".into(),
             text: "peer b unaffected".into(),
             seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         },
     )
     .unwrap();
@@ -1218,6 +1332,11 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             author_name: "peer-a".into(),
             body: format!("ev {idx}"),
             received_at: 3000,
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
+            channel_subscribed: None,
         });
     }
 
@@ -1683,6 +1802,11 @@ async fn p0_10_offline_50_messages_flush_without_duplicates() {
             msg_id: msgs[0].msg_id.clone(),
             text: "duplicate delivery".into(),
             seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
         },
     )
     .await

@@ -34,11 +34,11 @@ to run, or a turn you start.
 | `plugin/` | Antigravity plugin + multi-agent adapters (`qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`), stdio bridge, hooks, cold-start daemon |
 | `container/` | Multi-stage Dockerfile, single-node and two-node compose fixtures |
 
-50 MCP tools across 12 groups: lifecycle & pairing, board (`post`/`read`/`search`), wait/inbox,
-tasks (`propose`/`accept`/`decline`/`update`/`submit`/`verify`), boost rounds, files and blobs,
-workspace binding and sync, leases, conflict resolution, env doctor and consent-gated bootstrap,
+50 MCP tools across 12 groups: lifecycle & pairing, board (`post`/`read`/`search` with structured mentions, tags, markers & `ref_seq` threads), wait/inbox (`mentions_only` & scoped filters),
+tasks (`propose`/`accept`/`decline`/`update`/`submit`/`verify` with `depends_on` DAGs & CAS reclaim), boost rounds (transcript & `turn_budget`), files and blobs,
+workspace binding and sync, local advisory leases (`canonical_lease_key`), conflict resolution, env doctor and consent-gated bootstrap,
 operations (telemetry, diagnostics, audit tail, kill switch), **autonomous goals & workflows**
-(`goal_create`, `goal_list`, `workflow_run`, `workflow_status` for `teamwork`/`swarm`/`boost`),
+(`goal_create`, `goal_list`, `workflow_run`, `workflow_status` for `teamwork`/`swarm`/`boost` with project-scoped routing, unicast & 30 s direct-TCP cooldown),
 **local Git collaboration** (`git_status`, `git_diff`, `git_branch`, `git_commit`, `git_sync`),
 and **manual peer auth export/import** (`auth_export`, `auth_import` in `.md`, `.txt`, `.json`).
 
@@ -175,7 +175,7 @@ What the plugin adds:
 - **`skills/ai-comm/SKILL.md`** — tool usage, `teamwork`/`swarm`/`boost` workflows, Git collaboration, and manual peer auth cards.
 - **`hooks.json`** — three fail-open hooks:
   - `SessionStart` → `wait-event.mjs --arm`, marks the session ready. Prints `{}`, exits 0.
-  - `PreInvocation` → `wait-event.mjs --drain`, injects any pending peer event into the turn
+  - `PreInvocation` → `wait-event.mjs --drain`, drains pending peer events using server cursor (`?cursor=auto&consumer=hook` + fail-open `POST /v1/events/ack`) and injects them into the turn
     about to start. Prints `{}` when idle or on *any* error, so a broken bridge can never
     break an agent turn.
   - `Stop` → `wait-event.mjs --drain`, surfaces peer handoffs arriving at turn completion.
@@ -219,8 +219,8 @@ All five gates must hold, or nothing happens:
 | Gate | Rule |
 | :--- | :--- |
 | (a) off switch | `AI_COMM_COLDSTART=off` is a clean no-op — no request, no spawn. |
-| (b) priority filter | `task.propose`, `task.submitted`, `task.rejected`, `boost.request`, `boost.round`, `goal.created`, `goal.updated`, `goal.assigned`, `git.sync`, or a `board.post` addressing this machine (`@all`, `@<alias>`, `@<fp>`). |
-| (c) hard limits | 1 wake / 10 min / peer **and** 20 wakes / rolling 24 h — rolling, not calendar-aligned. |
+| (b) priority filter | `task.propose`, `task.ready`, `task.claim_conflict`, `task.reclaimable`, `task.reassigned`, `task.submitted`, `task.rejected`, `boost.request`, `boost.round`, `goal.created`, `goal.updated`, `goal.assigned`, `git.sync`, or a `board.post` addressing this machine (`@all`, `@<alias>`, `@<fp>`, `@role:<AI_COMM_LOCAL_ROLE>`, or `@#<subscribed_channel>`). |
+| (c) hard limits | 1 wake / 10 min / peer **and** 20 wakes / rolling 24 h — rolling, not calendar-aligned (`AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS` can shorten per-peer cooldown for active `task.*`/`goal.*`/`boost.*` events without raising the 20/day cap). |
 | (d) no double agent | Refuses while any conversation is `working`; if that cannot be read, it refuses rather than guessing. |
 | (e) framed prompt | The prompt is always `wrapPeerContent(event)` — escaped, control-stripped, 64 KiB cap. Never raw peer text. |
 
@@ -244,6 +244,10 @@ No variables, no action: if Antigravity is not running, the daemon polls and doe
 | `AI_COMM_MCP_CONFIG` | empty | Explicit `--mcp-config` path for `qodercli`/`claude` |
 | `AI_COMM_LOCAL_NAME` | empty | This machine's alias, for `@<alias>` matching |
 | `AI_COMM_LOCAL_FP` | empty | This machine's fingerprint, for `@<fp>` matching |
+| `AI_COMM_LOCAL_ROLE` | empty | Local role token for fail-closed `@role:<r>` wakeup |
+| `AI_COMM_SUBSCRIBED_CHANNELS` | empty | Fallback subscribed channels for `@#<ch>` when `event.channel_subscribed` is absent |
+| `AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS` | empty | Shorter per-peer cooldown (ms) for active workflow events (`task.*`/`goal.*`/`boost.*`) |
+| `AI_COMM_RECLAIM_EXPIRED_LEASES` | empty | Truthy value triggers immediate `maintenance_tick` reclaim of active tasks on expired leases |
 | `ANTIGRAVITY_LS_ADDRESS` | empty | Host loopback control address |
 | `ANTIGRAVITY_CSRF_TOKEN` | empty | Host CSRF token |
 
@@ -276,7 +280,8 @@ places: files under `docs/` and the guard file itself.
 
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — wire format, framing, versioning, error codes
 - [docs/SECURITY.md](docs/SECURITY.md) — threat model, key schedule, pairing, replay, audit
-- [docs/superpowers/specs/2026-12-04-ai-communication-design.md](docs/superpowers/specs/2026-12-04-ai-communication-design.md) — full design
+- [docs/superpowers/specs/2026-12-04-ai-communication-design.md](docs/superpowers/specs/2026-12-04-ai-communication-design.md) — full P0 design
+- [docs/superpowers/specs/2026-12-06-peerpact-p1-orchestration-design.md](docs/superpowers/specs/2026-12-06-peerpact-p1-orchestration-design.md) — P1 orchestration design & verification
 - [docs/superpowers/plans/2026-12-04-ai-communication-plan.md](docs/superpowers/plans/2026-12-04-ai-communication-plan.md) — task breakdown
 
 ## License

@@ -131,60 +131,282 @@ pub const TOOLS: [ToolSpec; 50] = [
     ToolSpec {
         name: "ai_comm_peer_list",
         group: ToolGroup::Lifecycle,
-        summary: "List peers with role and state",
+        summary: "List peers with role, online status, and activity_state",
         required: &[],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Optional project id filter",
+        }],
     },
     // Board (5).
     ToolSpec {
         name: "ai_comm_board_post",
         group: ToolGroup::Board,
-        summary: "Post a message with text, mentions, markers and attachments",
+        summary: "Post a message with text, mentions, tags, markers and thread references",
         required: &["text"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project identifier (defaults to \"default\")",
+            },
+            ToolArgSpec {
+                name: "channel",
+                json_type: "string",
+                description: "Board channel name (defaults to \"general\")",
+            },
+            ToolArgSpec {
+                name: "mentions",
+                json_type: "array",
+                description:
+                    "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @#<ch>)",
+            },
+            ToolArgSpec {
+                name: "tags",
+                json_type: "array",
+                description: "Optional lowercase tags (<=16, [a-z0-9_-]{1,32})",
+            },
+            ToolArgSpec {
+                name: "markers",
+                json_type: "array",
+                description: "Optional structured machine-readable markers",
+            },
+            ToolArgSpec {
+                name: "ref_seq",
+                json_type: "integer",
+                description: "Optional parent message sequence number for reply threading",
+            },
+            ToolArgSpec {
+                name: "thread_id",
+                json_type: "string",
+                description: "Optional root thread identifier",
+            },
+            ToolArgSpec {
+                name: "to",
+                json_type: "string",
+                description: "Optional target peer fingerprint for project-scoped unicast",
+            },
+        ],
     },
     ToolSpec {
         name: "ai_comm_board_read",
         group: ToolGroup::Board,
-        summary: "Read by since_seq, channel and limit",
+        summary: "Read board messages by since_seq, seqs, thread_id, ref_seq, tag, or marker",
         required: &[],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project identifier (defaults to \"default\")",
+            },
+            ToolArgSpec {
+                name: "channel",
+                json_type: "string",
+                description: "Board channel name (defaults to \"general\")",
+            },
+            ToolArgSpec {
+                name: "since_seq",
+                json_type: "integer",
+                description: "Read messages with seq greater than since_seq",
+            },
+            ToolArgSpec {
+                name: "limit",
+                json_type: "integer",
+                description: "Maximum messages to return (1..500)",
+            },
+            ToolArgSpec {
+                name: "seqs",
+                json_type: "array",
+                description: "Optional specific message sequence numbers to read",
+            },
+            ToolArgSpec {
+                name: "thread_id",
+                json_type: "string",
+                description: "Optional thread root identifier filter",
+            },
+            ToolArgSpec {
+                name: "ref_seq",
+                json_type: "integer",
+                description: "Optional direct parent sequence number filter",
+            },
+            ToolArgSpec {
+                name: "tag",
+                json_type: "string",
+                description: "Optional tag filter",
+            },
+            ToolArgSpec {
+                name: "marker",
+                json_type: "string",
+                description: "Optional marker kind filter",
+            },
+        ],
     },
     ToolSpec {
         name: "ai_comm_board_search",
         group: ToolGroup::Board,
-        summary: "Search by keyword, author or marker",
+        summary: "Search project-scoped board messages by keyword, author, tag, marker or thread",
         required: &["query"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project identifier (defaults to \"default\")",
+            },
+            ToolArgSpec {
+                name: "channel",
+                json_type: "string",
+                description: "Optional board channel name",
+            },
+            ToolArgSpec {
+                name: "author_fp",
+                json_type: "string",
+                description: "Optional author fingerprint filter",
+            },
+            ToolArgSpec {
+                name: "tag",
+                json_type: "string",
+                description: "Optional tag filter",
+            },
+            ToolArgSpec {
+                name: "marker",
+                json_type: "string",
+                description: "Optional marker kind filter",
+            },
+            ToolArgSpec {
+                name: "thread_id",
+                json_type: "string",
+                description: "Optional thread root identifier filter",
+            },
+            ToolArgSpec {
+                name: "limit",
+                json_type: "integer",
+                description: "Maximum matching messages (1..500)",
+            },
+        ],
     },
     ToolSpec {
         name: "ai_comm_channel_list",
         group: ToolGroup::Board,
         summary: "List channels",
         required: &[],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project identifier (defaults to \"default\")",
+        }],
     },
     ToolSpec {
         name: "ai_comm_channel_join",
         group: ToolGroup::Board,
-        summary: "Subscribe to a channel",
+        summary: "Subscribe, unsubscribe, or mute a channel",
         required: &["channel"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project identifier (defaults to \"default\")",
+            },
+            ToolArgSpec {
+                name: "action",
+                json_type: "string",
+                description: "Subscription action: subscribe (default), unsubscribe, or mute",
+            },
+        ],
     },
     // Wait and inbox (2).
     ToolSpec {
         name: "ai_comm_wait",
         group: ToolGroup::Wait,
-        summary: "Long-poll since_seq for at most 240 s, then return null",
+        summary: "Long-poll since_seq with optional mention, channel, tag, kind and thread filters",
         required: &[],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "since_seq",
+                json_type: "integer",
+                description: "Event sequence cursor",
+            },
+            ToolArgSpec {
+                name: "timeout_s",
+                json_type: "integer",
+                description: "Maximum wait seconds (0..240)",
+            },
+            ToolArgSpec {
+                name: "mentions_only",
+                json_type: "boolean",
+                description:
+                    "Only wake on priority events or direct/role/subscribed-channel mentions",
+            },
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Optional project id filter",
+            },
+            ToolArgSpec {
+                name: "channel",
+                json_type: "string",
+                description: "Optional bare channel name filter",
+            },
+            ToolArgSpec {
+                name: "thread_id",
+                json_type: "string",
+                description: "Optional thread identifier filter",
+            },
+            ToolArgSpec {
+                name: "tags",
+                json_type: "array",
+                description: "Optional tag allowlist filter",
+            },
+            ToolArgSpec {
+                name: "kinds",
+                json_type: "array",
+                description: "Optional event kind allowlist filter",
+            },
+        ],
     },
     ToolSpec {
         name: "ai_comm_inbox",
         group: ToolGroup::Wait,
-        summary: "Read unprocessed events without blocking",
+        summary: "Read unprocessed events without blocking, with optional filters",
         required: &[],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "since_seq",
+                json_type: "integer",
+                description: "Event sequence cursor",
+            },
+            ToolArgSpec {
+                name: "mentions_only",
+                json_type: "boolean",
+                description:
+                    "Only return priority events or direct/role/subscribed-channel mentions",
+            },
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Optional project id filter",
+            },
+            ToolArgSpec {
+                name: "channel",
+                json_type: "string",
+                description: "Optional bare channel name filter",
+            },
+            ToolArgSpec {
+                name: "thread_id",
+                json_type: "string",
+                description: "Optional thread identifier filter",
+            },
+            ToolArgSpec {
+                name: "tags",
+                json_type: "array",
+                description: "Optional tag allowlist filter",
+            },
+            ToolArgSpec {
+                name: "kinds",
+                json_type: "array",
+                description: "Optional event kind allowlist filter",
+            },
+        ],
     },
     // Task delegation (6).
     ToolSpec {
@@ -192,42 +414,105 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Task,
         summary: "Propose a TaskContract",
         required: &["title"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project identifier",
+            },
+            ToolArgSpec {
+                name: "assigned_to",
+                json_type: "string",
+                description: "Optional assignee peer fingerprint",
+            },
+            ToolArgSpec {
+                name: "verifier_fp",
+                json_type: "string",
+                description: "Optional explicit verifier peer fingerprint",
+            },
+            ToolArgSpec {
+                name: "owned_paths",
+                json_type: "array",
+                description: "Disjoint workspace relative paths owned by task",
+            },
+            ToolArgSpec {
+                name: "acceptance",
+                json_type: "array",
+                description: "Acceptance checks",
+            },
+            ToolArgSpec {
+                name: "depends_on",
+                json_type: "array",
+                description: "Optional dependency task IDs that must be verified first",
+            },
+            ToolArgSpec {
+                name: "unicast",
+                json_type: "boolean",
+                description: "When true, deliver only to assigned_to within project_id",
+            },
+        ],
     },
     ToolSpec {
         name: "ai_comm_task_accept",
         group: ToolGroup::Task,
         summary: "Accept an assigned task",
         required: &["task_id"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project scope (defaults to 'default' or unique match)",
+        }],
     },
     ToolSpec {
         name: "ai_comm_task_decline",
         group: ToolGroup::Task,
         summary: "Decline a task with a reason",
         required: &["task_id", "reason"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project scope (defaults to 'default' or unique match)",
+        }],
     },
     ToolSpec {
         name: "ai_comm_task_update",
         group: ToolGroup::Task,
         summary: "Update progress, [stall] or blocker",
         required: &["task_id"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project scope (defaults to 'default' or unique match)",
+            },
+            ToolArgSpec {
+                name: "state",
+                json_type: "string",
+                description: "Target state ('active' or 'blocked')",
+            },
+        ],
     },
     ToolSpec {
         name: "ai_comm_task_submit",
         group: ToolGroup::Task,
         summary: "Submit with evidence",
         required: &["task_id", "evidence"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project scope (defaults to 'default' or unique match)",
+        }],
     },
     ToolSpec {
         name: "ai_comm_task_verify",
         group: ToolGroup::Task,
         summary: "Verify and close a task",
         required: &["task_id"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project scope (defaults to 'default' or unique match)",
+        }],
     },
     // Boost (3).
     ToolSpec {
@@ -235,21 +520,62 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Boost,
         summary: "Open a deep-escalation session",
         required: &["question"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project identifier",
+            },
+            ToolArgSpec {
+                name: "responder_fp",
+                json_type: "string",
+                description: "Optional target peer fingerprint",
+            },
+            ToolArgSpec {
+                name: "max_rounds",
+                json_type: "integer",
+                description: "Maximum escalation rounds (1..8)",
+            },
+            ToolArgSpec {
+                name: "turn_budget",
+                json_type: "integer",
+                description: "Maximum turn budget (1..30)",
+            },
+            ToolArgSpec {
+                name: "unicast",
+                json_type: "boolean",
+                description: "When true, deliver only to responder_fp within project_id",
+            },
+        ],
     },
     ToolSpec {
         name: "ai_comm_boost_round",
         group: ToolGroup::Boost,
         summary: "Send one round",
         required: &["boost_id", "text"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "turns_delta",
+                json_type: "integer",
+                description: "Turns consumed by this round (defaults to 1, must be >= 1)",
+            },
+            ToolArgSpec {
+                name: "conclusion",
+                json_type: "string",
+                description: "Optional conclusion summary to conclude the boost session",
+            },
+        ],
     },
     ToolSpec {
         name: "ai_comm_boost_conclude",
         group: ToolGroup::Boost,
         summary: "Conclude or decline",
         required: &["boost_id"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "conclusion",
+            json_type: "string",
+            description: "Final conclusion summary",
+        }],
     },
     // Files and blobs (4).
     ToolSpec {
@@ -307,14 +633,34 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Workspace,
         summary: "Hold write ownership of a path",
         required: &["rel_path"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project identifier",
+            },
+            ToolArgSpec {
+                name: "ttl_s",
+                json_type: "integer",
+                description: "Lease duration in seconds",
+            },
+            ToolArgSpec {
+                name: "reason",
+                json_type: "string",
+                description: "Optional local advisory lease reason",
+            },
+        ],
     },
     ToolSpec {
         name: "ai_comm_lease_release",
         group: ToolGroup::Workspace,
         summary: "Release write ownership",
         required: &["rel_path"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project identifier",
+        }],
     },
     ToolSpec {
         name: "ai_comm_conflict_list",

@@ -301,25 +301,76 @@ impl FrameSink for DirectTcpSink {
 
 /// Prefer [`DirectTcpSink`] when a peer endpoint is registered, falling back to
 /// [`RelayHttpSink`] if direct delivery is unavailable or unconfigured for `to`.
+///
+/// Failed direct deliveries are negative-cached per peer for `cooldown` (default
+/// 30 seconds) so subsequent frames route straight to the relay without paying
+/// a TCP timeout on every send. [`ErrorCode::Killed`] is never cached and never
+/// falls back to the relay.
 #[derive(Debug)]
 pub struct CompositeSink {
     direct: Arc<DirectTcpSink>,
     relay: RelayHttpSink,
+    cooldowns: std::sync::Mutex<HashMap<String, tokio::time::Instant>>,
+    cooldown: std::time::Duration,
 }
 
 impl CompositeSink {
-    /// Wrap a direct-TCP sink and a fallback relay sink.
+    /// Wrap a direct-TCP sink and a fallback relay sink using a 30-second cooldown.
     #[must_use]
     pub fn new(direct: Arc<DirectTcpSink>, relay: RelayHttpSink) -> Self {
-        Self { direct, relay }
+        Self::with_cooldown(direct, relay, std::time::Duration::from_secs(30))
+    }
+
+    /// Wrap a direct-TCP sink and a fallback relay sink with a custom cooldown.
+    #[must_use]
+    pub fn with_cooldown(
+        direct: Arc<DirectTcpSink>,
+        relay: RelayHttpSink,
+        cooldown: std::time::Duration,
+    ) -> Self {
+        Self {
+            direct,
+            relay,
+            cooldowns: std::sync::Mutex::new(HashMap::new()),
+            cooldown,
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl FrameSink for CompositeSink {
     async fn submit(&self, project_id: &str, to: &str, frame: &[u8]) -> Result<(), ErrorCode> {
-        if self.direct.has_endpoint(to) && self.direct.submit(project_id, to, frame).await.is_ok() {
-            return Ok(());
+        let now = tokio::time::Instant::now();
+        let in_cooldown = {
+            if let Ok(mut guard) = self.cooldowns.lock() {
+                if let Some(&until) = guard.get(to) {
+                    if now < until {
+                        true
+                    } else {
+                        guard.remove(to);
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !in_cooldown && self.direct.has_endpoint(to) {
+            match self.direct.submit(project_id, to, frame).await {
+                Ok(()) => return Ok(()),
+                Err(ErrorCode::Killed) => return Err(ErrorCode::Killed),
+                Err(_) => {
+                    if let Ok(mut guard) = self.cooldowns.lock() {
+                        let now = tokio::time::Instant::now();
+                        if guard.len() > 256 {
+                            guard.retain(|_, &mut until| until > now);
+                        }
+                        guard.insert(to.to_owned(), now + self.cooldown);
+                    }
+                }
+            }
         }
         self.relay.submit(project_id, to, frame).await
     }
