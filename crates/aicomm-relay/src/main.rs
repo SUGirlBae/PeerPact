@@ -4,10 +4,11 @@
 //!
 //! * `GET  /health` — what the container healthcheck and any operator use to
 //!   answer "is the relay alive".
-//! * `POST /v1/relay/register` — claim a mailbox.
-//! * `POST /v1/relay/submit` — hand over one sealed frame.
-//! * `GET  /v1/relay/drain?peer=<fp>` — take the queued frames for a mailbox.
-//! * `GET  /v1/relay/ws?peer=<fp>` — the same frames, pushed on arrival.
+//! * `POST /v1/relay/register` — claim a `(project_id, peer)` mailbox (Ed25519 signed).
+//! * `POST /v1/relay/submit` — hand over one sealed frame (Ed25519 signed).
+//! * `GET  /v1/relay/drain?project_id=<p>&peer=<fp>` — read unacked frames for a mailbox.
+//! * `POST /v1/relay/ack` — advance `delivered_watermark` and prune acked frames.
+//! * `GET  /v1/relay/ws?project_id=<p>&peer=<fp>` — the same frames, pushed on arrival.
 //!
 //! The relay binds every interface on purpose: it is the component peers behind
 //! NAT must reach. It holds no key and stores no plaintext, so exposing it costs
@@ -21,7 +22,7 @@ use std::net::SocketAddr;
 
 use clap::{Parser, Subcommand};
 
-use aicomm_relay::{relay_router, Relay, DEFAULT_PORT};
+use aicomm_relay::{relay_router, Relay, RelayAuthConfig, DEFAULT_PORT};
 
 /// The relay binary's arguments.
 #[derive(Debug, Parser)]
@@ -76,8 +77,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, role = "relay", "aicomm-relay listening");
 
-    axum::serve(listener, relay_router(Relay::new())).await?;
+    let relay = Relay::with_auth(RelayAuthConfig {
+        require_peer_auth: true,
+        bearer_token: resolve_bearer_token(),
+    });
+    axum::serve(listener, relay_router(relay)).await?;
     Ok(())
+}
+
+fn resolve_bearer_token() -> Option<String> {
+    parse_bearer_token(std::env::var("AI_COMM_RELAY_TOKEN").ok().as_deref())
+}
+
+fn parse_bearer_token(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
 }
 
 /// The explicit flag wins, then `AI_COMM_PORT_PEER`, then the spec default.
@@ -149,5 +164,16 @@ mod tests {
     #[test]
     fn port_zero_falls_back_to_the_default() {
         assert_eq!(resolve_port(Some(0)), DEFAULT_PORT);
+    }
+
+    #[test]
+    fn empty_bearer_token_is_treated_as_none() {
+        assert_eq!(parse_bearer_token(None), None);
+        assert_eq!(parse_bearer_token(Some("")), None);
+        assert_eq!(parse_bearer_token(Some("   ")), None);
+        assert_eq!(
+            parse_bearer_token(Some("  secret-tok  ")),
+            Some("secret-tok".to_owned())
+        );
     }
 }

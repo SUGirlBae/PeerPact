@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { framedPromptOf } from '../../scripts/agent-dispatch.mjs';
+import { controlAuthHeaders } from '../../scripts/lib/control-token.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const TOOLS_SCHEMA_PATH = path.join(HERE, 'tools-openai.json');
@@ -56,9 +57,18 @@ function httpJson(method, url, body, extraHeaders = {}, timeoutMs = 30_000) {
           raw += chunk;
         });
         res.on('end', () => {
+          const status = res.statusCode ?? 0;
+          if (raw === '') {
+            resolve({ status, body: null });
+            return;
+          }
           try {
-            resolve({ status: res.statusCode ?? 0, body: raw === '' ? null : JSON.parse(raw) });
+            resolve({ status, body: JSON.parse(raw) });
           } catch (err) {
+            if (status < 200 || status > 299) {
+              resolve({ status, body: { ok: false, error: raw } });
+              return;
+            }
             reject(err);
           }
         });
@@ -73,21 +83,31 @@ function httpJson(method, url, body, extraHeaders = {}, timeoutMs = 30_000) {
   });
 }
 
-export async function fetchNodeTools(baseUrl = DEFAULT_REST_BASE) {
-  const res = await httpJson('GET', `${baseUrl.replace(/\/+$/, '')}/v1/tools`);
+export async function fetchNodeTools(baseUrl = DEFAULT_REST_BASE, options = {}) {
+  const authHeaders = controlAuthHeaders({
+    token: options.token,
+    env: options.env ?? process.env,
+    dataDir: options.dataDir,
+  });
+  const res = await httpJson('GET', `${baseUrl.replace(/\/+$/, '')}/v1/tools`, undefined, authHeaders);
   if (res.status < 200 || res.status > 299) {
     throw new Error(`GET /v1/tools returned HTTP ${res.status}`);
   }
   return res.body;
 }
 
-export async function invokeNodeTool(name, args = {}, baseUrl = DEFAULT_REST_BASE) {
+export async function invokeNodeTool(name, args = {}, baseUrl = DEFAULT_REST_BASE, options = {}) {
   const safeName = encodeURIComponent(name);
-  const res = await httpJson('POST', `${baseUrl.replace(/\/+$/, '')}/v1/tools/${safeName}`, args);
+  const authHeaders = controlAuthHeaders({
+    token: options.token,
+    env: options.env ?? process.env,
+    dataDir: options.dataDir,
+  });
+  const res = await httpJson('POST', `${baseUrl.replace(/\/+$/, '')}/v1/tools/${safeName}`, args, authHeaders);
   return { status: res.status, result: res.body };
 }
 
-export async function dispatchOpenAiToolCall(toolCall, baseUrl = DEFAULT_REST_BASE) {
+export async function dispatchOpenAiToolCall(toolCall, baseUrl = DEFAULT_REST_BASE, options = {}) {
   const fn = toolCall && toolCall.function ? toolCall.function : {};
   const name = typeof fn.name === 'string' ? fn.name : '';
   let parsedArgs = {};
@@ -96,7 +116,7 @@ export async function dispatchOpenAiToolCall(toolCall, baseUrl = DEFAULT_REST_BA
   } else if (fn.arguments && typeof fn.arguments === 'object') {
     parsedArgs = fn.arguments;
   }
-  return invokeNodeTool(name, parsedArgs, baseUrl);
+  return invokeNodeTool(name, parsedArgs, baseUrl, options);
 }
 
 export function buildDeepSeekChatPayload(promptText, options = {}) {
@@ -181,7 +201,11 @@ export async function runDeepSeekLoop(promptText, options = {}) {
 
     for (const tc of toolCalls) {
       toolCallsExecuted += 1;
-      const toolOut = await dispatchOpenAiToolCall(tc, restBase);
+      const toolOut = await dispatchOpenAiToolCall(tc, restBase, {
+        token: options.controlToken,
+        env,
+        dataDir: options.dataDir,
+      });
       messages.push({
         role: 'tool',
         tool_call_id: tc.id || `call_${toolCallsExecuted}`,

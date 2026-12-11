@@ -20,7 +20,10 @@ pub use frame::{
     FrameKind, TaskContract, TaskState, TelemetryKind,
 };
 pub use identity::{PeerIdentity, PeerRole};
-pub use lease::canonical_lease_key;
+pub use lease::{
+    canonical_lease_key, glob_match, is_windows_reserved, normalize_portable_segments,
+    DEFAULT_SECRET_PATTERNS, WINDOWS_FORBIDDEN, WINDOWS_RESERVED,
+};
 pub use limits::{
     CHUNK_BYTES, DATAGRAM_MAX_BYTES, MAX_CHUNK_BYTES, MAX_CONTROL_FRAME_BYTES, PROTOCOL_VERSION,
 };

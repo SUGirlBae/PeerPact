@@ -41,6 +41,9 @@ pub const MAX_PEER_FRAME_BYTES: usize = aicomm_proto::MAX_CONTROL_FRAME_BYTES * 
 /// How long the listener waits for the rest of a frame before giving up.
 pub const PEER_READ_TIMEOUT_S: u64 = 30;
 
+/// Minimum interval between periodic `flush_outbox` retry ticks in [`serve_relay_client`].
+pub const FLUSH_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_000);
+
 /// Where a sealed frame goes on its way out.
 ///
 /// One method, taking the destination explicitly, because a node can be paired
@@ -125,6 +128,8 @@ pub struct RelayHttpSink {
     base_url: String,
     project_id: String,
     local_fp: String,
+    signing_key: Option<[u8; 32]>,
+    bearer_token: Option<String>,
     peers: std::sync::Mutex<HashMap<(String, String), Arc<RelayHttpWsTransport>>>,
 }
 
@@ -153,8 +158,26 @@ impl RelayHttpSink {
             base_url: normalised,
             project_id: project_id.into(),
             local_fp: local_fp.into(),
+            signing_key: None,
+            bearer_token: None,
             peers: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Attach a 32-byte Ed25519 signing secret for authenticated relay requests.
+    #[must_use]
+    pub fn with_signing_key(mut self, secret: [u8; 32]) -> Self {
+        self.signing_key = Some(secret);
+        self
+    }
+
+    /// Attach an optional shared relay bearer token (`Authorization: Bearer <token>`).
+    #[must_use]
+    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.bearer_token = token
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self
     }
 
     /// The normalised base URL.
@@ -181,13 +204,19 @@ impl RelayHttpSink {
         if let Some(existing) = peers.get(&key) {
             return Ok(Arc::clone(existing));
         }
-        let transport = RelayHttpWsTransport::new(
+        let mut transport = RelayHttpWsTransport::new(
             self.base_url.clone(),
             project.to_owned(),
             self.local_fp.clone(),
             to.to_owned(),
         )
         .map_err(ErrorCode::from)?;
+        if let Some(secret) = self.signing_key {
+            transport = transport.with_signing_key(secret);
+        }
+        if self.bearer_token.is_some() {
+            transport = transport.with_bearer_token(self.bearer_token.clone());
+        }
         let transport = Arc::new(transport);
         peers.insert(key, Arc::clone(&transport));
         Ok(transport)
@@ -442,6 +471,9 @@ pub async fn spawn(node: SharedNode) -> PeerHandles {
     if let Some(base_url) = relay_url() {
         match RelayHttpSink::new(base_url.clone(), "default", node.device_fp.clone()) {
             Ok(relay_sink) => {
+                let relay_sink = relay_sink
+                    .with_signing_key(node.signing_secret_bytes())
+                    .with_bearer_token(relay_token());
                 let sink: Arc<dyn FrameSink> =
                     Arc::new(CompositeSink::new(Arc::clone(&direct_sink), relay_sink));
                 node.set_sink(Arc::clone(&sink));
@@ -468,6 +500,15 @@ pub async fn spawn(node: SharedNode) -> PeerHandles {
 #[must_use]
 pub fn relay_url() -> Option<String> {
     std::env::var("AI_COMM_RELAY_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Read `AI_COMM_RELAY_TOKEN`, treating an empty value as unset.
+#[must_use]
+fn relay_token() -> Option<String> {
+    std::env::var("AI_COMM_RELAY_TOKEN")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -625,23 +666,29 @@ async fn apply_relay_inbound(
     }
 }
 
-/// Receive frames addressed to this node via `/v1/relay/ws` push (`ws://`),
-/// falling back to `reqwest` HTTPS/HTTP `drain` polling when WebSocket is
-/// unavailable or requires TLS.
-///
-/// A poll failure is logged once per state change, not once per interval: a relay
-/// that is down for an hour must not fill the operator's disk with the same line.
-pub async fn serve_relay_client(node: SharedNode, base_url: String) {
+struct TaskAbortGuard(HashMap<String, tokio::task::JoinHandle<()>>);
+
+impl Drop for TaskAbortGuard {
+    fn drop(&mut self) {
+        for (_, handle) in self.0.drain() {
+            handle.abort();
+        }
+    }
+}
+
+async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_id: String) {
     let normalised = normalise_relay_url(&base_url);
     let transport = match RelayHttpWsTransport::new(
         normalised,
-        "default",
+        project_id.clone(),
         node.device_fp.clone(),
         node.device_fp.clone(),
     ) {
-        Ok(transport) => transport,
+        Ok(transport) => transport
+            .with_signing_key(node.signing_secret_bytes())
+            .with_bearer_token(relay_token()),
         Err(err) => {
-            tracing::warn!(error = %err, "relay client could not be built");
+            tracing::warn!(project = %project_id, error = %err, "relay client could not be built");
             return;
         }
     };
@@ -652,7 +699,7 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
 
     if !node.kill_switch.is_engaged() {
         if let Err(err) = transport.register().await {
-            tracing::warn!(error = %err, "relay refused registration; will keep trying");
+            tracing::warn!(project = %project_id, error = %err, "relay refused registration; will keep trying");
         } else {
             registered = true;
         }
@@ -660,10 +707,18 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
         if ws_stream.is_some() {
             healthy = true;
             node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
-            tracing::info!("relay websocket push connected");
+            tracing::info!(project = %project_id, "relay websocket push connected");
             if let Ok(frames) = transport.drain().await {
+                let mut max_seq = 0u64;
                 for inbound in frames {
+                    if node.kill_switch.is_engaged() {
+                        break;
+                    }
                     apply_relay_inbound(&node, &transport, &inbound).await;
+                    max_seq = max_seq.max(inbound.delivery_seq);
+                }
+                if max_seq > 0 && !node.kill_switch.is_engaged() {
+                    let _acked = transport.ack(max_seq).await;
                 }
             }
         }
@@ -672,7 +727,7 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
     loop {
         if node.kill_switch.is_engaged() {
             if ws_stream.take().is_some() {
-                tracing::info!("kill switch engaged; closing relay websocket");
+                tracing::info!(project = %project_id, "kill switch engaged; closing relay websocket");
             }
             if healthy {
                 healthy = false;
@@ -684,7 +739,7 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
 
         if !registered {
             if let Err(err) = transport.register().await {
-                tracing::warn!(error = %err, "relay refused registration; will keep trying");
+                tracing::warn!(project = %project_id, error = %err, "relay refused registration; will keep trying");
             } else {
                 registered = true;
             }
@@ -693,7 +748,20 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
                 if ws_stream.is_some() {
                     healthy = true;
                     node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
-                    tracing::info!("relay websocket push connected");
+                    tracing::info!(project = %project_id, "relay websocket push connected");
+                    if let Ok(frames) = transport.drain().await {
+                        let mut max_seq = 0u64;
+                        for inbound in frames {
+                            if node.kill_switch.is_engaged() {
+                                break;
+                            }
+                            apply_relay_inbound(&node, &transport, &inbound).await;
+                            max_seq = max_seq.max(inbound.delivery_seq);
+                        }
+                        if max_seq > 0 && !node.kill_switch.is_engaged() {
+                            let _acked = transport.ack(max_seq).await;
+                        }
+                    }
                 }
             }
         }
@@ -703,26 +771,29 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
                 incoming = RelayHttpWsTransport::next_ws_frame(stream) => {
                     match incoming {
                         Some(Ok(inbound)) => {
+                            if node.kill_switch.is_engaged() {
+                                continue;
+                            }
                             apply_relay_inbound(&node, &transport, &inbound).await;
-                            if !node.kill_switch.is_engaged() {
-                                let _flushed = node.flush_outbox().await;
+                            if inbound.delivery_seq > 0
+                                && RelayHttpWsTransport::ws_ack(stream, inbound.delivery_seq)
+                                    .await
+                                    .is_err()
+                            {
+                                ws_stream = None;
                             }
                         }
                         Some(Err(code)) => {
-                            tracing::debug!(code = code.as_str(), "relay ws stream error; falling back to drain");
+                            tracing::debug!(project = %project_id, code = code.as_str(), "relay ws stream error; falling back to drain");
                             ws_stream = None;
                         }
                         None => {
-                            tracing::debug!("relay ws stream closed; falling back to drain");
+                            tracing::debug!(project = %project_id, "relay ws stream closed; falling back to drain");
                             ws_stream = None;
                         }
                     }
                 }
-                () = tokio::time::sleep(aicomm_transport::wire::DRAIN_POLL_INTERVAL) => {
-                    if !node.kill_switch.is_engaged() {
-                        let _flushed = node.flush_outbox().await;
-                    }
-                }
+                () = tokio::time::sleep(aicomm_transport::wire::DRAIN_POLL_INTERVAL) => {}
             }
             continue;
         }
@@ -732,17 +803,25 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
                 if !healthy {
                     healthy = true;
                     node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
-                    tracing::info!("relay reachable");
+                    tracing::info!(project = %project_id, "relay reachable");
                 }
+                let mut max_seq = 0u64;
                 for inbound in frames {
+                    if node.kill_switch.is_engaged() {
+                        break;
+                    }
                     apply_relay_inbound(&node, &transport, &inbound).await;
+                    max_seq = max_seq.max(inbound.delivery_seq);
+                }
+                if max_seq > 0 && !node.kill_switch.is_engaged() {
+                    let _acked = transport.ack(max_seq).await;
                 }
                 // Periodically upgrade back to `ws://` push when supported.
                 drain_ticks = drain_ticks.wrapping_add(1);
                 if drain_ticks % 20 == 1 && transport.ws_url().is_ok() {
                     if let Ok(stream) = transport.connect_ws().await {
                         ws_stream = Some(stream);
-                        tracing::debug!("relay upgraded to ws push");
+                        tracing::debug!(project = %project_id, "relay upgraded to ws push");
                     }
                 }
             }
@@ -750,19 +829,59 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
                 if healthy {
                     healthy = false;
                     node.set_transport_state(TransportState::OfflineOutbox);
-                    tracing::warn!(code = code.as_str(), "relay unreachable; queueing");
+                    tracing::warn!(project = %project_id, code = code.as_str(), "relay unreachable; queueing");
                 }
                 if code == ErrorCode::NotPaired {
                     let _reg = transport.register().await;
                 }
             }
         }
-        // Outbound work shares this loop: the sink is the only writer, so one pump
-        // is enough and two of them would race on the watermark.
-        if !node.kill_switch.is_engaged() {
-            let _flushed = node.flush_outbox().await;
-        }
         tokio::time::sleep(aicomm_transport::wire::DRAIN_POLL_INTERVAL).await;
+    }
+}
+
+/// Receive frames addressed to this node via `/v1/relay/ws` push (`ws://`),
+/// falling back to `reqwest` HTTPS/HTTP `drain` polling when WebSocket is
+/// unavailable or requires TLS, across all active project scopes and pairing
+/// sessions, while pumping outbox retries at [`FLUSH_RETRY_INTERVAL`] (1 Hz).
+///
+/// A poll failure is logged once per state change, not once per interval: a relay
+/// that is down for an hour must not fill the operator's disk with the same line.
+pub async fn serve_relay_client(node: SharedNode, base_url: String) {
+    let mut project_tasks = TaskAbortGuard(HashMap::new());
+    let notify = node.relay_projects_notify();
+    let mut flush_tick = tokio::time::interval(FLUSH_RETRY_INTERVAL);
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        let active = node.active_relay_projects();
+        let active_set: std::collections::HashSet<&str> =
+            active.iter().map(String::as_str).collect();
+        project_tasks.0.retain(|pid, handle| {
+            let keep = active_set.contains(pid.as_str());
+            if !keep {
+                handle.abort();
+            }
+            keep
+        });
+        for pid in active {
+            project_tasks.0.entry(pid.clone()).or_insert_with(|| {
+                tokio::spawn(serve_project_relay_inbox(
+                    Arc::clone(&node),
+                    base_url.clone(),
+                    pid,
+                ))
+            });
+        }
+
+        tokio::select! {
+            () = notify.notified() => {}
+            _ = flush_tick.tick() => {
+                if !node.kill_switch.is_engaged() {
+                    let _flushed = node.flush_outbox().await;
+                }
+            }
+        }
     }
 }
 
@@ -1108,6 +1227,118 @@ mod tests {
             .await
             .expect("node_b should receive frame via ws push");
         assert_eq!(event.body, "ws-pushed-hello");
+
+        client_task.abort();
+        relay_server.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_relay_client_authenticates_and_advances_delivered_watermark() {
+        use aicomm_crypto::session::{InitiatorHandshake, ResponderHandshake};
+        use aicomm_crypto::Identity;
+        use aicomm_relay::RelayAuthConfig;
+        use aicomm_store::Store;
+
+        let relay = Relay::with_auth(RelayAuthConfig {
+            require_peer_auth: true,
+            bearer_token: None,
+        });
+        let relay_handle = relay.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let relay_server =
+            tokio::spawn(
+                async move { axum::serve(listener, aicomm_relay::relay_router(relay)).await },
+            );
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = Store::open(&dir_a.path().join("a.db")).await.unwrap();
+        let store_b = Store::open(&dir_b.path().join("b.db")).await.unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let pub_a = id_a.public();
+        let pub_b = id_b.public();
+        let fp_a = id_a.fingerprint();
+        let fp_b = id_b.fingerprint();
+
+        let init = InitiatorHandshake::start(&id_a, &fp_b);
+        let resp = ResponderHandshake::answer(&id_b, &fp_a, init.public_key()).unwrap();
+        let sess_a = init.finish(resp.public_key()).unwrap();
+        let sess_b = resp.finish().unwrap();
+
+        let node_a = Arc::new(
+            crate::tools::Node::with_identity(
+                store_a,
+                crate::tools::Ports::default(),
+                id_a,
+                None,
+                dir_a.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let node_b = Arc::new(
+            crate::tools::Node::with_identity(
+                store_b,
+                crate::tools::Ports::default(),
+                id_b,
+                None,
+                dir_b.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        node_a.install_persisted_session(&pub_b, "proj-auth", "collaborator", sess_a);
+        node_b.install_persisted_session(&pub_a, "proj-auth", "collaborator", sess_b);
+
+        let relay_url = format!("http://{relay_addr}");
+        node_a.set_sink(Arc::new(
+            RelayHttpSink::new(relay_url.clone(), "proj-auth", node_a.device_fp.clone())
+                .unwrap()
+                .with_signing_key(node_a.signing_secret_bytes()),
+        ));
+        let client_task = tokio::spawn(serve_relay_client(Arc::clone(&node_b), relay_url));
+
+        let mut posted = false;
+        for _ in 0..40 {
+            let res = node_a
+                .call(
+                    "ai_comm_board_post",
+                    &serde_json::json!({"project_id": "proj-auth", "text": "authed-hello"}),
+                )
+                .await;
+            if crate::mcp::is_ok(&res) && node_a.store.pending_count().await.unwrap_or(1) == 0 {
+                posted = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(posted, "expected signed submit to succeed");
+
+        let event = node_b
+            .events
+            .wait_for(0, std::time::Duration::from_secs(3))
+            .await
+            .expect("node_b should receive authenticated frame");
+        assert_eq!(event.body, "authed-hello");
+
+        // Watermark must advance and prune the mailbox after apply_relay_inbound.
+        let mut acked = false;
+        for _ in 0..20 {
+            if relay_handle.delivered_watermark("proj-auth", &node_b.device_fp) >= 1
+                && relay_handle
+                    .drain_in("proj-auth", &node_b.device_fp)
+                    .map(|f| f.is_empty())
+                    .unwrap_or(false)
+            {
+                acked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            acked,
+            "expected relay delivered_watermark to advance and prune"
+        );
 
         client_task.abort();
         relay_server.abort();

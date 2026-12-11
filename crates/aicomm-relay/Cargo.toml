@@ -24,6 +24,8 @@ hex = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
+ed25519-dalek = { workspace = true }
+subtle = { workspace = true }
 
 [dev-dependencies]
 http-body-util = { workspace = true }

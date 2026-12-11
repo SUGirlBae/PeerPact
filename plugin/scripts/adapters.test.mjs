@@ -298,7 +298,14 @@ test('mcp_stdio_bridge_round_trips_initialize_list_and_call_against_mock_http_se
       outText += chunk;
     });
 
-    const bridge = createStdioBridge({ input, output, error, url, timeoutMs: 3000 });
+    const bridge = createStdioBridge({
+      input,
+      output,
+      error,
+      url,
+      timeoutMs: 3000,
+      env: { AI_COMM_CONTROL_TOKEN: '' },
+    });
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`);
@@ -317,12 +324,12 @@ test('mcp_stdio_bridge_round_trips_initialize_list_and_call_against_mock_http_se
     assert.deepEqual(seenMethods, ['initialize', 'tools/list', 'tools/call']);
 
     // Malformed JSON and unreachable node return clean JSON-RPC errors
-    const badJson = await handleJsonRpcLine('{not-json', { url });
+    const badJson = await handleJsonRpcLine('{not-json', { url, env: { AI_COMM_CONTROL_TOKEN: '' } });
     assert.equal(badJson.error.code, -32700);
 
     const unreachable = await handleJsonRpcLine(
       JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list' }),
-      { url: 'http://127.0.0.1:1/mcp', timeoutMs: 500 },
+      { url: 'http://127.0.0.1:1/mcp', timeoutMs: 500, env: { AI_COMM_CONTROL_TOKEN: '' } },
     );
     assert.equal(unreachable.id, 9);
     assert.equal(unreachable.error.code, -32000);
@@ -696,12 +703,13 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
   });
 
   try {
-    const listed = await fetchNodeTools(server.url);
+    const listed = await fetchNodeTools(server.url, { env: { AI_COMM_CONTROL_TOKEN: '' } });
     assert.equal(listed.tools.length, 50);
 
     const callRes = await dispatchOpenAiToolCall(
       { function: { name: 'ai_comm_status', arguments: JSON.stringify({ verbose: true }) } },
       server.url,
+      { env: { AI_COMM_CONTROL_TOKEN: '' } },
     );
     assert.equal(callRes.status, 200);
     assert.equal(callRes.result.ok, true);
@@ -712,12 +720,13 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
     assert.throws(() => buildDeepSeekChatPayload('unwrapped prompt'), /unwrapped-prompt/);
 
     await assert.rejects(
-      () => runDeepSeekLoop(req, { env: {}, baseUrl: server.url, restBase: server.url }),
+      () => runDeepSeekLoop(req, { env: { AI_COMM_CONTROL_TOKEN: '' }, baseUrl: server.url, restBase: server.url }),
       /DEEPSEEK_API_KEY is required/,
     );
 
     const loopOutcome = await runDeepSeekLoop(req, {
       apiKey: 'test-deepseek-key',
+      env: { AI_COMM_CONTROL_TOKEN: '' },
       baseUrl: server.url,
       restBase: server.url,
     });
@@ -751,6 +760,7 @@ test('no_forbidden_tos_literals_in_adapters_or_new_scripts', () => {
     path.join(PLUGIN_ROOT, 'mcp_config.json'),
     path.join(PLUGIN_ROOT, 'hooks.json'),
     path.join(PLUGIN_ROOT, 'scripts/mcp-stdio-bridge.mjs'),
+    path.join(PLUGIN_ROOT, 'scripts/lib/control-token.mjs'),
     path.join(PLUGIN_ROOT, 'scripts/agent-dispatch.mjs'),
     path.join(PLUGIN_ROOT, 'scripts/coldstart-daemon.mjs'),
     path.join(PLUGIN_ROOT, 'scripts/adapters.test.mjs'),
@@ -777,5 +787,147 @@ test('no_forbidden_tos_literals_in_adapters_or_new_scripts', () => {
     for (const pattern of needles) {
       assert.equal(pattern.test(text), false, `${pattern} found in ${file}`);
     }
+  }
+});
+
+test('mcp_stdio_bridge_sends_control_token_and_handles_401_403_cleanly', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-mcp-tok-'));
+  writeFileSync(path.join(dir, 'control.token'), 'mcp-disk-token\n', 'utf8');
+  let mode = 'ok';
+
+  const server = await startMockServer((req, body) => {
+    if (mode === '401') {
+      return { status: 401, body: { ok: false, error: 'missing_control_token' } };
+    }
+    if (mode === '403') {
+      return { status: 403, body: { ok: false, error: 'invalid_control_token' } };
+    }
+    const rpc = JSON.parse(body);
+    return {
+      body: {
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: { authSeen: req.headers.authorization ?? null },
+      },
+    };
+  });
+
+  try {
+    const url = `${server.url}/mcp`;
+    const envRes = await handleJsonRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      { url, env: { AI_COMM_CONTROL_TOKEN: 'mcp-env-token' } },
+    );
+    assert.equal(envRes.result.authSeen, 'Bearer mcp-env-token');
+
+    const fileRes = await handleJsonRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      { url, env: { AI_COMM_DATA_DIR: dir } },
+    );
+    assert.equal(fileRes.result.authSeen, 'Bearer mcp-disk-token');
+
+    const secretToken = 'mcp-secret-token-xyz';
+    for (const statusCode of ['401', '403']) {
+      mode = statusCode;
+      const errRes = await handleJsonRpcLine(
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
+        { url, env: { AI_COMM_CONTROL_TOKEN: secretToken } },
+      );
+      assert.equal(errRes.id, 3);
+      assert.equal(errRes.error.code, -32000);
+      assert.equal(errRes.error.data.status, Number(statusCode));
+      assert.equal(JSON.stringify(errRes).includes(secretToken), false);
+    }
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('deepseek_adapter_sends_control_token_to_node_rest_only_and_handles_401_403_cleanly', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-ds-tok-'));
+  writeFileSync(path.join(dir, 'control.token'), 'ds-disk-token\n', 'utf8');
+  let rejectStatus = 0;
+  let chatTurn = 0;
+
+  const server = await startMockServer((req) => {
+    if (rejectStatus > 0 && req.url.startsWith('/v1/tools')) {
+      return {
+        status: rejectStatus,
+        body: { ok: false, error: rejectStatus === 401 ? 'missing_control_token' : 'invalid_control_token' },
+      };
+    }
+    if (req.url === '/v1/tools' && req.method === 'GET') {
+      return { body: { tools: [] } };
+    }
+    if (req.url === '/v1/tools/ai_comm_status' && req.method === 'POST') {
+      return { body: { ok: true, data: { healthy: true } } };
+    }
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      chatTurn += 1;
+      if (chatTurn === 1) {
+        return {
+          body: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_auth',
+                      type: 'function',
+                      function: { name: 'ai_comm_status', arguments: '{}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        body: { choices: [{ message: { role: 'assistant', content: 'Done.' } }] },
+      };
+    }
+    return { status: 404, body: { ok: false } };
+  });
+
+  try {
+    await fetchNodeTools(server.url, { env: { AI_COMM_CONTROL_TOKEN: 'ds-env-token' } });
+    assert.equal(server.requests[0].headers.authorization, 'Bearer ds-env-token');
+
+    server.requests.length = 0;
+    const loopRes = await runDeepSeekLoop(framedRequest('check status'), {
+      apiKey: 'deepseek-api-key-only',
+      env: { AI_COMM_DATA_DIR: dir },
+      baseUrl: server.url,
+      restBase: server.url,
+    });
+    assert.equal(loopRes.ok, true);
+    const chatReqs = server.requests.filter((r) => r.url === '/v1/chat/completions');
+    const toolReqs = server.requests.filter((r) => r.url.startsWith('/v1/tools'));
+    assert.ok(chatReqs.every((r) => r.headers.authorization === 'Bearer deepseek-api-key-only'));
+    assert.ok(toolReqs.every((r) => r.headers.authorization === 'Bearer ds-disk-token'));
+
+    const secretToken = 'ds-secret-token-xyz';
+    for (const status of [401, 403]) {
+      rejectStatus = status;
+      await assert.rejects(
+        () => fetchNodeTools(server.url, { env: { AI_COMM_CONTROL_TOKEN: secretToken } }),
+        (err) => err instanceof Error && err.message.includes(`HTTP ${status}`) && !err.message.includes(secretToken),
+      );
+      const toolOut = await dispatchOpenAiToolCall(
+        { function: { name: 'ai_comm_status', arguments: '{}' } },
+        server.url,
+        { env: { AI_COMM_CONTROL_TOKEN: secretToken } },
+      );
+      assert.equal(toolOut.status, status);
+      assert.equal(toolOut.result.ok, false);
+      assert.equal(JSON.stringify(toolOut).includes(secretToken), false);
+    }
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -60,6 +60,14 @@ fn init_temp_repo() -> tempfile::TempDir {
     dir
 }
 
+fn drain_and_ack(relay: &Relay, project_id: &str, peer: &str) -> Vec<aicomm_relay::Forwarded> {
+    let frames = relay.drain_in(project_id, peer).expect("drain relay");
+    if let Some(max_seq) = frames.iter().map(|f| f.delivery_seq).max() {
+        relay.ack_in(project_id, peer, max_seq).expect("ack relay");
+    }
+    frames
+}
+
 async fn make_node(relay: &Relay, workspace: Option<&Path>) -> (Arc<Node>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("node tempdir");
     let store = Store::open(&dir.path().join("replica.db"))
@@ -77,7 +85,9 @@ async fn make_node(relay: &Relay, workspace: Option<&Path>) -> (Arc<Node>, tempf
         .expect("node"),
     );
     let fp = node.device_fp.clone();
-    relay.register(&fp).expect("register relay mailbox");
+    relay
+        .register_in(PROJECT_ID, &fp)
+        .expect("register relay mailbox");
     let sink: Arc<dyn FrameSink> = Arc::new(InProcessRelaySink::new(relay.clone(), fp));
     node.set_sink(sink);
     (node, dir)
@@ -120,7 +130,7 @@ async fn pair_nodes(host: &Node, joiner: &Node, relay: &Relay, project_id: &str)
         .await;
     assert!(mcp::is_ok(&join_r2), "pair_join r2 failed: {join_r2}");
 
-    let proof_frames = relay.drain(&host.device_fp).expect("drain proof");
+    let proof_frames = drain_and_ack(relay, project_id, &host.device_fp);
     assert_eq!(proof_frames.len(), 1);
     host.observe_relay_bytes(&proof_frames[0].ciphertext)
         .await
@@ -473,7 +483,10 @@ async fn two_node_git_sync_roundtrip_worktree_apply_and_dirty_fallback() {
     .await
     .expect_err("kill switch must block outbound push");
     assert_eq!(killed_err.code, ErrorCode::Killed);
-    assert!(relay.drain(&node_b.device_fp).expect("drain").is_empty());
+    assert!(relay
+        .drain_in(PROJECT_ID, &node_b.device_fp)
+        .expect("drain")
+        .is_empty());
     node_a.kill_switch.release();
 
     // 2. Outbound push sends PeerFrame::GitSync without leaking .env.
@@ -499,7 +512,7 @@ async fn two_node_git_sync_roundtrip_worktree_apply_and_dirty_fallback() {
     );
 
     // 3. Deliver sealed frame over opaque relay -> node_b opens & emits git.sync event.
-    let frames = relay.drain(&node_b.device_fp).expect("drain node_b");
+    let frames = drain_and_ack(&relay, PROJECT_ID, &node_b.device_fp);
     assert_eq!(frames.len(), 1);
     assert!(
         !String::from_utf8_lossy(&frames[0].ciphertext).contains("synced()"),
@@ -608,7 +621,7 @@ async fn two_node_git_sync_roundtrip_worktree_apply_and_dirty_fallback() {
     .await
     .expect("second push");
     let second_hash = second_push.bundle_hash.expect("second hash");
-    let second_frames = relay.drain(&node_b.device_fp).expect("drain second");
+    let second_frames = drain_and_ack(&relay, PROJECT_ID, &node_b.device_fp);
     assert_eq!(second_frames.len(), 1);
     let sealed_second: SealedFrame =
         serde_json::from_slice(&second_frames[0].ciphertext).expect("decode second sealed");
@@ -671,7 +684,7 @@ async fn two_node_git_sync_roundtrip_worktree_apply_and_dirty_fallback() {
     .expect("large push");
     assert!(!large_push.inline_patch);
     assert!(large_push.patch_bytes > INLINE_PATCH_LIMIT);
-    let large_frames = relay.drain(&node_b.device_fp).expect("drain large");
+    let large_frames = drain_and_ack(&relay, PROJECT_ID, &node_b.device_fp);
     assert_eq!(large_frames.len(), 1);
     let sealed_large: SealedFrame =
         serde_json::from_slice(&large_frames[0].ciphertext).expect("decode large sealed");
@@ -917,8 +930,8 @@ async fn git_sync_push_with_to_delivers_only_to_target_peer() {
     .expect("targeted push");
     assert_eq!(push_res.frames_queued, 1);
 
-    let b_frames = relay.drain(&node_b.device_fp).expect("drain node_b");
-    let c_frames = relay.drain(&node_c.device_fp).expect("drain node_c");
+    let b_frames = drain_and_ack(&relay, PROJECT_ID, &node_b.device_fp);
+    let c_frames = drain_and_ack(&relay, PROJECT_ID, &node_c.device_fp);
     assert_eq!(b_frames.len(), 1, "target peer_b must receive the frame");
     assert!(
         c_frames.is_empty(),

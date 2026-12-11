@@ -763,8 +763,12 @@ async fn apply_task(
                                                 WHEN excluded.state IN ('proposed', 'cancelled') THEN excluded.assignee_fp
                                                 ELSE COALESCE(tasks.assignee_fp, excluded.assignee_fp)
                                             END,
-                                            -- Keep verifier_fp sticky once set so inbound updates without a verifier never clear or invert it.
-                                            verifier_fp = COALESCE(excluded.verifier_fp, tasks.verifier_fp),
+                                            -- Keep an existing verifier_fp sticky across worker/non-terminal updates;
+                                            -- only explicit verified/rejected transitions record the actual verifier.
+                                            verifier_fp = CASE
+                                                WHEN excluded.state IN ('verified', 'rejected') THEN COALESCE(excluded.verifier_fp, tasks.verifier_fp)
+                                                ELSE COALESCE(tasks.verifier_fp, excluded.verifier_fp)
+                                            END,
                                             updated_at = excluded.updated_at",
     )
     .bind(task_id)
@@ -1743,8 +1747,8 @@ mod tests {
         )
         .unwrap();
 
-        relay.register(&node_a.device_fp).unwrap();
-        relay.register(&node_b.device_fp).unwrap();
+        relay.register_in("p-hello", &node_a.device_fp).unwrap();
+        relay.register_in("p-hello", &node_b.device_fp).unwrap();
         let sink_a: Arc<dyn FrameSink> = Arc::new(InProcessRelaySink::new(
             relay.clone(),
             node_a.device_fp.clone(),
@@ -1802,26 +1806,36 @@ mod tests {
             .initiate_hello_rekey("p-hello", &node_b.device_fp)
             .await
             .expect("initiate_hello_rekey"));
-        let to_b = relay.drain(&node_b.device_fp).expect("drain B");
+        let to_b = relay
+            .drain_in("p-hello", &node_b.device_fp)
+            .expect("drain B");
         assert_eq!(to_b.len(), 1);
         let sealed_init: SealedFrame = serde_json::from_slice(&to_b[0].ciphertext).unwrap();
         node_b
             .handle_inbound_frame(&sealed_init)
             .await
             .expect("B handles v2:init");
+        relay
+            .ack_in("p-hello", &node_b.device_fp, to_b[0].delivery_seq)
+            .expect("ack B init");
 
         // 3. B sent exactly one v2:reply back to A.
-        let to_a = relay.drain(&node_a.device_fp).expect("drain A");
+        let to_a = relay
+            .drain_in("p-hello", &node_a.device_fp)
+            .expect("drain A");
         assert_eq!(to_a.len(), 1);
         let sealed_reply: SealedFrame = serde_json::from_slice(&to_a[0].ciphertext).unwrap();
         node_a
             .handle_inbound_frame(&sealed_reply)
             .await
             .expect("A handles v2:reply");
+        relay
+            .ack_in("p-hello", &node_a.device_fp, to_a[0].delivery_seq)
+            .expect("ack A reply");
 
         // 4. Zero infinite Hello reply loops: A sent nothing back after v2:reply.
         assert!(relay
-            .drain(&node_b.device_fp)
+            .drain_in("p-hello", &node_b.device_fp)
             .expect("drain B after reply")
             .is_empty());
 
@@ -1833,7 +1847,9 @@ mod tests {
             )
             .await;
         assert!(crate::mcp::is_ok(&post), "{post}");
-        let to_b2 = relay.drain(&node_b.device_fp).expect("drain B post");
+        let to_b2 = relay
+            .drain_in("p-hello", &node_b.device_fp)
+            .expect("drain B post");
         assert_eq!(to_b2.len(), 1);
         let sealed_post: SealedFrame = serde_json::from_slice(&to_b2[0].ciphertext).unwrap();
         assert_eq!(sealed_post.counter, 0);

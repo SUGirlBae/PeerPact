@@ -30,9 +30,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aicomm_proto::ErrorCode;
+use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::backoff::{BackoffPolicy, CircuitBreaker, OsJitter};
@@ -140,6 +143,11 @@ impl Watermark {
         self.0.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Advance the floor so the next watermark is strictly greater than `floor`.
+    fn advance_to(&self, floor: u64) {
+        self.0.fetch_max(floor, Ordering::SeqCst);
+    }
+
     /// The last value handed out.
     fn last(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
@@ -181,6 +189,9 @@ pub struct InboundFrame {
     pub peer: String,
     /// The sender's watermark.
     pub watermark: u64,
+    /// Monotonic per-mailbox delivery sequence assigned by the relay.
+    #[serde(default)]
+    pub delivery_seq: u64,
     /// Ciphertext length.
     pub ciphertext_len: usize,
     /// Ciphertext digest.
@@ -202,19 +213,42 @@ impl InboundFrame {
 pub type RelayWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Send a `{"ack_watermark": <u64>}` frame over an open `/v1/relay/ws` stream.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::NotPaired`] when writing to the WebSocket fails.
+pub async fn ws_ack(stream: &mut RelayWsStream, watermark: u64) -> Result<(), ErrorCode> {
+    RelayHttpWsTransport::ws_ack(stream, watermark).await
+}
+
 /// The relay path: submit over HTTP, receive over WebSocket with a drain fallback.
-#[derive(Debug)]
 pub struct RelayHttpWsTransport {
     client: reqwest::Client,
     base_url: String,
     project_id: String,
     local_fp: String,
     remote_fp: String,
+    signing_key: Option<SigningKey>,
+    bearer_token: Option<String>,
     watermark: Watermark,
     retry: Mutex<RetryState>,
     heartbeat: Mutex<HeartbeatMonitor>,
     resume: Mutex<crate::resume::ResumeWindow>,
     queued_for_us: Mutex<Vec<InboundFrame>>,
+}
+
+impl std::fmt::Debug for RelayHttpWsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayHttpWsTransport")
+            .field("base_url", &self.base_url)
+            .field("project_id", &self.project_id)
+            .field("local_fp", &self.local_fp)
+            .field("remote_fp", &self.remote_fp)
+            .field("has_signing_key", &self.signing_key.is_some())
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl RelayHttpWsTransport {
@@ -252,6 +286,8 @@ impl RelayHttpWsTransport {
             project_id: project_id.into(),
             local_fp,
             remote_fp,
+            signing_key: None,
+            bearer_token: None,
             watermark: Watermark::default(),
             retry: Mutex::new(RetryState::default()),
             heartbeat: Mutex::new(HeartbeatMonitor::new(now_ms())),
@@ -260,10 +296,61 @@ impl RelayHttpWsTransport {
         })
     }
 
+    /// Attach an Ed25519 signing key (`[u8; 32]` secret bytes) for authenticated
+    /// relay requests.
+    #[must_use]
+    pub fn with_signing_key(mut self, secret: [u8; 32]) -> Self {
+        self.signing_key = Some(SigningKey::from_bytes(&secret));
+        self
+    }
+
+    /// Attach an optional shared relay bearer token (`Authorization: Bearer <token>`).
+    #[must_use]
+    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.bearer_token = token
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
     /// The base URL, without a trailing slash.
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn apply_bearer(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.bearer_token {
+            Some(token) => req.bearer_auth(token),
+            None => req,
+        }
+    }
+
+    fn sign_headers(
+        &self,
+        req: reqwest::RequestBuilder,
+        action: &str,
+        watermark: Option<u64>,
+    ) -> reqwest::RequestBuilder {
+        let Some(signing) = &self.signing_key else {
+            return req;
+        };
+        let ts = now_ms();
+        let pubkey_hex = hex_encode(&signing.verifying_key().to_bytes());
+        let msg = match watermark {
+            Some(w) => format!(
+                "aicomm-relay-{action}-v1:{}:{}:{ts}:{w}",
+                self.project_id, self.local_fp
+            ),
+            None => format!(
+                "aicomm-relay-{action}-v1:{}:{}:{ts}",
+                self.project_id, self.local_fp
+            ),
+        };
+        let sig_hex = hex_encode(&signing.sign(msg.as_bytes()).to_bytes());
+        req.header("x-aicomm-pubkey", pubkey_hex)
+            .header("x-aicomm-ts", ts.to_string())
+            .header("x-aicomm-sig", sig_hex)
     }
 
     /// Derive the `ws://` push URL for `/v1/relay/ws?peer=<local_fp>`.
@@ -296,13 +383,52 @@ impl RelayHttpWsTransport {
     /// (falling back to HTTPS `drain` via `reqwest`), and [`ErrorCode::NotPaired`]
     /// when the handshake fails or times out.
     pub async fn connect_ws(&self) -> Result<RelayWsStream, ErrorCode> {
-        let url = self.ws_url()?;
+        let base_ws = self.ws_url()?;
+        let mut url = reqwest::Url::parse(&base_ws).map_err(|_| ErrorCode::VersionUnsupported)?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("project_id", &self.project_id);
+            if let Some(signing) = &self.signing_key {
+                let ts = now_ms();
+                let pubkey_hex = hex_encode(&signing.verifying_key().to_bytes());
+                let msg = format!(
+                    "aicomm-relay-ws-v1:{}:{}:{ts}",
+                    self.project_id, self.local_fp
+                );
+                let sig_hex = hex_encode(&signing.sign(msg.as_bytes()).to_bytes());
+                qp.append_pair("pubkey", &pubkey_hex);
+                qp.append_pair("ts", &ts.to_string());
+                qp.append_pair("sig", &sig_hex);
+            }
+        }
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| ErrorCode::VersionUnsupported)?;
+        if let Some(token) = &self.bearer_token {
+            let value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| ErrorCode::VersionUnsupported)?;
+            request.headers_mut().insert(AUTHORIZATION, value);
+        }
         let connected =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(&url))
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(request))
                 .await
                 .map_err(|_| ErrorCode::NotPaired)?;
         let (stream, _response) = connected.map_err(|_| ErrorCode::NotPaired)?;
         Ok(stream)
+    }
+
+    /// Acknowledge delivery up to `watermark` over an open `/v1/relay/ws` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::NotPaired`] when sending on the WebSocket fails.
+    pub async fn ws_ack(stream: &mut RelayWsStream, watermark: u64) -> Result<(), ErrorCode> {
+        let payload = serde_json::json!({ "ack_watermark": watermark }).to_string();
+        stream
+            .send(WsMessage::Text(payload))
+            .await
+            .map_err(|_| ErrorCode::NotPaired)
     }
 
     /// Read the next pushed [`InboundFrame`] from an open `/v1/relay/ws` stream.
@@ -336,21 +462,45 @@ impl RelayHttpWsTransport {
         }
     }
 
-    /// Claim a mailbox for this node.
+    /// Claim a mailbox for this node in `project_id`.
     ///
     /// # Errors
     ///
     /// Returns [`WireError`] when the relay refuses or is unreachable.
     pub async fn register(&self) -> Result<(), WireError> {
         let url = format!("{}/v1/relay/register", self.base_url);
-        let response = self
-            .client
-            .post(&url)
-            .json(&serde_json::json!({"peer": self.local_fp}))
+        let mut body = serde_json::json!({
+            "peer": self.local_fp,
+            "project_id": self.project_id,
+        });
+        if let Some(signing) = &self.signing_key {
+            let ts = now_ms();
+            let pubkey_hex = hex_encode(&signing.verifying_key().to_bytes());
+            let msg = format!(
+                "aicomm-relay-register-v1:{}:{}:{ts}",
+                self.project_id, self.local_fp
+            );
+            let sig_hex = hex_encode(&signing.sign(msg.as_bytes()).to_bytes());
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("pubkey_hex".to_owned(), serde_json::json!(pubkey_hex));
+                obj.insert("ts_ms".to_owned(), serde_json::json!(ts));
+                obj.insert("sig_hex".to_owned(), serde_json::json!(sig_hex));
+            }
+        }
+        let req = self.apply_bearer(self.client.post(&url).json(&body));
+        let response = req
             .send()
             .await
             .map_err(|err| WireError::Io(err.to_string()))?;
-        expect_success(response).await?;
+        let response = expect_success(response).await?;
+        if let Ok(value) = response.json::<serde_json::Value>().await {
+            if let Some(last) = value
+                .get("last_watermark")
+                .and_then(serde_json::Value::as_u64)
+            {
+                self.watermark.advance_to(last);
+            }
+        }
         Ok(())
     }
 
@@ -373,6 +523,40 @@ impl RelayHttpWsTransport {
             .next_delay_with(state.failures().saturating_sub(1), &OsJitter)
     }
 
+    async fn submit_once(
+        &self,
+        ciphertext: &[u8],
+        watermark: u64,
+    ) -> Result<reqwest::Response, WireError> {
+        let url = format!("{}/v1/relay/submit", self.base_url);
+        let mut body = serde_json::json!({
+            "project_id": self.project_id,
+            "from": self.local_fp,
+            "to": self.remote_fp,
+            "watermark": watermark,
+            "ciphertext": hex_encode(ciphertext),
+        });
+        if let Some(signing) = &self.signing_key {
+            let ts = now_ms();
+            let pubkey_hex = hex_encode(&signing.verifying_key().to_bytes());
+            let ciphertext_hash = blake3::hash(ciphertext).to_hex().to_string();
+            let msg = format!(
+                "aicomm-relay-submit-v1:{}:{}:{}:{watermark}:{ciphertext_hash}",
+                self.project_id, self.local_fp, self.remote_fp
+            );
+            let sig_hex = hex_encode(&signing.sign(msg.as_bytes()).to_bytes());
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("pubkey_hex".to_owned(), serde_json::json!(pubkey_hex));
+                obj.insert("ts_ms".to_owned(), serde_json::json!(ts));
+                obj.insert("sig_hex".to_owned(), serde_json::json!(sig_hex));
+            }
+        }
+        let req = self.apply_bearer(self.client.post(&url).json(&body));
+        req.send()
+            .await
+            .map_err(|err| WireError::Io(err.to_string()))
+    }
+
     /// Submit one sealed frame, with the breaker and backoff applied.
     ///
     /// # Errors
@@ -388,22 +572,30 @@ impl RelayHttpWsTransport {
                 return Err(ErrorCode::VersionUnsupported);
             }
         }
-        let watermark = self.watermark.next();
-        let url = format!("{}/v1/relay/submit", self.base_url);
-        let body = serde_json::json!({
-            "project_id": self.project_id,
-            "from": self.local_fp,
-            "to": self.remote_fp,
-            "watermark": watermark,
-            "ciphertext": hex_encode(ciphertext),
-        });
-        let outcome = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| WireError::Io(err.to_string()));
+        let mut watermark = self.watermark.next();
+        let mut outcome = self.submit_once(ciphertext, watermark).await;
+        if let Ok(response) = outcome {
+            if response.status() == reqwest::StatusCode::CONFLICT && self.signing_key.is_some() {
+                let conflict_body = response.json::<serde_json::Value>().await.ok();
+                if let Some(last) = conflict_body
+                    .as_ref()
+                    .and_then(|value| value.get("last_watermark"))
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    if last >= watermark {
+                        self.watermark.advance_to(last);
+                        watermark = self.watermark.next();
+                        outcome = self.submit_once(ciphertext, watermark).await;
+                    } else {
+                        outcome = Err(WireError::Refused("status 409 from relay".to_owned()));
+                    }
+                } else {
+                    outcome = Err(WireError::Refused("status 409 from relay".to_owned()));
+                }
+            } else {
+                outcome = Ok(response);
+            }
+        }
         let result = match outcome {
             Ok(response) => match expect_success_json(response).await {
                 Ok(value) => {
@@ -424,16 +616,19 @@ impl RelayHttpWsTransport {
         result.map(|()| watermark)
     }
 
-    /// Take every frame the relay has queued for this node.
+    /// Read all unacknowledged frames the relay has queued for `(project_id, local_fp)`.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorCode::NotPaired`] when the relay is unreachable.
+    /// Returns [`ErrorCode::NotPaired`] when the relay is unreachable or refuses.
     pub async fn drain(&self) -> Result<Vec<InboundFrame>, ErrorCode> {
-        let url = format!("{}/v1/relay/drain?peer={}", self.base_url, self.local_fp);
-        let response = self
+        let url = format!("{}/v1/relay/drain", self.base_url);
+        let req = self
             .client
             .get(&url)
+            .query(&[("project_id", &self.project_id), ("peer", &self.local_fp)]);
+        let req = self.apply_bearer(self.sign_headers(req, "drain", None));
+        let response = req
             .send()
             .await
             .map_err(|err| WireError::Io(err.to_string()))?;
@@ -453,6 +648,32 @@ impl RelayHttpWsTransport {
             resume.record(last);
         }
         Ok(out)
+    }
+
+    /// Acknowledge delivery up to `watermark` for `(project_id, local_fp)` over HTTP.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::NotPaired`] when the relay is unreachable or refuses,
+    /// and [`ErrorCode::HashMismatch`] when the response cannot be decoded.
+    pub async fn ack(&self, watermark: u64) -> Result<u64, ErrorCode> {
+        let url = format!("{}/v1/relay/ack", self.base_url);
+        let body = serde_json::json!({
+            "project_id": self.project_id,
+            "peer": self.local_fp,
+            "watermark": watermark,
+        });
+        let req = self.client.post(&url).json(&body);
+        let req = self.apply_bearer(self.sign_headers(req, "ack", Some(watermark)));
+        let response = req
+            .send()
+            .await
+            .map_err(|err| WireError::Io(err.to_string()))?;
+        let value = expect_success_json(response).await?;
+        value
+            .get("delivered_watermark")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(ErrorCode::HashMismatch)
     }
 
     /// Record that a frame arrived, for the heartbeat monitor.
@@ -493,8 +714,14 @@ impl Transport for RelayHttpWsTransport {
             }
             let frames = self.drain().await?;
             if !frames.is_empty() {
-                let mut queue = self.queued_for_us.lock().await;
-                queue.extend(frames);
+                let max_seq = frames.iter().map(|f| f.delivery_seq).max().unwrap_or(0);
+                {
+                    let mut queue = self.queued_for_us.lock().await;
+                    queue.extend(frames);
+                }
+                if max_seq > 0 {
+                    let _acked = self.ack(max_seq).await;
+                }
                 self.note_activity().await;
                 continue;
             }
@@ -1084,5 +1311,204 @@ mod tests {
         let ack = transport.recv().await.expect("second recv");
         assert_eq!(ack, b"clean-ack");
         assert_eq!(peer.await.unwrap(), b"second");
+    }
+
+    #[test]
+    fn builders_set_auth_and_redact_debug() {
+        let transport =
+            RelayHttpWsTransport::new("http://127.0.0.1:8788", "p1", "aabbccdd", "11223344")
+                .unwrap()
+                .with_signing_key([7u8; 32])
+                .with_bearer_token(Some("super-secret-relay-token".to_owned()));
+        let rendered = format!("{transport:?}");
+        assert!(rendered.contains("has_signing_key: true"));
+        assert!(rendered.contains("has_bearer_token: true"));
+        assert!(!rendered.contains("super-secret-relay-token"));
+        assert_eq!(
+            transport.ws_url().unwrap(),
+            "ws://127.0.0.1:8788/v1/relay/ws?peer=aabbccdd"
+        );
+    }
+
+    #[test]
+    fn inbound_frame_defaults_delivery_seq_when_absent() {
+        let legacy = serde_json::json!({
+            "project_id": "p1",
+            "peer": "aabbccdd",
+            "watermark": 3,
+            "ciphertext_len": 2,
+            "ciphertext_hash": "abcd",
+            "ciphertext": "0102"
+        });
+        let decoded: InboundFrame = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.delivery_seq, 0);
+        assert_eq!(decoded.ciphertext, vec![1, 2]);
+    }
+
+    async fn read_http_json_request(stream: &mut tokio::net::TcpStream) -> serde_json::Value {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap()
+    }
+
+    async fn write_http_json_response(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        body: &serde_json::Value,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let payload = body.to_string();
+        let raw = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn register_advances_watermark_from_server_last_watermark() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_json_request(&mut stream).await;
+            assert_eq!(req["peer"], "aabbccdd");
+            write_http_json_response(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({"ok": true, "last_watermark": 7}),
+            )
+            .await;
+        });
+
+        let transport =
+            RelayHttpWsTransport::new(format!("http://{addr}"), "p1", "aabbccdd", "11223344")
+                .unwrap();
+        assert_eq!(transport.next_watermark(), 1);
+        transport.register().await.unwrap();
+        assert_eq!(transport.next_watermark(), 8);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_submit_recovers_from_409_conflict_and_resigns_once() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+        let secret = [42u8; 32];
+        let sk = SigningKey::from_bytes(&secret);
+        let pk_bytes = sk.verifying_key().to_bytes();
+        let local_fp = hex_encode(&blake3::hash(&pk_bytes).as_bytes()[..4]);
+        let payload = b"sealed-frame-bytes";
+        let payload_hash = blake3::hash(payload).to_hex().to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_local = local_fp.clone();
+        let server = tokio::spawn(async move {
+            // Attempt 1: watermark 1 -> 409 Conflict with last_watermark = 5.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let req1 = read_http_json_request(&mut s1).await;
+            assert_eq!(req1["watermark"], 1);
+            write_http_json_response(
+                &mut s1,
+                "409 Conflict",
+                &serde_json::json!({
+                    "ok": false,
+                    "error": "watermark 1 is not above the last accepted 5",
+                    "last_watermark": 5,
+                }),
+            )
+            .await;
+
+            // Attempt 2: retried at watermark 6 with fresh Ed25519 signature -> 200 OK.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_json_request(&mut s2).await;
+            assert_eq!(req2["watermark"], 6);
+            let sig_hex = req2["sig_hex"].as_str().unwrap();
+            let sig_vec = hex::decode(sig_hex).unwrap();
+            let sig = Signature::from_bytes(&sig_vec.try_into().unwrap());
+            let vk = VerifyingKey::from_bytes(&pk_bytes).unwrap();
+            let msg =
+                format!("aicomm-relay-submit-v1:p1:{expected_local}:11223344:6:{payload_hash}");
+            vk.verify(msg.as_bytes(), &sig).expect("retried sig valid");
+            write_http_json_response(
+                &mut s2,
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "watermark": 6,
+                    "ciphertext_len": payload.len(),
+                    "ciphertext_hash": payload_hash,
+                }),
+            )
+            .await;
+        });
+
+        let transport =
+            RelayHttpWsTransport::new(format!("http://{addr}"), "p1", local_fp, "11223344")
+                .unwrap()
+                .with_signing_key(secret);
+
+        let wm = transport.submit(payload).await.expect("recovers from 409");
+        assert_eq!(wm, 6);
+        assert_eq!(transport.next_watermark(), 7);
+        assert_eq!(transport.consecutive_failures().await, 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_submit_does_not_retry_on_409_conflict() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let req1 = read_http_json_request(&mut s1).await;
+            assert_eq!(req1["watermark"], 1);
+            write_http_json_response(
+                &mut s1,
+                "409 Conflict",
+                &serde_json::json!({
+                    "ok": false,
+                    "error": "replay",
+                    "last_watermark": 5,
+                }),
+            )
+            .await;
+        });
+
+        let transport =
+            RelayHttpWsTransport::new(format!("http://{addr}"), "p1", "aabbccdd", "11223344")
+                .unwrap();
+        let err = transport.submit(b"sealed").await.unwrap_err();
+        assert_eq!(err, ErrorCode::NotPaired);
+        assert_eq!(transport.consecutive_failures().await, 1);
+        server.await.unwrap();
     }
 }

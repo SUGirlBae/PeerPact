@@ -9,6 +9,7 @@ import http from 'node:http';
 import https from 'node:https';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { controlAuthHeaders } from './lib/control-token.mjs';
 
 export const DEFAULT_MCP_URL = 'http://127.0.0.1:8787/mcp';
 export const DEFAULT_TIMEOUT_MS = 250_000;
@@ -110,6 +111,11 @@ export function postJsonRpc(url, payload, options = {}) {
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
           'content-length': String(Buffer.byteLength(body, 'utf8')),
+          ...controlAuthHeaders({
+            token: options.token,
+            env: options.env ?? process.env,
+            dataDir: options.dataDir,
+          }),
         },
       },
       (res) => {
@@ -196,7 +202,11 @@ export async function handleJsonRpcLine(line, options = {}) {
   const post = typeof options.post === 'function' ? options.post : postJsonRpc;
 
   try {
-    const res = await post(url, req, { timeoutMs: options.timeoutMs });
+    const postOpts = { timeoutMs: options.timeoutMs };
+    if (options.token !== undefined) postOpts.token = options.token;
+    if (options.env !== undefined) postOpts.env = options.env;
+    if (options.dataDir !== undefined) postOpts.dataDir = options.dataDir;
+    const res = await post(url, req, postOpts);
     if (res.status < 200 || res.status > 299) {
       return jsonRpcError(req.id, -32000, `ai-comm MCP endpoint returned HTTP ${res.status}`, {
         url,
@@ -233,13 +243,18 @@ export function createStdioBridge(options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const post = options.post ?? postJsonRpc;
 
+  const lineOpts = { url, timeoutMs, post };
+  if (options.token !== undefined) lineOpts.token = options.token;
+  if (options.env !== undefined) lineOpts.env = options.env;
+  if (options.dataDir !== undefined) lineOpts.dataDir = options.dataDir;
+
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   let chain = Promise.resolve();
 
   rl.on('line', (line) => {
     chain = chain.then(async () => {
       try {
-        const reply = await handleJsonRpcLine(line, { url, timeoutMs, post });
+        const reply = await handleJsonRpcLine(line, lineOpts);
         if (reply !== null) {
           output.write(`${JSON.stringify(reply)}\n`);
         }

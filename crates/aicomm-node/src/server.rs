@@ -79,16 +79,27 @@ pub struct ApiState {
     pub metrics: Arc<Metrics>,
     /// Whether the current session's hook has armed itself.
     pub armed: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional bearer token required on the loopback control surface.
+    pub control_token: Option<String>,
 }
 
 impl ApiState {
-    /// Wrap a node.
+    /// Wrap a node without control-token enforcement (for in-process tests).
     #[must_use]
     pub fn new(node: SharedNode) -> Self {
+        Self::with_control_token(node, None)
+    }
+
+    /// Wrap a node with optional loopback control-token enforcement.
+    #[must_use]
+    pub fn with_control_token(node: SharedNode, control_token: Option<String>) -> Self {
         Self {
             node,
             metrics: Arc::new(Metrics::new()),
             armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            control_token: control_token
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty()),
         }
     }
 }
@@ -103,7 +114,11 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/events/ack", post(ack_handler))
         .route("/v1/tools", get(tools_list_handler))
         .route("/v1/tools/:name", post(tool_call_handler))
-        .layer(middleware::from_fn(guard_control_request))
+        .route("/v1/deck", get(deck_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_control_request,
+        ))
         .with_state(state)
 }
 
@@ -134,7 +149,11 @@ fn guard_error(status: StatusCode, error: &'static str) -> Response {
     (status, Json(json!({"ok": false, "error": error}))).into_response()
 }
 
-async fn guard_control_request(req: Request, next: Next) -> Response {
+async fn guard_control_request(
+    State(state): State<ApiState>,
+    req: Request,
+    next: Next,
+) -> Response {
     let mut host_headers = req.headers().get_all(header::HOST).iter();
     let Some(first_host) = host_headers.next() else {
         return guard_error(StatusCode::FORBIDDEN, "forbidden_host");
@@ -159,6 +178,29 @@ async fn guard_control_request(req: Request, next: Next) -> Response {
         };
         if !is_allowed_origin_value(origin_str) {
             return guard_error(StatusCode::FORBIDDEN, "forbidden_origin");
+        }
+    }
+
+    if let Some(expected) = state.control_token.as_deref() {
+        let mut auth_headers = req.headers().get_all(header::AUTHORIZATION).iter();
+        let Some(first_auth) = auth_headers.next() else {
+            return guard_error(StatusCode::UNAUTHORIZED, "missing_control_token");
+        };
+        if auth_headers.next().is_some() {
+            return guard_error(StatusCode::FORBIDDEN, "invalid_control_token");
+        }
+        let Ok(auth_str) = first_auth.to_str() else {
+            return guard_error(StatusCode::UNAUTHORIZED, "missing_control_token");
+        };
+        let Some(provided) = auth_str.strip_prefix("Bearer ") else {
+            return guard_error(StatusCode::UNAUTHORIZED, "missing_control_token");
+        };
+        let provided = provided.trim();
+        if provided.is_empty() {
+            return guard_error(StatusCode::UNAUTHORIZED, "missing_control_token");
+        }
+        if blake3::hash(provided.as_bytes()) != blake3::hash(expected.as_bytes()) {
+            return guard_error(StatusCode::FORBIDDEN, "invalid_control_token");
         }
     }
 
@@ -405,6 +447,203 @@ async fn ack_handler(
 
 async fn tools_list_handler() -> impl IntoResponse {
     (StatusCode::OK, Json(mcp::tool_list()))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeckQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn deck_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<DeckQuery>,
+) -> impl IntoResponse {
+    use sqlx::Row;
+
+    let project_id = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_owned();
+
+    let (transport, _) = state.node.transport_state();
+    let transport_state = crate::tools::transport_name(transport);
+    let peer_res = state
+        .node
+        .call("ai_comm_peer_list", &json!({"project_id": project_id}))
+        .await;
+    let peers = peer_res
+        .get("data")
+        .and_then(|d| d.get("peers"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    let goals = crate::workflow::goal_list(&state.node, Some(&project_id), None)
+        .await
+        .ok()
+        .and_then(|list| serde_json::to_value(list).ok())
+        .unwrap_or_else(|| json!([]));
+
+    let workflows =
+        match sqlx::query("SELECT v FROM local_device WHERE k LIKE 'workflow.%' ORDER BY k")
+            .fetch_all(state.node.store.pool())
+            .await
+        {
+            Ok(rows) => {
+                let mut items = Vec::new();
+                for row in rows {
+                    let Ok(raw) = row.try_get::<String, _>("v") else {
+                        continue;
+                    };
+                    if let Ok(wf) = serde_json::from_str::<crate::workflow::WorkflowStatus>(&raw) {
+                        if wf.project_id == project_id {
+                            items.push(wf);
+                        }
+                    }
+                }
+                serde_json::to_value(items).unwrap_or_else(|_| json!([]))
+            }
+            Err(_) => json!([]),
+        };
+
+    let tasks = match sqlx::query(
+        "SELECT task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
+                verifier_fp, created_at, updated_at
+         FROM tasks WHERE project_id = ? ORDER BY updated_at DESC LIMIT 200",
+    )
+    .bind(&project_id)
+    .fetch_all(state.node.store.pool())
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "task_id": row.try_get::<String, _>("task_id").unwrap_or_default(),
+                    "project_id": row.try_get::<String, _>("project_id").unwrap_or_default(),
+                    "title": row.try_get::<String, _>("title").unwrap_or_default(),
+                    "contract_json": row.try_get::<String, _>("contract_json").unwrap_or_default(),
+                    "state": row.try_get::<String, _>("state").unwrap_or_default(),
+                    "author_fp": row.try_get::<String, _>("author_fp").unwrap_or_default(),
+                    "assignee_fp": row.try_get::<Option<String>, _>("assignee_fp").ok().flatten(),
+                    "verifier_fp": row.try_get::<Option<String>, _>("verifier_fp").ok().flatten(),
+                    "created_at": row.try_get::<i64, _>("created_at").unwrap_or(0),
+                    "updated_at": row.try_get::<i64, _>("updated_at").unwrap_or(0),
+                })
+            })
+            .collect::<Vec<Value>>(),
+        Err(_) => Vec::new(),
+    };
+
+    let now = aicomm_store::now_ms();
+    let leases = match sqlx::query(
+        "SELECT project_id, rel_path, holder_fp, acquired_at, expires_at, reason
+         FROM file_leases WHERE project_id = ? AND expires_at > ? ORDER BY rel_path",
+    )
+    .bind(&project_id)
+    .bind(now)
+    .fetch_all(state.node.store.pool())
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "project_id": row.try_get::<String, _>("project_id").unwrap_or_default(),
+                    "rel_path": row.try_get::<String, _>("rel_path").unwrap_or_default(),
+                    "holder_fp": row.try_get::<String, _>("holder_fp").unwrap_or_default(),
+                    "acquired_at": row.try_get::<i64, _>("acquired_at").unwrap_or(0),
+                    "expires_at": row.try_get::<i64, _>("expires_at").unwrap_or(0),
+                    "reason": row.try_get::<Option<String>, _>("reason").ok().flatten(),
+                })
+            })
+            .collect::<Vec<Value>>(),
+        Err(_) => Vec::new(),
+    };
+
+    let board_messages = match sqlx::query(
+        "SELECT msg_id, project_id, channel_id, seq, author_fp, kind, body_json, ref_seq,
+                created_at, received_at
+         FROM messages WHERE project_id = ? ORDER BY created_at DESC LIMIT 100",
+    )
+    .bind(&project_id)
+    .fetch_all(state.node.store.pool())
+    .await
+    {
+        Ok(rows) => {
+            let mut items: Vec<Value> = rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "msg_id": row.try_get::<String, _>("msg_id").unwrap_or_default(),
+                        "project_id": row.try_get::<String, _>("project_id").unwrap_or_default(),
+                        "channel_id": row.try_get::<String, _>("channel_id").unwrap_or_default(),
+                        "seq": row.try_get::<Option<i64>, _>("seq").ok().flatten(),
+                        "author_fp": row.try_get::<String, _>("author_fp").unwrap_or_default(),
+                        "kind": row.try_get::<String, _>("kind").unwrap_or_default(),
+                        "body": row.try_get::<String, _>("body_json").unwrap_or_default(),
+                        "ref_seq": row.try_get::<Option<i64>, _>("ref_seq").ok().flatten(),
+                        "created_at": row.try_get::<i64, _>("created_at").unwrap_or(0),
+                        "received_at": row.try_get::<i64, _>("received_at").unwrap_or(0),
+                    })
+                })
+                .collect();
+            items.reverse();
+            items
+        }
+        Err(_) => Vec::new(),
+    };
+
+    let pending_events: Vec<crate::events::Event> = state
+        .node
+        .events
+        .pending(0)
+        .into_iter()
+        .filter(|ev| ev.project_id == project_id)
+        .collect();
+    let dropped_events = state.node.events.dropped_events();
+
+    let audit_tail = state
+        .node
+        .store
+        .audit_tail(50)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "entry_id": entry.entry_id,
+                "actor": entry.actor,
+                "action": entry.action,
+                "target": entry.target,
+                "result": entry.result,
+                "detail": entry.detail_json,
+                "created_at": entry.created_at,
+            })
+        })
+        .collect::<Vec<Value>>();
+
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({
+            "project_id": project_id,
+            "device_fp": state.node.device_fp,
+            "killed": state.node.kill_switch.is_engaged(),
+            "transport_state": transport_state,
+            "peers": peers,
+            "goals": goals,
+            "workflows": workflows,
+            "tasks": tasks,
+            "leases": leases,
+            "board_messages": board_messages,
+            "pending_events": pending_events,
+            "dropped_events": dropped_events,
+            "audit_tail": audit_tail,
+        }))),
+    )
 }
 
 async fn tool_call_handler(
@@ -754,5 +993,130 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get("access-control-allow-origin").is_none());
+    }
+
+    #[tokio::test]
+    async fn control_token_guard_enforces_order_and_protects_deck() {
+        use axum::body::Body;
+        use axum::http::Request as HttpRequest;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = aicomm_store::Store::open(&dir.path().join("replica.db"))
+            .await
+            .unwrap();
+        let node = Arc::new(
+            Node::new(
+                store,
+                crate::tools::Ports::default(),
+                "aabbccdd",
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let state =
+            ApiState::with_control_token(Arc::clone(&node), Some("secret-token-123".into()));
+        let app = control_router(state.clone());
+
+        // Missing auth on POST without Content-Type must return 401 (never 415).
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/tools/ai_comm_kill_switch")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::from("{\"engage\":true}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body, json!({"ok": false, "error": "missing_control_token"}));
+        assert!(!node.kill_switch.is_engaged());
+
+        // Empty Bearer token -> 401.
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri("/v1/deck")
+                    .header("host", "127.0.0.1:8787")
+                    .header("authorization", "Bearer   ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong Bearer token -> 403.
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/tools/ai_comm_kill_switch")
+                    .header("host", "127.0.0.1:8787")
+                    .header("authorization", "Bearer wrong-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{\"engage\":true}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body, json!({"ok": false, "error": "invalid_control_token"}));
+        assert!(!node.kill_switch.is_engaged());
+
+        // Valid Bearer token -> 200 on /v1/deck.
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri("/v1/deck")
+                    .header("host", "127.0.0.1:8787")
+                    .header("authorization", "Bearer secret-token-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["data"]["device_fp"], "aabbccdd");
+        assert_eq!(body["data"]["killed"], false);
+        assert!(body["data"]["peers"].is_array());
+        assert!(body["data"]["goals"].is_array());
+        assert!(body["data"]["workflows"].is_array());
+        assert!(body["data"]["tasks"].is_array());
+        assert!(body["data"]["leases"].is_array());
+        assert!(body["data"]["board_messages"].is_array());
+        assert!(body["data"]["pending_events"].is_array());
+        assert!(body["data"]["audit_tail"].is_array());
+
+        // Health on metrics_router stays unauthenticated.
+        let metrics_app = metrics_router(state);
+        let resp = metrics_app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

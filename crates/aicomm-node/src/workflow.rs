@@ -432,6 +432,15 @@ fn parse_goal_json(raw: &str) -> Option<GoalRecord> {
     })
 }
 
+async fn load_goal(
+    node: &Node,
+    project_id: &str,
+    goal_id: &str,
+) -> Result<Option<GoalRecord>, WorkflowError> {
+    let raw = node.store.get_local(&goal_key(project_id, goal_id)).await?;
+    Ok(raw.and_then(|json| parse_goal_json(&json)))
+}
+
 async fn save_goal(node: &Node, goal: &GoalRecord) -> Result<(), WorkflowError> {
     let encoded = serde_json::to_string(goal)
         .map_err(|err| WorkflowError::new(ErrorCode::HashMismatch, err.to_string()))?;
@@ -480,6 +489,26 @@ pub async fn goal_create(
         params.project_id.trim().to_owned()
     };
 
+    let parent_goal_id = match params.parent_goal_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(WorkflowError::new(
+                    ErrorCode::PathConflict,
+                    "parent_goal_id must not be empty",
+                ));
+            }
+            if load_goal(node, &project_id, trimmed).await?.is_none() {
+                return Err(WorkflowError::new(
+                    ErrorCode::PathConflict,
+                    format!("unknown parent_goal_id '{trimmed}' in project '{project_id}'"),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+
     validate_subtask_paths(node, &params.subtasks)?;
 
     node.store
@@ -491,7 +520,7 @@ pub async fn goal_create(
     let record = GoalRecord {
         goal_id: goal_id.clone(),
         project_id: project_id.clone(),
-        parent_goal_id: params.parent_goal_id,
+        parent_goal_id,
         workflow_mode: mode.clone(),
         title: title.clone(),
         description: params.description.clone(),
@@ -2914,4 +2943,118 @@ async fn collect_board_markers(
         }
     }
     Ok((done, stall))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::tools::Ports;
+    use aicomm_store::Store;
+
+    #[tokio::test]
+    async fn goal_create_validates_parent_goal_id_within_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("replica.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        // Empty parent_goal_id -> PathConflict
+        let err = goal_create(
+            &node,
+            GoalCreateParams {
+                project_id: "p1".into(),
+                title: "child".into(),
+                description: String::new(),
+                workflow_mode: "teamwork".into(),
+                parent_goal_id: Some("   ".into()),
+                subtasks: Vec::new(),
+                assigned_to: None,
+                dispatch: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PathConflict);
+
+        // Missing parent_goal_id -> PathConflict
+        let err = goal_create(
+            &node,
+            GoalCreateParams {
+                project_id: "p1".into(),
+                title: "child".into(),
+                description: String::new(),
+                workflow_mode: "teamwork".into(),
+                parent_goal_id: Some("goal-missing".into()),
+                subtasks: Vec::new(),
+                assigned_to: None,
+                dispatch: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PathConflict);
+
+        // Create parent in p1
+        let parent = goal_create(
+            &node,
+            GoalCreateParams {
+                project_id: "p1".into(),
+                title: "parent".into(),
+                description: String::new(),
+                workflow_mode: "teamwork".into(),
+                parent_goal_id: None,
+                subtasks: Vec::new(),
+                assigned_to: None,
+                dispatch: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Cross-project parent_goal_id -> PathConflict
+        let err = goal_create(
+            &node,
+            GoalCreateParams {
+                project_id: "p2".into(),
+                title: "cross-project-child".into(),
+                description: String::new(),
+                workflow_mode: "teamwork".into(),
+                parent_goal_id: Some(parent.goal_id.clone()),
+                subtasks: Vec::new(),
+                assigned_to: None,
+                dispatch: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PathConflict);
+
+        // Same-project valid parent_goal_id succeeds
+        let child = goal_create(
+            &node,
+            GoalCreateParams {
+                project_id: "p1".into(),
+                title: "valid-child".into(),
+                description: String::new(),
+                workflow_mode: "teamwork".into(),
+                parent_goal_id: Some(format!(" {} ", parent.goal_id)),
+                subtasks: Vec::new(),
+                assigned_to: None,
+                dispatch: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            child.parent_goal_id.as_deref(),
+            Some(parent.goal_id.as_str())
+        );
+    }
 }

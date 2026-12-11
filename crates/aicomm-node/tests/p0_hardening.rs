@@ -1635,6 +1635,7 @@ async fn p0_10_pairing_five_wrong_attempts_burn_and_audit() {
         identity: joiner.public_identity(),
         github_username: None,
         repo: None,
+        display_name: None,
     };
     for attempt in 0..u32::from(PAIR_MAX_ATTEMPTS) {
         let err = host
@@ -1691,10 +1692,9 @@ async fn p0_10_offline_50_messages_flush_without_duplicates() {
     let relay = Relay::new();
     let (node_a, _dir_a) = make_node_with_ws(None, Ports::default()).await;
     let (node_b, _dir_b) = make_node_with_ws(None, Ports::default()).await;
-    relay.register(&node_a.device_fp).unwrap();
-    relay.register(&node_b.device_fp).unwrap();
-
     let project_id = "proj-offline-50";
+    relay.register_in(project_id, &node_a.device_fp).unwrap();
+    relay.register_in(project_id, &node_b.device_fp).unwrap();
 
     // Pair node_a and node_b without installing a sink on node_a yet (simulating node_b offline).
     let created = node_a
@@ -1758,7 +1758,12 @@ async fn p0_10_offline_50_messages_flush_without_duplicates() {
     assert_eq!(node_a.store.pending_count().await.unwrap(), 0);
 
     // Drain and deliver all 50 frames to node_b (25 + 25 across simulated minute window).
-    let frames = relay.drain(&node_b.device_fp).unwrap();
+    let frames = relay.drain_in(project_id, &node_b.device_fp).unwrap();
+    if let Some(max_seq) = frames.iter().map(|f| f.delivery_seq).max() {
+        relay
+            .ack_in(project_id, &node_b.device_fp, max_seq)
+            .unwrap();
+    }
     assert_eq!(frames.len(), 50);
     for (idx, forwarded) in frames.iter().enumerate() {
         if idx == 25 {

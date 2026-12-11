@@ -20,6 +20,7 @@
 
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { controlAuthHeaders } from './lib/control-token.mjs';
 import { wrapPeerContent } from './lib/peer-content.mjs';
 
 const DEFAULT_PORT = 8787;
@@ -271,7 +272,14 @@ export function request(method, path, options = {}) {
   const payload = options.body !== undefined
     ? (typeof options.body === 'string' ? options.body : JSON.stringify(options.body))
     : (isPost ? '{}' : null);
-  const headers = { accept: 'application/json' };
+  const headers = {
+    accept: 'application/json',
+    ...controlAuthHeaders({
+      token: options.token,
+      env: options.env ?? process.env,
+      dataDir: options.dataDir,
+    }),
+  };
   if (payload !== null) {
     headers['content-type'] = 'application/json';
     headers['content-length'] = String(Buffer.byteLength(payload, 'utf8'));
@@ -327,7 +335,13 @@ export function request(method, path, options = {}) {
 export async function run(parsed, target = {}) {
   const mode = parsed && typeof parsed.mode === 'string' ? parsed.mode : '';
   const since = parsed && Number.isInteger(parsed.since) ? parsed.since : null;
-  const base = { host: target.host || HOST, port: target.port || resolvePort(process.env.AI_COMM_PORT_MCP) };
+  const base = {
+    host: target.host || HOST,
+    port: target.port || resolvePort(process.env.AI_COMM_PORT_MCP),
+    ...(target.token !== undefined ? { token: target.token } : {}),
+    ...(target.env !== undefined ? { env: target.env } : {}),
+    ...(target.dataDir !== undefined ? { dataDir: target.dataDir } : {}),
+  };
 
   if (mode === 'arm') {
     await request('POST', '/v1/events/arm', { ...base, timeoutMs: HOOK_TIMEOUT_MS });

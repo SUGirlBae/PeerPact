@@ -21,6 +21,14 @@ use sqlx::Row;
 
 const PROJECT_ID: &str = "proj-auto";
 
+fn drain_and_ack(relay: &Relay, project_id: &str, peer: &str) -> Vec<aicomm_relay::Forwarded> {
+    let frames = relay.drain_in(project_id, peer).expect("drain relay");
+    if let Some(max_seq) = frames.iter().map(|f| f.delivery_seq).max() {
+        relay.ack_in(project_id, peer, max_seq).expect("ack relay");
+    }
+    frames
+}
+
 async fn make_node(relay: &Relay) -> (Arc<Node>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Store::open(&dir.path().join("replica.db"))
@@ -40,7 +48,9 @@ async fn make_node(relay: &Relay) -> (Arc<Node>, tempfile::TempDir) {
         .expect("node"),
     );
     let fp = node.device_fp.clone();
-    relay.register(&fp).expect("register relay mailbox");
+    relay
+        .register_in(PROJECT_ID, &fp)
+        .expect("register relay mailbox");
     let sink: Arc<dyn FrameSink> = Arc::new(InProcessRelaySink::new(relay.clone(), fp));
     node.set_sink(sink);
     (node, dir)
@@ -87,7 +97,7 @@ async fn pair_nodes(host: &Node, joiner: &Node, relay: &Relay, project_id: &str)
         .await;
     assert!(mcp::is_ok(&join_r2), "pair_join r2 failed: {join_r2}");
 
-    let proof_frames = relay.drain(&host.device_fp).expect("drain proof");
+    let proof_frames = drain_and_ack(relay, project_id, &host.device_fp);
     assert_eq!(proof_frames.len(), 1);
     host.observe_relay_bytes(&proof_frames[0].ciphertext)
         .await
@@ -100,7 +110,7 @@ async fn deliver_all_from_relay(
     node: &Node,
     relay: &Relay,
 ) -> Vec<(PeerFrame, Option<aicomm_node::Event>)> {
-    let frames = relay.drain(&node.device_fp).expect("drain relay");
+    let frames = drain_and_ack(relay, PROJECT_ID, &node.device_fp);
     let mut outcomes = Vec::with_capacity(frames.len());
     for forwarded in frames {
         let sealed: SealedFrame =

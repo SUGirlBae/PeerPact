@@ -20,8 +20,16 @@ fn clone_identity(id: &Identity) -> Identity {
         .expect("clone identity")
 }
 
+fn drain_and_ack(relay: &Relay, project_id: &str, peer: &str) -> Vec<aicomm_relay::Forwarded> {
+    let frames = relay.drain_in(project_id, peer).expect("drain relay");
+    if let Some(max_seq) = frames.iter().map(|f| f.delivery_seq).max() {
+        relay.ack_in(project_id, peer, max_seq).expect("ack relay");
+    }
+    frames
+}
+
 async fn make_node(
-    relay: Option<&Relay>,
+    relay: Option<(&Relay, &str)>,
 ) -> (Arc<Node>, Identity, std::path::PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("replica.db");
@@ -38,8 +46,9 @@ async fn make_node(
         )
         .expect("node"),
     );
-    if let Some(r) = relay {
-        r.register(&node.device_fp).expect("register mailbox");
+    if let Some((r, project_id)) = relay {
+        r.register_in(project_id, &node.device_fp)
+            .expect("register mailbox");
         let sink: Arc<dyn FrameSink> =
             Arc::new(InProcessRelaySink::new(r.clone(), node.device_fp.clone()));
         node.set_sink(sink);
@@ -184,8 +193,8 @@ async fn peer_endpoint_is_never_auto_scraped() {
 #[tokio::test]
 async fn two_nodes_pair_via_cards_and_exchange_sealed_frames_across_restarts() {
     let relay = Relay::new();
-    let (node_a, id_a, db_a, dir_a) = make_node(Some(&relay)).await;
-    let (node_b, id_b, _db_b, _dir_b) = make_node(Some(&relay)).await;
+    let (node_a, id_a, db_a, dir_a) = make_node(Some((&relay, "proj-two"))).await;
+    let (node_b, id_b, _db_b, _dir_b) = make_node(Some((&relay, "proj-two"))).await;
 
     let card_a_file = dir_a.path().join("alice.md");
     let card_b_file = dir_a.path().join("bob.txt");
@@ -251,7 +260,7 @@ async fn two_nodes_pair_via_cards_and_exchange_sealed_frames_across_restarts() {
 
     // Drain and process the v2:init Hello frame sent by A (`accept_pair = true`),
     // then process B's v2:reply on A so both peers upgrade to fresh ephemeral X25519 keys.
-    let hello_frames = relay.drain(&node_b.device_fp).expect("drain hello");
+    let hello_frames = drain_and_ack(&relay, "proj-two", &node_b.device_fp);
     assert_eq!(hello_frames.len(), 1);
     let sealed_hello: SealedFrame =
         serde_json::from_slice(&hello_frames[0].ciphertext).expect("hello frame");
@@ -261,7 +270,7 @@ async fn two_nodes_pair_via_cards_and_exchange_sealed_frames_across_restarts() {
         .await
         .expect("B opens A's v2:init Hello");
 
-    let reply_frames = relay.drain(&node_a.device_fp).expect("drain hello reply");
+    let reply_frames = drain_and_ack(&relay, "proj-two", &node_a.device_fp);
     assert_eq!(reply_frames.len(), 1);
     let sealed_reply: SealedFrame =
         serde_json::from_slice(&reply_frames[0].ciphertext).expect("hello reply frame");
@@ -296,7 +305,7 @@ async fn two_nodes_pair_via_cards_and_exchange_sealed_frames_across_restarts() {
         )
         .await;
     assert!(mcp::is_ok(&post_a), "{post_a}");
-    let frames_to_b = relay.drain(&node_b.device_fp).expect("drain to B");
+    let frames_to_b = drain_and_ack(&relay, "proj-two", &node_b.device_fp);
     assert_eq!(frames_to_b.len(), 1);
     let sealed_a: SealedFrame =
         serde_json::from_slice(&frames_to_b[0].ciphertext).expect("sealed A");
@@ -315,7 +324,7 @@ async fn two_nodes_pair_via_cards_and_exchange_sealed_frames_across_restarts() {
         )
         .await;
     assert!(mcp::is_ok(&post_b), "{post_b}");
-    let frames_to_a = relay.drain(&node_a.device_fp).expect("drain to A");
+    let frames_to_a = drain_and_ack(&relay, "proj-two", &node_a.device_fp);
     assert_eq!(frames_to_a.len(), 1);
     let sealed_b: SealedFrame =
         serde_json::from_slice(&frames_to_a[0].ciphertext).expect("sealed B");
@@ -347,8 +356,8 @@ async fn two_nodes_pair_via_cards_and_exchange_sealed_frames_across_restarts() {
         1
     );
     let relay2 = Relay::new();
-    relay2.register(&fp_a).expect("reg a");
-    relay2.register(&fp_b).expect("reg b");
+    relay2.register_in("proj-two", &fp_a).expect("reg a");
+    relay2.register_in("proj-two", &fp_b).expect("reg b");
     node_a2.set_sink(Arc::new(InProcessRelaySink::new(relay2.clone(), fp_a)));
 
     // Post after restart MUST use counter = 1 (NOT 0!) and open cleanly on B!
@@ -359,7 +368,7 @@ async fn two_nodes_pair_via_cards_and_exchange_sealed_frames_across_restarts() {
         )
         .await;
     assert!(mcp::is_ok(&post_a2), "{post_a2}");
-    let frames_after = relay2.drain(&fp_b).expect("drain after restart");
+    let frames_after = drain_and_ack(&relay2, "proj-two", &fp_b);
     assert_eq!(frames_after.len(), 1);
     let sealed_after: SealedFrame =
         serde_json::from_slice(&frames_after[0].ciphertext).expect("sealed after restart");
@@ -377,8 +386,8 @@ async fn two_nodes_pair_via_cards_and_exchange_sealed_frames_across_restarts() {
 #[tokio::test]
 async fn sequential_import_before_export_converges_to_matching_session() {
     let relay = Relay::new();
-    let (node_a, id_a, _db_a, _dir_a) = make_node(Some(&relay)).await;
-    let (node_b, id_b, _db_b, _dir_b) = make_node(Some(&relay)).await;
+    let (node_a, id_a, _db_a, _dir_a) = make_node(Some((&relay, "proj-seq"))).await;
+    let (node_b, id_b, _db_b, _dir_b) = make_node(Some((&relay, "proj-seq"))).await;
 
     // 1. A exports first.
     let exp_a = export_peer_auth(
@@ -438,7 +447,7 @@ async fn sequential_import_before_export_converges_to_matching_session() {
         )
         .await;
     assert!(mcp::is_ok(&post_a));
-    let frames = relay.drain(&node_b.device_fp).expect("drain");
+    let frames = drain_and_ack(&relay, "proj-seq", &node_b.device_fp);
     assert_eq!(frames.len(), 1);
     let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).expect("decode");
     let out = node_b
@@ -617,9 +626,12 @@ async fn secret_scanner_rejects_every_forbidden_secret_on_export_and_import() {
 #[tokio::test]
 async fn accept_pair_sends_targeted_v2_hello_rekey_without_broadcasting_to_unrelated_peer() {
     let relay = Relay::new();
-    let (node_a, id_a, _db_a, _dir_a) = make_node(Some(&relay)).await;
-    let (node_b, id_b, _db_b, _dir_b) = make_node(Some(&relay)).await;
-    let (node_c, id_c, _db_c, _dir_c) = make_node(Some(&relay)).await;
+    let (node_a, id_a, _db_a, _dir_a) = make_node(Some((&relay, "proj-rekey"))).await;
+    let (node_b, id_b, _db_b, _dir_b) = make_node(Some((&relay, "proj-rekey"))).await;
+    let (node_c, id_c, _db_c, _dir_c) = make_node(Some((&relay, "proj-unrelated"))).await;
+    relay
+        .register_in("proj-rekey", &node_c.device_fp)
+        .expect("register C in proj-rekey");
 
     // Pre-pair A with unrelated peer C first.
     let exp_c = export_peer_auth(
@@ -644,7 +656,10 @@ async fn accept_pair_sends_targeted_v2_hello_rekey_without_broadcasting_to_unrel
     )
     .await
     .expect("A imports C");
-    assert!(relay.drain(&node_c.device_fp).unwrap().is_empty());
+    assert!(relay
+        .drain_in("proj-unrelated", &node_c.device_fp)
+        .unwrap()
+        .is_empty());
 
     // Now A and B exchange cards, and A imports B with accept_pair=true.
     let exp_a = export_peer_auth(
@@ -698,17 +713,24 @@ async fn accept_pair_sends_targeted_v2_hello_rekey_without_broadcasting_to_unrel
 
     // Unrelated peer C MUST receive zero frames.
     assert!(
-        relay.drain(&node_c.device_fp).unwrap().is_empty(),
+        relay
+            .drain_in("proj-unrelated", &node_c.device_fp)
+            .unwrap()
+            .is_empty()
+            && relay
+                .drain_in("proj-rekey", &node_c.device_fp)
+                .unwrap()
+                .is_empty(),
         "accept_pair must target only the imported peer, never broadcast to C"
     );
 
     // B receives v2:init Hello, completes it, and sends v2:reply back to A.
-    let to_b = relay.drain(&node_b.device_fp).unwrap();
+    let to_b = drain_and_ack(&relay, "proj-rekey", &node_b.device_fp);
     assert_eq!(to_b.len(), 1);
     let sealed_init: SealedFrame = serde_json::from_slice(&to_b[0].ciphertext).unwrap();
     node_b.handle_inbound_frame(&sealed_init).await.unwrap();
 
-    let to_a = relay.drain(&node_a.device_fp).unwrap();
+    let to_a = drain_and_ack(&relay, "proj-rekey", &node_a.device_fp);
     assert_eq!(to_a.len(), 1);
     let sealed_reply: SealedFrame = serde_json::from_slice(&to_a[0].ciphertext).unwrap();
     node_a.handle_inbound_frame(&sealed_reply).await.unwrap();
@@ -721,7 +743,7 @@ async fn accept_pair_sends_targeted_v2_hello_rekey_without_broadcasting_to_unrel
         )
         .await;
     assert!(mcp::is_ok(&post));
-    let frames_b = relay.drain(&node_b.device_fp).unwrap();
+    let frames_b = drain_and_ack(&relay, "proj-rekey", &node_b.device_fp);
     assert_eq!(frames_b.len(), 1);
     let sealed_post: SealedFrame = serde_json::from_slice(&frames_b[0].ciphertext).unwrap();
     let out = node_b.handle_inbound_frame(&sealed_post).await.unwrap();
@@ -789,9 +811,9 @@ async fn txt_round_trip_preserves_leading_and_trailing_whitespace_in_display_nam
 #[tokio::test]
 async fn multi_peer_exports_on_same_project_preserve_salted_keys_before_import() {
     let relay = Relay::new();
-    let (node_a, id_a, _db_a, _dir_a) = make_node(Some(&relay)).await;
-    let (node_b, id_b, _db_b, _dir_b) = make_node(Some(&relay)).await;
-    let (node_c, id_c, _db_c, _dir_c) = make_node(Some(&relay)).await;
+    let (node_a, id_a, _db_a, _dir_a) = make_node(Some((&relay, "proj-multi"))).await;
+    let (node_b, id_b, _db_b, _dir_b) = make_node(Some((&relay, "proj-multi"))).await;
+    let (node_c, id_c, _db_c, _dir_c) = make_node(Some((&relay, "proj-multi"))).await;
 
     // A exports Card 1 for B and THEN Card 2 for C on the same project_id before importing B or C.
     let card_for_b = export_peer_auth(
@@ -902,13 +924,13 @@ async fn multi_peer_exports_on_same_project_preserve_salted_keys_before_import()
         .await;
     assert!(mcp::is_ok(&post_a));
 
-    let fb = relay.drain(&node_b.device_fp).unwrap();
+    let fb = drain_and_ack(&relay, "proj-multi", &node_b.device_fp);
     assert_eq!(fb.len(), 1);
     let sb: SealedFrame = serde_json::from_slice(&fb[0].ciphertext).unwrap();
     let ob = node_b.handle_inbound_frame(&sb).await.expect("B opens A");
     assert_eq!(ob.event.unwrap().body, "multi-peer-ok");
 
-    let fc = relay.drain(&node_c.device_fp).unwrap();
+    let fc = drain_and_ack(&relay, "proj-multi", &node_c.device_fp);
     assert_eq!(fc.len(), 1);
     let sc: SealedFrame = serde_json::from_slice(&fc[0].ciphertext).unwrap();
     let oc = node_c.handle_inbound_frame(&sc).await.expect("C opens A");

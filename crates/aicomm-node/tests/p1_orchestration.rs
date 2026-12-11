@@ -32,6 +32,14 @@ use sqlx::Connection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
+fn drain_and_ack(relay: &Relay, project_id: &str, peer: &str) -> Vec<aicomm_relay::Forwarded> {
+    let frames = relay.drain_in(project_id, peer).expect("drain relay");
+    if let Some(max_seq) = frames.iter().map(|f| f.delivery_seq).max() {
+        relay.ack_in(project_id, peer, max_seq).expect("ack relay");
+    }
+    frames
+}
+
 async fn make_node_with_ws_and_id(
     ws_root: Option<std::path::PathBuf>,
     ports: Ports,
@@ -1379,10 +1387,12 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
     let fp_a2 = id_a2.fingerprint().to_hex();
     let fp_b1 = id_b1.fingerprint().to_hex();
 
-    relay.register(&node_a.device_fp).expect("register a");
-    relay.register(&fp_a1).expect("register a1");
-    relay.register(&fp_a2).expect("register a2");
-    relay.register(&fp_b1).expect("register b1");
+    relay
+        .register_in("proj-a", &node_a.device_fp)
+        .expect("register a");
+    relay.register_in("proj-a", &fp_a1).expect("register a1");
+    relay.register_in("proj-a", &fp_a2).expect("register a2");
+    relay.register_in("proj-b", &fp_b1).expect("register b1");
     node_a.set_sink(Arc::new(InProcessRelaySink::new(
         relay.clone(),
         node_a.device_fp.clone(),
@@ -1447,10 +1457,10 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         .await
         .expect("send_frame proj-a");
     assert_eq!(queued, 2);
-    assert_eq!(relay.drain(&fp_a1).unwrap().len(), 1);
-    assert_eq!(relay.drain(&fp_a2).unwrap().len(), 1);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a1).len(), 1);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a2).len(), 1);
     assert_eq!(
-        relay.drain(&fp_b1).unwrap().len(),
+        drain_and_ack(&relay, "proj-b", &fp_b1).len(),
         0,
         "send_frame(proj-a) must deliver 0 frames to proj-b peer"
     );
@@ -1472,9 +1482,9 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         Some(ErrorCode::NotPaired),
         "wrong-project unicast must fail with NotPaired: {bad_unicast}"
     );
-    assert_eq!(relay.drain(&fp_b1).unwrap().len(), 0);
-    assert_eq!(relay.drain(&fp_a1).unwrap().len(), 0);
-    assert_eq!(relay.drain(&fp_a2).unwrap().len(), 0);
+    assert_eq!(drain_and_ack(&relay, "proj-b", &fp_b1).len(), 0);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a1).len(), 0);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a2).len(), 0);
 
     // Unicast board_post(to=fp_a1) delivers ONLY to fp_a1.
     let ok_board_unicast = node_a
@@ -1492,9 +1502,9 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         mcp::is_ok(&ok_board_unicast),
         "unicast board_post failed: {ok_board_unicast}"
     );
-    assert_eq!(relay.drain(&fp_a1).unwrap().len(), 1);
-    assert_eq!(relay.drain(&fp_a2).unwrap().len(), 0);
-    assert_eq!(relay.drain(&fp_b1).unwrap().len(), 0);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a1).len(), 1);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a2).len(), 0);
+    assert_eq!(drain_and_ack(&relay, "proj-b", &fp_b1).len(), 0);
 
     // Unicast task_propose(unicast=true) requires assigned_to and targets ONLY assignee.
     let bad_task_unicast = node_a
@@ -1524,8 +1534,8 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         mcp::is_ok(&ok_task_unicast),
         "unicast task_propose failed: {ok_task_unicast}"
     );
-    assert_eq!(relay.drain(&fp_a1).unwrap().len(), 1);
-    assert_eq!(relay.drain(&fp_a2).unwrap().len(), 0);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a1).len(), 1);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a2).len(), 0);
 
     // Unicast boost_request(unicast=true) requires responder_fp and targets ONLY responder.
     let bad_boost_unicast = node_a
@@ -1555,8 +1565,8 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         mcp::is_ok(&ok_boost_unicast),
         "unicast boost_request failed: {ok_boost_unicast}"
     );
-    assert_eq!(relay.drain(&fp_a1).unwrap().len(), 1);
-    assert_eq!(relay.drain(&fp_a2).unwrap().len(), 0);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a1).len(), 1);
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a2).len(), 0);
 
     // workflow_run(project_id="proj-a", peers=[]) must scope default peers to proj-a only (never leak fp_b1).
     let wf_scoped = workflow_run(
@@ -1582,15 +1592,17 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         "workflow_run with empty peers must only include established_peers_for(proj-a), never proj-b peer {fp_b1}: {:?}",
         wf_scoped.peers
     );
-    assert!(relay.drain(&fp_a1).is_ok());
-    assert!(relay.drain(&fp_a2).is_ok());
+    assert!(relay.drain_in("proj-a", &fp_a1).is_ok());
+    assert!(relay.drain_in("proj-a", &fp_a2).is_ok());
 }
 
 #[tokio::test]
 async fn p1_6_composite_sink_negative_caches_failed_direct_endpoint_during_cooldown() {
     let relay = Relay::new();
-    relay.register("peer-1").expect("register peer-1");
-    relay.register("peer-killed").expect("register peer-killed");
+    relay.register_in("p1", "peer-1").expect("register peer-1");
+    relay
+        .register_in("p1", "peer-killed")
+        .expect("register peer-killed");
 
     let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1675,7 +1687,7 @@ async fn p1_6_composite_sink_negative_caches_failed_direct_endpoint_during_coold
         after_first_attempts >= 1,
         "first submit must attempt direct TCP"
     );
-    let relayed_1 = relay.drain("peer-1").expect("drain 1");
+    let relayed_1 = drain_and_ack(&relay, "p1", "peer-1");
     assert_eq!(relayed_1.len(), 1);
     assert_eq!(relayed_1[0].ciphertext, b"frame-1");
 
@@ -1689,12 +1701,14 @@ async fn p1_6_composite_sink_negative_caches_failed_direct_endpoint_during_coold
         after_first_attempts,
         "submit during cooldown must NOT attempt direct TCP"
     );
-    let relayed_2 = relay.drain("peer-1").expect("drain 2");
+    let relayed_2 = drain_and_ack(&relay, "p1", "peer-1");
     assert_eq!(relayed_2.len(), 1);
     assert_eq!(relayed_2[0].ciphertext, b"frame-2");
 
     // 2.5. Rapid concurrent submits during cooldown must all route to relay without deadlocking or touching direct TCP.
-    relay.register("peer-burst").expect("register peer-burst");
+    relay
+        .register_in("p1-burst", "peer-burst")
+        .expect("register peer-burst");
     direct_sink
         .register_endpoint("peer-burst", &direct_addr.to_string())
         .expect("register peer-burst direct");
@@ -1710,7 +1724,7 @@ async fn p1_6_composite_sink_negative_caches_failed_direct_endpoint_during_coold
         .submit("p1-burst", "peer-burst", b"burst-seed")
         .await
         .expect("seed burst cooldown");
-    assert_eq!(relay.drain("peer-burst").expect("drain seed").len(), 1);
+    assert_eq!(drain_and_ack(&relay, "p1-burst", "peer-burst").len(), 1);
     let attempts_before_burst = tcp_attempts.load(Ordering::SeqCst);
     let mut burst_tasks = tokio::task::JoinSet::new();
     for i in 0..20_usize {
@@ -1729,7 +1743,7 @@ async fn p1_6_composite_sink_negative_caches_failed_direct_endpoint_during_coold
         attempts_before_burst,
         "20 concurrent submits during cooldown must NOT attempt direct TCP"
     );
-    assert_eq!(relay.drain("peer-burst").expect("drain burst").len(), 20);
+    assert_eq!(drain_and_ack(&relay, "p1-burst", "peer-burst").len(), 20);
 
     // 3. After cooldown expires, direct TCP is retried and succeeds without hitting relay.
     tokio::time::sleep(Duration::from_millis(1300)).await;
@@ -1743,7 +1757,7 @@ async fn p1_6_composite_sink_negative_caches_failed_direct_endpoint_during_coold
         "post-cooldown submit must retry direct TCP"
     );
     assert!(
-        relay.drain("peer-1").expect("drain 3").is_empty(),
+        relay.drain_in("p1", "peer-1").expect("drain 3").is_empty(),
         "successful post-cooldown direct submit must not hit relay"
     );
 
@@ -1755,7 +1769,10 @@ async fn p1_6_composite_sink_negative_caches_failed_direct_endpoint_during_coold
         .expect_err("Killed must propagate");
     assert_eq!(killed_err, ErrorCode::Killed);
     assert!(
-        relay.drain("peer-killed").expect("drain killed").is_empty(),
+        relay
+            .drain_in("p1", "peer-killed")
+            .expect("drain killed")
+            .is_empty(),
         "Killed must NEVER fall back to relay"
     );
 
@@ -1906,9 +1923,9 @@ async fn p1_7_swarm_two_node_task_sync_claim_tiebreak_and_distributed_lease() {
     let fp_a = id_a.fingerprint().to_hex();
     let fp_b = id_b.fingerprint().to_hex();
     let fp_c = id_c.fingerprint().to_hex();
-    relay.register(&fp_a).expect("reg a");
-    relay.register(&fp_b).expect("reg b");
-    relay.register(&fp_c).expect("reg c");
+    relay.register_in("proj-swarm", &fp_a).expect("reg a");
+    relay.register_in("proj-swarm", &fp_b).expect("reg b");
+    relay.register_in("proj-swarm", &fp_c).expect("reg c");
     node_a.set_sink(Arc::new(InProcessRelaySink::new(
         relay.clone(),
         fp_a.clone(),
@@ -1999,7 +2016,7 @@ async fn p1_7_swarm_two_node_task_sync_claim_tiebreak_and_distributed_lease() {
     .await
     .expect("workflow_run swarm");
 
-    let swarm_frames = relay.drain(&fp_b).expect("drain swarm frames for b");
+    let swarm_frames = drain_and_ack(&relay, "proj-swarm", &fp_b);
     for f in swarm_frames {
         let sealed: SealedFrame =
             serde_json::from_slice(&f.ciphertext).expect("decode swarm frame");
@@ -2008,7 +2025,7 @@ async fn p1_7_swarm_two_node_task_sync_claim_tiebreak_and_distributed_lease() {
             .await
             .expect("apply swarm frame on b");
     }
-    assert!(relay.drain(&fp_c).is_ok());
+    assert!(relay.drain_in("proj-swarm", &fp_c).is_ok());
 
     // Node B must now have both proposed tasks in SQLite before claiming.
     let b_task_count: i64 = sqlx::query_scalar(
@@ -2246,7 +2263,7 @@ async fn p1_7_swarm_two_node_task_sync_claim_tiebreak_and_distributed_lease() {
     .await
     .expect("workflow_run race");
 
-    for f in relay.drain(&fp_b).expect("drain race frames for b") {
+    for f in drain_and_ack(&relay, "proj-swarm", &fp_b) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).expect("decode race frame");
         node_b
             .handle_inbound_frame(&sealed)
@@ -2496,8 +2513,8 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
     let (node_b, id_b, _db) = make_node_with_ws_and_id(None, Ports::default()).await;
     let fp_a = id_a.fingerprint().to_hex();
     let fp_b = id_b.fingerprint().to_hex();
-    relay.register(&fp_a).expect("reg a");
-    relay.register(&fp_b).expect("reg b");
+    relay.register_in("proj-boost", &fp_a).expect("reg a");
+    relay.register_in("proj-boost", &fp_b).expect("reg b");
     node_a.set_sink(Arc::new(InProcessRelaySink::new(
         relay.clone(),
         fp_a.clone(),
@@ -2530,7 +2547,7 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
         .expect("boost_id")
         .to_owned();
 
-    for f in relay.drain(&fp_b).expect("drain boost open") {
+    for f in drain_and_ack(&relay, "proj-boost", &fp_b) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).expect("decode boost open");
         node_b
             .handle_inbound_frame(&sealed)
@@ -2589,7 +2606,7 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
             .as_deref(),
         Some("2")
     );
-    for f in relay.drain(&fp_b).expect("drain round 1") {
+    for f in drain_and_ack(&relay, "proj-boost", &fp_b) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).expect("decode r1");
         node_b
             .handle_inbound_frame(&sealed)
@@ -2677,7 +2694,7 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
         )
         .await;
     assert!(mcp::is_ok(&r2), "round 2 failed: {r2}");
-    for f in relay.drain(&fp_a).expect("drain round 2") {
+    for f in drain_and_ack(&relay, "proj-boost", &fp_a) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).expect("decode r2");
         node_a
             .handle_inbound_frame(&sealed)
@@ -2740,7 +2757,7 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
         )
         .await;
     assert!(mcp::is_ok(&r3), "round 3 failed: {r3}");
-    let r3_frames = relay.drain(&fp_b).expect("drain round 3");
+    let r3_frames = drain_and_ack(&relay, "proj-boost", &fp_b);
     assert_eq!(r3_frames.len(), 1);
     let r3_sealed: SealedFrame =
         serde_json::from_slice(&r3_frames[0].ciphertext).expect("decode r3");
@@ -2815,7 +2832,7 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
         .as_str()
         .expect("boost_id2")
         .to_owned();
-    for f in relay.drain(&fp_b).expect("drain b2 open") {
+    for f in drain_and_ack(&relay, "proj-boost", &fp_b) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
         node_b.handle_inbound_frame(&sealed).await.unwrap();
     }
@@ -2848,7 +2865,7 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
             .as_deref(),
         Some("2")
     );
-    for f in relay.drain(&fp_b).expect("drain b2 r1") {
+    for f in drain_and_ack(&relay, "proj-boost", &fp_b) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
         node_b.handle_inbound_frame(&sealed).await.unwrap();
     }
@@ -2873,7 +2890,7 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
     assert_eq!(state_a2, "budget_exhausted");
 
     // Broadcasted budget_exhausted frame updates Node B and cannot be reopened by late active.
-    let exh_frames = relay.drain(&fp_b).expect("drain b2 exhausted");
+    let exh_frames = drain_and_ack(&relay, "proj-boost", &fp_b);
     assert!(!exh_frames.is_empty());
     for f in exh_frames {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
@@ -2912,8 +2929,10 @@ async fn p1_10_task_dag_depends_on_cycle_rejection_blocking_and_auto_ready_wakeu
     let (worker, id_worker, _dw) = make_node_with_ws_and_id(None, Ports::default()).await;
     let fp_lead = id_lead.fingerprint().to_hex();
     let fp_worker = id_worker.fingerprint().to_hex();
-    relay.register(&fp_lead).expect("reg lead");
-    relay.register(&fp_worker).expect("reg worker");
+    relay.register_in("proj-dag", &fp_lead).expect("reg lead");
+    relay
+        .register_in("proj-dag", &fp_worker)
+        .expect("reg worker");
     lead.set_sink(Arc::new(InProcessRelaySink::new(
         relay.clone(),
         fp_lead.clone(),
@@ -3044,7 +3063,7 @@ async fn p1_10_task_dag_depends_on_cycle_rejection_blocking_and_auto_ready_wakeu
     let step2_id = p2["data"]["task_id"].as_str().unwrap().to_owned();
 
     // Sync proposed tasks to worker.
-    for f in relay.drain(&fp_worker).expect("drain dag tasks") {
+    for f in drain_and_ack(&relay, "proj-dag", &fp_worker) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
         worker.handle_inbound_frame(&sealed).await.unwrap();
     }
@@ -3107,7 +3126,7 @@ async fn p1_10_task_dag_depends_on_cycle_rejection_blocking_and_auto_ready_wakeu
     )
     .await
     .expect("valid DAG workflow_run");
-    for f in relay.drain(&fp_worker).expect("drain wf dag") {
+    for f in drain_and_ack(&relay, "proj-dag", &fp_worker) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
         worker.handle_inbound_frame(&sealed).await.unwrap();
     }
@@ -3133,7 +3152,7 @@ async fn p1_10_task_dag_depends_on_cycle_rejection_blocking_and_auto_ready_wakeu
             )
             .await
     ));
-    for f in relay.drain(&fp_lead).expect("drain step1 submit") {
+    for f in drain_and_ack(&relay, "proj-dag", &fp_lead) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
         lead.handle_inbound_frame(&sealed).await.unwrap();
     }
@@ -3166,7 +3185,7 @@ async fn p1_10_task_dag_depends_on_cycle_rejection_blocking_and_auto_ready_wakeu
 
     // Sync verified frame to worker -> worker also emits task.ready and unblocks step 2.
     let before_worker_seq = worker.events.pending(0).last().map_or(0, |e| e.seq);
-    for f in relay.drain(&fp_worker).expect("drain step1 verify") {
+    for f in drain_and_ack(&relay, "proj-dag", &fp_worker) {
         let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
         worker.handle_inbound_frame(&sealed).await.unwrap();
     }
@@ -3761,7 +3780,7 @@ async fn p1_11_maintenance_auto_reclaims_expired_lease_and_handles_quota_exhaust
     let fp_obs = id_obs.fingerprint().to_hex();
 
     for fp in [&fp_coord, &fp_worker, &fp_backup, &fp_obs] {
-        relay.register(fp).unwrap();
+        relay.register_in(project_id, fp).unwrap();
     }
     coord.set_sink(Arc::new(InProcessRelaySink::new(
         relay.clone(),
@@ -3783,15 +3802,15 @@ async fn p1_11_maintenance_auto_reclaims_expired_lease_and_handles_quota_exhaust
         )
         .await;
     let tq_id = proposed_q["data"]["task_id"].as_str().unwrap().to_owned();
-    for f in relay.drain(&fp_worker).unwrap() {
+    for f in drain_and_ack(&relay, project_id, &fp_worker) {
         let s: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
         worker.handle_inbound_frame(&s).await.unwrap();
     }
-    for f in relay.drain(&fp_obs).unwrap() {
+    for f in drain_and_ack(&relay, project_id, &fp_obs) {
         let s: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
         observer.handle_inbound_frame(&s).await.unwrap();
     }
-    assert!(relay.drain(&fp_backup).is_ok());
+    assert!(relay.drain_in(project_id, &fp_backup).is_ok());
 
     // Non-author replica (observer) receiving quota_exhausted does NOT mutate tasks or redirect.
     let obs_tel = sync::apply(

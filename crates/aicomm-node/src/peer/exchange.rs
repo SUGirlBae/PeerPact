@@ -53,6 +53,9 @@ pub struct PairingRequest {
     /// `owner/repo` for the contributor check.
     #[serde(default)]
     pub repo: Option<String>,
+    /// The joiner's optional local display alias.
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
 impl PairingRequest {
@@ -87,6 +90,9 @@ pub struct PairingResponse {
     pub role: String,
     /// The host's own GitHub layers, so the joiner can show both sides.
     pub github: GithubCheckWire,
+    /// The host's optional local display alias.
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
 impl PairingResponse {
@@ -236,6 +242,7 @@ pub fn host_answer(
         signature: hex::encode(signature),
         role: role.to_owned(),
         github: GithubCheckWire::from_check(&own_check),
+        display_name: None,
     })
 }
 
@@ -420,6 +427,7 @@ mod tests {
             identity: own.public(),
             github_username: None,
             repo: None,
+            display_name: None,
         }
     }
 
@@ -461,6 +469,7 @@ mod tests {
             identity: peer,
             github_username: None,
             repo: None,
+            display_name: None,
         };
         let established = host_complete(
             &driver.host,
@@ -500,6 +509,7 @@ mod tests {
             identity: joiner_public,
             github_username: None,
             repo: None,
+            display_name: None,
         };
         let mut established = host_complete(
             &driver.host,

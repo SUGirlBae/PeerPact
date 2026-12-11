@@ -120,6 +120,29 @@ impl PendingPairing {
         Self::start(code, project_id, own, peer_hint, now_ms, Spake2Side::Host)
     }
 
+    /// Rehydrate a persisted host-side session that has not answered a request yet,
+    /// preserving its original `expires_at_ms`, `attempts`, and `max_attempts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::NotPaired`] when the code is empty, and
+    /// [`ErrorCode::VersionUnsupported`] when it is not a valid pairing code.
+    pub fn restore_host(
+        code: &str,
+        project_id: &str,
+        own: &Identity,
+        peer_hint: &Fingerprint,
+        expires_at_ms: i64,
+        attempts: u32,
+        max_attempts: u32,
+    ) -> Result<Self, ErrorCode> {
+        let mut pending = Self::start(code, project_id, own, peer_hint, 0, Spake2Side::Host)?;
+        pending.expires_at_ms = expires_at_ms;
+        pending.attempts = attempts;
+        pending.max_attempts = max_attempts;
+        Ok(pending)
+    }
+
     /// Start a joiner-side session for `code`.
     ///
     /// # Errors
@@ -448,6 +471,11 @@ impl PairingSessions {
     pub fn prune(&mut self, now_ms: i64) {
         self.by_code
             .retain(|_, session| session.expires_at_ms > now_ms);
+    }
+
+    /// Iterate over all stored pairing sessions.
+    pub fn iter(&self) -> impl Iterator<Item = &PairingSession> {
+        self.by_code.values()
     }
 }
 

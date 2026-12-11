@@ -13,6 +13,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -26,6 +29,7 @@ import {
   resolvePort,
   run,
 } from './wait-event.mjs';
+import { controlAuthHeaders, resolveControlToken, resolveDataDir } from './lib/control-token.mjs';
 import { wrapPeerContent } from './lib/peer-content.mjs';
 
 const runFile = promisify(execFile);
@@ -70,15 +74,23 @@ function serve(handler) {
  * @returns {Promise<{ code: number, stdout: string }>} Exit code and stdout.
  */
 async function spawnHook(args, env = {}) {
+  const childEnv = { ...process.env, AI_COMM_CONTROL_TOKEN: '', ...env };
+  for (const [k, v] of Object.entries(childEnv)) {
+    if (v === undefined) delete childEnv[k];
+  }
   try {
-    const { stdout } = await runFile(process.execPath, [SCRIPT, ...args], {
-      env: { ...process.env, ...env },
+    const { stdout, stderr } = await runFile(process.execPath, [SCRIPT, ...args], {
+      env: childEnv,
       timeout: 20_000,
       windowsHide: true,
     });
-    return { code: 0, stdout };
+    return { code: 0, stdout, stderr };
   } catch (err) {
-    return { code: typeof err.code === 'number' ? err.code : -1, stdout: err.stdout ?? '' };
+    return {
+      code: typeof err.code === 'number' ? err.code : -1,
+      stdout: err.stdout ?? '',
+      stderr: err.stderr ?? '',
+    };
   }
 }
 
@@ -391,7 +403,9 @@ test('run_rejects_instead_of_throwing_synchronously', async () => {
   // `run` is the exported seam the tests above exercise through the process; a
   // rejection (not a throw) is what `main()` turns into `{}`.
   const port = await closedPort();
-  await assert.rejects(run({ mode: 'drain', since: null }, { port, host: '127.0.0.1' }));
+  await assert.rejects(
+    run({ mode: 'drain', since: null }, { port, host: '127.0.0.1', env: { AI_COMM_CONTROL_TOKEN: '' } }),
+  );
 });
 
 test('run_returns_the_bare_event_for_block_when_exactly_one_arrives', async () => {
@@ -401,7 +415,10 @@ test('run_returns_the_bare_event_for_block_when_exactly_one_arrives', async () =
   });
 
   try {
-    const out = await run({ mode: 'block', since: 5 }, { port: server.port, host: '127.0.0.1' });
+    const out = await run(
+      { mode: 'block', since: 5 },
+      { port: server.port, host: '127.0.0.1', env: { AI_COMM_CONTROL_TOKEN: '' } },
+    );
     assert.deepEqual(out, { id: 'e1', text: 'one event' });
   } finally {
     await server.close();
@@ -415,7 +432,10 @@ test('run_wraps_several_block_events_in_the_inject_envelope', async () => {
   });
 
   try {
-    const out = await run({ mode: 'block', since: null }, { port: server.port, host: '127.0.0.1' });
+    const out = await run(
+      { mode: 'block', since: null },
+      { port: server.port, host: '127.0.0.1', env: { AI_COMM_CONTROL_TOKEN: '' } },
+    );
     const message = out.injectSteps[0].systemMessage.systemMessage;
     assert.equal(count(message, CLOSE), 2);
   } finally {
@@ -509,7 +529,10 @@ test('arm_sends_json_content_type_and_valid_json_body', async () => {
   });
 
   try {
-    const out = await run({ mode: 'arm', since: null }, { port: server.port, host: '127.0.0.1' });
+    const out = await run(
+      { mode: 'arm', since: null },
+      { port: server.port, host: '127.0.0.1', env: { AI_COMM_CONTROL_TOKEN: '' } },
+    );
     assert.deepEqual(out, {});
     assert.equal(seen.length, 1);
     assert.equal(seen[0].method, 'POST');
@@ -667,5 +690,154 @@ test('drain_fail_open_when_ack_returns_429', async () => {
     assert.ok(out.injectSteps[0].systemMessage.systemMessage.includes('board.post #9\nhi'));
   } finally {
     await server.close();
+  }
+});
+
+test('control_token_resolver_precedence_and_headers', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-ctok-'));
+  try {
+    writeFileSync(path.join(dir, 'control.token'), '  disk-secret-tok  \n', 'utf8');
+
+    assert.equal(
+      resolveDataDir({ AI_COMM_DATA_DIR: '/custom/data', AI_COMM_HOME: '/custom/home', HOME: '/h' }),
+      '/custom/data',
+    );
+    assert.equal(
+      resolveDataDir({ AI_COMM_DATA_DIR: '  ', AI_COMM_HOME: '/custom/home', HOME: '/h' }),
+      '/custom/home',
+    );
+    assert.equal(
+      resolveDataDir({ USERPROFILE: 'C:\\Users\\alice', HOME: '/home/alice' }),
+      path.join('C:\\Users\\alice', '.aicomm'),
+    );
+    assert.equal(
+      resolveDataDir({ HOME: '/home/alice' }),
+      path.join('/home/alice', '.aicomm'),
+    );
+
+    assert.equal(
+      resolveControlToken({ token: '  explicit-tok ', env: { AI_COMM_CONTROL_TOKEN: 'env-tok' }, dataDir: dir }),
+      'explicit-tok',
+    );
+    assert.equal(
+      resolveControlToken({ token: '', env: { AI_COMM_CONTROL_TOKEN: 'env-tok' }, dataDir: dir }),
+      null,
+    );
+    assert.equal(
+      resolveControlToken({ env: { AI_COMM_CONTROL_TOKEN: ' env-tok ' }, dataDir: dir }),
+      'env-tok',
+    );
+    assert.equal(
+      resolveControlToken({ env: { AI_COMM_CONTROL_TOKEN: '' }, dataDir: dir }),
+      null,
+      'empty AI_COMM_CONTROL_TOKEN must opt out without reading disk',
+    );
+    assert.equal(
+      resolveControlToken({ env: { AI_COMM_DATA_DIR: dir } }),
+      'disk-secret-tok',
+    );
+    assert.equal(
+      resolveControlToken({ env: {}, dataDir: path.join(dir, 'missing') }),
+      null,
+    );
+
+    assert.deepEqual(controlAuthHeaders({ token: 'abc123' }), { Authorization: 'Bearer abc123' });
+    assert.deepEqual(controlAuthHeaders({ token: '' }), {});
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('wait_event_sends_bearer_token_from_env_and_control_token_file', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-wait-tok-'));
+  writeFileSync(path.join(dir, 'control.token'), 'file-token-value\n', 'utf8');
+  const seen = [];
+
+  const server = await serve((req, res) => {
+    seen.push({ method: req.method, url: req.url, auth: req.headers.authorization });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.url?.startsWith('/v1/events/pending')) {
+      res.end(JSON.stringify({ events: [{ kind: 'board.post', seq: 3, text: 'hello' }] }));
+      return;
+    }
+    if (req.url?.startsWith('/v1/events/next')) {
+      res.end(JSON.stringify({ event: { kind: 'board.post', seq: 4, text: 'block' } }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const envHook = await spawnHook(['--arm'], {
+      AI_COMM_PORT_MCP: String(server.port),
+      AI_COMM_HOST: '127.0.0.1',
+      AI_COMM_CONTROL_TOKEN: 'env-token-value',
+    });
+    assert.equal(envHook.code, 0);
+
+    const fileHook = await spawnHook(['--drain'], {
+      AI_COMM_PORT_MCP: String(server.port),
+      AI_COMM_HOST: '127.0.0.1',
+      AI_COMM_CONTROL_TOKEN: undefined,
+      AI_COMM_DATA_DIR: dir,
+    });
+    assert.equal(fileHook.code, 0);
+
+    const blockOut = await run(
+      { mode: 'block', since: 1 },
+      { port: server.port, host: '127.0.0.1', env: { AI_COMM_DATA_DIR: dir } },
+    );
+    assert.equal(blockOut.seq, 4);
+
+    assert.equal(seen[0].url, '/v1/events/arm');
+    assert.equal(seen[0].auth, 'Bearer env-token-value');
+    assert.equal(seen[1].url, '/v1/events/pending?cursor=auto&consumer=hook');
+    assert.equal(seen[1].auth, 'Bearer file-token-value');
+    assert.equal(seen[2].url, '/v1/events/ack');
+    assert.equal(seen[2].auth, 'Bearer file-token-value');
+    const blockReq = seen.find((r) => r.url.startsWith('/v1/events/next'));
+    assert.equal(blockReq.auth, 'Bearer file-token-value');
+
+    seen.length = 0;
+    await run(
+      { mode: 'drain', since: null },
+      { port: server.port, host: '127.0.0.1', env: { AI_COMM_DATA_DIR: dir } },
+    );
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].auth, 'Bearer file-token-value');
+    assert.equal(seen[1].url, '/v1/events/ack');
+    assert.equal(seen[1].auth, 'Bearer file-token-value');
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('wait_event_fails_open_on_401_and_403_without_leaking_token', async () => {
+  const secretToken = 'wait-secret-token-999';
+  for (const status of [401, 403]) {
+    const seenAuth = [];
+    const server = await serve((req, res) => {
+      seenAuth.push(req.headers.authorization);
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: status === 401 ? 'missing_control_token' : 'invalid_control_token' }));
+    });
+
+    try {
+      for (const mode of ['--arm', '--drain', '--block']) {
+        const res = await spawnHook([mode], {
+          AI_COMM_PORT_MCP: String(server.port),
+          AI_COMM_HOST: '127.0.0.1',
+          AI_COMM_CONTROL_TOKEN: secretToken,
+        });
+        assert.equal(res.code, 0, `${mode} HTTP ${status} must exit 0`);
+        assert.deepEqual(parseOne(res.stdout), {}, `${mode} HTTP ${status} must print {}`);
+        assert.equal(res.stdout.includes(secretToken), false);
+        assert.equal((res.stderr || '').includes(secretToken), false);
+      }
+      assert.ok(seenAuth.every((h) => h === `Bearer ${secretToken}`));
+    } finally {
+      await server.close();
+    }
   }
 });

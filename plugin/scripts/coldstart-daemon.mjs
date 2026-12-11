@@ -45,6 +45,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { buildAgentCommand, dispatchAgent } from './agent-dispatch.mjs';
+import { controlAuthHeaders } from './lib/control-token.mjs';
 import { stripControl, wrapPeerContent } from './lib/peer-content.mjs';
 
 const DEFAULT_QODER_MCP_CONFIG_PATH = path.resolve(
@@ -997,12 +998,16 @@ function writeCursorFile(cursorFile, since) {
   }
 }
 
-async function ackNodeCursor(host, port, since) {
+async function ackNodeCursor(host, port, since, authOptions = {}) {
   try {
     await httpRequest({
       method: 'POST',
       url: `http://${host}:${port}/v1/events/ack`,
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        ...controlAuthHeaders(authOptions),
+      },
       body: JSON.stringify({ seq: since }),
       timeoutMs: 2_000,
     });
@@ -1037,6 +1042,12 @@ export async function runLoop(options = {}) {
     return outcome;
   }
 
+  const authOpts = {
+    token: options.controlToken,
+    env,
+    dataDir: options.dataDir,
+  };
+
   let since = Number.isInteger(options.since) && options.since >= 0
     ? options.since
     : (cursorFile !== '' ? readCursorFile(cursorFile) : 0);
@@ -1049,7 +1060,10 @@ export async function runLoop(options = {}) {
       const response = await httpRequest({
         method: 'GET',
         url: `http://${host}:${port}/v1/events/next?since=${since}&timeout=${longPollS}`,
-        headers: { accept: 'application/json' },
+        headers: {
+          accept: 'application/json',
+          ...controlAuthHeaders(authOpts),
+        },
         timeoutMs: (longPollS * 1000) + 15_000,
       });
       if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
@@ -1077,7 +1091,7 @@ export async function runLoop(options = {}) {
     if (!holdForWorking && seq !== undefined && seq > since) {
       since = seq;
       if (cursorFile !== '') writeCursorFile(cursorFile, since);
-      if (ackCursor) await ackNodeCursor(host, port, since);
+      if (ackCursor) await ackNodeCursor(host, port, since, authOpts);
     }
 
     if (options.once === true) return last;

@@ -139,14 +139,6 @@ impl EventQueue {
             .collect()
     }
 
-    /// Remove and return every queued event.
-    pub fn drain(&self) -> Vec<Event> {
-        let Ok(mut queue) = self.inner.events.lock() else {
-            return Vec::new();
-        };
-        queue.drain(..).collect()
-    }
-
     /// How many events are queued.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -250,12 +242,17 @@ mod tests {
     }
 
     #[test]
-    fn drain_empties_the_queue() {
+    fn pending_advances_cursor_without_mutating_queue() {
         let queue = EventQueue::new();
         queue.push(event(1));
         queue.push(event(2));
-        assert_eq!(queue.drain().len(), 2);
-        assert!(queue.is_empty());
+        queue.push(event(3));
+        let first_page = queue.pending(0);
+        assert_eq!(first_page.len(), 3);
+        let cursor = first_page.last().map(|e| e.seq).unwrap_or(0);
+        assert_eq!(cursor, 3);
+        assert!(queue.pending(cursor).is_empty());
+        assert_eq!(queue.len(), 3);
     }
 
     #[tokio::test]

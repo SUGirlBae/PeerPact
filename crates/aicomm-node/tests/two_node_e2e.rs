@@ -24,8 +24,20 @@ use tower::ServiceExt;
 
 const PROJECT_ID: &str = "proj-e2e";
 
+fn drain_and_ack(relay: &Relay, project_id: &str, peer: &str) -> Vec<aicomm_relay::Forwarded> {
+    let frames = relay
+        .drain_in(project_id, peer)
+        .expect("drain relay mailbox");
+    if let Some(max_seq) = frames.iter().map(|f| f.delivery_seq).max() {
+        relay
+            .ack_in(project_id, peer, max_seq)
+            .expect("ack relay mailbox");
+    }
+    frames
+}
+
 /// Build a node with a fresh identity, its own SQLite store, and an in-process relay sink.
-async fn make_node(relay: &Relay) -> (Arc<Node>, tempfile::TempDir) {
+async fn make_node(relay: &Relay, project_id: &str) -> (Arc<Node>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Store::open(&dir.path().join("replica.db"))
         .await
@@ -42,7 +54,9 @@ async fn make_node(relay: &Relay) -> (Arc<Node>, tempfile::TempDir) {
         .expect("node"),
     );
     let fp = node.device_fp.clone();
-    relay.register(&fp).expect("register relay mailbox");
+    relay
+        .register_in(project_id, &fp)
+        .expect("register relay mailbox");
     let sink: Arc<dyn FrameSink> = Arc::new(InProcessRelaySink::new(relay.clone(), fp));
     node.set_sink(sink);
     (node, dir)
@@ -91,9 +105,7 @@ async fn pair_nodes(host: &Node, joiner: &Node, relay: &Relay, project_id: &str)
     assert!(mcp::is_ok(&join_r2), "pair_join round 2 failed: {join_r2}");
 
     // Round 2 submitted `PairingProof` to the host's mailbox through `InProcessRelaySink`.
-    let proof_frames = relay
-        .drain(&host.device_fp)
-        .expect("drain pairing proof from host mailbox");
+    let proof_frames = drain_and_ack(relay, project_id, &host.device_fp);
     assert_eq!(proof_frames.len(), 1, "expected one pairing proof frame");
     assert!(
         !String::from_utf8_lossy(&proof_frames[0].ciphertext).contains(&code),
@@ -107,7 +119,7 @@ async fn pair_nodes(host: &Node, joiner: &Node, relay: &Relay, project_id: &str)
     assert_eq!(joiner.peers_online(), 1, "joiner has established session");
     assert!(
         relay
-            .drain(&joiner.device_fp)
+            .drain_in(project_id, &joiner.device_fp)
             .expect("joiner mailbox")
             .is_empty(),
         "joiner mailbox starts clean after pairing"
@@ -155,8 +167,8 @@ fn assert_relay_opaque(relay: &Relay, ciphertext: &[u8], needle: &str) {
 #[tokio::test]
 async fn two_nodes_pair_and_exchange_sealed_board_messages_over_opaque_relay() {
     let relay = Relay::new();
-    let (host, _host_dir) = make_node(&relay).await;
-    let (joiner, _joiner_dir) = make_node(&relay).await;
+    let (host, _host_dir) = make_node(&relay, PROJECT_ID).await;
+    let (joiner, _joiner_dir) = make_node(&relay, PROJECT_ID).await;
 
     let _code = pair_nodes(&host, &joiner, &relay, PROJECT_ID).await;
 
@@ -170,15 +182,13 @@ async fn two_nodes_pair_and_exchange_sealed_board_messages_over_opaque_relay() {
         .await;
     assert!(mcp::is_ok(&posted), "host board_post failed: {posted}");
 
-    let to_joiner = relay
-        .drain(&joiner.device_fp)
-        .expect("drain joiner mailbox");
+    let to_joiner = drain_and_ack(&relay, PROJECT_ID, &joiner.device_fp);
     assert_eq!(to_joiner.len(), 1, "one sealed frame queued for joiner");
     assert_relay_opaque(&relay, &to_joiner[0].ciphertext, host_secret);
 
     let sealed_to_joiner: SealedFrame =
         serde_json::from_slice(&to_joiner[0].ciphertext).expect("decode sealed frame");
-    let (outsider, _outsider_dir) = make_node(&relay).await;
+    let (outsider, _outsider_dir) = make_node(&relay, PROJECT_ID).await;
     assert_ne!(sealed_to_joiner.ciphertext, host_secret.as_bytes());
     assert!(!sealed_to_joiner
         .ciphertext
@@ -234,7 +244,7 @@ async fn two_nodes_pair_and_exchange_sealed_board_messages_over_opaque_relay() {
         .await;
     assert!(mcp::is_ok(&replied), "joiner board_post failed: {replied}");
 
-    let to_host = relay.drain(&host.device_fp).expect("drain host mailbox");
+    let to_host = drain_and_ack(&relay, PROJECT_ID, &host.device_fp);
     assert_eq!(to_host.len(), 1, "one sealed reply queued for host");
     assert_relay_opaque(&relay, &to_host[0].ciphertext, joiner_secret);
 
@@ -272,8 +282,8 @@ async fn two_nodes_pair_and_exchange_sealed_board_messages_over_opaque_relay() {
 #[tokio::test]
 async fn wrong_pairing_code_fails_with_hash_mismatch() {
     let relay = Relay::new();
-    let (host, _host_dir) = make_node(&relay).await;
-    let (joiner, _joiner_dir) = make_node(&relay).await;
+    let (host, _host_dir) = make_node(&relay, PROJECT_ID).await;
+    let (joiner, _joiner_dir) = make_node(&relay, PROJECT_ID).await;
 
     let created = host
         .call(
@@ -320,8 +330,8 @@ async fn wrong_pairing_code_fails_with_hash_mismatch() {
 #[tokio::test]
 async fn revoked_peer_frames_are_rejected_with_peer_revoked() {
     let relay = Relay::new();
-    let (host, _host_dir) = make_node(&relay).await;
-    let (joiner, _joiner_dir) = make_node(&relay).await;
+    let (host, _host_dir) = make_node(&relay, PROJECT_ID).await;
+    let (joiner, _joiner_dir) = make_node(&relay, PROJECT_ID).await;
 
     let _code = pair_nodes(&host, &joiner, &relay, PROJECT_ID).await;
 
@@ -342,7 +352,7 @@ async fn revoked_peer_frames_are_rejected_with_peer_revoked() {
         .await;
     assert!(mcp::is_ok(&post));
 
-    let forwarded = relay.drain(&host.device_fp).expect("drain host mailbox");
+    let forwarded = drain_and_ack(&relay, PROJECT_ID, &host.device_fp);
     assert_eq!(forwarded.len(), 1);
     let sealed: SealedFrame =
         serde_json::from_slice(&forwarded[0].ciphertext).expect("decode sealed frame");

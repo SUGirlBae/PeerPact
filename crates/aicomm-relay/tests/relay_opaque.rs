@@ -27,8 +27,8 @@ fn ciphertext_looking_body() -> Vec<u8> {
 #[test]
 fn relay_never_sees_plaintext() {
     let relay = Relay::new();
-    relay.register("alice").expect("alice");
-    relay.register("bob").expect("bob");
+    relay.register_in("project-1", "alice").expect("alice");
+    relay.register_in("project-1", "bob").expect("bob");
 
     let frame = ciphertext_looking_body();
     let forwarded = relay
@@ -62,8 +62,8 @@ fn relay_never_sees_plaintext() {
 #[test]
 fn replay_rejected() {
     let relay = Relay::new();
-    relay.register("alice").expect("alice");
-    relay.register("bob").expect("bob");
+    relay.register_in("project-1", "alice").expect("alice");
+    relay.register_in("project-1", "bob").expect("bob");
 
     relay
         .submit("project-1", "alice", "bob", 42, b"sealed-one")
@@ -89,7 +89,7 @@ fn replay_rejected() {
     assert!(matches!(stale, RelayError::Replay { .. }));
 
     // Only the original frame is waiting for bob.
-    let drained = relay.drain("bob").expect("drain");
+    let drained = relay.drain_in("project-1", "bob").expect("drain");
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].watermark, 42);
 
@@ -105,13 +105,13 @@ fn replay_rejected() {
 #[test]
 fn a_forwarded_frame_carries_no_identity_beyond_routing() {
     let relay = Relay::new();
-    relay.register("alice").expect("alice");
-    relay.register("bob").expect("bob");
+    relay.register_in("project-1", "alice").expect("alice");
+    relay.register_in("project-1", "bob").expect("bob");
     relay
         .submit("project-1", "alice", "bob", 1, b"sealed")
         .expect("accepted");
 
-    let drained = relay.drain("bob").expect("drain");
+    let drained = relay.drain_in("project-1", "bob").expect("drain");
     let frame = drained.first().expect("one frame");
     let json = serde_json::to_string(frame).expect("json");
 
@@ -129,8 +129,8 @@ fn a_forwarded_frame_carries_no_identity_beyond_routing() {
 fn the_log_is_populated_by_real_traffic() {
     // Guards against the opacity test passing because the log is empty.
     let relay = Relay::new();
-    relay.register("alice").expect("alice");
-    relay.register("bob").expect("bob");
+    relay.register_in("project-1", "alice").expect("alice");
+    relay.register_in("project-1", "bob").expect("bob");
     relay
         .submit("project-1", "alice", "bob", 1, b"sealed")
         .expect("accepted");
@@ -142,30 +142,52 @@ fn the_log_is_populated_by_real_traffic() {
 #[test]
 fn an_empty_payload_is_refused_before_it_reaches_a_mailbox() {
     let relay = Relay::new();
-    relay.register("alice").expect("alice");
-    relay.register("bob").expect("bob");
+    relay.register_in("project-1", "alice").expect("alice");
+    relay.register_in("project-1", "bob").expect("bob");
     assert_eq!(
         relay.submit("project-1", "alice", "bob", 1, b""),
         Err(RelayError::Empty)
     );
-    assert!(relay.drain("bob").expect("drain").is_empty());
+    assert!(relay
+        .drain_in("project-1", "bob")
+        .expect("drain")
+        .is_empty());
 }
 
 #[test]
-fn watermarks_do_not_leak_across_projects() {
+fn watermarks_and_mailboxes_do_not_leak_across_projects() {
     let relay = Relay::new();
-    relay.register("alice").expect("alice");
-    relay.register("bob").expect("bob");
+    relay.register_in("project-1", "alice").expect("p1 alice");
+    relay.register_in("project-1", "bob").expect("p1 bob");
+    relay.register_in("project-2", "alice").expect("p2 alice");
+    relay.register_in("project-2", "bob").expect("p2 bob");
 
     relay
-        .submit("project-1", "alice", "bob", 100, b"sealed")
+        .submit("project-1", "alice", "bob", 100, b"sealed-p1")
         .expect("p1");
-    // A second project starts its own count, so a fresh project is not stalled by
-    // another project's high watermark.
+    // A second project starts its own count and its own mailbox, so a fresh
+    // project is neither stalled by another project's watermark nor able to see its frames.
     relay
-        .submit("project-2", "alice", "bob", 1, b"sealed")
+        .submit("project-2", "alice", "bob", 1, b"sealed-p2")
         .expect("p2");
 
     assert_eq!(relay.watermark("project-1", "alice"), 100);
     assert_eq!(relay.watermark("project-2", "alice"), 1);
+
+    let p1_frames = relay.drain_in("project-1", "bob").expect("p1 drain");
+    let p2_frames = relay.drain_in("project-2", "bob").expect("p2 drain");
+    assert_eq!(p1_frames.len(), 1);
+    assert_eq!(p1_frames[0].ciphertext, b"sealed-p1");
+    assert_eq!(p2_frames.len(), 1);
+    assert_eq!(p2_frames[0].ciphertext, b"sealed-p2");
+
+    assert_eq!(relay.ack_in("project-1", "bob", 1).expect("ack p1"), 1);
+    assert!(relay
+        .drain_in("project-1", "bob")
+        .expect("p1 empty")
+        .is_empty());
+    assert_eq!(
+        relay.drain_in("project-2", "bob").expect("p2 intact").len(),
+        1
+    );
 }

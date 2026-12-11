@@ -26,14 +26,9 @@ use aicomm_proto::{ErrorCode, ProtoError};
 
 use crate::config::{glob_match, SyncConfig};
 
-/// The seven characters Windows forbids in a filename.
-pub const WINDOWS_FORBIDDEN: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
-
-/// Reserved device names on Windows, in every case, with or without extension.
-pub const WINDOWS_RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
+pub use aicomm_proto::{
+    is_windows_reserved, normalize_portable_segments, WINDOWS_FORBIDDEN, WINDOWS_RESERVED,
+};
 
 /// Default maximum path length before a warning is warranted (Windows' legacy
 /// `MAX_PATH`, including the root).
@@ -92,119 +87,18 @@ pub fn validate_rel_path(binding_root: &Path, rel_path: &str) -> Result<PathBuf,
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::PathEscape`] for traversal, absolute paths, drive
-/// letters and UNC prefixes; [`ErrorCode::PathConflict`] for a Windows reserved
-/// name or a forbidden character; [`ErrorCode::SymlinkRefused`] when a symlink is
-/// met and the policy refuses them. An empty path is also a `PathEscape`.
+/// Returns [`ErrorCode::PathEscape`] for empty paths, traversal (`..`),
+/// absolute paths, or paths that normalize to empty; [`ErrorCode::PathConflict`]
+/// for NUL/control characters, `\`, `:`, [`WINDOWS_FORBIDDEN`] characters, pure
+/// dot/space segments, [`WINDOWS_RESERVED`] names, or trailing dots/spaces when
+/// `trim_trailing` is `false`; [`ErrorCode::SymlinkRefused`] when a symlink is
+/// met and the policy refuses them.
 pub fn validate_rel_path_with(
     binding_root: &Path,
     rel_path: &str,
     policy: &PathPolicy,
 ) -> Result<PathBuf, ProtoError> {
-    if rel_path.is_empty() {
-        return Err(ProtoError::new(
-            ErrorCode::PathEscape,
-            "path is empty".to_owned(),
-        ));
-    }
-    if rel_path.contains('\0') {
-        return Err(ProtoError::new(
-            ErrorCode::PathConflict,
-            "path contains a NUL byte".to_owned(),
-        ));
-    }
-    // Windows separators are not separators in a POSIX relative path: a backslash
-    // in a synced path means the sender and receiver disagree about where the
-    // directory ends.
-    if rel_path.contains('\\') {
-        return Err(ProtoError::new(
-            ErrorCode::PathConflict,
-            format!("path {rel_path} contains a backslash"),
-        ));
-    }
-    if rel_path.starts_with('/') {
-        return Err(ProtoError::new(
-            ErrorCode::PathEscape,
-            format!("path {rel_path} is absolute"),
-        ));
-    }
-    // `C:` or `C:/...` or a stray `:` anywhere is a drive or an alternate data
-    // stream on Windows.
-    if rel_path.contains(':') {
-        return Err(ProtoError::new(
-            ErrorCode::PathConflict,
-            format!("path {rel_path} contains a colon"),
-        ));
-    }
-
-    let mut cleaned = Vec::new();
-    for raw_part in rel_path.split('/') {
-        // `..` and `.` must be classified before any trailing-dot trimming, or
-        // `..` trims to the empty string and disappears from the path.
-        if raw_part == "." {
-            continue;
-        }
-        if raw_part == ".." {
-            return Err(ProtoError::new(
-                ErrorCode::PathEscape,
-                format!("path {rel_path} contains a parent reference"),
-            ));
-        }
-
-        let trimmed = raw_part.trim_end_matches(['.', ' ']);
-        let was_trimmed = trimmed.len() != raw_part.len();
-        // A segment of nothing but dots and spaces (`...`, ` . `) carries no
-        // name at all once trimmed, and must not become a silently skipped
-        // directory.
-        if trimmed.is_empty() {
-            if raw_part.is_empty() {
-                // `a//b` collapses; a leading empty part was already refused.
-                continue;
-            }
-            return Err(ProtoError::new(
-                ErrorCode::PathConflict,
-                format!("path segment '{raw_part}' names nothing after trimming"),
-            ));
-        }
-        let part = if policy.trim_trailing {
-            trimmed
-        } else {
-            raw_part
-        };
-
-        if !policy.trim_trailing && was_trimmed {
-            return Err(ProtoError::new(
-                ErrorCode::PathConflict,
-                format!("path segment '{raw_part}' ends with a dot or space"),
-            ));
-        }
-        if part.chars().any(|c| c.is_control()) {
-            return Err(ProtoError::new(
-                ErrorCode::PathConflict,
-                format!("path segment '{raw_part}' contains a control character"),
-            ));
-        }
-        if part.chars().any(|c| WINDOWS_FORBIDDEN.contains(&c)) {
-            return Err(ProtoError::new(
-                ErrorCode::PathConflict,
-                format!("path segment '{raw_part}' contains a character Windows forbids"),
-            ));
-        }
-        if is_windows_reserved(part) {
-            return Err(ProtoError::new(
-                ErrorCode::PathConflict,
-                format!("path segment '{raw_part}' is a reserved device name on Windows"),
-            ));
-        }
-        cleaned.push(part.to_owned());
-    }
-
-    if cleaned.is_empty() {
-        return Err(ProtoError::new(
-            ErrorCode::PathEscape,
-            format!("path {rel_path} names nothing"),
-        ));
-    }
+    let cleaned = normalize_portable_segments(rel_path, policy.trim_trailing)?;
 
     let mut resolved = binding_root.to_path_buf();
     for part in &cleaned {
@@ -235,7 +129,7 @@ pub fn validate_rel_path_with(
 
 /// Walk the existing prefix of `cleaned` under `root`, returning the first
 /// symlink it meets.
-fn first_symlink(root: &Path, cleaned: &[String]) -> Option<PathBuf> {
+fn first_symlink(root: &Path, cleaned: &[&str]) -> Option<PathBuf> {
     let mut current = root.to_path_buf();
     for part in cleaned {
         current.push(part);
@@ -247,18 +141,6 @@ fn first_symlink(root: &Path, cleaned: &[String]) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Whether `segment` is a reserved Windows device name, with or without an
-/// extension.
-#[must_use]
-pub fn is_windows_reserved(segment: &str) -> bool {
-    let stem = match segment.split_once('.') {
-        Some((stem, _)) => stem,
-        None => segment,
-    };
-    let upper = stem.to_ascii_uppercase();
-    WINDOWS_RESERVED.contains(&upper.as_str())
 }
 
 /// Refuse a manifest whose paths collide case-insensitively.
@@ -349,7 +231,14 @@ pub fn is_secret_path(resolved_path: &Path, config: &SyncConfig) -> bool {
         return true;
     }
     let basename = rel_str.rsplit('/').next().unwrap_or(&rel_str);
-    if basename == ".env" || basename.starts_with(".env.") {
+    let lower_base = basename.to_ascii_lowercase();
+    let lower_rel = rel_str.to_ascii_lowercase();
+    if lower_base == ".env"
+        || lower_base.starts_with(".env.")
+        || aicomm_proto::DEFAULT_SECRET_PATTERNS
+            .iter()
+            .any(|pat| glob_match(pat, &lower_base) || glob_match(pat, &lower_rel))
+    {
         return true;
     }
     config.secrets.patterns.iter().any(|pat| {
@@ -574,6 +463,76 @@ mod tests {
             assert!(!is_secret_path(&normalized, &cfg), "{safe} must be allowed");
             let resolved = validate_rel_path(root, safe).unwrap();
             assert!(!is_secret_path(&resolved, &cfg), "{safe} must be allowed");
+        }
+    }
+
+    #[test]
+    fn parity_with_canonical_lease_key() {
+        let root = Path::new("/tmp/ws");
+        let cfg = SyncConfig::default();
+
+        let parity_errors = [
+            ("../x", ErrorCode::PathEscape),
+            ("/abs", ErrorCode::PathEscape),
+            ("", ErrorCode::PathEscape),
+            (".", ErrorCode::PathEscape),
+            (".. /foo", ErrorCode::PathEscape),
+            ("a\\b", ErrorCode::PathConflict),
+            ("C:x", ErrorCode::PathConflict),
+            ("CON", ErrorCode::PathConflict),
+            ("NUL.txt", ErrorCode::PathConflict),
+            ("a<b>c", ErrorCode::PathConflict),
+            ("...", ErrorCode::PathConflict),
+            ("a/.../b", ErrorCode::PathConflict),
+            ("a\0b", ErrorCode::PathConflict),
+            ("a\nb", ErrorCode::PathConflict),
+            ("a\x1fb", ErrorCode::PathConflict),
+        ];
+        for (raw, expected) in parity_errors {
+            assert_eq!(code(root, raw), expected, "validate_rel_path({raw:?})");
+            assert_eq!(
+                normalize_rel_path(raw).unwrap_err().code,
+                expected,
+                "normalize_rel_path({raw:?})"
+            );
+            assert_eq!(
+                aicomm_proto::canonical_lease_key(raw).unwrap_err().code,
+                expected,
+                "canonical_lease_key({raw:?})"
+            );
+        }
+
+        for (raw, canonical) in [
+            ("src/foo.rs.", "src/foo.rs"),
+            ("./src//foo.rs", "src/foo.rs"),
+        ] {
+            assert_eq!(validate_rel_path(root, raw).unwrap(), root.join(canonical));
+            assert_eq!(normalize_rel_path(raw).unwrap(), Path::new(canonical));
+            assert_eq!(aicomm_proto::canonical_lease_key(raw).unwrap(), canonical);
+        }
+
+        for secret_or_internal in [
+            ".git/config",
+            ".aicomm/id",
+            ".env",
+            "secrets.pem",
+            "id_rsa",
+            ".npmrc",
+            ".pypirc",
+            "credentials.json",
+        ] {
+            let norm = normalize_rel_path(secret_or_internal).unwrap();
+            assert!(
+                is_git_internal_path(&norm) || is_secret_path(&norm, &cfg),
+                "{secret_or_internal} must be blocked by path_policy"
+            );
+            assert_eq!(
+                aicomm_proto::canonical_lease_key(secret_or_internal)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ConsentRequired,
+                "canonical_lease_key({secret_or_internal:?})"
+            );
         }
     }
 }

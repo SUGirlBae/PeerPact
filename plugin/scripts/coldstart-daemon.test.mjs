@@ -17,7 +17,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 
 import {
@@ -862,6 +862,7 @@ test('e2e_a_priority_event_creates_one_tagged_conversation', async () => {
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'csrf',
         AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+        AI_COMM_CONTROL_TOKEN: '',
       },
       limiter: new ColdstartLimiter(),
       log: (record) => logged.push(record),
@@ -918,6 +919,7 @@ test('e2e_a_non_priority_event_creates_nothing_and_advances_the_cursor', async (
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'csrf',
         AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+        AI_COMM_CONTROL_TOKEN: '',
       },
       limiter: new ColdstartLimiter(),
       log: () => undefined,
@@ -961,6 +963,7 @@ test('e2e_the_daemon_refuses_to_wake_a_second_time_for_the_same_peer', async () 
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'csrf',
         AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+        AI_COMM_CONTROL_TOKEN: '',
       },
       limiter: clocked,
       log: () => undefined,
@@ -973,6 +976,7 @@ test('e2e_the_daemon_refuses_to_wake_a_second_time_for_the_same_peer', async () 
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'csrf',
         AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+        AI_COMM_CONTROL_TOKEN: '',
       },
       limiter: clocked,
       log: () => undefined,
@@ -1002,6 +1006,7 @@ test('e2e_a_dead_node_backs_off_instead_of_exiting', async () => {
     env: {
       ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
       ANTIGRAVITY_CSRF_TOKEN: 'csrf',
+      AI_COMM_CONTROL_TOKEN: '',
     },
     limiter: new ColdstartLimiter(),
     sleep: async (ms) => {
@@ -1027,7 +1032,7 @@ test('e2e_disabled_never_polls_v1_events', async () => {
     const outcome = await runLoop({
       once: true,
       port: server.port,
-      env: { AI_COMM_COLDSTART: 'off' },
+      env: { AI_COMM_COLDSTART: 'off', AI_COMM_CONTROL_TOKEN: '' },
       log: () => undefined,
     });
     assert.equal(outcome.reason, 'disabled');
@@ -1062,7 +1067,7 @@ test('the_cli_entrypoint_is_a_noop_with_coldstart_disabled', async () => {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
       cwd: path.dirname(script),
-      env: { ...process.env, AI_COMM_COLDSTART: 'off' },
+      env: { ...process.env, AI_COMM_COLDSTART: 'off', AI_COMM_CONTROL_TOKEN: '' },
     });
     let stdout = '';
     let stderr = '';
@@ -1353,6 +1358,7 @@ test('g6_cursor_holds_on_conversation_working_and_persists_with_opt_in_cursor_fi
       ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
       ANTIGRAVITY_CSRF_TOKEN: 'csrf',
       AI_COMM_COLDSTART_ACTIVE_CHECK: 'require',
+      AI_COMM_CONTROL_TOKEN: '',
     };
     const limiter = new ColdstartLimiter();
 
@@ -1430,6 +1436,7 @@ test('f3_env_ai_comm_cursor_file_persists_when_options_env_is_omitted', async ()
     ANTIGRAVITY_LS_ADDRESS: process.env.ANTIGRAVITY_LS_ADDRESS,
     ANTIGRAVITY_CSRF_TOKEN: process.env.ANTIGRAVITY_CSRF_TOKEN,
     AI_COMM_COLDSTART_ACTIVE_CHECK: process.env.AI_COMM_COLDSTART_ACTIVE_CHECK,
+    AI_COMM_CONTROL_TOKEN: process.env.AI_COMM_CONTROL_TOKEN,
   };
 
   try {
@@ -1439,6 +1446,7 @@ test('f3_env_ai_comm_cursor_file_persists_when_options_env_is_omitted', async ()
     process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${server.port}`;
     process.env.ANTIGRAVITY_CSRF_TOKEN = 'csrf';
     process.env.AI_COMM_COLDSTART_ACTIVE_CHECK = 'off';
+    process.env.AI_COMM_CONTROL_TOKEN = '';
 
     const limiter = new ColdstartLimiter();
     const first = await runLoop({ once: true, port: server.port, limiter, log: () => undefined });
@@ -1730,4 +1738,109 @@ test('gate_c_day_limit_remains_20_even_with_tiny_active_workflow_cooldown', asyn
   });
   assert.equal(twentyFirst.status, 'skipped');
   assert.equal(twentyFirst.reason, 'rate-limited:day');
+});
+
+test('run_loop_sends_control_token_on_node_poll_and_ack_but_not_host_rpc', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-cs-tok-'));
+  writeFileSync(path.join(dir, 'control.token'), 'cs-disk-token\n', 'utf8');
+
+  const server = await startServer((req) => {
+    if (req.url?.startsWith('/v1/events/next')) {
+      return { body: { event: event({ kind: 'task.propose', seq: 81, body: 'auth check' }) } };
+    }
+    if (req.url === '/v1/events/ack') return { body: { ok: true } };
+    if (req.url === CREATE_CONVERSATION_PATH) return { body: { conversationId: 'conv-auth' } };
+    return { status: 404, body: {} };
+  });
+
+  try {
+    const out1 = await runLoop({
+      once: true,
+      port: server.port,
+      since: 0,
+      ackCursor: true,
+      env: {
+        AI_COMM_LOCAL_NAME: 'mai-laptop',
+        AI_COMM_LOCAL_FP: '3f9a1c2b',
+        ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
+        ANTIGRAVITY_CSRF_TOKEN: 'host-csrf',
+        AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+        AI_COMM_CONTROL_TOKEN: 'cs-env-token',
+      },
+      limiter: new ColdstartLimiter(),
+      log: () => undefined,
+    });
+    assert.equal(out1.status, 'woken');
+
+    const poll1 = server.requests.find((r) => r.url.startsWith('/v1/events/next'));
+    const ack1 = server.requests.find((r) => r.url === '/v1/events/ack');
+    const host1 = server.requests.find((r) => r.url === CREATE_CONVERSATION_PATH);
+    assert.equal(poll1.headers.authorization, 'Bearer cs-env-token');
+    assert.equal(ack1.headers.authorization, 'Bearer cs-env-token');
+    assert.equal(host1.headers.authorization, undefined);
+    assert.equal(host1.headers['x-antigravity-csrf-token'], 'host-csrf');
+
+    server.requests.length = 0;
+    const out2 = await runLoop({
+      once: true,
+      port: server.port,
+      since: 0,
+      ackCursor: true,
+      env: {
+        AI_COMM_LOCAL_NAME: 'mai-laptop',
+        AI_COMM_LOCAL_FP: '3f9a1c2b',
+        ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
+        ANTIGRAVITY_CSRF_TOKEN: 'host-csrf',
+        AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
+        AI_COMM_DATA_DIR: dir,
+      },
+      limiter: new ColdstartLimiter(),
+      log: () => undefined,
+    });
+    assert.equal(out2.status, 'woken');
+
+    const poll2 = server.requests.find((r) => r.url.startsWith('/v1/events/next'));
+    const ack2 = server.requests.find((r) => r.url === '/v1/events/ack');
+    assert.equal(poll2.headers.authorization, 'Bearer cs-disk-token');
+    assert.equal(ack2.headers.authorization, 'Bearer cs-disk-token');
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('run_loop_handles_401_and_403_cleanly_without_leaking_token', async () => {
+  const secretToken = 'coldstart-secret-token-xyz';
+  for (const status of [401, 403]) {
+    const server = await startServer(() => ({
+      status,
+      body: { ok: false, error: status === 401 ? 'missing_control_token' : 'invalid_control_token' },
+    }));
+    const logs = [];
+    try {
+      const out = await runLoop({
+        once: false,
+        maxIterations: 2,
+        port: server.port,
+        since: 0,
+        env: {
+          AI_COMM_CONTROL_TOKEN: secretToken,
+        },
+        sleep: async () => undefined,
+        log: (record) => logs.push(record),
+      });
+      assert.equal(out.status, 'noop');
+      assert.equal(out.reason, 'no-event');
+      assert.equal(logs.length, 2);
+      for (const entry of logs) {
+        assert.equal(entry.event, 'coldstart.poll_error');
+        assert.equal(entry.detail, `HTTP ${status}`);
+        assert.equal(JSON.stringify(entry).includes(secretToken), false);
+      }
+      assert.equal(server.requests.length, 2);
+      assert.ok(server.requests.every((r) => r.headers.authorization === `Bearer ${secretToken}`));
+    } finally {
+      await server.close();
+    }
+  }
 });

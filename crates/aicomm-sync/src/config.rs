@@ -13,20 +13,7 @@ use serde::{Deserialize, Serialize};
 /// The name of the config file at the workspace root.
 pub const CONFIG_FILE: &str = ".aicomm-sync.toml";
 
-/// Secret patterns that are excluded unless the operator explicitly re-includes
-/// them. `.env` itself stays excluded even then.
-pub const DEFAULT_SECRET_PATTERNS: [&str; 10] = [
-    ".env",
-    ".env.*",
-    "*.pem",
-    "*.key",
-    "*.p12",
-    "*.pfx",
-    "id_rsa",
-    "id_ed25519",
-    ".aicomm/identity.key",
-    "*.keystore",
-];
+pub use aicomm_proto::{glob_match, DEFAULT_SECRET_PATTERNS};
 
 /// Patterns excluded from every sync, whatever the secrets policy says.
 ///
@@ -134,7 +121,8 @@ impl SyncConfig {
         }
         if self.secrets.include {
             let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
-            if basename == ".env" || basename.starts_with(".env.") {
+            let lower = basename.to_ascii_lowercase();
+            if lower == ".env" || lower.starts_with(".env.") {
                 return true;
             }
         }
@@ -176,52 +164,6 @@ impl SyncConfig {
         }
         false
     }
-}
-
-/// A tiny glob matcher supporting `*` and `?` only.
-///
-/// That is deliberate: a full glob engine would let a config author write a
-/// pattern with surprising backtracking behaviour, and the patterns this project
-/// needs are all of the `*.ext` and `dir/` shape.
-#[must_use]
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let mut p = 0usize;
-    let mut t = 0usize;
-    let mut star: Option<usize> = None;
-    let mut match_after_star = 0usize;
-
-    while t < text.len() {
-        match (pattern.get(p), text.get(t)) {
-            (Some('*'), _) => {
-                star = Some(p);
-                match_after_star = t;
-                p += 1;
-            }
-            (Some('?'), Some(_)) => {
-                p += 1;
-                t += 1;
-            }
-            (Some(pc), Some(tc)) if pc == tc => {
-                p += 1;
-                t += 1;
-            }
-            _ => match star {
-                Some(star_p) => {
-                    p = star_p + 1;
-                    match_after_star += 1;
-                    t = match_after_star;
-                }
-                None => return false,
-            },
-        }
-    }
-
-    while pattern.get(p) == Some(&'*') {
-        p += 1;
-    }
-    p == pattern.len()
 }
 
 /// Read `.aicomm-sync.toml` from `root`, falling back to the defaults when the
@@ -310,6 +252,10 @@ mod tests {
         assert!(config.is_excluded(".env.local"));
         assert!(config.is_excluded("certs/server.pem"));
         assert!(config.is_excluded("id_rsa"));
+        assert!(config.is_excluded(".npmrc"));
+        assert!(config.is_excluded(".pypirc"));
+        assert!(config.is_excluded("credentials.json"));
+        assert!(config.is_excluded("sub/credentials.json"));
     }
 
     #[test]

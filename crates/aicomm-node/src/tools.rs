@@ -52,6 +52,23 @@ use crate::peer::sync::{self, InboundOutcome};
 use crate::rate_limit::{RateLimiter, MSG_PER_HOUR_PER_PROJECT, MSG_PER_MIN_PER_PEER};
 use crate::workflow::{self, GoalCreateParams, SubtaskPlan, WorkflowRunParams};
 
+/// Maximum inline blob size (64 KiB) supported by `ai_comm_file_send` and `ai_comm_sync_now`.
+pub const INLINE_BLOB_LIMIT: usize = 64 * 1024;
+
+const KEY_PAIR_HOST_SESSIONS: &str = "pair.host_sessions.v1";
+const KEY_PAIR_HOST_REQUEST: &str = "pair.host_request.v1";
+const KEY_PAIR_JOINER_RESPONSE: &str = "pair.joiner_response.v1";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedHostSession {
+    code: String,
+    project_id: String,
+    role: String,
+    expires_at_ms: i64,
+    attempts: u32,
+    max_attempts: u32,
+}
+
 /// The node's bind addresses (spec §4.5, G5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ports {
@@ -139,6 +156,8 @@ struct PeerState {
     pending: Option<PendingPairing>,
     /// The pairing sessions this node minted, keyed by code.
     codes: PairingSessions,
+    /// Role granted per minted pairing code (keyed by code).
+    code_roles: HashMap<String, String>,
     /// The pairing request a host is midway through answering.
     host_request: Option<PairingRequest>,
     /// The role this node will grant the next joiner.
@@ -162,6 +181,7 @@ impl Default for PeerState {
             sessions: HashMap::new(),
             pending: None,
             codes: PairingSessions::new(),
+            code_roles: HashMap::new(),
             host_request: None,
             // A joiner is never granted ownership: the host decides, and the safe
             // default for a peer nobody has vetted is the weakest role.
@@ -188,6 +208,14 @@ struct PeerCell {
     listening: AtomicBool,
     /// The sequence counter for outbound frames.
     frame_seq: AtomicU64,
+    /// Wakeup signal when active pairing/project scopes change for the relay client.
+    relay_projects_notify: Arc<tokio::sync::Notify>,
+    /// Per-peer 1 Hz outbox retry cooldown deadlines (epoch ms).
+    outbox_retry_until_ms: Mutex<HashMap<String, i64>>,
+    /// Reset SQLite `next_attempt_at` backoff on the next flush after `set_sink`.
+    outbox_reset_backoff: AtomicBool,
+    /// Serializes `flush_outbox` passes so two callers never race on outbox rows or watermarks.
+    outbox_flush_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for PeerCell {
@@ -199,6 +227,10 @@ impl Default for PeerCell {
             transport: Mutex::new((TransportState::OfflineOutbox, None)),
             listening: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
+            relay_projects_notify: Arc::new(tokio::sync::Notify::new()),
+            outbox_retry_until_ms: Mutex::new(HashMap::new()),
+            outbox_reset_backoff: AtomicBool::new(false),
+            outbox_flush_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -328,6 +360,63 @@ impl Node {
         self.identity.public()
     }
 
+    /// This node's 32-byte Ed25519 signing secret for relay proof-of-possession.
+    #[must_use]
+    pub fn signing_secret_bytes(&self) -> [u8; 32] {
+        self.identity.signing_secret_bytes()
+    }
+
+    pub(crate) fn relay_projects_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.peer.relay_projects_notify)
+    }
+
+    pub(crate) fn notify_relay_projects(&self) {
+        self.peer.relay_projects_notify.notify_one();
+    }
+
+    /// All active project scopes this node should register and listen for on the relay.
+    #[must_use]
+    pub fn active_relay_projects(&self) -> Vec<String> {
+        let mut projects = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |p: &str| {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                projects.push(trimmed.to_owned());
+            }
+        };
+        push("default");
+        let now = aicomm_store::now_ms();
+        if let Ok(state) = self.peer.state.lock() {
+            for session in state.sessions.values() {
+                if session.state == SessionState::Established {
+                    push(&session.project_id);
+                }
+            }
+            for code in state.codes.iter() {
+                if code.is_live(now) {
+                    push(&code.project_id);
+                }
+            }
+            if let Some(ref pending) = state.pending {
+                if pending.is_live(now) {
+                    push(&pending.project_id);
+                }
+            }
+        }
+        projects
+    }
+
+    async fn local_display_name(&self) -> Option<String> {
+        self.store
+            .get_local("alias")
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     /// The workspace root, read fresh from the lock.
     ///
     /// A clone rather than a guard: every caller would otherwise hold a read lock
@@ -410,6 +499,10 @@ impl Node {
         if let Ok(mut guard) = self.peer.sink.lock() {
             *guard = Some(sink);
         }
+        if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+            cooldowns.clear();
+        }
+        self.peer.outbox_reset_backoff.store(true, Ordering::SeqCst);
     }
 
     /// The installed outbound transport, if any.
@@ -552,7 +645,7 @@ impl Node {
 
         match name {
             "ai_comm_status" => self.status(),
-            "ai_comm_pair_create" => self.pair_create(args),
+            "ai_comm_pair_create" => self.pair_create(args).await,
             "ai_comm_pair_join" => self.pair_join(args).await,
             "ai_comm_pair_approve" => self.pair_approve(args).await,
             "ai_comm_pair_revoke" => self.pair_revoke(args).await,
@@ -633,7 +726,7 @@ impl Node {
         }))
     }
 
-    fn pair_create(&self, args: &Value) -> Value {
+    async fn pair_create(&self, args: &Value) -> Value {
         if let Err(code) = self.kill_switch.guard() {
             return mcp::err(code, "kill switch is engaged");
         }
@@ -679,10 +772,22 @@ impl Node {
         };
         let mut body = session.summary();
         if let Ok(mut state) = self.peer.state.lock() {
+            state.codes.prune(now);
             state.codes.insert(session);
+            state
+                .code_roles
+                .insert(code.as_str().to_owned(), role.clone());
             state.pending = Some(pending);
             state.next_role = role.clone();
+            state.host_request = None;
         }
+        if let Err(err) = self.clear_local_key(KEY_PAIR_HOST_REQUEST).await {
+            return store_error(err);
+        }
+        if let Err(err) = self.persist_host_sessions().await {
+            return store_error(err);
+        }
+        self.notify_relay_projects();
         if let Some(object) = body.as_object_mut() {
             object.insert("spake2_share".to_owned(), Value::String(own_share));
             object.insert("role".to_owned(), Value::String(role));
@@ -693,8 +798,8 @@ impl Node {
             object.insert(
                 "note".to_owned(),
                 Value::String(
-                    "read the code out of band; the joiner sends spake2_share and identity \
-                     to /v1/pair/request, and this node answers with its own share"
+                    "read the code out of band; the joiner runs ai_comm_pair_join and sends \
+                     its PairingRequest over the relay, and this node answers automatically"
                         .to_owned(),
                 ),
             );
@@ -760,25 +865,28 @@ impl Node {
                 Ok(share) => hex::encode(share),
                 Err(code) => return mcp::err(code, "could not read the SPAKE2 share"),
             };
+            let display_name = self.local_display_name().await;
             let request = PairingRequest {
                 project_id: project_id.clone(),
                 spake2_share: own_share.clone(),
                 identity: self.public_identity(),
                 github_username: str_arg(args, "github_username").map(str::to_owned),
                 repo: str_arg(args, "repo").map(str::to_owned),
+                display_name,
             };
             let _ = &mut pending;
             if let Ok(mut state) = self.peer.state.lock() {
                 state.pending = Some(pending);
             }
+            self.notify_relay_projects();
             return mcp::ok(json!({
                 "code": code.as_str(),
                 "code_len": aicomm_crypto::PAIR_CODE_LEN,
                 "project_id": project_id,
                 "request": request,
                 "state": "awaiting_host_answer",
-                "note": "send `request` to the host's /v1/pair/request, then call again \
-                         with response=<its answer>",
+                "note": "send `request` to the host over the relay (or call ai_comm_pair_join \
+                         again once the host's PairingResponse arrives)",
             }));
         };
 
@@ -794,8 +902,8 @@ impl Node {
                 None => {
                     return mcp::err_with_hint(
                         ErrorCode::NotPaired,
-                        "no pairing exchange is in flight on this node",
-                        "call ai_comm_pair_join without `response` first",
+                        "no live pairing exchange is in flight on this node",
+                        "run `aicomm-node serve` so the daemon holds the live SPAKE2 state, or restart pairing with a fresh code",
                     );
                 }
             },
@@ -813,9 +921,27 @@ impl Node {
                     state.pending = None;
                     state.pairing_response = None;
                 }
+                if let Err(err) = self.clear_local_key(KEY_PAIR_JOINER_RESPONSE).await {
+                    tracing::warn!(error = %err, "failed to clear persisted joiner response");
+                }
+                let peer_fp = peer.fingerprint.to_hex();
                 self.install_session(&peer, &response.project_id, &response.role, session);
-                self.record_peer(&response.project_id, &peer, "pending", &response.role)
-                    .await;
+                if let Err(code) = self.save_peer_session(&peer_fp).await {
+                    tracing::warn!(
+                        code = code.as_str(),
+                        peer = %peer_fp,
+                        "failed to persist joiner peer session"
+                    );
+                }
+                self.record_peer(
+                    &response.project_id,
+                    &peer,
+                    "pending",
+                    &response.role,
+                    response.display_name.as_deref(),
+                    response.github.username.as_deref(),
+                )
+                .await;
                 // Hand the proof to the host now, over whatever sink is installed. The
                 // tool result still carries it, because a caller with no sink (a test, a
                 // shell on a machine with no relay) must be able to deliver it by hand.
@@ -842,10 +968,14 @@ impl Node {
                     "trust_state": "pending",
                     "proof": proof,
                     "github": response.github,
-                    "note": "send `proof` to the host's /v1/pair/proof to finish",
+                    "note": "proof queued for the host over the relay (or pass `proof` to host_pair_complete to finish)",
                 }))
             }
             Err(code) => {
+                if let Ok(mut state) = self.peer.state.lock() {
+                    state.pairing_response = None;
+                }
+                let _cleared = self.clear_local_key(KEY_PAIR_JOINER_RESPONSE).await;
                 if let Err(err) = self
                     .store
                     .audit(
@@ -2689,6 +2819,16 @@ impl Node {
                 )
             }
         };
+        if bytes.len() > INLINE_BLOB_LIMIT {
+            return mcp::err_with_hint(
+                ErrorCode::VersionUnsupported,
+                format!(
+                    "{rel_posix} is {} bytes, exceeding the {INLINE_BLOB_LIMIT}-byte (64 KiB) inline transfer limit",
+                    bytes.len()
+                ),
+                "split files <= 64 KiB or transfer commits via ai_comm_git_sync",
+            );
+        }
         let hash = match self.blobs.put(&bytes) {
             Ok(hash) => hash,
             Err(err) => return mcp::err(err.code, err.detail),
@@ -2903,10 +3043,14 @@ impl Node {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
 
-        const INLINE_BLOB_LIMIT: usize = 64 * 1024;
+        struct PendingSyncFile {
+            rel_path: String,
+            bytes: Vec<u8>,
+        }
+
         let mut next_map = HashMap::with_capacity(manifest.entries.len());
-        let mut changed_files = 0usize;
-        let mut frames_queued = 0usize;
+        let mut pending_files = Vec::new();
+        let mut oversized = Vec::new();
 
         for entry in &manifest.entries {
             next_map.insert(entry.rel_path.clone(), entry.blake3.clone());
@@ -2923,19 +3067,40 @@ impl Node {
             let Ok(bytes) = std::fs::read(&abs_path) else {
                 continue;
             };
-            let Ok(blob_hash) = self.blobs.put(&bytes) else {
+            if bytes.len() > INLINE_BLOB_LIMIT {
+                oversized.push(format!("{} ({} bytes)", entry.rel_path, bytes.len()));
+                continue;
+            }
+            pending_files.push(PendingSyncFile {
+                rel_path: entry.rel_path.clone(),
+                bytes,
+            });
+        }
+
+        if !oversized.is_empty() {
+            return mcp::err_with_hint(
+                ErrorCode::VersionUnsupported,
+                format!(
+                    "changed file(s) exceed the {INLINE_BLOB_LIMIT}-byte (64 KiB) inline transfer limit: {}",
+                    oversized.join(", ")
+                ),
+                "split files <= 64 KiB or transfer commits via ai_comm_git_sync",
+            );
+        }
+
+        let mut changed_files = 0usize;
+        let mut frames_queued = 0usize;
+
+        for file in pending_files {
+            let Ok(blob_hash) = self.blobs.put(&file.bytes) else {
                 continue;
             };
-            let bytes_hex = if bytes.len() <= INLINE_BLOB_LIMIT {
-                hex::encode(&bytes)
-            } else {
-                String::new()
-            };
+            let bytes_hex = hex::encode(&file.bytes);
             let frame = PeerFrame::Blob {
                 project_id: project_id.clone(),
                 hash: blob_hash,
-                rel_path: entry.rel_path.clone(),
-                size_bytes: bytes.len() as u64,
+                rel_path: file.rel_path,
+                size_bytes: file.bytes.len() as u64,
                 bytes_hex,
             };
             changed_files = changed_files.saturating_add(1);
@@ -3279,12 +3444,24 @@ impl Node {
             .record_telemetry(&project_id, kind.as_str(), severity, &detail)
             .await
         {
-            Ok(recorded) => mcp::ok(json!({
-                "kind": kind.as_str(),
-                "severity": severity,
-                "persisted": recorded,
-                "queued": true,
-            })),
+            Ok(recorded) => {
+                let frame = PeerFrame::Telemetry {
+                    project_id: project_id.clone(),
+                    kind: kind.as_str().to_owned(),
+                    severity: severity.to_owned(),
+                    detail_json: detail,
+                };
+                match self.send_frame(&project_id, &frame).await {
+                    Ok(sent) => mcp::ok(json!({
+                        "kind": kind.as_str(),
+                        "severity": severity,
+                        "persisted": recorded,
+                        "queued": true,
+                        "sent": sent,
+                    })),
+                    Err(code) => mcp::err(code, "could not broadcast the telemetry event"),
+                }
+            }
             Err(code) => mcp::err(code, "could not persist the telemetry event"),
         }
     }
@@ -3954,6 +4131,152 @@ impl Node {
         Ok(out)
     }
 
+    /// Restore persisted pairing sessions, pending host request, and joiner
+    /// response from `local_device`, pruning any expired sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::HashMismatch`] when reading or updating `local_device` fails.
+    pub async fn restore_persisted_pairing_state(&self) -> Result<(), ErrorCode> {
+        let now = aicomm_store::now_ms();
+        let raw_sessions = self
+            .store
+            .get_local(KEY_PAIR_HOST_SESSIONS)
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?;
+        let parsed_sessions: Vec<PersistedHostSession> = raw_sessions
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let original_len = parsed_sessions.len();
+        let live_sessions: Vec<PersistedHostSession> = parsed_sessions
+            .into_iter()
+            .filter(|s| now < s.expires_at_ms && s.attempts < s.max_attempts)
+            .collect();
+        if live_sessions.len() != original_len {
+            let encoded =
+                serde_json::to_string(&live_sessions).map_err(|_| ErrorCode::HashMismatch)?;
+            self.store
+                .set_local(KEY_PAIR_HOST_SESSIONS, &encoded)
+                .await
+                .map_err(|_| ErrorCode::HashMismatch)?;
+        }
+
+        let restored_host_request: Option<PairingRequest> = self
+            .store
+            .get_local(KEY_PAIR_HOST_REQUEST)
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let restored_joiner_response: Option<PairingResponse> = self
+            .store
+            .get_local(KEY_PAIR_JOINER_RESPONSE)
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+        let has_live = !live_sessions.is_empty();
+        {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return Err(ErrorCode::NotPaired);
+            };
+            state.codes.prune(now);
+            for entry in &live_sessions {
+                state.codes.insert(PairingSession {
+                    code: entry.code.clone(),
+                    project_id: entry.project_id.clone(),
+                    expires_at_ms: entry.expires_at_ms,
+                    attempts: entry.attempts,
+                    max_attempts: entry.max_attempts,
+                    github: None,
+                    peer_fp: None,
+                });
+                state
+                    .code_roles
+                    .insert(entry.code.clone(), entry.role.clone());
+            }
+            if let Some(ref req) = restored_host_request {
+                state.host_request = Some(req.clone());
+            }
+            if let Some(resp) = restored_joiner_response {
+                state.pairing_response = Some(resp);
+            }
+            // Note: when `host_request` is already present, `host_pair_answer` already
+            // transmitted its ephemeral SPAKE2 share before restart/crash; re-creating
+            // a fresh SPAKE2 scalar would not match the peer's transcript, so `pending`
+            // stays `None` and `host_pair_complete` fails closed with `NotPaired`.
+            if restored_host_request.is_none() && state.pending.is_none() {
+                if let Some(last) = live_sessions.last() {
+                    state.next_role = last.role.clone();
+                    if let Ok(pending) = PendingPairing::restore_host(
+                        &last.code,
+                        &last.project_id,
+                        &self.identity,
+                        &Fingerprint::from_bytes([0u8; aicomm_crypto::FINGERPRINT_BYTES]),
+                        last.expires_at_ms,
+                        last.attempts,
+                        last.max_attempts,
+                    ) {
+                        state.pending = Some(pending);
+                    }
+                }
+            }
+        }
+        if has_live {
+            self.notify_relay_projects();
+        }
+        Ok(())
+    }
+
+    async fn clear_local_key(&self, key: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM local_device WHERE k = ?")
+            .bind(key)
+            .execute(self.store.pool())
+            .await?;
+        Ok(())
+    }
+
+    async fn persist_host_sessions(&self) -> Result<(), StoreError> {
+        let now = aicomm_store::now_ms();
+        let sessions: Vec<PersistedHostSession> = {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return Ok(());
+            };
+            state.codes.prune(now);
+            let live: Vec<PersistedHostSession> = state
+                .codes
+                .iter()
+                .filter(|s| s.is_live(now))
+                .map(|s| PersistedHostSession {
+                    code: s.code.clone(),
+                    project_id: s.project_id.clone(),
+                    role: state
+                        .code_roles
+                        .get(&s.code)
+                        .cloned()
+                        .unwrap_or_else(|| state.next_role.clone()),
+                    expires_at_ms: s.expires_at_ms,
+                    attempts: s.attempts,
+                    max_attempts: s.max_attempts,
+                })
+                .collect();
+            live
+        };
+        if sessions.is_empty() {
+            self.clear_local_key(KEY_PAIR_HOST_SESSIONS).await?;
+        } else {
+            let encoded = serde_json::to_string(&sessions)
+                .map_err(|err| StoreError::Corrupt(err.to_string()))?;
+            self.store
+                .set_local(KEY_PAIR_HOST_SESSIONS, &encoded)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Record a peer in the `peers` table, creating the project row it references.
     ///
     /// The row is what `ai_comm_peer_list` and `ai_comm_pair_approve` operate on, so
@@ -3967,6 +4290,8 @@ impl Node {
         peer: &PublicIdentity,
         trust_state: &str,
         role: &str,
+        display_name: Option<&str>,
+        github_username: Option<&str>,
     ) {
         if let Err(err) = self
             .store
@@ -3979,20 +4304,32 @@ impl Node {
         // A malformed key is a peer we cannot pin; storing zero bytes keeps the row
         // consistent (`pubkey` is NOT NULL) and the fingerprint is the real index.
         let pubkey = hex::decode(&peer.signing_key).unwrap_or_default();
+        let fp_hex = peer.fingerprint.to_hex();
+        let effective_display_name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&fp_hex);
+        let clean_github = github_username.map(str::trim).filter(|s| !s.is_empty());
         let now = aicomm_store::now_ms();
         let result = sqlx::query(
             "INSERT INTO peers
                (project_id, fingerprint, display_name, github_username, os_arch, role, pubkey,
                 paired_at, last_seen_at, trust_state)
-             VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(project_id, fingerprint) DO UPDATE SET
+                display_name = CASE
+                    WHEN excluded.display_name <> excluded.fingerprint AND trim(excluded.display_name) <> '' THEN excluded.display_name
+                    ELSE peers.display_name
+                END,
+                github_username = COALESCE(excluded.github_username, peers.github_username),
                 role = excluded.role,
                 trust_state = excluded.trust_state,
                 last_seen_at = excluded.last_seen_at",
         )
         .bind(project_id)
-        .bind(peer.fingerprint.to_hex())
-        .bind(peer.fingerprint.to_hex())
+        .bind(&fp_hex)
+        .bind(effective_display_name)
+        .bind(clean_github)
         .bind(host_os_arch())
         .bind(role)
         .bind(pubkey)
@@ -4549,6 +4886,10 @@ impl Node {
         if self.kill_switch.guard().is_err() {
             return 0;
         }
+        let _flush_guard = self.peer.outbox_flush_lock.lock().await;
+        if self.kill_switch.guard().is_err() {
+            return 0;
+        }
         // Clone the `Arc` out and drop the guard before the first await: holding a
         // `std::sync::MutexGuard` across an await is the deadlock this repo forbids.
         let Ok(sink) = self.peer.sink.lock().map(|guard| guard.clone()) else {
@@ -4557,17 +4898,40 @@ impl Node {
         let Some(sink) = sink else {
             return 0;
         };
+        let now = aicomm_store::now_ms();
+        if self.peer.outbox_reset_backoff.swap(false, Ordering::SeqCst) {
+            let _reset = sqlx::query(
+                "UPDATE outbox SET next_attempt_at = ?
+                 WHERE acked_at IS NULL AND next_attempt_at > ?",
+            )
+            .bind(now)
+            .bind(now)
+            .execute(self.store.pool())
+            .await;
+        }
         let rows = sqlx::query(
             "SELECT msg_id, project_id, peer_fp, frame_blob FROM outbox
              WHERE acked_at IS NULL AND next_attempt_at <= ?
              ORDER BY created_at LIMIT 64",
         )
-        .bind(aicomm_store::now_ms())
+        .bind(now)
         .fetch_all(self.store.pool())
         .await;
         let Ok(rows) = rows else {
             return 0;
         };
+        let mut skip_peers: HashSet<String> = self
+            .peer
+            .outbox_retry_until_ms
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|(_, &until)| now < until)
+                    .map(|(fp, _)| fp.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut sent = 0usize;
         for row in rows {
             let Ok(msg_id) = row.try_get::<String, _>("msg_id") else {
@@ -4577,17 +4941,31 @@ impl Node {
             let Ok(Some(to)) = row.try_get::<Option<String>, _>("peer_fp") else {
                 continue;
             };
+            if skip_peers.contains(&to) {
+                continue;
+            }
             let Ok(frame) = row.try_get::<Vec<u8>, _>("frame_blob") else {
                 continue;
             };
             match sink.submit(&project_id, &to, &frame).await {
                 Ok(()) => {
                     let _acked = self.store.ack(&msg_id).await;
+                    if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+                        cooldowns.remove(&to);
+                    }
                     sent = sent.saturating_add(1);
                 }
                 Err(code) => {
-                    tracing::debug!(code = code.as_str(), "outbox row will be retried");
-                    let next = aicomm_store::now_ms().saturating_add(1_000);
+                    tracing::debug!(code = code.as_str(), peer = %to, "outbox row will be retried");
+                    let fail_now = aicomm_store::now_ms();
+                    let next = fail_now.saturating_add(1_000);
+                    if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+                        if cooldowns.len() > 256 {
+                            cooldowns.retain(|_, &mut until| until > fail_now);
+                        }
+                        cooldowns.insert(to.clone(), next);
+                    }
+                    skip_peers.insert(to);
                     let _deferred = self.store.record_attempt(&msg_id, next).await;
                 }
             }
@@ -4625,6 +5003,12 @@ impl Node {
             let Ok(response) = serde_json::from_value::<PairingResponse>(value) else {
                 return Ok(());
             };
+            if let Ok(encoded) = serde_json::to_string(&response) {
+                let _saved = self
+                    .store
+                    .set_local(KEY_PAIR_JOINER_RESPONSE, &encoded)
+                    .await;
+            }
             if let Ok(mut state) = self.peer.state.lock() {
                 state.pairing_response = Some(response);
             }
@@ -4679,36 +5063,58 @@ impl Node {
             let role = state.next_role.clone();
             (pending, role)
         };
-        let answered = exchange::host_answer(
-            &mut pending,
-            &self.identity,
-            request,
-            &role,
-            aicomm_store::now_ms(),
-        );
+        let now = aicomm_store::now_ms();
+        let answered = exchange::host_answer(&mut pending, &self.identity, request, &role, now);
+        let updated_code = pending.code.clone();
+        let updated_attempts = pending.attempts;
+        let still_live = pending.is_live(now);
         // Put the exchange back either way: a malformed share must leave the host able
         // to accept a well-formed retry, and the attempts counter has already moved.
         if let Ok(mut state) = self.peer.state.lock() {
-            state.host_request = Some(request.clone());
+            if let Some(session) = state.codes.get_mut(&updated_code) {
+                session.attempts = updated_attempts;
+            }
+            if !still_live {
+                state.codes.remove(&updated_code);
+                state.code_roles.remove(&updated_code);
+            }
+            if answered.is_ok() {
+                state.host_request = Some(request.clone());
+            }
             state.pending = Some(pending);
         }
-        if let Err(code) = answered {
-            if let Err(err) = self
-                .store
-                .audit(
-                    "peer",
-                    "pair.host",
-                    Some(&request.identity.fingerprint.to_hex()),
-                    AuditResult::Denied,
-                    Some(&json!({ "code": code.as_str() }).to_string()),
-                )
-                .await
-            {
-                tracing::warn!(error = %err, "failed to record host_pair_answer denial audit");
-            }
-            return Err(code);
+        if let Err(err) = self.persist_host_sessions().await {
+            tracing::warn!(error = %err, "failed to persist host pairing attempts");
         }
-        answered
+        match answered {
+            Ok(mut response) => {
+                if response.display_name.is_none() {
+                    response.display_name = self.local_display_name().await;
+                }
+                if let Ok(encoded) = serde_json::to_string(request) {
+                    if let Err(err) = self.store.set_local(KEY_PAIR_HOST_REQUEST, &encoded).await {
+                        tracing::warn!(error = %err, "failed to persist host pairing request");
+                    }
+                }
+                Ok(response)
+            }
+            Err(code) => {
+                if let Err(err) = self
+                    .store
+                    .audit(
+                        "peer",
+                        "pair.host",
+                        Some(&request.identity.fingerprint.to_hex()),
+                        AuditResult::Denied,
+                        Some(&json!({ "code": code.as_str() }).to_string()),
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %err, "failed to record host_pair_answer denial audit");
+                }
+                Err(code)
+            }
+        }
     }
 
     /// Verify the joiner's [`PairingProof`] and establish the host's session.
@@ -4733,6 +5139,7 @@ impl Node {
             let role = state.next_role.clone();
             (pending, request, role)
         };
+        let spent_code = pending.code.clone();
 
         let client = reqwest::Client::new();
         let endpoints = github_endpoints();
@@ -4756,20 +5163,36 @@ impl Node {
         .await
         {
             Ok(established) => {
+                if let Ok(mut state) = self.peer.state.lock() {
+                    state.host_request = None;
+                    state.codes.remove(&spent_code);
+                    state.code_roles.remove(&spent_code);
+                }
+                let _cleared = self.clear_local_key(KEY_PAIR_HOST_REQUEST).await;
+                let _persisted = self.persist_host_sessions().await;
+                let fingerprint = established.peer.fingerprint.to_hex();
                 self.install_session(
                     &established.peer,
                     &request.project_id,
                     &established.role,
                     established.session,
                 );
+                if let Err(code) = self.save_peer_session(&fingerprint).await {
+                    tracing::warn!(
+                        code = code.as_str(),
+                        peer = %fingerprint,
+                        "failed to persist host peer session"
+                    );
+                }
                 self.record_peer(
                     &request.project_id,
                     &established.peer,
                     &established.trust_state,
                     &established.role,
+                    request.display_name.as_deref(),
+                    request.github_username.as_deref(),
                 )
                 .await;
-                let fingerprint = established.peer.fingerprint.to_hex();
                 let _audit = self
                     .store
                     .audit(
@@ -4806,7 +5229,11 @@ impl Node {
                 // burn the offers, or a guess could be retried against a live key.
                 if let Ok(mut state) = self.peer.state.lock() {
                     state.host_request = None;
+                    state.codes.remove(&spent_code);
+                    state.code_roles.remove(&spent_code);
                 }
+                let _cleared = self.clear_local_key(KEY_PAIR_HOST_REQUEST).await;
+                let _persisted = self.persist_host_sessions().await;
                 if let Err(err) = self
                     .store
                     .audit(
@@ -5318,7 +5745,7 @@ pub struct HostOutcome {
 }
 
 impl HostOutcome {
-    /// The JSON shape `ai_comm_pair_join` and the `/v1/pair/proof` handler report.
+    /// The JSON shape `ai_comm_pair_join` and `host_pair_complete` report.
     #[must_use]
     pub fn to_json(&self) -> Value {
         json!({
@@ -5408,7 +5835,7 @@ pub fn authorize(
 
 /// The stable name of a transport state.
 #[must_use]
-fn transport_name(state: TransportState) -> &'static str {
+pub(crate) fn transport_name(state: TransportState) -> &'static str {
     match state {
         TransportState::TunnelWsHttp => "tunnel_ws_http",
         TransportState::RelayWsHttp => "relay_ws_http",
@@ -5693,8 +6120,8 @@ mod tests {
         let sess_a = init.finish(resp.public_key()).unwrap();
         let sess_b = resp.finish().unwrap();
 
-        relay.register(&fp_a.to_hex()).unwrap();
-        relay.register(&fp_b.to_hex()).unwrap();
+        relay.register_in("p1", &fp_a.to_hex()).unwrap();
+        relay.register_in("p1", &fp_b.to_hex()).unwrap();
 
         {
             let store_a = Store::open(&db_a).await.unwrap();
@@ -5747,7 +6174,7 @@ mod tests {
         .unwrap();
         node_b.install_persisted_session(&pub_a, "p1", "collaborator", sess_b);
 
-        for f in relay.drain(&fp_b.to_hex()).unwrap() {
+        for f in relay.drain_in("p1", &fp_b.to_hex()).unwrap() {
             let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
             node_b.handle_inbound_frame(&sealed).await.unwrap();
         }
@@ -5774,7 +6201,7 @@ mod tests {
         assert_eq!(node_a2.list_peer_endpoints().await.unwrap().len(), 1);
 
         let relay2 = Relay::new();
-        relay2.register(&fp_b.to_hex()).unwrap();
+        relay2.register_in("p1", &fp_b.to_hex()).unwrap();
         node_a2.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
             relay2.clone(),
             node_a2.device_fp.clone(),
@@ -5798,7 +6225,7 @@ mod tests {
             .await
             .unwrap();
 
-        let frames2 = relay2.drain(&fp_b.to_hex()).unwrap();
+        let frames2 = relay2.drain_in("p1", &fp_b.to_hex()).unwrap();
         assert_eq!(frames2.len(), 1);
         let sealed2: SealedFrame = serde_json::from_slice(&frames2[0].ciphertext).unwrap();
         assert_eq!(sealed2.counter, 1);
@@ -5850,8 +6277,8 @@ mod tests {
             dir_b.path().join("blobs"),
         )
         .unwrap();
-        relay.register(&node_a.device_fp).unwrap();
-        relay.register(&node_b.device_fp).unwrap();
+        relay.register_in("p1", &node_a.device_fp).unwrap();
+        relay.register_in("p1", &node_b.device_fp).unwrap();
         node_a.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
             relay.clone(),
             node_a.device_fp.clone(),
@@ -5871,7 +6298,7 @@ mod tests {
         assert_eq!(res2["data"]["changed_files"], 0);
         assert_eq!(res2["data"]["frames_queued"], 0);
 
-        let frames = relay.drain(&node_b.device_fp).unwrap();
+        let frames = relay.drain_in("p1", &node_b.device_fp).unwrap();
         assert_eq!(frames.len(), 1);
         let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).unwrap();
         node_b.handle_inbound_frame(&sealed).await.unwrap();
@@ -6196,5 +6623,326 @@ mod tests {
         let busy_val = store_error(StoreError::Busy("database is locked".into()));
         assert_eq!(mcp::error_code(&busy_val), Some(ErrorCode::RateLimited));
         assert_eq!(busy_val["error"]["hint"], "database is busy; retry shortly");
+    }
+
+    #[tokio::test]
+    async fn file_send_and_sync_now_reject_oversized_blobs_above_64kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open(&dir.path().join("replica.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            Some(ws.clone()),
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        std::fs::write(ws.join("exact.bin"), vec![0x41u8; INLINE_BLOB_LIMIT]).unwrap();
+        std::fs::write(ws.join("big.bin"), vec![0x42u8; INLINE_BLOB_LIMIT + 1]).unwrap();
+
+        // Exact 64 KiB succeeds via file_send
+        let ok_send = node
+            .call("ai_comm_file_send", &json!({"rel_path": "exact.bin"}))
+            .await;
+        assert!(mcp::is_ok(&ok_send), "{ok_send}");
+
+        // 65_537 bytes fails with VersionUnsupported in file_send
+        let bad_send = node
+            .call("ai_comm_file_send", &json!({"rel_path": "big.bin"}))
+            .await;
+        assert_eq!(
+            mcp::error_code(&bad_send),
+            Some(ErrorCode::VersionUnsupported)
+        );
+        assert!(bad_send["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("64 KiB"));
+
+        // sync_now fails with VersionUnsupported and leaves sync.manifest.default untouched
+        let bad_sync = node.call("ai_comm_sync_now", &json!({})).await;
+        assert_eq!(
+            mcp::error_code(&bad_sync),
+            Some(ErrorCode::VersionUnsupported)
+        );
+        assert!(node
+            .store
+            .get_local("sync.manifest.default")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Removing big.bin lets sync_now succeed for exact.bin
+        std::fs::remove_file(ws.join("big.bin")).unwrap();
+        let ok_sync = node.call("ai_comm_sync_now", &json!({})).await;
+        assert!(mcp::is_ok(&ok_sync), "{ok_sync}");
+        assert!(node
+            .store
+            .get_local("sync.manifest.default")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn flush_outbox_caps_failing_peer_at_1hz_without_stalling_healthy_peer() {
+        #[derive(Debug)]
+        struct SelectiveSink {
+            fail_peer: String,
+            hits: Mutex<HashMap<String, usize>>,
+        }
+        #[async_trait::async_trait]
+        impl FrameSink for SelectiveSink {
+            async fn submit(
+                &self,
+                _project_id: &str,
+                to: &str,
+                _frame: &[u8],
+            ) -> Result<(), ErrorCode> {
+                if let Ok(mut guard) = self.hits.lock() {
+                    *guard.entry(to.to_owned()).or_insert(0) += 1;
+                }
+                if to == self.fail_peer {
+                    Err(ErrorCode::NotPaired)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("replica.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        let sink = Arc::new(SelectiveSink {
+            fail_peer: "peer-a".to_owned(),
+            hits: Mutex::new(HashMap::new()),
+        });
+        node.set_sink(Arc::clone(&sink) as Arc<dyn FrameSink>);
+
+        node.store
+            .enqueue_to("m-a1", "p1", Some("peer-a"), b"{}")
+            .await
+            .unwrap();
+        node.store
+            .enqueue_to("m-a2", "p1", Some("peer-a"), b"{}")
+            .await
+            .unwrap();
+        node.store
+            .enqueue_to("m-b1", "p1", Some("peer-b"), b"{}")
+            .await
+            .unwrap();
+
+        // First flush: peer-a hits once and fails (skipping m-a2), peer-b delivers m-b1.
+        assert_eq!(node.flush_outbox().await, 1);
+        assert_eq!(sink.hits.lock().unwrap().get("peer-a").copied(), Some(1));
+        assert_eq!(sink.hits.lock().unwrap().get("peer-b").copied(), Some(1));
+
+        // Enqueue another frame for peer-b and flush within <200ms: peer-a must still be 1 hit, peer-b delivers immediately.
+        node.store
+            .enqueue_to("m-b2", "p1", Some("peer-b"), b"{}")
+            .await
+            .unwrap();
+        assert_eq!(node.flush_outbox().await, 1);
+        assert_eq!(sink.hits.lock().unwrap().get("peer-a").copied(), Some(1));
+        assert_eq!(sink.hits.lock().unwrap().get("peer-b").copied(), Some(2));
+
+        // Installing a new healthy sink clears cooldown & backoff immediately.
+        let healthy = Arc::new(SelectiveSink {
+            fail_peer: "none".to_owned(),
+            hits: Mutex::new(HashMap::new()),
+        });
+        node.set_sink(Arc::clone(&healthy) as Arc<dyn FrameSink>);
+        assert_eq!(node.flush_outbox().await, 2);
+        assert_eq!(healthy.hits.lock().unwrap().get("peer-a").copied(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn pairing_state_persists_across_reopen_and_record_peer_preserves_display_name() {
+        let dir_host = tempfile::tempdir().unwrap();
+        let db_host = dir_host.path().join("host.db");
+        let id_host = Identity::generate();
+        let id_host_reopen = Identity::from_secret_bytes(
+            &id_host.signing_secret_bytes(),
+            &id_host.static_secret_bytes(),
+        )
+        .unwrap();
+
+        let code = {
+            let store = Store::open(&db_host).await.unwrap();
+            let host = Node::with_identity(
+                store,
+                Ports::default(),
+                id_host,
+                None,
+                dir_host.path().join("blobs"),
+            )
+            .unwrap();
+            let created = host
+                .call(
+                    "ai_comm_pair_create",
+                    &json!({"project_id": "proj-persisted", "role": "collaborator"}),
+                )
+                .await;
+            assert!(mcp::is_ok(&created), "{created}");
+            created["data"]["code"].as_str().unwrap().to_owned()
+        };
+
+        // Reopen host in a new Node instance and complete pairing using persisted session.
+        let store2 = Store::open(&db_host).await.unwrap();
+        let host2 = Node::with_identity(
+            store2,
+            Ports::default(),
+            id_host_reopen,
+            None,
+            dir_host.path().join("blobs"),
+        )
+        .unwrap();
+        host2.restore_persisted_pairing_state().await.unwrap();
+
+        let dir_joiner = tempfile::tempdir().unwrap();
+        let store_j = Store::open(&dir_joiner.path().join("joiner.db"))
+            .await
+            .unwrap();
+        let joiner = Node::new(
+            store_j,
+            Ports::default(),
+            "",
+            None,
+            dir_joiner.path().join("blobs"),
+        )
+        .unwrap();
+        joiner
+            .store
+            .set_local("alias", "Joiner-Alice")
+            .await
+            .unwrap();
+
+        let j1 = joiner
+            .call(
+                "ai_comm_pair_join",
+                &json!({"code": code, "project_id": "proj-persisted"}),
+            )
+            .await;
+        assert!(mcp::is_ok(&j1), "{j1}");
+        let req: PairingRequest = serde_json::from_value(j1["data"]["request"].clone()).unwrap();
+        assert_eq!(req.display_name.as_deref(), Some("Joiner-Alice"));
+
+        let resp = host2.host_pair_answer(&req).await.unwrap();
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let j2 = joiner
+            .call(
+                "ai_comm_pair_join",
+                &json!({"code": code, "project_id": "proj-persisted", "response": resp_json}),
+            )
+            .await;
+        assert!(mcp::is_ok(&j2), "{j2}");
+        let proof: PairingProof = serde_json::from_value(j2["data"]["proof"].clone()).unwrap();
+        let outcome = host2.host_pair_complete(&proof).await.unwrap();
+        assert_eq!(outcome.role, "collaborator");
+
+        // record_peer persisted Joiner-Alice, and a subsequent update without display_name must not clobber it back to hex.
+        host2
+            .record_peer(
+                "proj-persisted",
+                &joiner.public_identity(),
+                "pinned",
+                "collaborator",
+                None,
+                None,
+            )
+            .await;
+        let stored_name: String = sqlx::query_scalar(
+            "SELECT display_name FROM peers WHERE project_id = 'proj-persisted' AND fingerprint = ?",
+        )
+        .bind(&joiner.device_fp)
+        .fetch_one(host2.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(stored_name, "Joiner-Alice");
+    }
+
+    #[tokio::test]
+    async fn telemetry_report_queues_outbound_telemetry_frame_for_paired_peers() {
+        use aicomm_crypto::session::{InitiatorHandshake, ResponderHandshake};
+        use aicomm_relay::Relay;
+
+        let relay = Relay::new();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = Store::open(&dir_a.path().join("a.db")).await.unwrap();
+        let store_b = Store::open(&dir_b.path().join("b.db")).await.unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let pub_a = id_a.public();
+        let pub_b = id_b.public();
+        let fp_a = id_a.fingerprint();
+        let fp_b = id_b.fingerprint();
+
+        let init = InitiatorHandshake::start(&id_a, &fp_b);
+        let resp = ResponderHandshake::answer(&id_b, &fp_a, init.public_key()).unwrap();
+        let sess_a = init.finish(resp.public_key()).unwrap();
+        let sess_b = resp.finish().unwrap();
+
+        let node_a = Node::with_identity(
+            store_a,
+            Ports::default(),
+            id_a,
+            None,
+            dir_a.path().join("blobs"),
+        )
+        .unwrap();
+        let node_b = Node::with_identity(
+            store_b,
+            Ports::default(),
+            id_b,
+            None,
+            dir_b.path().join("blobs"),
+        )
+        .unwrap();
+
+        node_a.install_persisted_session(&pub_b, "p-tel", "collaborator", sess_a);
+        node_b.install_persisted_session(&pub_a, "p-tel", "collaborator", sess_b);
+
+        // Without sink, frame queues into outbox and returns sent=1.
+        let offline_res = node_b
+            .call(
+                "ai_comm_telemetry_report",
+                &json!({
+                    "project_id": "p-tel",
+                    "kind": "quota_exhausted",
+                    "severity": "warn",
+                    "detail": {"reason": "rate_limit"}
+                }),
+            )
+            .await;
+        assert!(mcp::is_ok(&offline_res), "{offline_res}");
+        assert_eq!(offline_res["data"]["queued"], true);
+        assert_eq!(offline_res["data"]["sent"], 1);
+        assert_eq!(node_b.store.pending_count().await.unwrap(), 1);
+
+        // Installing relay sink delivers the queued PeerFrame::Telemetry to node_a.
+        relay.register_in("p-tel", &node_a.device_fp).unwrap();
+        node_b.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
+            relay.clone(),
+            node_b.device_fp.clone(),
+        )));
+        assert_eq!(node_b.flush_outbox().await, 1);
+
+        let frames = relay.drain_in("p-tel", &node_a.device_fp).unwrap();
+        assert_eq!(frames.len(), 1);
+        let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).unwrap();
+        let outcome = node_a.handle_inbound_frame(&sealed).await.unwrap();
+        assert_eq!(outcome.written, 1);
     }
 }

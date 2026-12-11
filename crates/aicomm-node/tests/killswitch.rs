@@ -293,8 +293,8 @@ async fn queued_outbox_frames_do_not_flush_when_killed() {
     let (node, dir) = setup().await;
     let relay = Relay::new();
     let peer_fp = "11223344";
-    relay.register(&node.device_fp).unwrap();
-    relay.register(peer_fp).unwrap();
+    relay.register_in("p1", &node.device_fp).unwrap();
+    relay.register_in("p1", peer_fp).unwrap();
     let sink: Arc<dyn FrameSink> = Arc::new(InProcessRelaySink::new(
         relay.clone(),
         node.device_fp.clone(),
@@ -311,13 +311,17 @@ async fn queued_outbox_frames_do_not_flush_when_killed() {
     node.kill_switch.engage();
     assert_eq!(node.flush_outbox().await, 0);
     assert_eq!(node.store.pending_count().await.unwrap(), 1);
-    assert!(relay.drain(peer_fp).unwrap().is_empty());
+    assert!(relay.drain_in("p1", peer_fp).unwrap().is_empty());
 
     // Release kill switch: queued frame flushes cleanly.
     node.kill_switch.release();
     assert_eq!(node.flush_outbox().await, 1);
     assert_eq!(node.store.pending_count().await.unwrap(), 0);
-    assert_eq!(relay.drain(peer_fp).unwrap().len(), 1);
+    let drained = relay.drain_in("p1", peer_fp).unwrap();
+    assert_eq!(drained.len(), 1);
+    relay
+        .ack_in("p1", peer_fp, drained[0].delivery_seq)
+        .unwrap();
     drop(dir);
 }
 

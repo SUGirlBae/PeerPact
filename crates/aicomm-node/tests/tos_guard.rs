@@ -2,12 +2,12 @@
 //!
 //! This test fails the build if the repository ever grows a code path that could
 //! touch a Google credential or proxy a model request. The patterns are the ones
-//! written verbatim in spec §3.3, and they are checked in every `.rs`, `.mjs`,
-//! `.json` and `.toml` file in the tree.
+//! written verbatim in spec §3.3, and they are checked across source, script,
+//! config, markdown, container, and web files in the tree.
 //!
 //! Only two places are exempt, and only because the spec says so: files under
-//! `docs/`, which must be able to *describe* what is forbidden, and this file,
-//! which must contain the patterns in order to look for them.
+//! top-level `docs/`, which must be able to *describe* what is forbidden, and
+//! this file, which must contain the patterns in order to look for them.
 //!
 //! The second test is the one that keeps the first honest. A scanner that has
 //! silently stopped scanning (`repo_is_clean` passing because it read no files at
@@ -35,17 +35,25 @@ const FORBIDDEN: [(&str, bool); 9] = [
 ];
 
 /// File extensions the guard inspects.
-const SCANNED_EXTENSIONS: [&str; 4] = ["rs", "mjs", "json", "toml"];
-
-/// Directories that are never scanned.
-const SKIPPED_DIRS: [&str; 6] = [
-    "docs",
-    "target",
-    ".git",
-    "node_modules",
-    ".aicomm",
-    "scratch",
+const SCANNED_EXTENSIONS: [&str; 21] = [
+    "rs", "mjs", "js", "ts", "tsx", "jsx", "json", "toml", "yml", "yaml", "sh", "bash", "ps1",
+    "cmd", "bat", "py", "md", "html", "css", "svg", "env",
 ];
+
+/// Extensionless special filenames the guard inspects.
+const SPECIAL_FILENAMES: [&str; 5] = [
+    "Dockerfile",
+    "Containerfile",
+    ".dockerignore",
+    ".gitignore",
+    ".gitattributes",
+];
+
+/// Top-level-only directories that are never scanned.
+const TOP_LEVEL_SKIPPED_DIRS: [&str; 3] = ["docs", "target", "scratch"];
+
+/// Directories that are never scanned at any depth.
+const ALWAYS_SKIPPED_DIRS: [&str; 3] = [".git", "node_modules", ".aicomm"];
 
 /// A violation found by the scanner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,13 +103,16 @@ fn is_the_guard_itself(path: &Path) -> bool {
 /// into it, so `target/` was fully traversed before its files were discarded —
 /// which on a drvfs mount took minutes. `filter_entry` prunes the branch itself.
 fn is_skipped_dir(entry: &walkdir::DirEntry, root: &Path) -> bool {
-    entry.file_type().is_dir()
-        && entry.path() != root
-        && entry
-            .file_name()
-            .to_str()
-            .map(|name| SKIPPED_DIRS.contains(&name))
-            .unwrap_or(false)
+    if !entry.file_type().is_dir() || entry.path() == root {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    if ALWAYS_SKIPPED_DIRS.contains(&name) {
+        return true;
+    }
+    TOP_LEVEL_SKIPPED_DIRS.contains(&name) && entry.path() == root.join(name)
 }
 
 /// Whether the file extension is one the guard inspects.
@@ -110,6 +121,21 @@ fn has_scanned_extension(path: &Path) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| SCANNED_EXTENSIONS.contains(&ext))
         .unwrap_or(false)
+}
+
+/// Whether the filename is an extensionless or dotenv special file the guard inspects.
+fn is_special_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            SPECIAL_FILENAMES.contains(&name) || name == ".env" || name.starts_with(".env.")
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `path` should be scanned by the ToS guard.
+fn is_scanned_file(path: &Path) -> bool {
+    has_scanned_extension(path) || is_special_filename(path)
 }
 
 /// Match one pattern against one line.
@@ -162,7 +188,7 @@ pub fn scan_dir(root: &Path) -> Result<Vec<Violation>, String> {
             continue;
         }
 
-        if !has_scanned_extension(path) || is_the_guard_itself(path) {
+        if !is_scanned_file(path) || is_the_guard_itself(path) {
             continue;
         }
 
@@ -288,14 +314,67 @@ fn docs_and_the_guard_itself_are_exempt() {
 }
 
 #[test]
-fn unscanned_extensions_are_ignored() {
+fn unscanned_binary_extensions_are_ignored() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
-        dir.path().join("notes.md"),
+        dir.path().join("logo.png"),
         "generativelanguage.googleapis.com\n",
     )
     .expect("write");
     std::fs::write(dir.path().join("code.rs"), "fn main() {}\n").expect("write");
+    assert!(scan_dir(dir.path()).is_ok());
+}
+
+#[test]
+fn scans_expanded_extensions_special_files_and_nested_docs() {
+    let cases = [
+        ("ci.yml", "KEY: generativelanguage.googleapis.com\n"),
+        ("entrypoint.sh", "export GEMINI_API_KEY=secret\n"),
+        ("README.md", "call https://oauth2.google.com/token\n"),
+        ("Dockerfile", "ENV GOOGLE_APPLICATION_CREDENTIALS=/tmp/k\n"),
+        (".env.local", "TOKEN=ya29.secret\n"),
+        (".gitignore", "/v1beta/models\n"),
+        (
+            "sub/docs/leak.md",
+            "https://accounts.google.com/o/oauth2/auth\n",
+        ),
+        (
+            "crates/x/docs/leak.rs",
+            "const URL: &str = \"https://generativelanguage.googleapis.com/x\";\n",
+        ),
+    ];
+    for (rel, body) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&target, body).expect("write");
+        let report = scan_dir(dir.path())
+            .err()
+            .unwrap_or_else(|| panic!("scanner must flag planted violation in {rel}"));
+        let normalized_report = report.replace('\\', "/");
+        assert!(
+            normalized_report.contains(rel),
+            "report for {rel} should name file: {report}"
+        );
+    }
+
+    // Root `docs/`, `target/`, and `scratch/` remain exempt, and `.git`/`node_modules`/`.aicomm` stay pruned everywhere.
+    let dir = tempfile::tempdir().expect("tempdir");
+    for skipped in [
+        "docs/security.md",
+        "target/debug/out.rs",
+        "scratch/note.md",
+        "sub/.git/config",
+        "plugin/node_modules/pkg/index.js",
+        "sub/.aicomm/config.toml",
+    ] {
+        let p = dir.path().join(skipped);
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&p, "generativelanguage.googleapis.com\n").expect("write");
+    }
+    std::fs::write(dir.path().join("clean.rs"), "fn main() {}\n").expect("write");
     assert!(scan_dir(dir.path()).is_ok());
 }
 
@@ -318,7 +397,7 @@ fn the_scanner_actually_reads_the_repository() {
         .filter_entry(|entry| !is_skipped_dir(entry, &root));
     for entry in walk {
         let Ok(entry) = entry else { continue };
-        if entry.file_type().is_file() && has_scanned_extension(entry.path()) {
+        if entry.file_type().is_file() && is_scanned_file(entry.path()) {
             count += 1;
         }
     }

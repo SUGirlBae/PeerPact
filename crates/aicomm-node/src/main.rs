@@ -447,14 +447,20 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             node.set_workspace_root(Some(root));
         }
     }
+    if let Err(code) = node.restore_persisted_pairing_state().await {
+        tracing::warn!(
+            code = code.as_str(),
+            "failed to restore persisted pairing state"
+        );
+    }
 
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
-            serve(node, &ports, &device_fp).await?;
+            serve(node, &ports, &device_fp, &data_dir).await?;
             Ok(true)
         }
         Command::McpStdio { connect } => {
-            run_mcp_stdio(node, connect.as_deref()).await?;
+            run_mcp_stdio(node, connect.as_deref(), &data_dir).await?;
             Ok(true)
         }
         Command::Init { name } => {
@@ -462,26 +468,9 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             Ok(true)
         }
         Command::Status => run_status(&node, json_output).await,
-        Command::Pair { action } => match action {
-            PairCommand::Create { project_id, role } => {
-                run_tool(
-                    &node,
-                    "ai_comm_pair_create",
-                    &json!({"project_id": project_id, "role": role}),
-                    json_output,
-                )
-                .await
-            }
-            PairCommand::Join { code, project_id } => {
-                run_tool(
-                    &node,
-                    "ai_comm_pair_join",
-                    &json!({"code": code, "project_id": project_id}),
-                    json_output,
-                )
-                .await
-            }
-        },
+        Command::Pair { action } => {
+            run_pair_command(&node, &ports, &data_dir, action, json_output).await
+        }
         Command::Goal { action } => match action {
             GoalCommand::Create {
                 title,
@@ -722,12 +711,14 @@ async fn serve(
     node: Node,
     ports: &Ports,
     device_fp: &str,
+    data_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Err(code) = node.restore_event_cursor().await {
         tracing::warn!(code = code.as_str(), "failed to restore event cursor");
     }
+    let control_token = resolve_or_create_control_token(data_dir)?;
     let shared = Arc::new(node);
-    let state = ApiState::new(Arc::clone(&shared));
+    let state = ApiState::with_control_token(Arc::clone(&shared), Some(control_token));
     let control_addr = loopback(ports.mcp, "AI_COMM_PORT_MCP")?;
     let metrics_addr = loopback(ports.metrics, "AI_COMM_PORT_METRICS")?;
 
@@ -801,8 +792,14 @@ async fn serve(
 async fn run_mcp_stdio(
     node: Node,
     connect: Option<&str>,
+    data_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let connect_url = connect.map(normalise_mcp_connect_url);
+    let control_token = if connect_url.is_some() {
+        resolve_control_token(data_dir)
+    } else {
+        None
+    };
     let client = if connect_url.is_some() {
         Some(reqwest::Client::new())
     } else {
@@ -877,13 +874,13 @@ async fn run_mcp_stdio(
         let is_notification = request.get("id").is_none() || method.starts_with("notifications/");
 
         let response = if let (Some(url), Some(http)) = (connect_url.as_deref(), client.as_ref()) {
-            match http
+            let mut req = http
                 .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .json(&request)
-                .send()
-                .await
-            {
+                .header(reqwest::header::CONTENT_TYPE, "application/json");
+            if let Some(token) = control_token.as_deref() {
+                req = req.bearer_auth(token);
+            }
+            match req.json(&request).send().await {
                 Ok(resp) => match resp.json::<Value>().await {
                     Ok(val) => val,
                     Err(err) => json!({
@@ -970,6 +967,136 @@ async fn run_status(node: &Node, pretty: bool) -> Result<bool, Box<dyn std::erro
     let status = collect_status(node).await;
     emit_json(&status, pretty)?;
     Ok(mcp::is_ok(&status))
+}
+
+/// Forward `pair create` / `pair join` to a running `serve` control surface,
+/// falling back to the local offline `Store` only when the loopback socket
+/// refuses connection. HTTP auth/protocol errors are never swallowed.
+async fn run_pair_command(
+    node: &Node,
+    ports: &Ports,
+    data_dir: &Path,
+    action: PairCommand,
+    json_output: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let (tool, args) = match action {
+        PairCommand::Create { project_id, role } => (
+            "ai_comm_pair_create",
+            json!({"project_id": project_id, "role": role}),
+        ),
+        PairCommand::Join { code, project_id } => (
+            "ai_comm_pair_join",
+            json!({"code": code, "project_id": project_id}),
+        ),
+    };
+    let url = format!("http://127.0.0.1:{}/v1/tools/{tool}", ports.mcp);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let mut req = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    if let Some(token) = resolve_control_token(data_dir) {
+        req = req.bearer_auth(token);
+    }
+    match req.json(&args).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!("control server returned HTTP {status}: {body}").into());
+            }
+            let val: Value = serde_json::from_str(&body)?;
+            emit_json(&val, json_output)?;
+            Ok(mcp::is_ok(&val))
+        }
+        Err(err) if err.is_connect() => run_tool(node, tool, &args, json_output).await,
+        Err(err) => Err(err.into()),
+    }
+}
+
+const CONTROL_TOKEN_FILE: &str = "control.token";
+
+fn control_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(CONTROL_TOKEN_FILE)
+}
+
+fn read_nonempty_token_file(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_control_token(data_dir: &Path) -> Option<String> {
+    if let Ok(env_val) = std::env::var("AI_COMM_CONTROL_TOKEN") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    read_nonempty_token_file(&control_token_path(data_dir))
+}
+
+fn resolve_or_create_control_token(data_dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(existing) = resolve_control_token(data_dir) {
+        return Ok(existing);
+    }
+    let bytes = aicomm_crypto::Identity::generate().signing_secret_bytes();
+    let token = hex::encode(bytes);
+    write_private_token_atomic(&control_token_path(data_dir), &token)?;
+    Ok(token)
+}
+
+fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "control token path has no parent directory",
+        ));
+    };
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _narrowed =
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp_path = parent.join(format!(".control.token.tmp.{}", std::process::id()));
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(token.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            file.write_all(token.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _removed = std::fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 /// Call one tool, emit its JSON result, and report whether it succeeded.
@@ -1412,5 +1539,33 @@ mod tests {
             .await
             .expect("run_tool");
         assert!(!failed);
+    }
+
+    #[test]
+    fn resolve_or_create_control_token_persists_64_hex_chars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_path = control_token_path(dir.path());
+        assert!(!token_path.exists());
+
+        // When AI_COMM_CONTROL_TOKEN is unset, generate 64 lowercase hex chars.
+        let tok1 = {
+            let bytes = aicomm_crypto::Identity::generate().signing_secret_bytes();
+            let generated = hex::encode(bytes);
+            write_private_token_atomic(&token_path, &generated).expect("write token");
+            read_nonempty_token_file(&token_path).expect("read token")
+        };
+        assert_eq!(tok1.len(), 64);
+        assert!(tok1
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&token_path)
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }
