@@ -8,8 +8,8 @@ Nguồn chân lý: `docs/superpowers/specs/2026-12-04-ai-communication-design.md
 | :--- | :--- | :--- |
 | Kẻ nghe lén trong LAN | Bắt gói, phát `Hello` giả, thử dò mã ghép cặp | SPAKE2 (mã không truyền đi, mỗi lần thử cần handshake tương tác) + Ed25519 pin + TTL 600 s + tối đa 5 lần sai |
 | Peer đã ghép cặp nhưng độc hại | Gửi payload lớn, gửi prompt injection, spam message | Giới hạn frame 1 MiB, bọc `<peer-content>`, loop-breaker, lease |
-| Tiến trình khác trên cùng máy | Quét cổng, gọi MCP trực tiếp | `8787` và `8790` chỉ bind loopback |
-| Người vận hành relay | Đọc metadata, đếm lưu lượng | E2EE đầu-cuối; relay chỉ thấy bản mã và watermark |
+| Tiến trình khác trên cùng máy | Quét cổng, gọi MCP trực tiếp | `8787` và `8790` chỉ bind loopback; trên `serve`, `8787` bắt buộc `Host`/`Origin` allowlist + Bearer `<control.token>` (`0600`) |
+| Người vận hành relay | Đọc metadata, đếm lưu lượng | E2EE đầu-cuối; relay phân lập mailbox theo `(project_id, fp)`, xác thực chữ ký Ed25519 từng peer (+ `AI_COMM_RELAY_TOKEN` tuỳ chọn), chỉ thấy bản mã và `delivered_watermark` |
 | Người dùng vô tình | Bật/tắt kill-switch nhầm, đồng ý bootstrap sai | Mọi hành động tự động ghi `audit_log`; bootstrap cần `plan_sha256` + `consent_token` |
 | Peer bị thu hồi | Giữ khoá cũ, phát lại frame cũ | Rotate content key + re-wrap + đóng kết nối; chống replay bằng `msg_id` UUIDv7 và watermark |
 | Nhà cung cấp dịch vụ Google | Không có bề mặt | Không tồn tại code path đọc credential hay proxy model (§3) |
@@ -19,7 +19,7 @@ Nguồn chân lý: `docs/superpowers/specs/2026-12-04-ai-communication-design.md
 Đây là **ràng buộc kiến trúc cứng**, không phải lời khuyên. Mỗi bất biến có cơ chế cưỡng chế và test tương ứng.
 
 **I1 — Chỉ dùng harness nguyên bản, qua bề mặt customization chính thức.**
-Hệ thống chỉ tương tác với Antigravity và các coding agent tương thích (`qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) qua bề mặt chính thức: MCP server (`aicomm-node mcp-stdio`, `mcp-stdio-bridge.mjs`, hoặc Streamable HTTP `127.0.0.1:8787/mcp`), REST `GET /v1/tools` + `POST /v1/tools/{name}`, `plugin/plugin.json`, `hooks.json` (`SessionStart`, `PreInvocation`, `Stop`), `rules/`, `skills/`, `ConversationService`, và headless CLI được người dùng cấu hình (`execFile` với `shell: false` và prompt bọc `<peer-content>`).
+Hệ thống chỉ tương tác với Antigravity và các coding agent tương thích (`qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) qua bề mặt chính thức: MCP server (`aicomm-node mcp-stdio`, `mcp-stdio-bridge.mjs`, hoặc Streamable HTTP `127.0.0.1:8787/mcp`), REST `GET /v1/tools` + `POST /v1/tools/{name}` + `GET /v1/deck` (được bảo vệ bởi `control.token`), `plugin/plugin.json`, **PeerUI** aux-pane sidecar (`plugin/sidecars/peer_ui/`, `SIDECAR_UI_ENTRYPOINT_AUX_PANE`), `hooks.json` (`SessionStart`, `PreInvocation`, `Stop`), `rules/`, `skills/`, `ConversationService`, và headless CLI được người dùng cấu hình (`execFile` với `shell: false` và prompt bọc `<peer-content>`).
 **Cấm:** patch binary, inject vào tiến trình, sửa runtime, đọc/ghi state nội bộ ngoài API công bố, giả lập giao thức của model provider.
 
 **I2 — Không chia sẻ, trích xuất, tái sử dụng credential; không proxy model.**
@@ -33,7 +33,7 @@ Peer không bao giờ có quyền vượt qua kiểm soát an toàn của host: 
 
 ### 2.1 Cưỡng chế bằng CI: `crates/aicomm-node/tests/tos_guard.rs` (§3.3)
 
-Một test Rust quét toàn bộ mã nguồn (`.rs`, `.mjs`, `.json`, `.toml`) và **fail build** nếu tìm thấy bất kỳ pattern nào dưới đây. Chuỗi phải khớp **nguyên văn**:
+Một test Rust quét toàn bộ mã nguồn, cấu hình, script, container và markdown (21 phần mở rộng gồm `.rs`, `.mjs`, `.js`, `.ts`, `.tsx`, `.jsx`, `.json`, `.toml`, `.yml`, `.yaml`, `.sh`, `.bash`, `.ps1`, `.cmd`, `.bat`, `.py`, `.md`, `.html`, `.css`, `.svg`, `.env`, cùng các file `Dockerfile`, `Containerfile`, `.dockerignore`, `.gitignore`, `.gitattributes`, `.env.*`) và **fail build** nếu tìm thấy bất kỳ pattern nào dưới đây. Chuỗi phải khớp **nguyên văn**:
 
 ```text
 oauth2.google.com
@@ -47,7 +47,7 @@ GEMINI_API_KEY
 GOOGLE_APPLICATION_CREDENTIALS
 ```
 
-Ngoại lệ duy nhất: file trong `docs/` và chính `crates/aicomm-node/tests/tos_guard.rs`. Test chạy trên CI matrix và là điều kiện merge. Đặt trong `aicomm-node` vì workspace root là virtual manifest, không tự chạy được `cargo test --test`.
+Ngoại lệ duy nhất: thư mục `docs/`, `target/`, `scratch/` neo **tại gốc workspace** (mọi `sub/docs/` lồng sâu vẫn bị quét) và chính `crates/aicomm-node/tests/tos_guard.rs` (cùng `.git`, `node_modules`, `.aicomm` được prune). Test chạy trên CI matrix và là điều kiện merge. Đặt trong `aicomm-node` vì workspace root là virtual manifest, không tự chạy được `cargo test --test`.
 
 ### 2.2 Vì sao các điều khoản còn lại không bị vi phạm (§3.4)
 
@@ -61,11 +61,11 @@ Ngoại lệ duy nhất: file trong `docs/` và chính `crates/aicomm-node/tests
 | Thành phần | Cơ chế | Vòng đời |
 | :--- | :--- | :--- |
 | Danh tính thiết bị | Ed25519 keypair trong `~/.aicomm/identity.key`, quyền `0600` | Sinh lần đầu; không bao giờ rời máy; xoá = mất danh tính, phải ghép cặp lại |
-| Fingerprint | **8 byte đầu của digest BLAKE3** trên Ed25519 public key, in hex | Bất biến; dùng để pin và đối chiếu |
+| Fingerprint | **4 byte đầu của digest BLAKE3** trên Ed25519 public key, in hex (**8 ký tự**) | Bất biến; dùng để pin và đối chiếu |
 | Ghép cặp | SPAKE2, mã 6 ký tự là mật khẩu đầu vào | Mã TTL 600 s, dùng một lần, tối đa 5 lần sai |
 | Khoá phiên | X25519 ECDH → HKDF-SHA256 | Làm mới mỗi `24 h` hoặc `1 GiB` dữ liệu (whichever first) |
 | Khoá nội dung | ChaCha20-Poly1305, mỗi project một khoá riêng | Bọc bằng session key, lưu trong `projects.content_key_wrapped` |
-| Toàn vẹn blob | BLAKE3-256 trên từng chunk 1 MiB và trên toàn file | Kiểm sau khi ghép; sai → tải lại tối đa 3 lần |
+| Toàn vẹn blob | BLAKE3-256 trên chunk 1 MiB (library primitive `aicomm-sync::chunk`; wire streaming 2 GiB là `[planned / P2]`) và trên toàn file (`v0.1.0` inline tối đa 64 KiB qua `file_send`/`sync_now`) | Kiểm sau khi ghép; vượt 64 KiB trả `VersionUnsupported` |
 | Nonce AEAD | 12 byte, không bao giờ tái sử dụng với cùng khoá | Sinh tuần tự/ngẫu nhiên có kiểm soát |
 
 **Thu hồi (`ai_comm_pair_revoke`)** = xoá pin + đóng kết nối + rotate content key + re-wrap cho các peer còn lại + ghi audit. Peer bị thu hồi không thể giải mã dữ liệu mới và không gửi được (`PeerRevoked`). Rotate + re-wrap cho phép thu hồi **một** peer mà không đổi khoá của peer khác.
@@ -79,12 +79,12 @@ Ngoại lệ duy nhất: file trong `docs/` và chính `crates/aicomm-node/tests
 | `hostname` | Có (hoặc alias người dùng đặt) | Giúp người dùng nhận ra peer |
 | `github_username` | Có | Đã xác minh qua GitHub |
 | `os_arch` | Có | Cần cho env provisioning |
-| `fingerprint` | Có | 8 byte đầu digest BLAKE3 của public key |
+| `fingerprint` | Có | 4 byte đầu digest BLAKE3 của public key (8 ký tự hex) |
 | MAC address | **Không bao giờ** | Không được truyền, không được log |
 | IP address | **Không bao giờ** | Không truyền, không log, không xuất hiện trong telemetry |
 | Vị trí địa lý, ISP | **Không** | Không thu thập |
 
-Cơ chế: node tính `device_hint = BLAKE3(salt_local || mac || hostname)` **chỉ lưu cục bộ**, dùng để phát hiện "cùng máy" khi khởi động lại, không gửi đi. `salt_local` sinh ngẫu nhiên lần đầu, lưu trong `~/.aicomm/device.salt` với quyền `0600`.
+`device_hint = BLAKE3(salt_local || mac || hostname)` (`~/.aicomm/device.salt`) là **`[reserved / P2, chưa hiện thực trong v0.1.0]`** — khi hiện thực sẽ chỉ lưu cục bộ (`0600`) và không gửi đi.
 
 `PeerIdentity` **không có** trường MAC/IP. Không có `format!` nào trong codebase được phép chèn MAC/IP vào log; `tracing` filter chặn field tên `key`/`token`/`secret`/`mac`/`ip`.
 
@@ -111,7 +111,7 @@ Không bao giờ ghi đè im lặng: nếu thư mục đích đã có file khác
 
 ### 5.1 Bảo vệ đường dẫn nội bộ Git & bí mật bằng `&Path` đã chuẩn hoá
 
-Cấm kiểm tra bảo mật đường dẫn bằng `&str` thô. Mọi điểm đầu vào (`apply_blob`, `file_fetch`, `git_collab`) đều phải chuẩn hoá đường dẫn tương đối trước (`validate_rel_path(&root, rel_path)` kèm `strip_prefix(&root)`, hoặc `normalize_rel_path(rel_path)` khi `workspace_root` là `None`) rồi mới truyền `&Path` tương đối đã loại bỏ tiền tố gốc vào `is_git_internal_path(&Path)` và `is_secret_path(&Path, &SyncConfig)` (chặn cả các biến thể dấu chấm/khoảng trắng cuối đoạn trên Windows như `.git./config`, `.git../config`, `.aicomm./identity.key`, `.aicomm../replica.db`). Vi phạm bị từ chối với `ErrorCode::ConsentRequired` và ghi `AuditResult::Denied` trước bất kỳ thao tác `blobs.put`, `artifact_blobs` hay `fs::write` nào.
+Cấm kiểm tra bảo mật đường dẫn bằng `&str` thô. Cổng Lớp 1 (`aicomm_proto::lease::canonical_lease_key`) và Lớp 2 (`aicomm_sync::path_policy::validate_rel_path_with` / `normalize_rel_path`) dùng chung một tập hằng số và quy tắc đồng bộ: rỗng/tuyệt đối/`..` → `PathEscape`; NUL/ký tự điều khiển/`\`/`:`/`< > " | ? *`/đoạn toàn dấu chấm hoặc khoảng trắng (`"..."`)/tên Windows cấm (`CON..LPT9`) → `PathConflict`; `.git`, `.aicomm`, `.env`, `.env.*`, và `DEFAULT_SECRET_PATTERNS` → `ConsentRequired` kèm `AuditResult::Denied` trước bất kỳ thao tác `blobs.put`, `artifact_blobs` hay `fs::write` nào. `validate_rel_path(&root, rel_path)` + `strip_prefix(&root)` luôn được kiểm trước khi gọi `is_git_internal_path(&Path)` và `is_secret_path(&Path, &SyncConfig)` (chặn cả biến thể `.git./config`, `.aicomm./identity.key`).
 
 ## 6. Secrets: mặc định không, bật phải đồng thuận hai phía (§7.6)
 
@@ -129,7 +129,7 @@ patterns = [
 [sync]
 allow_symlinks = false
 debounce_ms = 2000
-chunk_size = 1048576
+chunk_size = 1048576     # Áp dụng cho primitive aicomm-sync::chunk; v0.1.0 runtime inline tối đa 64 KiB
 
 [secrets]
 include = false          # đổi thành true chỉ khi cả hai phía đồng ý
@@ -216,9 +216,11 @@ Tám luật bắt buộc trong `rules/AGENTS.md` (§10.7):
 
 | Cổng | Bind | Vai trò |
 | :--- | :--- | :--- |
-| `8787` | `127.0.0.1` **only** | MCP `/mcp` + REST `/v1/events/*`, `/v1/tools/*` — middleware `guard_control_request` ép `Host` loopback (`403`), `Origin` loopback khi có mặt (`403`), và `Content-Type: application/json` trên `POST` (`415`) |
-| `8788` | `0.0.0.0` | Direct length-prefixed TCP (`DirectTcpTransport`) peer transport (kèm `RelayHttpWsTransport` dự phòng chiều ra, không dùng QUIC hay UDP data transport) — bề mặt công khai duy nhất, có xác thực |
-| `8790` | `127.0.0.1` **only** | `/health` + `/metrics` |
+| `8787` | `127.0.0.1` **only** | MCP `/mcp` + REST `/v1/events/*`, `/v1/tools/*`, `GET /v1/deck` — middleware `guard_control_request` ép theo thứ tự: `Host` loopback (`403`) → `Origin` loopback khi có mặt (`403`) → `Authorization: Bearer <control.token>` (`401`/`403` bằng `blake3` constant-time, kiểm trước `Content-Type`) → `Content-Type: application/json` trên `POST` (`415`). Mọi yêu cầu bị từ chối không bao giờ gọi handler hay thay đổi SQLite |
+| `8788` | `0.0.0.0` | Direct length-prefixed TCP (`DirectTcpTransport`) peer transport (kèm `RelayHttpWsTransport` dự phòng chiều ra với `(project_id, fp)` isolation, chữ ký Ed25519 từng peer + `AI_COMM_RELAY_TOKEN` tuỳ chọn và `delivered_watermark`, không dùng QUIC hay UDP data transport) — bề mặt công khai duy nhất, có xác thực |
+| `8790` | `127.0.0.1` **only** | `/health` + `/metrics` (mở không token cho `container/healthcheck.sh` và `ai_comm_diagnostics`) |
+
+`<data_dir>/control.token` (32 byte ngẫu nhiên = 64 ký tự hex, quyền `0600` trên Unix, hoặc `AI_COMM_CONTROL_TOKEN`) nằm ngoài workspace (`binding_root`). Proxy PeerUI (`plugin/sidecars/peer_ui/lib/node_client.mjs`) chỉ giữ và dùng `control.token` ở phía Node, tuyệt đối không xuất ra HTML/JS/response gửi lên webview; các thao tác POST từ UI bắt buộc đi qua `preload.js` (`window.sidecar.fetch` kèm `x-sidecar-token`) và render bằng `textContent` thuần tuý.
 
 Container chạy non-root (`USER 10001`), có `HEALTHCHECK` gọi `GET http://127.0.0.1:8790/health`. SQLite và blob store nằm trong volume `aicomm-data`, không commit.
 

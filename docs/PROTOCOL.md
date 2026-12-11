@@ -4,8 +4,9 @@ Trạng thái: **chuẩn hoá**. Nguồn chân lý: `docs/superpowers/specs/2026
 
 ```text
 PROTOCOL_VERSION     = 1
-DATAGRAM_MAX_BYTES   = 512          # Giới hạn payload cho probe liveness (không dùng cho data frame)
-CHUNK_BYTES          = 1_048_576    # 1 MiB mỗi chunk blob
+DATAGRAM_MAX_BYTES   = 512          # [reserved / P2] Giới hạn payload probe liveness (không có UDP data transport trong v0.1.0)
+CHUNK_BYTES          = 1_048_576    # 1 MiB mỗi chunk (library primitive aicomm-sync::chunk; 2 GiB wire streaming là [planned / P2])
+INLINE_BLOB_LIMIT    = 65_536       # 64 KiB giới hạn inline thực thi trong v0.1.0 cho ai_comm_file_send và ai_comm_sync_now
 MAX_CONTROL_FRAME    = 1_048_576    # 1 MiB payload tối đa một frame control
 ```
 
@@ -20,7 +21,7 @@ Mọi frame control dùng tiền tố cố định 6 byte, payload theo sau:
 | 2 | 4 | `len` — độ dài payload, big-endian `u32` |
 | 6 | `len` | payload |
 
-`FrameKind`: `Hello`, `Pair`, `PairAck`, `Board`, `Task`, `Boost`, `Telemetry`, `Chunk`, `ChunkAck`, `Resume`, `Heartbeat`, `Bye` (cố định 12 variant). Các frame mở rộng ánh xạ lên đúng 12 kind này: `PeerFrame::Hello` (tái tạo khoá phiên X25519 tạm thời có chữ ký Ed25519) dùng `FrameKind::Hello`; `PeerFrame::Goal` dùng `FrameKind::Task`; `PeerFrame::GitSync` dùng `FrameKind::Chunk`. **Không** có `PeerFrame::Lease` (lease luôn là intent phối hợp cục bộ, chỉ đọc/ghi qua `file_leases`).
+`FrameKind`: `Hello`, `Pair`, `PairAck`, `Board`, `Task`, `Boost`, `Telemetry`, `Chunk`, `ChunkAck`, `Resume`, `Heartbeat`, `Bye` (cố định 12 variant). Các frame mở rộng ánh xạ lên đúng 12 kind này: `PeerFrame::Hello` (tái tạo khoá phiên X25519 tạm thời có chữ ký Ed25519) dùng `FrameKind::Hello`; `PeerFrame::Goal` dùng `FrameKind::Task`; `PeerFrame::GitSync` dùng `FrameKind::Chunk`. **Không** có `PeerFrame::Lease` (lease luôn là intent phối hợp cục bộ, chỉ đọc/ghi qua `file_leases`). Lưu ý trong `v0.1.0`: `aicomm-sync::chunk` chỉ cung cấp các hàm thư viện (`split`/`assemble`), còn `ai_comm_file_send` và `ai_comm_sync_now` ở runtime cưỡng chế giới hạn inline **64 KiB** (`INLINE_BLOB_LIMIT = 65_536`, trả `ErrorCode::VersionUnsupported` nếu vượt) và `ai_comm_git_sync` truyền patch repo qua `.aicomm/git-inbox`; truyền phát nhiều chunk 1 MiB tới 2 GiB trên dây mạng (`Chunk`/`ChunkAck`) là **`[planned / P2, chưa hiện thực trong v0.1.0]`**. Các `FrameKind::Resume` và `FrameKind::Heartbeat` định kỳ trên dây cũng là **`[reserved / P2]`**.
 
 `len > MAX_CONTROL_FRAME` → `VersionUnsupported` (không cấp phát). `header.version ≠ PROTOCOL_VERSION` → kiểm tra trước AEAD để trả `VersionUnsupported` mà không dịch chuyển `recv_counter`. Header hỏng hoặc payload không giải mã/giải tuần tự hoá được (`PeerFrame::decode` gặp variant lạ) → `HashMismatch`, đồng thời `open_frame` khôi phục `recv_counter` qua `Session::snapshot` / `Session::from_snapshot` để phiên không bị kẹt.
 
@@ -46,8 +47,8 @@ QUIC (`quinn`) **không** được sử dụng vì workspace bật `#![forbid(un
 | Đường truyền | Mục đích | Cơ chế |
 | :--- | :--- | :--- |
 | `DirectTcpTransport` | Kết nối trực tiếp giữa hai peer (cổng `8788`) | Luồng TCP có tiền tố độ dài `u32` big-endian (`TunnelWsHttp`) |
-| `RelayHttpWsTransport` | Đường qua relay khi bị NAT/firewall | `POST /v1/relay/submit` + push qua `GET /v1/relay/ws` (hoặc polling fallback `GET /v1/relay/drain`) |
-| `OfflineOutbox` | Khi không có đường truyền sống | Ghi write-ahead vào bảng `outbox` trong SQLite, flush khi có kết nối |
+| `RelayHttpWsTransport` | Đường qua relay khi bị NAT/firewall | Mailbox tách biệt theo `(project_id, fp)`, xác thực Ed25519 từng peer (+ `AI_COMM_RELAY_TOKEN` tuỳ chọn); gửi qua `POST /v1/relay/submit`, nhận qua `GET /v1/relay/ws` (hoặc polling `GET /v1/relay/drain` không xoá trước), xác nhận bền vững qua `POST /v1/relay/ack` (`delivered_watermark`) hoặc WS `{"ack_watermark": <u64>}` |
+| `OfflineOutbox` | Khi không có đường truyền sống | Ghi write-ahead vào bảng `outbox` trong SQLite, `flush_outbox` thử lại tối đa `1 Hz` (`1_000 ms`) cho mỗi peer đích |
 
 ## 3. Transport thực tế và chuyển mạch (§5.1, §5.4)
 
@@ -72,18 +73,19 @@ QUIC (`quinn`) **không** được sử dụng vì workspace bật `#![forbid(un
 | Circuit breaker | `5` lỗi liên tiếp → open `60 s` → half-open `1` request | Tránh đập vào đường đã chết |
 | Timeout kết nối TCP / WS handshake | `3 s` | Ngắt sớm để fallback sang relay hoặc outbox |
 | Timeout request control | `10 s` | Board message không bao giờ treo vô hạn |
-| Heartbeat | `2 s` (`HeartbeatMonitor`), khai tử sau `3` lần miss | Phát hiện im lặng quá `6 s` |
+| Cooldown retry `flush_outbox` | `1_000 ms` (`1 Hz` / peer) | Một peer chết không làm nghẽn hoặc bỏ đói các peer khoẻ khác trong outbox |
+| Heartbeat wire | `[reserved / P2]` (`2 s` / `3` lần miss → `6 s`) | Struct `HeartbeatMonitor` có sẵn trong `aicomm-transport::heartbeat`, nhưng vòng gửi `FrameKind::Heartbeat` định kỳ chưa nối vào peer loop của `aicomm-node` trong `v0.1.0` |
 
 ## 5. Sequencer, resume, outbox (§5.5)
 
 - Mọi message ghi vào `outbox` **trước** khi gửi (write-ahead).
 - `msg_id` = UUIDv7 do **bên gửi** sinh; bên nhận dedupe bằng `PRIMARY KEY (msg_id)`.
-- `seq` do peer giữ role `sequencer` cấp theo lô; mỗi `(project_id, channel_id)` đơn điệu, không nhảy.
-- `ack` mang `watermark = seq` cao nhất đã bền vững ở bên nhận.
-- Nối lại: `catch_up(since_watermark)` → phát lại từ outbox; bên nhận xin phần thiếu.
-- Resume khả dụng trong `RESUME_WINDOW = 256` frame. Vượt → phải bắt tay lại (ánh xạ `NotPaired`).
-- Chỉ xoá khỏi outbox khi có `ack` **và** replica thứ hai xác nhận, hoặc sau `OUTBOX_RETENTION = 7 ngày`.
-- Verify sau khi ghép file: hash toàn file phải khớp `blake3` trong manifest; sai → xoá, tải lại tối đa 3 lần, sau đó `task_error`.
+- `seq` cục bộ trong `v0.1.0` do `Store::next_seq(project_id, channel_id)` của từng replica cấp đơn điệu; vai trò `sequencer` cấp theo lô trên dây mạng là **`[reserved / P2]`**.
+- `delivered_watermark` trên Relay (`v0.1.0`): `GET /v1/relay/drain` đọc không huỷ các frame có `delivery_seq > delivered_watermark`; `serve_relay_client` chỉ gọi `POST /v1/relay/ack` (hoặc gửi WS `{"ack_watermark": <u64>}`) sau khi `apply_relay_inbound` ghi bền vững vào SQLite, lúc đó relay mới tăng `delivered_watermark` và cắt tỉa frame cũ.
+- Nối lại: `catch_up(since_watermark)` RPC trên dây là **`[reserved / P2, chưa hiện thực trong v0.1.0]`** (trong `v0.1.0`, nối lại qua relay dùng `delivered_watermark` + `drain`/`ws`).
+- `RESUME_WINDOW = 256` frame (`aicomm-transport::resume::ResumeWindow`) là **`[reserved / P2 — library primitive, chưa nối vào handshake DirectTcpTransport trong v0.1.0]`**.
+- Xoá khỏi outbox khi gửi/ack thành công; hằng số `OUTBOX_RETENTION_DAYS = 7` đã khai báo trong `aicomm-store`, còn job dọn theo TTL `OUTBOX_RETENTION = 7 ngày` là **`[reserved / P2 — chưa lập lịch chạy tự động trong v0.1.0]`**.
+- File/blob trong `v0.1.0`: `ai_comm_file_send` và `ai_comm_sync_now` cưỡng chế giới hạn inline **64 KiB** (`INLINE_BLOB_LIMIT = 65_536`, trả `ErrorCode::VersionUnsupported` nếu vượt) trước khi ghi `blobs` hay `sync.manifest.<project_id>`; `ai_comm_git_sync` truyền patch repo qua `.aicomm/git-inbox`. Library primitive `aicomm-sync::chunk` (`split`/`assemble` 1 MiB) kiểm hash BLAKE3 từng chunk và toàn file, còn multi-chunk 2 GiB wire streaming là **`[planned / P2, chưa hiện thực trong v0.1.0]`**.
 - **Phân loại lỗi lock SQLite (`StoreError::Busy`):** Lỗi `SQLITE_BUSY` / `SQLITE_LOCKED` được tách thành `StoreError::Busy` (trả về `ErrorCode::RateLimited` kèm gợi ý thử lại thay vì ánh xạ nhầm sang `HashMismatch`); `Store::init` chỉ chạy `schema::migrate` khi `schema_version != "1"`.
 
 ### 5.1 Cổng phân quyền `authorize(...)` & kiểm soát đường dẫn trước `sync::apply`
@@ -125,6 +127,8 @@ Luồng: `ai_comm_pair_create` sinh mã → người dùng B đọc và nhập �
 - **Fallback 1 — PAT.** Repo private hoặc rate limit: B dán GitHub PAT chỉ với scope `public_repo`/`repo:read`, dùng cho **một** request contributors, **không lưu**.
 - **Fallback 2 — owner duyệt.** `ai_comm_pair_approve --fingerprint 3f9a1c2b --role observer` → thêm fingerprint vào `.aicomm/trusted-peers.toml` và commit, hành động có dấu vết công khai.
 
+- **CLI `pair` & Persistence:** `aicomm-node pair create` / `pair join` chuyển tiếp tới daemon `serve` qua loopback `http://127.0.0.1:<mcp_port>/v1/tools/ai_comm_pair_{create,join}` kèm `control.token` (chỉ fallback về `Store` offline khi lỗi kết nối socket `err.is_connect()`, không nuốt lỗi HTTP `401`/`403` hay lỗi protocol). Phiên ghép cặp host (`pair.host_sessions.v1`), `pair.host_request.v1` và `pair.joiner_response.v1` được lưu bền vững trong bảng `local_device` qua các lần chạy CLI/khởi động lại.
+
 Không dùng OAuth GitHub cho app bên thứ ba.
 
 ## 7. Danh tính và khoá (§6.4, §6.5)
@@ -134,12 +138,12 @@ Không dùng OAuth GitHub cho app bên thứ ba.
 | `hostname` | Có (hoặc alias người dùng đặt) | Giúp nhận ra peer |
 | `github_username` | Có | Đã xác minh ở §6.3 |
 | `os_arch` | Có (`windows-x86_64`, `linux-x86_64`, `macos-aarch64`) | Cần cho env provisioning |
-| `fingerprint` | Có | **8 byte đầu của digest BLAKE3 trên Ed25519 public key**, in hex → 16 ký tự |
+| `fingerprint` | Có | **4 byte đầu của digest BLAKE3 trên Ed25519 public key**, in hex → **8 ký tự** (`aicomm_crypto::FINGERPRINT_BYTES = 4`, `FINGERPRINT_HEX_LEN = 8`) |
 | MAC address | **Không bao giờ** | Không truyền, không log |
 | IP address | **Không bao giờ** | Không truyền, không log, không xuất hiện trong telemetry |
 | Vị trí địa lý, ISP | **Không** | Không thu thập |
 
-`device_hint = BLAKE3(salt_local || mac || hostname)` **chỉ lưu cục bộ** trong `~/.aicomm/device.salt` (`0600`), dùng để phát hiện "cùng máy" khi khởi động lại, không gửi đi.
+`device_hint = BLAKE3(salt_local || mac || hostname)` (`~/.aicomm/device.salt`) là **`[reserved / P2, chưa hiện thực trong v0.1.0]`** — khi hiện thực sẽ chỉ lưu cục bộ và không gửi đi.
 
 Khoá: device keypair Ed25519 trong `~/.aicomm/identity.key` (`0600`), không bao giờ rời máy. Session key X25519 ECDH → HKDF-SHA256, làm mới mỗi `24 h` hoặc `1 GiB` (whichever first). Content key mỗi project một khoá ChaCha20-Poly1305, bọc bằng session key, lưu trong `projects.content_key_wrapped`. Revoke = xoá pin + đóng kết nối + rotate + re-wrap + audit.
 
@@ -246,7 +250,7 @@ Gửi tự động, không cần agent quyết định:
 | `quota_low` | Agent báo sắp hết quota (hoặc hook ước lượng) | warn | `remaining_hint`, `eta` |
 | `quota_exhausted` | Không thể tiếp tục lượt | error | `since`, `blocked_tasks` |
 | `network_degraded` | Chuyển transport, RTT vượt ngưỡng, mất gói | warn | `from`, `to`, `rtt_ms`, `loss` |
-| `peer_disconnected` | Mất heartbeat > 6 s | warn | `last_seen_at`, `last_seq` |
+| `peer_disconnected` | Mất heartbeat > 6 s *(wire `FrameKind::Heartbeat` là `[reserved / P2]`; trong `v0.1.0` dùng khi phát hiện rớt phiên/transport)* | warn | `last_seen_at`, `last_seq` |
 | `peer_reconnected` | Nối lại thành công | info | `downtime_ms`, `caught_up_to_seq` |
 | `task_stalled` | Task `active` không tiến triển > 15 phút, hoặc xung đột file | warn | `task_id`, `reason` |
 | `task_error` | Lỗi thực thi, verify fail 3 lần, chunk hỏng | error | `task_id`, `error_code`, `detail` |
@@ -359,7 +363,7 @@ Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` v
 
 | Tool | Mục đích |
 | :--- | :--- |
-| `ai_comm_goal_create` | Tạo mục tiêu bền vững (tuỳ chọn phân rã và gửi subtask cho peer) |
+| `ai_comm_goal_create` | Tạo mục tiêu bền vững (kiểm tra `parent_goal_id` khác rỗng và thuộc cùng `project_id`, sai trả `PathConflict`; tuỳ chọn phân rã và gửi subtask cho peer) |
 | `ai_comm_goal_list` | Liệt kê goal và tiến độ sub-goal theo `project_id` |
 | `ai_comm_workflow_run` | Khởi chạy điều phối tự chủ `teamwork`, `swarm`, hoặc `boost` (có `kill_switch.guard()`) |
 | `ai_comm_workflow_status` | Đọc trạng thái workflow, goal, subtask, lease và kết quả |
@@ -406,9 +410,11 @@ Không có mã thứ 13. Lỗi tầng wire ánh xạ vào bảng ở §1.
 
 | Cổng | Bind | Giao thức | Ai gọi |
 | :--- | :--- | :--- | :--- |
-| `8787` | `127.0.0.1` **only** | MCP Streamable HTTP tại `/mcp`; REST nội bộ `/v1/events/{arm,pending,next,ack}`, `GET /v1/tools`, `POST /v1/tools/{name}` | Plugin, `mcp-stdio-bridge.mjs` & adapter trên cùng máy |
+| `8787` | `127.0.0.1` **only** | MCP Streamable HTTP tại `/mcp`; REST nội bộ `/v1/events/{arm,pending,next,ack}`, `GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck` (snapshot read-only cho PeerUI) | Plugin, **PeerUI** (`plugin/sidecars/peer_ui/`), `mcp-stdio-bridge.mjs` & adapter trên cùng máy (bắt buộc Bearer `<control.token>` khi `serve`) |
 | `8788` | `0.0.0.0` | Direct length-prefixed TCP (`DirectTcpTransport`) — peer transport | Peer |
-| `8790` | `127.0.0.1` **only** | `/health` + `/metrics` | Docker healthcheck, `ai_comm_diagnostics` |
+| `8790` | `127.0.0.1` **only** | `/health` + `/metrics` (mở không token cho healthcheck cục bộ) | Docker healthcheck, `ai_comm_diagnostics` |
+
+Trên `aicomm-node serve`, middleware `guard_control_request` trên `127.0.0.1:8787` kiểm tra theo đúng thứ tự: `Host` loopback (`403 forbidden_host`) → `Origin` loopback khi có mặt (`403 forbidden_origin`) → `Authorization: Bearer <control.token>` (`401 missing_control_token` / `403 invalid_control_token` bằng `blake3` constant-time, kiểm **trước** `Content-Type` để không rò `415`) → `POST Content-Type: application/json` (`415 unsupported_media_type`). Token đọc theo thứ tự `AI_COMM_CONTROL_TOKEN` > `<data_dir>/control.token` (tự sinh 32 byte ngẫu nhiên = 64 ký tự hex, quyền `0600` trên Unix). PeerUI (`plugin/sidecars/peer_ui/`, entrypoint `SIDECAR_UI_ENTRYPOINT_AUX_PANE`) dùng proxy Node-side `lib/node_client.mjs` giữ `control.token` hoàn toàn ở phía Node và gọi `GET /v1/deck` / `POST /v1/tools/*`.
 
 Ngoài HTTP loopback, `aicomm-node mcp-stdio` (Linux/WSL/native) và `node plugin/scripts/mcp-stdio-bridge.mjs` (Windows/Docker fallback) cung cấp giao tiếp MCP JSON-RPC 2.0 qua stdin/stdout cho các agent đa nền tảng (`antigravity`, `qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`) được khai báo trong `plugin/adapters/registry.json`.
 
@@ -439,7 +445,9 @@ Bind `8787` và `8790` vào loopback là biện pháp cứng: không có đườ
 | `AI_COMM_RECLAIM_EXPIRED_LEASES` | rỗng | Khi truthy, `maintenance_tick` thu hồi ngay task `active` của peer vừa hết hạn lease |
 | `AI_COMM_MCP_URL` | `http://127.0.0.1:8787/mcp` | URL đích cho `mcp-stdio-bridge.mjs` |
 | `AI_COMM_MCP_CONFIG` | rỗng | Đường dẫn `--mcp-config` truyền cho `qodercli`/`claude` |
-| `AI_COMM_RELAY_URL` | rỗng | Relay tự host, ví dụ `wss://relay.example` |
+| `AI_COMM_RELAY_URL` | rỗng | Relay tự host, ví dụ `https://relay.example` / `http://127.0.0.1:8788` |
+| `AI_COMM_CONTROL_TOKEN` | rỗng | Ghi đè Bearer token cho bề mặt điều khiển `127.0.0.1:8787` (mặc định dùng `<data_dir>/control.token`) |
+| `AI_COMM_RELAY_TOKEN` | rỗng | Shared Bearer token tuỳ chọn trên `aicomm-relay` (`/v1/relay/*`); `aicomm-node` tự gửi kèm khi cấu hình |
 | `AI_COMM_TUNNEL` | `auto` | `auto`/`cloudflare`/`tailscale`/`off` |
 | `AI_COMM_LOG_LEVEL` | `info` | `trace`/`debug`/`info`/`warn`/`error` |
 | `AI_COMM_KILL_SWITCH` | `0` | `1` để dừng mọi hoạt động mạng |

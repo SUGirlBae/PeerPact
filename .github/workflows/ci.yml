@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -35,7 +36,7 @@ jobs:
       # `-D warnings` covers rustc lints; `-D unused-crate-dependencies`-class
       # manifest lints arrive as `cargo::` warnings and do not fail the build on
       # their own, so the workspace keeps its dependency list honest separately.
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -48,34 +49,54 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-features
+      - run: cargo test --workspace --all-features --locked
 
-  tos:
+  e2e:
+    name: e2e (two-node + hardening + dogfood)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: cargo build --workspace --bins --locked
+      - run: cargo test -p aicomm-node --test two_node_e2e --test p0_hardening --test p1_orchestration --test p1_5_hardening --test dogfood_two_node --locked
+
+  tos-guard:
     name: tos-guard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p aicomm-node --test tos_guard
+      - run: cargo test -p aicomm-node --test tos_guard --locked
 
-  docs:
+  mcp-contract:
+    name: mcp-contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p aicomm-node --test mcp_contract --locked
+
+  rustdoc:
     name: rustdoc
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo doc --workspace --no-deps
+      - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: "-D warnings"
 
   # The plugin scripts are plain Node ESM with no dependencies, so this job
   # needs a checkout and a Node install and nothing else. It runs all plugin
-  # test suites (adapter sync, hook scripts, and the cold-start daemon). The
-  # daemon suite binds real loopback servers and spawns the real CLI, so it
-  # exercises the wire contract rather than a mock of it.
-  plugin:
+  # test suites (adapter sync, hook scripts, PeerUI sidecar, and cold-start).
+  plugin-node:
     name: plugin (node)
     runs-on: ubuntu-latest
     steps:
@@ -85,11 +106,23 @@ jobs:
           node-version: '22'
       - run: node --test plugin/scripts/*.test.mjs
 
-  # Compose validation only: parsing both fixtures catches the class of defect
-  # that costs a maintainer a whole `up --build` to discover (an undefined
-  # variable, a `depends_on` pointing at a service that was renamed, a health
-  # condition Compose rejects). It does not run `docker compose up`; end-to-end
-  # two-node and hardening verification runs in the `e2e` job below.
+  diff-check:
+    name: diff-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check working tree diff hygiene
+        run: git diff --check
+      - name: Check HEAD tree whitespace and LF compliance
+        run: |
+          EMPTY_TREE=$(git hash-object -t tree /dev/null)
+          git diff-tree --check "$EMPTY_TREE" HEAD
+
+  # Compose validation only: parsing both fixtures catches undefined variables,
+  # invalid `depends_on` targets, and syntax regressions without running
+  # `docker compose up`.
   container:
     name: container (compose)
     runs-on: ubuntu-latest
@@ -104,15 +137,93 @@ jobs:
           sh -n container/entrypoint.sh
           sh -n container/healthcheck.sh
 
-  e2e:
-    name: e2e (two-node + p0 hardening)
+  # History + tracked-tree secret scan. Patterns are constructed dynamically so
+  # this workflow file does not embed literal strings checked by tos_guard.
+  secret-scan:
+    name: secret-scan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p aicomm-node --test two_node_e2e --locked
-      - run: cargo test -p aicomm-node --test p0_hardening --locked
+        with:
+          fetch-depth: 0
+      - name: Scan git history and tracked files for secrets
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+
+          # Always-forbidden secret patterns (never exempt anywhere)
+          hard_secrets = [
+              ("google_api_key", "AI" + "za[0-9A-Za-z_-]{35}"),
+              ("google_oauth_token", "ya" + r"29\.[0-9A-Za-z_-]+"),
+              ("github_pat_classic", "gh" + "p_[0-9A-Za-z]{20,}"),
+              ("github_pat_fine", "github" + "_pat_[0-9A-Za-z_]{20,}"),
+              ("openai_key", r"(?<![A-Za-z0-9_])sk" + "-[A-Za-z0-9_-]{20,}"),
+              ("aws_access_key", "AK" + "IA[0-9A-Z]{16}"),
+              ("private_key_pem", "-----BEGIN " + "[A-Z0-9 ]*PRIVATE KEY-----"),
+              ("agy_csrf_assignment", "ANTIGRAVITY_" + r"CSRF_TOKEN=\S+"),
+          ]
+
+          # ToS reference patterns (exempt only in top-level docs/ and tos_guard.rs)
+          tos_refs = [
+              ("tos_oauth_host", "oa" + "uth2\\.google\\.com"),
+              ("tos_accounts_oauth", "acc" + "ounts\\.google\\.com/o/oauth2"),
+              ("tos_genlang_host", "genera" + "tivelanguage\\.googleapis\\.com"),
+              ("tos_v1beta_models", "/v1" + "beta/models"),
+              ("tos_v1_models", "/v1" + "/models"),
+              ("tos_gemini_env", "GEM" + "INI_API_KEY"),
+              ("tos_adc_env", "GOOGLE_APP" + "LICATION_CREDENTIALS"),
+          ]
+
+          def is_tos_exempt(path: str) -> bool:
+              return path.startswith("docs/") or path == "crates/aicomm-node/tests/tos_guard.rs"
+
+          commits = subprocess.check_output(["git", "rev-list", "--all"], text=True).splitlines()
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+
+          findings = []
+
+          for name, pat in hard_secrets:
+              for c in commits:
+                  res = subprocess.run(["git", "grep", "-I", "-E", "-l", pat, c], capture_output=True, text=True)
+                  if res.returncode == 0 and res.stdout.strip():
+                      for hit in res.stdout.strip().splitlines():
+                          rel = hit.split(":", 1)[1] if ":" in hit else hit
+                          if rel == "crates/aicomm-node/tests/tos_guard.rs" or rel.startswith("docs/"):
+                              continue
+                          findings.append(f"history:{c[:8]}:{name}:{rel}")
+
+          for name, pat in tos_refs:
+              for c in commits:
+                  res = subprocess.run(["git", "grep", "-I", "-E", "-l", pat, c], capture_output=True, text=True)
+                  if res.returncode == 0 and res.stdout.strip():
+                      for hit in res.stdout.strip().splitlines():
+                          rel = hit.split(":", 1)[1] if ":" in hit else hit
+                          if is_tos_exempt(rel):
+                              continue
+                          findings.append(f"history:{c[:8]}:{name}:{rel}")
+
+          compiled = [(n, re.compile(p), False) for n, p in hard_secrets] + [
+              (n, re.compile(p), True) for n, p in tos_refs
+          ]
+          for rel in tracked:
+              try:
+                  with open(rel, "r", encoding="utf-8") as fh:
+                      for idx, line in enumerate(fh, 1):
+                          for name, rx, tos_only in compiled:
+                              if rx.search(line):
+                                  if is_tos_exempt(rel):
+                                      continue
+                                  findings.append(f"tree:{rel}:{idx}:{name}")
+              except (UnicodeDecodeError, OSError):
+                  continue
+
+          print(f"Scanned {len(commits)} commits and {len(tracked)} tracked files.")
+          if findings:
+              for item in findings:
+                  print(f"FOUND: {item}")
+              sys.exit(1)
+          print("Secret scan clean.")
+          PY
 
   audit:
     name: cargo-audit

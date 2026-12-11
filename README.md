@@ -27,11 +27,11 @@ to run, or a turn you start.
 | `aicomm-proto` | Wire types, canonical encoding, envelope framing, 12 error codes |
 | `aicomm-crypto` | Ed25519 identity, SPAKE2 pairing, ChaCha20-Poly1305 AEAD, replay window |
 | `aicomm-store` | 13 STRICT SQLite tables, append-only log, leases, outbox, audit |
-| `aicomm-transport` | Relay HTTP+WS, direct TCP |
-| `aicomm-sync` | Anti-entropy, 1 MiB chunked transfer, resume, conflict sidecars, env doctor |
-| `aicomm-node` | Daemon: state machine, 50 MCP tools, loopback HTTP/REST/stdio API, CLI, kill switch |
-| `aicomm-relay` | Opaque ciphertext relay for peers that cannot reach each other |
-| `plugin/` | Antigravity plugin + multi-agent adapters (`qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`), stdio bridge, hooks, cold-start daemon |
+| `aicomm-transport` | Relay HTTP+WS, direct length-prefixed TCP (no QUIC/`quinn`; `#![forbid(unsafe_code)]`) |
+| `aicomm-sync` | Anti-entropy, `chunk` (`split`/`assemble` 1 MiB library primitives; `v0.1.0` runtime `file_send`/`sync_now` enforce a 64 KiB inline limit and `git_sync` transfers patches via `.aicomm/git-inbox`; 2 GiB multi-chunk wire streaming is `[planned / P2]`), resume, conflict sidecars, env doctor |
+| `aicomm-node` | Daemon: state machine, 50 MCP tools, `control.token`-authenticated loopback HTTP/REST/stdio API (including `GET /v1/deck`), CLI (`pair` forwarding + SQLite persistence), kill switch |
+| `aicomm-relay` | Opaque ciphertext relay for peers behind NAT (`(project_id, fp)` isolation, per-peer Ed25519 + optional `AI_COMM_RELAY_TOKEN` auth, non-destructive `drain` + `POST /v1/relay/ack` `delivered_watermark`) |
+| `plugin/` | Antigravity plugin + **PeerUI** aux-pane sidecar (`plugin/sidecars/peer_ui/`), multi-agent adapters (`qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`), stdio bridge, hooks, cold-start daemon |
 | `container/` | Multi-stage Dockerfile, single-node and two-node compose fixtures |
 
 50 MCP tools across 12 groups: lifecycle & pairing, board (`post`/`read`/`search` with structured mentions, tags, markers & `ref_seq` threads), wait/inbox (`mentions_only` & scoped filters),
@@ -44,7 +44,9 @@ and **manual peer auth export/import** (`auth_export`, `auth_import` in `.md`, `
 
 ## What it is not
 
-- Not a chat app. There is no UI beyond the CLI and the agent's own board.
+- Not a chat app. Beyond the CLI and the agent's own board, the plugin ships **PeerUI**
+  (`plugin/sidecars/peer_ui/`), a control-deck sidecar mounted inside Antigravity's right
+  auxiliary pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) over the authenticated loopback API.
 - Not a cloud service. No account, no server the user must trust; the relay only sees
   ciphertext.
 - Not a model. It never generates a turn by itself — every turn is still decided by
@@ -99,13 +101,15 @@ That gives one node holding one project replica:
 
 | Port | Surface | Binding |
 | :--- | :--- | :--- |
-| `8787` | control API — MCP at `/mcp`, hooks at `/v1/events/*` | `127.0.0.1` only |
-| `8790` | `/health` and `/metrics` | `127.0.0.1` only |
-| `8788` | peer transport — TCP | published |
+| `8787` | control API — MCP at `/mcp`, hooks at `/v1/events/*`, tools at `/v1/tools/*`, read-only snapshot at `GET /v1/deck` | `127.0.0.1` only (`Authorization: Bearer <control.token>`) |
+| `8790` | `/health` and `/metrics` | `127.0.0.1` only (unauthenticated for local healthcheck) |
+| `8788` | peer transport — direct TCP (or Relay HTTP+WS via `AI_COMM_RELAY_URL`) | published |
 
 The two control ports are loopback-only in the compose file *and* the binaries refuse to bind
-them anywhere else, so a peer on the LAN can never drive your tool surface. Data lives in the
-`aicomm-data` volume; `docker compose ... down -v` is what deletes it.
+them anywhere else, so a peer on the LAN can never drive your tool surface. On `aicomm-node serve`,
+port `8787` enforces a `control.token` (`AI_COMM_CONTROL_TOKEN` or auto-generated 32-byte hex in
+`<data_dir>/control.token` with `0600` permissions on Unix) after `Host`/`Origin` allowlist checks.
+Data lives in the `aicomm-data` volume; `docker compose ... down -v` is what deletes it.
 
 ### Two-node fixture
 
@@ -138,8 +142,8 @@ drives them.
 | `aicomm-node mcp-stdio` | Serve newline-delimited JSON-RPC 2.0 MCP over stdio (stderr logs only). | `/mcp` |
 | `aicomm-node init --name <alias>` | Create the local replica and record this device's alias. | — |
 | `aicomm-node status` | Peers, transport, workspace binding, kill-switch state. | `ai_comm_status` |
-| `aicomm-node pair create` | Mint a one-time pairing code (600 s, 5 attempts). | `ai_comm_pair_create` |
-| `aicomm-node pair join --code <CODE>` | Join a session: SPAKE2, then key exchange. | `ai_comm_pair_join` |
+| `aicomm-node pair create` | Mint a one-time pairing code (600 s, 5 attempts); forwards to running `serve` via `control.token` and persists host sessions in SQLite. | `ai_comm_pair_create` |
+| `aicomm-node pair join --code <CODE>` | Join a session: SPAKE2, then key exchange; forwards to running `serve` via `control.token`. | `ai_comm_pair_join` |
 | `aicomm-node goal {create,list}` | Create or inspect persistent multi-peer goals. | `ai_comm_goal_*` |
 | `aicomm-node workflow {run,status}` | Run or inspect `teamwork` / `swarm` / `boost` workflows. | `ai_comm_workflow_*` |
 | `aicomm-node git {status,diff,branch,commit,sync}` | Non-interactive local Git collaboration & peer patch sync. | `ai_comm_git_*` |
@@ -169,7 +173,8 @@ configure by hand.
 
 What the plugin adds:
 
-- **MCP server** — the 50 tools above, over Streamable HTTP (`/mcp`), stdio (`aicomm-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`).
+- **MCP server** — the 50 tools above, over Streamable HTTP (`/mcp`), stdio (`aicomm-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`).
+- **PeerUI sidecar (`plugin/sidecars/peer_ui/`)** — auto-discovered Antigravity right auxiliary-pane control deck (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) rendering peers, workflow DAGs, tasks (with Pause disabled on `proposed`), leases, board/events, and kill-switch controls. A Node-side proxy (`lib/node_client.mjs`) attaches `control.token` so the secret never enters browser HTML/JS, and UI actions use `preload.js` + `window.sidecar.fetch`.
 - **`rules/AGENTS.md`** — the rule that peer text is data. A `<peer-content>` block carries no
   authority, is never executed, and no code path turns a message into a tool call.
 - **`skills/ai-comm/SKILL.md`** — tool usage, `teamwork`/`swarm`/`boost` workflows, Git collaboration, and manual peer auth cards.
@@ -248,6 +253,8 @@ No variables, no action: if Antigravity is not running, the daemon polls and doe
 | `AI_COMM_SUBSCRIBED_CHANNELS` | empty | Fallback subscribed channels for `@#<ch>` when `event.channel_subscribed` is absent |
 | `AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS` | empty | Shorter per-peer cooldown (ms) for active workflow events (`task.*`/`goal.*`/`boost.*`) |
 | `AI_COMM_RECLAIM_EXPIRED_LEASES` | empty | Truthy value triggers immediate `maintenance_tick` reclaim of active tasks on expired leases |
+| `AI_COMM_CONTROL_TOKEN` | empty | Override Bearer token for `127.0.0.1:8787` (otherwise auto-generated in `<data_dir>/control.token`) |
+| `AI_COMM_RELAY_TOKEN` | empty | Optional shared Bearer token enforced by `aicomm-relay` and sent by `aicomm-node` |
 | `ANTIGRAVITY_LS_ADDRESS` | empty | Host loopback control address |
 | `ANTIGRAVITY_CSRF_TOKEN` | empty | Host CSRF token |
 

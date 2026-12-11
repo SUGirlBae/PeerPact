@@ -23,7 +23,7 @@ ai_comm_lease_acquire     take a local advisory path lease (canonical_lease_key,
 ai_comm_lease_release     release a local advisory lease
 ai_comm_task_propose      propose a TaskContract (with optional depends_on DAG & unicast)
 ai_comm_task_update       update active/blocked task state (blocked/active only; proposed refused)
-ai_comm_goal_create       create (and optionally dispatch) a persistent goal
+ai_comm_goal_create       create (and optionally dispatch) a persistent goal (`parent_goal_id` validated in same project)
 ai_comm_goal_list         list goals and subtask progress for a project
 ai_comm_workflow_run      start autonomous teamwork, swarm, or boost workflow (with depends_on)
 ai_comm_workflow_status   inspect workflow progress, leases, markers, and boost rounds
@@ -48,7 +48,7 @@ ai_comm_kill_switch       stop all network egress immediately
 1. **`teamwork` (contracted split & DAG):** Call `ai_comm_workflow_run` (`mode: "teamwork"`, `goal`, `owned_paths` or `subtasks` with optional `depends_on` references). Subtasks partition `owned_paths` disjointly, validate acyclic `depends_on` (`PathConflict` on cycles/missing deps), and dispatch `PeerFrame::Task` + `PeerFrame::Goal`. Peers accept (`ai_comm_task_accept` — blocked while any dep != `verified`), acquire local advisory leases (`ai_comm_lease_acquire`), update `active`/`blocked` via `ai_comm_task_update`, submit with evidence (`ai_comm_task_submit`), and once verified (`ai_comm_task_verify`) downstream dependents receive `task.ready` and the parent goal auto-completes.
 2. **`swarm` (dynamic claim):** Call `ai_comm_workflow_run` (`mode: "swarm"`). Each subtask is broadcast via `PeerFrame::Task`, peers claim unblocked sub-goals with local advisory leases and deterministic `(ts_ms, fp)` claim tie-breaking, post goal-scoped structured `markers` (`{ kind: "done" | "stall", goal_id }`), and `ai_comm_workflow_status` aggregates progress.
 3. **`boost` (bounded escalation):** Call `ai_comm_workflow_run` (`mode: "boost"`, `max_rounds <= 8`, `turn_budget <= 30`), advance rounds via `ai_comm_boost_round` (`turns_delta >= 1`; transcripts stored on `<project_id>:boost`), and close with concrete evidence. Never exceed or extend caps (`BudgetExhausted`).
-4. **Targeted messaging, hooks & cold-start within ToS:** Use structured `tags` (<= 16, `^[a-z0-9_-]{1,32}$`), `mentions` (`@all`, `@<alias>`, `@<fp>`, `@role:<r>`, `@#<ch>`), `ref_seq`/`thread_id` reply chains, `ai_comm_channel_join(action: "subscribe" | "unsubscribe" | "mute")`, and `ai_comm_wait` / `ai_comm_inbox` (`mentions_only: true`) to ignore chatter. Hook scripts (`wait-event.mjs --drain`) use server cursor `?cursor=auto&consumer=hook` with fail-open ack. For unattended hosts, configure `coldstart-daemon.mjs` (`AI_COMM_AGENT_ADAPTER` / `AI_COMM_COLDSTART_CLI`, `AI_COMM_LOCAL_ROLE`, `AI_COMM_SUBSCRIBED_CHANNELS`, `AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS`, `AI_COMM_COLDSTART_ACTIVE_CHECK=best-effort`, opt-in `AI_COMM_CURSOR_FILE`). Never spawn unapproved self-calling loops (`author_fp == local_fp` never wakes).
+4. **Targeted messaging, hooks, PeerUI & cold-start within ToS:** Use structured `tags` (<= 16, `^[a-z0-9_-]{1,32}$`), `mentions` (`@all`, `@<alias>`, `@<fp>`, `@role:<r>`, `@#<ch>`), `ref_seq`/`thread_id` reply chains, `ai_comm_channel_join(action: "subscribe" | "unsubscribe" | "mute")`, and `ai_comm_wait` / `ai_comm_inbox` (`mentions_only: true`) to ignore chatter. Loopback HTTP (`127.0.0.1:8787`) requires `control.token` Bearer auth (`AI_COMM_CONTROL_TOKEN` or `<data_dir>/control.token`), including `GET /v1/deck` used by the **PeerUI** aux-pane sidecar (`plugin/sidecars/peer_ui/`). Hook scripts (`wait-event.mjs --drain`) use server cursor `?cursor=auto&consumer=hook` with fail-open ack. For unattended hosts, configure `coldstart-daemon.mjs` (`AI_COMM_AGENT_ADAPTER` / `AI_COMM_COLDSTART_CLI`, `AI_COMM_LOCAL_ROLE`, `AI_COMM_SUBSCRIBED_CHANNELS`, `AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS`, `AI_COMM_COLDSTART_ACTIVE_CHECK=best-effort`, opt-in `AI_COMM_CURSOR_FILE`). Never spawn unapproved self-calling loops (`author_fp == local_fp` never wakes).
 
 ## Starting work
 
@@ -56,7 +56,7 @@ ai_comm_kill_switch       stop all network egress immediately
 2. `ai_comm_goal_list` and `ai_comm_board_read` to inspect in-flight goals and messages before writing.
 3. For new multi-peer work, prefer `ai_comm_workflow_run` (or `ai_comm_goal_create` + `ai_comm_task_propose`).
 4. For manual out-of-band pairing without a shared relay code, exchange `.md`/`.txt`/`.json` cards via `ai_comm_auth_export` / `ai_comm_auth_import` (strictly P2P keys/endpoints only — never host or Google credentials).
-5. For code changes across partnered machines, use `ai_comm_git_status`, `ai_comm_git_diff`, `ai_comm_git_commit`, and `ai_comm_git_sync`.
+5. For code changes across partnered machines, use `ai_comm_git_status`, `ai_comm_git_diff`, `ai_comm_git_commit`, and `ai_comm_git_sync` (note: in `v0.1.0`, `ai_comm_file_send` and `ai_comm_sync_now` enforce a 64 KiB inline limit and reject larger files with `VersionUnsupported` — use `ai_comm_git_sync` for larger repo commits/patches).
 
 ## While working
 
