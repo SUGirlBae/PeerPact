@@ -26,7 +26,7 @@
 #     recovers. `bob` had this; `alice` did not, and that asymmetry meant the
 #     first node to start raced the relay.
 #
-# `AI_COMM_RELAY_URL` is `http://`, not `ws://`, on purpose. The relay's live
+# `PEERPACT_RELAY_URL` is `http://`, not `ws://`, on purpose. The relay's live
 # surface is HTTP — `POST /v1/relay/submit`, `POST /v1/relay/register`,
 # `GET /v1/relay/drain` — and `RelayHttpWsTransport` appends those paths to this
 # base and hands them to `reqwest`, which cannot speak `ws://`. The same origin
@@ -42,18 +42,18 @@ services:
       context: ..
       dockerfile: container/Dockerfile
       target: node
-    image: aicomm-node:local
-    container_name: aicomm-dev-alice
+    image: peerpact-node:local
+    container_name: peerpact-dev-alice
     restart: "no"
     environment:
-      AI_COMM_ROLE: node
-      AI_COMM_DATA_DIR: /data
-      AI_COMM_LOG_LEVEL: debug
-      AI_COMM_PORT_MCP: "8787"
-      AI_COMM_PORT_PEER: "8788"
-      AI_COMM_PORT_METRICS: "8790"
-      AI_COMM_RELAY_URL: "http://relay:8788"
-      AI_COMM_COLDSTART: "off"
+      PEERPACT_ROLE: node
+      PEERPACT_DATA_DIR: /data
+      PEERPACT_LOG_LEVEL: debug
+      PEERPACT_PORT_MCP: "8787"
+      PEERPACT_PORT_PEER: "8788"
+      PEERPACT_PORT_METRICS: "8790"
+      PEERPACT_RELAY_URL: "http://relay:8788"
+      PEERPACT_COLDSTART: "off"
     expose:
       - "8787"
       - "8788"
@@ -77,18 +77,18 @@ services:
       context: ..
       dockerfile: container/Dockerfile
       target: node
-    image: aicomm-node:local
-    container_name: aicomm-dev-bob
+    image: peerpact-node:local
+    container_name: peerpact-dev-bob
     restart: "no"
     environment:
-      AI_COMM_ROLE: node
-      AI_COMM_DATA_DIR: /data
-      AI_COMM_LOG_LEVEL: debug
-      AI_COMM_PORT_MCP: "8787"
-      AI_COMM_PORT_PEER: "8788"
-      AI_COMM_PORT_METRICS: "8790"
-      AI_COMM_RELAY_URL: "http://relay:8788"
-      AI_COMM_COLDSTART: "off"
+      PEERPACT_ROLE: node
+      PEERPACT_DATA_DIR: /data
+      PEERPACT_LOG_LEVEL: debug
+      PEERPACT_PORT_MCP: "8787"
+      PEERPACT_PORT_PEER: "8788"
+      PEERPACT_PORT_METRICS: "8790"
+      PEERPACT_RELAY_URL: "http://relay:8788"
+      PEERPACT_COLDSTART: "off"
     expose:
       - "8787"
       - "8788"
@@ -112,18 +112,18 @@ services:
       context: ..
       dockerfile: container/Dockerfile
       target: relay
-    image: aicomm-relay:local
-    container_name: aicomm-dev-relay
+    image: peerpact-relay:local
+    container_name: peerpact-dev-relay
     restart: "no"
     environment:
-      AI_COMM_ROLE: relay
-      AI_COMM_DATA_DIR: /data
-      AI_COMM_LOG_LEVEL: debug
+      PEERPACT_ROLE: relay
+      PEERPACT_DATA_DIR: /data
+      PEERPACT_LOG_LEVEL: debug
       # The relay serves health on its peer port (§4.5), so the healthcheck in
       # the image asks the same port the peers connect to. `start_period: 15s`
       # plus five retries gives the relay ~65 s to come up; the two nodes wait
       # on `service_healthy`, so this is what gates the whole fixture.
-      AI_COMM_PORT_PEER: "8788"
+      PEERPACT_PORT_PEER: "8788"
     expose:
       - "8788"
     volumes:
@@ -139,14 +139,14 @@ services:
 
 networks:
   pair:
-    name: aicomm-dev-pair
+    name: peerpact-dev-pair
     driver: bridge
     internal: true
 
 volumes:
   alice-data:
-    name: aicomm-dev-alice-data
+    name: peerpact-dev-alice-data
   bob-data:
-    name: aicomm-dev-bob-data
+    name: peerpact-dev-bob-data
   relay-data:
-    name: aicomm-dev-relay-data
+    name: peerpact-dev-relay-data

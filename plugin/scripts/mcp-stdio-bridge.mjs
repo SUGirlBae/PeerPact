@@ -32,13 +32,13 @@ export function resolveMcpUrl(argv = [], env = process.env) {
       if (value !== '') return value;
     }
   }
-  if (env && typeof env.AI_COMM_MCP_URL === 'string' && env.AI_COMM_MCP_URL.trim() !== '') {
-    return env.AI_COMM_MCP_URL.trim();
+  if (env && typeof env.PEERPACT_MCP_URL === 'string' && env.PEERPACT_MCP_URL.trim() !== '') {
+    return env.PEERPACT_MCP_URL.trim();
   }
-  const host = env && typeof env.AI_COMM_HOST === 'string' && env.AI_COMM_HOST.trim() !== ''
-    ? env.AI_COMM_HOST.trim()
+  const host = env && typeof env.PEERPACT_HOST === 'string' && env.PEERPACT_HOST.trim() !== ''
+    ? env.PEERPACT_HOST.trim()
     : '127.0.0.1';
-  const portRaw = Number(env && env.AI_COMM_PORT_MCP);
+  const portRaw = Number(env && env.PEERPACT_PORT_MCP);
   const port = Number.isInteger(portRaw) && portRaw > 0 && portRaw <= 65535 ? portRaw : 8787;
   return `http://${host}:${port}/mcp`;
 }
@@ -208,21 +208,21 @@ export async function handleJsonRpcLine(line, options = {}) {
     if (options.dataDir !== undefined) postOpts.dataDir = options.dataDir;
     const res = await post(url, req, postOpts);
     if (res.status < 200 || res.status > 299) {
-      return jsonRpcError(req.id, -32000, `ai-comm MCP endpoint returned HTTP ${res.status}`, {
+      return jsonRpcError(req.id, -32000, `PeerPact MCP endpoint returned HTTP ${res.status}`, {
         url,
         status: res.status,
       });
     }
     const parsed = parseMaybeSseJson(res.body);
     if (!parsed || typeof parsed !== 'object') {
-      return jsonRpcError(req.id, -32000, 'ai-comm MCP endpoint returned empty response', { url });
+      return jsonRpcError(req.id, -32000, 'PeerPact MCP endpoint returned empty response', { url });
     }
     return parsed;
   } catch (err) {
     return jsonRpcError(
       req.id,
       -32000,
-      `ai-comm node unreachable: ${err instanceof Error ? err.message : String(err)}`,
+      `PeerPact node unreachable: ${err instanceof Error ? err.message : String(err)}`,
       { url },
     );
   }

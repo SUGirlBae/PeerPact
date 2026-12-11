@@ -78,7 +78,7 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
           const body = raw ? JSON.parse(raw) : {};
           state.mutations.push({ tool, body });
 
-          if (tool === 'ai_comm_task_update') {
+          if (tool === 'peerpact_task_update') {
             const task = state.tasks[body.task_id];
             if (task && task.state === 'proposed') {
               res.writeHead(200, { 'content-type': 'application/json' });
@@ -91,14 +91,14 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
             return;
           }
 
-          if (tool === 'ai_comm_kill_switch') {
+          if (tool === 'peerpact_kill_switch') {
             state.killed = body.engage !== false;
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ ok: true, data: { killed: state.killed } }));
             return;
           }
 
-          if (tool === 'ai_comm_board_post') {
+          if (tool === 'peerpact_board_post') {
             const seq = state.boardPosts.length + 1;
             const projectId = body.project_id || 'default';
             const channel = body.channel || 'general';
@@ -121,7 +121,7 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
             return;
           }
 
-          if (tool === 'ai_comm_workflow_run') {
+          if (tool === 'peerpact_workflow_run') {
             const wf = {
               workflow_id: `wf-${state.workflows.length + 1}`,
               mode: body.mode,
@@ -343,11 +343,11 @@ test('positive_deck_and_all_actions_authenticate_via_control_token_without_leaki
     assert.deepEqual(
       mock.state.mutations.map((m) => m.tool),
       [
-        'ai_comm_task_update',
-        'ai_comm_task_update',
-        'ai_comm_kill_switch',
-        'ai_comm_board_post',
-        'ai_comm_workflow_run',
+        'peerpact_task_update',
+        'peerpact_task_update',
+        'peerpact_kill_switch',
+        'peerpact_board_post',
+        'peerpact_workflow_run',
       ],
     );
     assert.equal(mock.state.mutations[0].body.state, 'blocked');
@@ -374,7 +374,7 @@ test('negative_auth_controls_reject_missing_empty_and_wrong_tokens_with_zero_nod
     },
     {
       name: 'empty string token',
-      clientOpts: { port: mock.port, dataDir: emptyDataDir, env: { AI_COMM_CONTROL_TOKEN: '' } },
+      clientOpts: { port: mock.port, dataDir: emptyDataDir, env: { PEERPACT_CONTROL_TOKEN: '' } },
       expectedStatuses: [401],
     },
     {

@@ -42,58 +42,58 @@ import {
 import { buildCreateConversationRequest } from './coldstart-daemon.mjs';
 
 const EXPECTED_50_TOOLS = [
-  // 0..39 from crates/aicomm-node/src/mcp.rs
-  'ai_comm_status',
-  'ai_comm_pair_create',
-  'ai_comm_pair_join',
-  'ai_comm_pair_approve',
-  'ai_comm_pair_revoke',
-  'ai_comm_peer_list',
-  'ai_comm_board_post',
-  'ai_comm_board_read',
-  'ai_comm_board_search',
-  'ai_comm_channel_list',
-  'ai_comm_channel_join',
-  'ai_comm_wait',
-  'ai_comm_inbox',
-  'ai_comm_task_propose',
-  'ai_comm_task_accept',
-  'ai_comm_task_decline',
-  'ai_comm_task_update',
-  'ai_comm_task_submit',
-  'ai_comm_task_verify',
-  'ai_comm_boost_request',
-  'ai_comm_boost_round',
-  'ai_comm_boost_conclude',
-  'ai_comm_file_send',
-  'ai_comm_file_fetch',
-  'ai_comm_blob_list',
-  'ai_comm_blob_verify',
-  'ai_comm_workspace_bind',
-  'ai_comm_workspace_status',
-  'ai_comm_sync_now',
-  'ai_comm_lease_acquire',
-  'ai_comm_lease_release',
-  'ai_comm_conflict_list',
-  'ai_comm_conflict_resolve',
-  'ai_comm_env_doctor',
-  'ai_comm_env_bootstrap',
-  'ai_comm_telemetry_report',
-  'ai_comm_diagnostics',
-  'ai_comm_audit_tail',
-  'ai_comm_kill_switch',
+  // 0..39 from crates/peerpact-node/src/mcp.rs
+  'peerpact_status',
+  'peerpact_pair_create',
+  'peerpact_pair_join',
+  'peerpact_pair_approve',
+  'peerpact_pair_revoke',
+  'peerpact_peer_list',
+  'peerpact_board_post',
+  'peerpact_board_read',
+  'peerpact_board_search',
+  'peerpact_channel_list',
+  'peerpact_channel_join',
+  'peerpact_wait',
+  'peerpact_inbox',
+  'peerpact_task_propose',
+  'peerpact_task_accept',
+  'peerpact_task_decline',
+  'peerpact_task_update',
+  'peerpact_task_submit',
+  'peerpact_task_verify',
+  'peerpact_boost_request',
+  'peerpact_boost_round',
+  'peerpact_boost_conclude',
+  'peerpact_file_send',
+  'peerpact_file_fetch',
+  'peerpact_blob_list',
+  'peerpact_blob_verify',
+  'peerpact_workspace_bind',
+  'peerpact_workspace_status',
+  'peerpact_sync_now',
+  'peerpact_lease_acquire',
+  'peerpact_lease_release',
+  'peerpact_conflict_list',
+  'peerpact_conflict_resolve',
+  'peerpact_env_doctor',
+  'peerpact_env_bootstrap',
+  'peerpact_telemetry_report',
+  'peerpact_diagnostics',
+  'peerpact_audit_tail',
+  'peerpact_kill_switch',
   // 39..50 from SPEC.md §3.2
-  'ai_comm_goal_create',
-  'ai_comm_goal_list',
-  'ai_comm_workflow_run',
-  'ai_comm_workflow_status',
-  'ai_comm_git_status',
-  'ai_comm_git_diff',
-  'ai_comm_git_branch',
-  'ai_comm_git_commit',
-  'ai_comm_git_sync',
-  'ai_comm_auth_export',
-  'ai_comm_auth_import',
+  'peerpact_goal_create',
+  'peerpact_goal_list',
+  'peerpact_workflow_run',
+  'peerpact_workflow_status',
+  'peerpact_git_status',
+  'peerpact_git_diff',
+  'peerpact_git_branch',
+  'peerpact_git_commit',
+  'peerpact_git_sync',
+  'peerpact_auth_export',
+  'peerpact_auth_import',
 ];
 
 function startMockServer(handler) {
@@ -131,8 +131,8 @@ function framedRequest(bodyText = 'please check tests', kind = 'task.propose') {
     { kind, seq: 99, author_name: 'peer-a', author_fp: 'aaaa1111', body: bodyText },
     {
       env: {
-        AI_COMM_LOCAL_NAME: 'local-host',
-        AI_COMM_LOCAL_FP: 'bbbb2222',
+        PEERPACT_LOCAL_NAME: 'local-host',
+        PEERPACT_LOCAL_FP: 'bbbb2222',
         ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999',
         ANTIGRAVITY_CSRF_TOKEN: 'csrf',
       },
@@ -146,10 +146,10 @@ function framedRequest(bodyText = 'please check tests', kind = 'task.propose') {
 
 test('plugin_mcp_config_and_hooks_match_contract', () => {
   const mcpConfig = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
-  assert.equal(mcpConfig.mcpServers['ai-comm'].url, 'http://127.0.0.1:8787/mcp');
+  assert.equal(mcpConfig.mcpServers.peerpact.url, 'http://127.0.0.1:8787/mcp');
 
   const hooks = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'hooks.json'), 'utf8'));
-  const entry = hooks['ai-comm-events'];
+  const entry = hooks['peerpact-events'];
   assert.equal(entry.enabled, true);
   assert.equal(entry.SessionStart[0].command, 'node ./scripts/wait-event.mjs --arm');
   assert.equal(entry.PreInvocation[0].command, 'node ./scripts/wait-event.mjs --drain');
@@ -173,7 +173,7 @@ test('registry_and_all_concrete_adapter_configs_are_structurally_valid', () => {
 
   // Qoder mcp.json + hooks.json schema
   const qoderMcp = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'adapters/qoder/mcp.json'), 'utf8'));
-  assert.equal(qoderMcp.mcpServers['ai-comm'].command, 'node');
+  assert.equal(qoderMcp.mcpServers.peerpact.command, 'node');
   const qoderHooks = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'adapters/qoder/hooks.json'), 'utf8'));
   for (const hookEvent of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop']) {
     const arr = qoderHooks.hooks[hookEvent];
@@ -184,27 +184,27 @@ test('registry_and_all_concrete_adapter_configs_are_structurally_valid', () => {
 
   // Codex config.toml
   const codexToml = readFileSync(path.join(PLUGIN_ROOT, 'adapters/codex/config.toml'), 'utf8');
-  assert.match(codexToml, /\[mcp_servers\.ai_comm\]/);
+  assert.match(codexToml, /\[mcp_servers\.peerpact\]/);
   assert.match(codexToml, /mcp-stdio-bridge\.mjs/);
 
   // Claude Code .mcp.json + hooks.json
   const claudeMcp = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'adapters/claude-code/.mcp.json'), 'utf8'));
-  assert.equal(claudeMcp.mcpServers['ai-comm'].type, 'http');
-  assert.equal(claudeMcp.mcpServers['ai-comm'].url, 'http://127.0.0.1:8787/mcp');
+  assert.equal(claudeMcp.mcpServers.peerpact.type, 'http');
+  assert.equal(claudeMcp.mcpServers.peerpact.url, 'http://127.0.0.1:8787/mcp');
   const claudeHooks = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'adapters/claude-code/hooks.json'), 'utf8'));
   assert.ok(Array.isArray(claudeHooks.hooks.SessionStart));
 
   // Qwen Code settings.json ($version: 4)
   const qwenSettings = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'adapters/qwen-code/settings.json'), 'utf8'));
   assert.equal(qwenSettings.$version, 4);
-  assert.ok(qwenSettings.mcpServers['ai-comm']);
+  assert.ok(qwenSettings.mcpServers.peerpact);
   assert.ok(Array.isArray(qwenSettings.hooks.UserPromptSubmit));
 
   // Hermes SKILL.md + mcp_config.json
   const hermesSkill = readFileSync(path.join(PLUGIN_ROOT, 'adapters/hermes/SKILL.md'), 'utf8');
   assert.match(hermesSkill, /<peer-content>/);
   const hermesMcp = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'adapters/hermes/mcp_config.json'), 'utf8'));
-  assert.ok(hermesMcp.mcpServers['ai-comm']);
+  assert.ok(hermesMcp.mcpServers.peerpact);
 });
 
 // ---------------------------------------------------------------------------
@@ -232,20 +232,20 @@ test('tools_openai_json_contains_all_50_tools_with_valid_openai_schemas', () => 
   }
 
   // Spot-check typed optional parameters on new 39..50 tools (including F5 fields)
-  const goalCreate = tools.find((t) => t.function.name === 'ai_comm_goal_create').function.parameters;
+  const goalCreate = tools.find((t) => t.function.name === 'peerpact_goal_create').function.parameters;
   assert.equal(goalCreate.properties.assigned_to.type, 'string');
-  const workflowRun = tools.find((t) => t.function.name === 'ai_comm_workflow_run').function.parameters;
+  const workflowRun = tools.find((t) => t.function.name === 'peerpact_workflow_run').function.parameters;
   assert.equal(workflowRun.properties.max_rounds.type, 'integer');
   assert.equal(workflowRun.properties.owned_paths.type, 'array');
   assert.equal(workflowRun.properties.subtasks.type, 'array');
-  const gitCommit = tools.find((t) => t.function.name === 'ai_comm_git_commit').function.parameters;
+  const gitCommit = tools.find((t) => t.function.name === 'peerpact_git_commit').function.parameters;
   assert.equal(gitCommit.properties.allow_secret_consent.type, 'boolean');
-  const gitSync = tools.find((t) => t.function.name === 'ai_comm_git_sync').function.parameters;
+  const gitSync = tools.find((t) => t.function.name === 'peerpact_git_sync').function.parameters;
   assert.equal(gitSync.properties.bundle_hash.type, 'string');
-  const authExport = tools.find((t) => t.function.name === 'ai_comm_auth_export').function.parameters;
+  const authExport = tools.find((t) => t.function.name === 'peerpact_auth_export').function.parameters;
   assert.equal(authExport.properties.ttl_secs.type, 'integer');
   assert.equal(authExport.properties.display_name.type, 'string');
-  const authImport = tools.find((t) => t.function.name === 'ai_comm_auth_import').function.parameters;
+  const authImport = tools.find((t) => t.function.name === 'peerpact_auth_import').function.parameters;
   assert.equal(authImport.properties.format.type, 'string');
 });
 
@@ -264,12 +264,12 @@ test('mcp_stdio_bridge_round_trips_initialize_list_and_call_against_mock_http_se
           body: {
             jsonrpc: '2.0',
             id: rpc.id,
-            result: { protocolVersion: '2025-06-18', serverInfo: { name: 'ai-comm' } },
+            result: { protocolVersion: '2025-06-18', serverInfo: { name: 'peerpact' } },
           },
         };
       }
       if (rpc.method === 'tools/list') {
-        return { body: { jsonrpc: '2.0', id: rpc.id, result: { tools: [{ name: 'ai_comm_status' }] } } };
+        return { body: { jsonrpc: '2.0', id: rpc.id, result: { tools: [{ name: 'peerpact_status' }] } } };
       }
       if (rpc.method === 'tools/call') {
         return {
@@ -304,32 +304,32 @@ test('mcp_stdio_bridge_round_trips_initialize_list_and_call_against_mock_http_se
       error,
       url,
       timeoutMs: 3000,
-      env: { AI_COMM_CONTROL_TOKEN: '' },
+      env: { PEERPACT_CONTROL_TOKEN: '' },
     });
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`);
-    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'ai_comm_status', arguments: {} } })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'peerpact_status', arguments: {} } })}\n`);
     input.end();
     await bridge.closed;
 
     const lines = outText.trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(lines.length, 3, 'notification produces no stdout line');
     assert.equal(lines[0].id, 1);
-    assert.equal(lines[0].result.serverInfo.name, 'ai-comm');
+    assert.equal(lines[0].result.serverInfo.name, 'peerpact');
     assert.equal(lines[1].id, 2);
-    assert.equal(lines[1].result.tools[0].name, 'ai_comm_status');
+    assert.equal(lines[1].result.tools[0].name, 'peerpact_status');
     assert.equal(lines[2].id, 3);
     assert.equal(lines[2].result.isError, false);
     assert.deepEqual(seenMethods, ['initialize', 'tools/list', 'tools/call']);
 
     // Malformed JSON and unreachable node return clean JSON-RPC errors
-    const badJson = await handleJsonRpcLine('{not-json', { url, env: { AI_COMM_CONTROL_TOKEN: '' } });
+    const badJson = await handleJsonRpcLine('{not-json', { url, env: { PEERPACT_CONTROL_TOKEN: '' } });
     assert.equal(badJson.error.code, -32700);
 
     const unreachable = await handleJsonRpcLine(
       JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list' }),
-      { url: 'http://127.0.0.1:1/mcp', timeoutMs: 500, env: { AI_COMM_CONTROL_TOKEN: '' } },
+      { url: 'http://127.0.0.1:1/mcp', timeoutMs: 500, env: { PEERPACT_CONTROL_TOKEN: '' } },
     );
     assert.equal(unreachable.id, 9);
     assert.equal(unreachable.error.code, -32000);
@@ -350,19 +350,19 @@ test('agent_dispatch_builds_commands_and_selects_windows_vs_wsl_bridge', () => {
   assert.equal(normalizeAgentName('deepseek-harness'), 'deepseek');
   assert.equal(normalizeAgentName('hermes-agent'), 'hermes');
 
-  const winCmd = selectMcpCommand({ platform: 'win32', repoRoot: 'D:\\AI-Community' });
+  const winCmd = selectMcpCommand({ platform: 'win32', repoRoot: 'D:\\PeerPact' });
   assert.equal(winCmd.command, 'node');
   assert.match(winCmd.args[0], /mcp-stdio-bridge\.mjs$/);
 
   const wslCmd = selectMcpCommand({ platform: 'linux', env: { WSL_DISTRO_NAME: 'Ubuntu-26.04' } });
-  assert.equal(wslCmd.command, 'aicomm-node');
+  assert.equal(wslCmd.command, 'peerpact-node');
   assert.deepEqual(wslCmd.args, ['mcp-stdio']);
 
-  const codexWin = renderHostConfig('codex', { platform: 'win32', repoRoot: 'D:\\AI-Community' });
+  const codexWin = renderHostConfig('codex', { platform: 'win32', repoRoot: 'D:\\PeerPact' });
   assert.equal(codexWin.format, 'toml');
   assert.match(codexWin.text, /mcp-stdio-bridge\.mjs/);
   const codexWsl = renderHostConfig('codex', { platform: 'linux' });
-  assert.match(codexWsl.text, /aicomm-node/);
+  assert.match(codexWsl.text, /peerpact-node/);
 
   const req = framedRequest('ship M5b');
   const prompt = req.body.prompt[0].text;
@@ -407,7 +407,7 @@ test('agent_dispatch_builds_commands_and_selects_windows_vs_wsl_bridge', () => {
 });
 
 test('mock_agent_subprocesses_round_trip_all_6_non_antigravity_agents_with_framed_prompts', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-mock-agents-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-mock-agents-'));
   const mockScript = path.join(dir, 'mock-agent.mjs');
   writeFileSync(
     mockScript,
@@ -464,7 +464,7 @@ test('mock_agent_subprocesses_round_trip_all_6_non_antigravity_agents_with_frame
 // ---------------------------------------------------------------------------
 
 test('windows_cmd_and_volta_shims_resolve_safely_without_shell', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-win-shim-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-win-shim-'));
   try {
     // 1. npm `.cmd` wrapper pointing to a real `.js` entrypoint
     const npmBin = path.join(dir, 'npm-bin');
@@ -610,7 +610,7 @@ test('windows_cmd_and_volta_shims_resolve_safely_without_shell', async () => {
 });
 
 test('qoder_installer_targets_settings_json_for_user_and_dot_mcp_json_for_project_non_destructively', () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-qoder-install-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-qoder-install-'));
   try {
     const userConfigDir = path.join(dir, 'user-qoder');
     const projectRoot = path.join(dir, 'workspace');
@@ -627,7 +627,7 @@ test('qoder_installer_targets_settings_json_for_user_and_dot_mcp_json_for_projec
     const userApplied = applyInstallPlan(userPlan, { apply: true });
     assert.equal(userApplied.applied, true);
     const userSettings = JSON.parse(readFileSync(path.join(userConfigDir, 'settings.json'), 'utf8'));
-    assert.ok(userSettings.mcpServers['ai-comm'], 'user scope writes mcpServers to settings.json');
+    assert.ok(userSettings.mcpServers.peerpact, 'user scope writes mcpServers to settings.json');
     assert.ok(Array.isArray(userSettings.hooks.SessionStart));
 
     // Project scope: writes mcpServers into <projectDir>/.mcp.json and hooks into <configDir>/settings.json
@@ -649,7 +649,7 @@ test('qoder_installer_targets_settings_json_for_user_and_dot_mcp_json_for_projec
     assert.equal(projApplied.applied, true);
 
     const projMcp = JSON.parse(readFileSync(path.join(projectRoot, '.mcp.json'), 'utf8'));
-    assert.ok(projMcp.mcpServers['ai-comm'], 'project scope writes mcpServers to .mcp.json');
+    assert.ok(projMcp.mcpServers.peerpact, 'project scope writes mcpServers to .mcp.json');
     const projSettings = JSON.parse(readFileSync(path.join(projectConfigDir, 'settings.json'), 'utf8'));
     assert.ok(Array.isArray(projSettings.hooks.Stop));
     assert.equal(projSettings.mcpServers, undefined, 'project scope keeps mcpServers in .mcp.json');
@@ -664,7 +664,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
     if (req.url === '/v1/tools' && req.method === 'GET') {
       return { body: { tools: loadOpenAiTools().map((t) => ({ name: t.function.name })) } };
     }
-    if (req.url === '/v1/tools/ai_comm_status' && req.method === 'POST') {
+    if (req.url === '/v1/tools/peerpact_status' && req.method === 'POST') {
       return { body: { ok: true, data: { received: JSON.parse(body || '{}'), healthy: true } } };
     }
     if (req.url === '/v1/chat/completions' && req.method === 'POST') {
@@ -681,7 +681,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
                     {
                       id: 'call_1',
                       type: 'function',
-                      function: { name: 'ai_comm_status', arguments: '{"verbose":true}' },
+                      function: { name: 'peerpact_status', arguments: '{"verbose":true}' },
                     },
                   ],
                 },
@@ -703,13 +703,13 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
   });
 
   try {
-    const listed = await fetchNodeTools(server.url, { env: { AI_COMM_CONTROL_TOKEN: '' } });
+    const listed = await fetchNodeTools(server.url, { env: { PEERPACT_CONTROL_TOKEN: '' } });
     assert.equal(listed.tools.length, 50);
 
     const callRes = await dispatchOpenAiToolCall(
-      { function: { name: 'ai_comm_status', arguments: JSON.stringify({ verbose: true }) } },
+      { function: { name: 'peerpact_status', arguments: JSON.stringify({ verbose: true }) } },
       server.url,
-      { env: { AI_COMM_CONTROL_TOKEN: '' } },
+      { env: { PEERPACT_CONTROL_TOKEN: '' } },
     );
     assert.equal(callRes.status, 200);
     assert.equal(callRes.result.ok, true);
@@ -720,13 +720,13 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
     assert.throws(() => buildDeepSeekChatPayload('unwrapped prompt'), /unwrapped-prompt/);
 
     await assert.rejects(
-      () => runDeepSeekLoop(req, { env: { AI_COMM_CONTROL_TOKEN: '' }, baseUrl: server.url, restBase: server.url }),
+      () => runDeepSeekLoop(req, { env: { PEERPACT_CONTROL_TOKEN: '' }, baseUrl: server.url, restBase: server.url }),
       /DEEPSEEK_API_KEY is required/,
     );
 
     const loopOutcome = await runDeepSeekLoop(req, {
       apiKey: 'test-deepseek-key',
-      env: { AI_COMM_CONTROL_TOKEN: '' },
+      env: { PEERPACT_CONTROL_TOKEN: '' },
       baseUrl: server.url,
       restBase: server.url,
     });
@@ -791,7 +791,7 @@ test('no_forbidden_tos_literals_in_adapters_or_new_scripts', () => {
 });
 
 test('mcp_stdio_bridge_sends_control_token_and_handles_401_403_cleanly', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-mcp-tok-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-mcp-tok-'));
   writeFileSync(path.join(dir, 'control.token'), 'mcp-disk-token\n', 'utf8');
   let mode = 'ok';
 
@@ -816,13 +816,13 @@ test('mcp_stdio_bridge_sends_control_token_and_handles_401_403_cleanly', async (
     const url = `${server.url}/mcp`;
     const envRes = await handleJsonRpcLine(
       JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-      { url, env: { AI_COMM_CONTROL_TOKEN: 'mcp-env-token' } },
+      { url, env: { PEERPACT_CONTROL_TOKEN: 'mcp-env-token' } },
     );
     assert.equal(envRes.result.authSeen, 'Bearer mcp-env-token');
 
     const fileRes = await handleJsonRpcLine(
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
-      { url, env: { AI_COMM_DATA_DIR: dir } },
+      { url, env: { PEERPACT_DATA_DIR: dir } },
     );
     assert.equal(fileRes.result.authSeen, 'Bearer mcp-disk-token');
 
@@ -831,7 +831,7 @@ test('mcp_stdio_bridge_sends_control_token_and_handles_401_403_cleanly', async (
       mode = statusCode;
       const errRes = await handleJsonRpcLine(
         JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
-        { url, env: { AI_COMM_CONTROL_TOKEN: secretToken } },
+        { url, env: { PEERPACT_CONTROL_TOKEN: secretToken } },
       );
       assert.equal(errRes.id, 3);
       assert.equal(errRes.error.code, -32000);
@@ -845,7 +845,7 @@ test('mcp_stdio_bridge_sends_control_token_and_handles_401_403_cleanly', async (
 });
 
 test('deepseek_adapter_sends_control_token_to_node_rest_only_and_handles_401_403_cleanly', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-ds-tok-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-ds-tok-'));
   writeFileSync(path.join(dir, 'control.token'), 'ds-disk-token\n', 'utf8');
   let rejectStatus = 0;
   let chatTurn = 0;
@@ -860,7 +860,7 @@ test('deepseek_adapter_sends_control_token_to_node_rest_only_and_handles_401_403
     if (req.url === '/v1/tools' && req.method === 'GET') {
       return { body: { tools: [] } };
     }
-    if (req.url === '/v1/tools/ai_comm_status' && req.method === 'POST') {
+    if (req.url === '/v1/tools/peerpact_status' && req.method === 'POST') {
       return { body: { ok: true, data: { healthy: true } } };
     }
     if (req.url === '/v1/chat/completions' && req.method === 'POST') {
@@ -877,7 +877,7 @@ test('deepseek_adapter_sends_control_token_to_node_rest_only_and_handles_401_403
                     {
                       id: 'call_auth',
                       type: 'function',
-                      function: { name: 'ai_comm_status', arguments: '{}' },
+                      function: { name: 'peerpact_status', arguments: '{}' },
                     },
                   ],
                 },
@@ -894,13 +894,13 @@ test('deepseek_adapter_sends_control_token_to_node_rest_only_and_handles_401_403
   });
 
   try {
-    await fetchNodeTools(server.url, { env: { AI_COMM_CONTROL_TOKEN: 'ds-env-token' } });
+    await fetchNodeTools(server.url, { env: { PEERPACT_CONTROL_TOKEN: 'ds-env-token' } });
     assert.equal(server.requests[0].headers.authorization, 'Bearer ds-env-token');
 
     server.requests.length = 0;
     const loopRes = await runDeepSeekLoop(framedRequest('check status'), {
       apiKey: 'deepseek-api-key-only',
-      env: { AI_COMM_DATA_DIR: dir },
+      env: { PEERPACT_DATA_DIR: dir },
       baseUrl: server.url,
       restBase: server.url,
     });
@@ -914,13 +914,13 @@ test('deepseek_adapter_sends_control_token_to_node_rest_only_and_handles_401_403
     for (const status of [401, 403]) {
       rejectStatus = status;
       await assert.rejects(
-        () => fetchNodeTools(server.url, { env: { AI_COMM_CONTROL_TOKEN: secretToken } }),
+        () => fetchNodeTools(server.url, { env: { PEERPACT_CONTROL_TOKEN: secretToken } }),
         (err) => err instanceof Error && err.message.includes(`HTTP ${status}`) && !err.message.includes(secretToken),
       );
       const toolOut = await dispatchOpenAiToolCall(
-        { function: { name: 'ai_comm_status', arguments: '{}' } },
+        { function: { name: 'peerpact_status', arguments: '{}' } },
         server.url,
-        { env: { AI_COMM_CONTROL_TOKEN: secretToken } },
+        { env: { PEERPACT_CONTROL_TOKEN: secretToken } },
       );
       assert.equal(toolOut.status, status);
       assert.equal(toolOut.result.ok, false);

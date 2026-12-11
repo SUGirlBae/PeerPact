@@ -22,23 +22,23 @@ services:
       context: ..
       dockerfile: container/Dockerfile
       target: node
-    image: aicomm-node:local
-    container_name: aicomm-node
+    image: peerpact-node:local
+    container_name: peerpact-node
     restart: unless-stopped
     environment:
-      AI_COMM_ROLE: node
-      AI_COMM_DATA_DIR: /data
-      AI_COMM_LOG_LEVEL: info
-      AI_COMM_PORT_MCP: "8787"
-      AI_COMM_PORT_PEER: "8788"
-      AI_COMM_PORT_METRICS: "8790"
+      PEERPACT_ROLE: node
+      PEERPACT_DATA_DIR: /data
+      PEERPACT_LOG_LEVEL: info
+      PEERPACT_PORT_MCP: "8787"
+      PEERPACT_PORT_PEER: "8788"
+      PEERPACT_PORT_METRICS: "8790"
     ports:
       - "127.0.0.1:8787:8787"
       - "127.0.0.1:8790:8790"
       - "8788:8788/udp"
       - "8788:8788/tcp"
     volumes:
-      - aicomm-data:/data
+      - peerpact-data:/data
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck.sh"]
       interval: 15s
@@ -47,5 +47,5 @@ services:
       retries: 3
 
 volumes:
-  aicomm-data:
-    name: aicomm-data
+  peerpact-data:
+    name: peerpact-data

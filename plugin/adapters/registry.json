@@ -9,7 +9,7 @@
       "args": ["plugin/scripts/mcp-stdio-bridge.mjs"]
     },
     "linux_wsl": {
-      "command": "aicomm-node",
+      "command": "peerpact-node",
       "args": ["mcp-stdio"]
     }
   },
@@ -22,7 +22,7 @@
         "mcp": "plugin/mcp_config.json",
         "hooks": "plugin/hooks.json",
         "rules": "plugin/rules/AGENTS.md",
-        "skill": "plugin/skills/ai-comm/SKILL.md"
+        "skill": "plugin/skills/peerpact/SKILL.md"
       },
       "cli": {
         "binary": "agy",

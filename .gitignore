@@ -2,7 +2,7 @@
 /target
 
 # Local PeerPact state
-.aicomm/
+.peerpact/
 *.db
 *.db-wal
 *.db-shm

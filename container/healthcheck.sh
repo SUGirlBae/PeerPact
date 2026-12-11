@@ -13,7 +13,7 @@
 
 set -eu
 
-role="${AI_COMM_ROLE:-node}"
+role="${PEERPACT_ROLE:-node}"
 
 # `--fail` turns 4xx/5xx into a non-zero exit; `--silent --show-error` keeps the
 # log useful without progress noise; `--max-time 2` fits inside the 3 s healthcheck
@@ -27,10 +27,10 @@ case "$role" in
         url="http://127.0.0.1:8790/health"
         ;;
     relay)
-        url="http://127.0.0.1:${AI_COMM_PORT_PEER:-8788}/health"
+        url="http://127.0.0.1:${PEERPACT_PORT_PEER:-8788}/health"
         ;;
     *)
-        printf 'aicomm-healthcheck: unknown AI_COMM_ROLE %s\n' "$role" >&2
+        printf 'peerpact-healthcheck: unknown PEERPACT_ROLE %s\n' "$role" >&2
         exit 1
         ;;
 esac
@@ -39,5 +39,5 @@ if fetch "$url"; then
     exit 0
 fi
 
-printf 'aicomm-healthcheck: %s did not answer 2xx\n' "$url" >&2
+printf 'peerpact-healthcheck: %s did not answer 2xx\n' "$url" >&2
 exit 1

@@ -36,8 +36,8 @@ COPY Cargo.toml rust-toolchain.toml ./
 COPY Cargo.lock* ./
 COPY crates ./crates
 
-RUN cargo build --release --locked --bin aicomm-node --bin aicomm-relay \
-    && strip target/release/aicomm-node target/release/aicomm-relay
+RUN cargo build --release --locked --bin peerpact-node --bin peerpact-relay \
+    && strip target/release/peerpact-node target/release/peerpact-relay
 
 
 FROM debian:bookworm-slim AS runtime
@@ -50,11 +50,11 @@ RUN apt-get update \
 
 # Fixed uid/gid: the data volume is shared with the host, and a stable number is
 # what makes `chown -R 10001:10001` a workable instruction in the docs.
-RUN groupadd --gid 10001 aicomm \
-    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin aicomm
+RUN groupadd --gid 10001 peerpact \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin peerpact
 
-COPY --from=builder /src/target/release/aicomm-node /usr/local/bin/aicomm-node
-COPY --from=builder /src/target/release/aicomm-relay /usr/local/bin/aicomm-relay
+COPY --from=builder /src/target/release/peerpact-node /usr/local/bin/peerpact-node
+COPY --from=builder /src/target/release/peerpact-relay /usr/local/bin/peerpact-relay
 COPY container/entrypoint.sh container/healthcheck.sh /usr/local/bin/
 
 RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/healthcheck.sh \
@@ -66,11 +66,11 @@ RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/healthcheck.sh \
 VOLUME ["/data"]
 
 USER 10001
-WORKDIR /home/aicomm
+WORKDIR /home/peerpact
 
-ENV AI_COMM_DATA_DIR=/data \
-    AI_COMM_LOG_LEVEL=info \
-    AI_COMM_COLDSTART=on
+ENV PEERPACT_DATA_DIR=/data \
+    PEERPACT_LOG_LEVEL=info \
+    PEERPACT_COLDSTART=on
 
 # 8787 is the loopback control API. 8788 carries peer traffic on both UDP (QUIC)
 # and TCP (the WebSocket fallback) — QUIC needs UDP, the fallback needs TCP, and
@@ -84,15 +84,15 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
 
-# The node is the default target: `docker build -t ai-comm .` gets the daemon
+# The node is the default target: `docker build -t peerpact .` gets the daemon
 # that serves the MCP endpoint the plugin talks to.
 FROM runtime AS node
-ENV AI_COMM_ROLE=node
+ENV PEERPACT_ROLE=node
 CMD ["node"]
 
 
 # The relay is a separate deployment — a VPS or a second container — and is
 # selected explicitly with `--target relay`.
 FROM runtime AS relay
-ENV AI_COMM_ROLE=relay
+ENV PEERPACT_ROLE=relay
 CMD ["relay"]

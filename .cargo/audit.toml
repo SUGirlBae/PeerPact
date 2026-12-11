@@ -13,7 +13,7 @@ ignore = [
     # libsqlite3-sys 0.30.1 (transitive via sqlx-sqlite 0.8.6):
     # Upstream SQLite CVE-2026-119375 triggers only when opening an untrusted SQLite
     # database paired with a crafted `-wal` file having a mismatched page size.
-    # aicomm opens only local user-owned SQLite replicas under $AI_COMM_DATA_DIR
+    # PeerPact opens only local user-owned SQLite replicas under $PEERPACT_DATA_DIR
     # and never opens peer-supplied SQLite or WAL files.
     # Un-upgradable within sqlx 0.8.x semver; remove once sqlx-sqlite bumps libsqlite3-sys.
     "RUSTSEC-2026-0459",

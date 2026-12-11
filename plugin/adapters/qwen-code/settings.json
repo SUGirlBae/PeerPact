@@ -1,11 +1,11 @@
 {
   "$version": 4,
   "mcpServers": {
-    "ai-comm": {
+    "peerpact": {
       "command": "node",
       "args": ["plugin/scripts/mcp-stdio-bridge.mjs"],
       "env": {
-        "AI_COMM_MCP_URL": "http://127.0.0.1:8787/mcp"
+        "PEERPACT_MCP_URL": "http://127.0.0.1:8787/mcp"
       }
     }
   },

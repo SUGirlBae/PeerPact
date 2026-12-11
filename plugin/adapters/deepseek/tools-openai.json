@@ -2,7 +2,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_status",
+      "name": "peerpact_status",
       "description": "Node state, active transport, online peers, kill switch",
       "parameters": {
         "type": "object",
@@ -17,7 +17,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_pair_create",
+      "name": "peerpact_pair_create",
       "description": "Mint a six-character pairing code for a project",
       "parameters": {
         "type": "object",
@@ -34,7 +34,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_pair_join",
+      "name": "peerpact_pair_join",
       "description": "Enter a code, run SPAKE2 and verify the GitHub identity",
       "parameters": {
         "type": "object",
@@ -54,7 +54,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_pair_approve",
+      "name": "peerpact_pair_approve",
       "description": "Owner approves a fingerprint with a role",
       "parameters": {
         "type": "object",
@@ -72,7 +72,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_pair_revoke",
+      "name": "peerpact_pair_revoke",
       "description": "Revoke a peer and rotate the project content key",
       "parameters": {
         "type": "object",
@@ -88,7 +88,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_peer_list",
+      "name": "peerpact_peer_list",
       "description": "List peers with role, online status, and activity_state",
       "parameters": {
         "type": "object",
@@ -104,7 +104,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_board_post",
+      "name": "peerpact_board_post",
       "description": "Post a message with text, mentions, tags, markers and thread references",
       "parameters": {
         "type": "object",
@@ -128,7 +128,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_board_read",
+      "name": "peerpact_board_read",
       "description": "Read board messages by since_seq, seqs, thread_id, ref_seq, tag, or marker",
       "parameters": {
         "type": "object",
@@ -152,7 +152,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_board_search",
+      "name": "peerpact_board_search",
       "description": "Search project-scoped board messages by keyword, author, tag, marker or thread",
       "parameters": {
         "type": "object",
@@ -175,7 +175,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_channel_list",
+      "name": "peerpact_channel_list",
       "description": "List channels",
       "parameters": {
         "type": "object",
@@ -191,7 +191,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_channel_join",
+      "name": "peerpact_channel_join",
       "description": "Subscribe, unsubscribe, or mute a channel",
       "parameters": {
         "type": "object",
@@ -209,7 +209,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_wait",
+      "name": "peerpact_wait",
       "description": "Long-poll since_seq with optional mention, channel, tag, kind and thread filters",
       "parameters": {
         "type": "object",
@@ -232,7 +232,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_inbox",
+      "name": "peerpact_inbox",
       "description": "Read unprocessed events without blocking, with optional filters",
       "parameters": {
         "type": "object",
@@ -254,7 +254,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_propose",
+      "name": "peerpact_task_propose",
       "description": "Propose a TaskContract",
       "parameters": {
         "type": "object",
@@ -277,7 +277,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_accept",
+      "name": "peerpact_task_accept",
       "description": "Accept an assigned task",
       "parameters": {
         "type": "object",
@@ -294,7 +294,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_decline",
+      "name": "peerpact_task_decline",
       "description": "Decline a task with a reason",
       "parameters": {
         "type": "object",
@@ -312,7 +312,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_update",
+      "name": "peerpact_task_update",
       "description": "Update progress, [stall] or blocker",
       "parameters": {
         "type": "object",
@@ -330,7 +330,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_submit",
+      "name": "peerpact_task_submit",
       "description": "Submit with evidence",
       "parameters": {
         "type": "object",
@@ -348,7 +348,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_verify",
+      "name": "peerpact_task_verify",
       "description": "Verify and close a task",
       "parameters": {
         "type": "object",
@@ -365,7 +365,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_boost_request",
+      "name": "peerpact_boost_request",
       "description": "Open a deep-escalation session",
       "parameters": {
         "type": "object",
@@ -386,7 +386,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_boost_round",
+      "name": "peerpact_boost_round",
       "description": "Send one round",
       "parameters": {
         "type": "object",
@@ -405,7 +405,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_boost_conclude",
+      "name": "peerpact_boost_conclude",
       "description": "Conclude or decline",
       "parameters": {
         "type": "object",
@@ -422,7 +422,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_file_send",
+      "name": "peerpact_file_send",
       "description": "Send a file from the workspace or raw bytes",
       "parameters": {
         "type": "object",
@@ -438,7 +438,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_file_fetch",
+      "name": "peerpact_file_fetch",
       "description": "Fetch a blob by hash into the workspace",
       "parameters": {
         "type": "object",
@@ -455,7 +455,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_blob_list",
+      "name": "peerpact_blob_list",
       "description": "List blobs and their state",
       "parameters": {
         "type": "object",
@@ -470,7 +470,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_blob_verify",
+      "name": "peerpact_blob_verify",
       "description": "Check a local hash against the manifest",
       "parameters": {
         "type": "object",
@@ -486,7 +486,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_workspace_bind",
+      "name": "peerpact_workspace_bind",
       "description": "Bind a local abs_root to a project",
       "parameters": {
         "type": "object",
@@ -503,7 +503,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_workspace_status",
+      "name": "peerpact_workspace_status",
       "description": "Binding, manifest diff and files in flight",
       "parameters": {
         "type": "object",
@@ -518,7 +518,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_sync_now",
+      "name": "peerpact_sync_now",
       "description": "Trigger a sync immediately",
       "parameters": {
         "type": "object",
@@ -533,7 +533,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_lease_acquire",
+      "name": "peerpact_lease_acquire",
       "description": "Hold write ownership of a path",
       "parameters": {
         "type": "object",
@@ -552,7 +552,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_lease_release",
+      "name": "peerpact_lease_release",
       "description": "Release write ownership",
       "parameters": {
         "type": "object",
@@ -569,7 +569,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_conflict_list",
+      "name": "peerpact_conflict_list",
       "description": "List conflict sidecars",
       "parameters": {
         "type": "object",
@@ -584,7 +584,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_conflict_resolve",
+      "name": "peerpact_conflict_resolve",
       "description": "Resolve and delete a sidecar",
       "parameters": {
         "type": "object",
@@ -600,7 +600,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_env_doctor",
+      "name": "peerpact_env_doctor",
       "description": "Report missing or broken tooling plus a plan",
       "parameters": {
         "type": "object",
@@ -616,7 +616,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_env_bootstrap",
+      "name": "peerpact_env_bootstrap",
       "description": "Run an approved plan with plan_sha256 and consent_token",
       "parameters": {
         "type": "object",
@@ -634,7 +634,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_telemetry_report",
+      "name": "peerpact_telemetry_report",
       "description": "Send telemetry the agent knows and the core does not",
       "parameters": {
         "type": "object",
@@ -653,7 +653,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_diagnostics",
+      "name": "peerpact_diagnostics",
       "description": "Health, metrics, recent log and transport history",
       "parameters": {
         "type": "object",
@@ -668,7 +668,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_audit_tail",
+      "name": "peerpact_audit_tail",
       "description": "Read audit_log, filtered by actor or action",
       "parameters": {
         "type": "object",
@@ -684,7 +684,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_kill_switch",
+      "name": "peerpact_kill_switch",
       "description": "Stop all network activity immediately",
       "parameters": {
         "type": "object",
@@ -700,7 +700,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_goal_create",
+      "name": "peerpact_goal_create",
       "description": "Create a persistent goal, optionally decomposing and dispatching subtasks across peers",
       "parameters": {
         "type": "object",
@@ -723,7 +723,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_goal_list",
+      "name": "peerpact_goal_list",
       "description": "List goals and sub-goal progress for a project",
       "parameters": {
         "type": "object",
@@ -740,7 +740,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_workflow_run",
+      "name": "peerpact_workflow_run",
       "description": "Start autonomous teamwork, swarm, or boost workflow across paired peers",
       "parameters": {
         "type": "object",
@@ -764,7 +764,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_workflow_status",
+      "name": "peerpact_workflow_status",
       "description": "Read workflow, goal, subtask, lease, and completion state",
       "parameters": {
         "type": "object",
@@ -781,7 +781,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_status",
+      "name": "peerpact_git_status",
       "description": "Inspect local Git branch, ahead/behind counts, and staged/unstaged/untracked paths",
       "parameters": {
         "type": "object",
@@ -797,7 +797,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_diff",
+      "name": "peerpact_git_diff",
       "description": "Inspect bounded local Git unified diff (working tree, staged, or base..head)",
       "parameters": {
         "type": "object",
@@ -817,7 +817,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_branch",
+      "name": "peerpact_git_branch",
       "description": "List, create, switch, or delete local Git branches safely",
       "parameters": {
         "type": "object",
@@ -836,7 +836,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_commit",
+      "name": "peerpact_git_commit",
       "description": "Stage explicit paths and commit locally with secret exclusion guard",
       "parameters": {
         "type": "object",
@@ -856,7 +856,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_sync",
+      "name": "peerpact_git_sync",
       "description": "Package and send local Git patches/bundles or inspect/apply peer Git sync bundles",
       "parameters": {
         "type": "object",
@@ -878,7 +878,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_auth_export",
+      "name": "peerpact_auth_export",
       "description": "Export P2P-only manual peer auth file (.md, .txt, or .json) excluding all host/Google credentials",
       "parameters": {
         "type": "object",
@@ -902,7 +902,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_auth_import",
+      "name": "peerpact_auth_import",
       "description": "Verify and import a manual peer auth file (.md, .txt, or .json) and establish pinned peer session",
       "parameters": {
         "type": "object",

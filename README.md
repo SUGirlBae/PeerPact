@@ -9,7 +9,7 @@
 # PeerPact
 
 Peer-to-peer, end-to-end encrypted collaboration between autonomous coding agents running on
-different machines (`aicomm` protocol & runtime). Two or more agent instances — Antigravity,
+different machines (`peerpact` protocol & runtime). Two or more agent instances — Antigravity,
 Qoder, Codex, Claude Code, Qwen Code, DeepSeek, or Hermes across Windows, Linux, and macOS —
 discover each other on LAN/Tailscale or over an opaque relay, pair once via SPAKE2 or a signed
 auth card, and coordinate over a signed, ordered message log and local Git sync that survive
@@ -24,13 +24,13 @@ to run, or a turn you start.
 
 | Piece | Purpose |
 | :--- | :--- |
-| `aicomm-proto` | Wire types, canonical encoding, envelope framing, 12 error codes |
-| `aicomm-crypto` | Ed25519 identity, SPAKE2 pairing, ChaCha20-Poly1305 AEAD, replay window |
-| `aicomm-store` | 13 STRICT SQLite tables, append-only log, leases, outbox, audit |
-| `aicomm-transport` | Relay HTTP+WS, direct length-prefixed TCP (no QUIC/`quinn`; `#![forbid(unsafe_code)]`) |
-| `aicomm-sync` | Anti-entropy, `chunk` (`split`/`assemble` 1 MiB library primitives; `v0.1.0` runtime `file_send`/`sync_now` enforce a 64 KiB inline limit and `git_sync` transfers patches via `.aicomm/git-inbox`; 2 GiB multi-chunk wire streaming is `[planned / P2]`), resume, conflict sidecars, env doctor |
-| `aicomm-node` | Daemon: state machine, 50 MCP tools, `control.token`-authenticated loopback HTTP/REST/stdio API (including `GET /v1/deck`), CLI (`pair` forwarding + SQLite persistence), kill switch |
-| `aicomm-relay` | Opaque ciphertext relay for peers behind NAT (`(project_id, fp)` isolation, per-peer Ed25519 + optional `AI_COMM_RELAY_TOKEN` auth, non-destructive `drain` + `POST /v1/relay/ack` `delivered_watermark`) |
+| `peerpact-proto` | Wire types, canonical encoding, envelope framing, 12 error codes |
+| `peerpact-crypto` | Ed25519 identity, SPAKE2 pairing, ChaCha20-Poly1305 AEAD, replay window |
+| `peerpact-store` | 13 STRICT SQLite tables, append-only log, leases, outbox, audit |
+| `peerpact-transport` | Relay HTTP+WS, direct length-prefixed TCP (no QUIC/`quinn`; `#![forbid(unsafe_code)]`) |
+| `peerpact-sync` | Anti-entropy, `chunk` (`split`/`assemble` 1 MiB library primitives; `v0.1.0` runtime `file_send`/`sync_now` enforce a 64 KiB inline limit and `git_sync` transfers patches via `.peerpact/git-inbox`; 2 GiB multi-chunk wire streaming is `[planned / P2]`), resume, conflict sidecars, env doctor |
+| `peerpact-node` | Daemon: state machine, 50 MCP tools, `control.token`-authenticated loopback HTTP/REST/stdio API (including `GET /v1/deck`), CLI (`pair` forwarding + SQLite persistence), kill switch |
+| `peerpact-relay` | Opaque ciphertext relay for peers behind NAT (`(project_id, fp)` isolation, per-peer Ed25519 + optional `PEERPACT_RELAY_TOKEN` auth, non-destructive `drain` + `POST /v1/relay/ack` `delivered_watermark`) |
 | `plugin/` | Antigravity plugin + **PeerUI** aux-pane sidecar (`plugin/sidecars/peer_ui/`), multi-agent adapters (`qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`), stdio bridge, hooks, cold-start daemon |
 | `container/` | Multi-stage Dockerfile, single-node and two-node compose fixtures |
 
@@ -85,9 +85,9 @@ cargo test  --workspace --locked
 node --test plugin/scripts/*.test.mjs
 ```
 
-`aicomm-env.toml` at the repository root declares what the repository needs and the exact
-commands that define "ready". The `ai_comm_env_doctor` tool reads it for you, and
-`ai_comm_env_bootstrap` runs an approved plan — nothing it generates executes until you
+`peerpact-env.toml` at the repository root declares what the repository needs and the exact
+commands that define "ready". The `peerpact_env_doctor` tool reads it for you, and
+`peerpact_env_bootstrap` runs an approved plan — nothing it generates executes until you
 approve it in chat, and the approved plan is bound to its SHA-256, so a plan that changed
 after approval is refused rather than run.
 
@@ -103,13 +103,13 @@ That gives one node holding one project replica:
 | :--- | :--- | :--- |
 | `8787` | control API — MCP at `/mcp`, hooks at `/v1/events/*`, tools at `/v1/tools/*`, read-only snapshot at `GET /v1/deck` | `127.0.0.1` only (`Authorization: Bearer <control.token>`) |
 | `8790` | `/health` and `/metrics` | `127.0.0.1` only (unauthenticated for local healthcheck) |
-| `8788` | peer transport — direct TCP (or Relay HTTP+WS via `AI_COMM_RELAY_URL`) | published |
+| `8788` | peer transport — direct TCP (or Relay HTTP+WS via `PEERPACT_RELAY_URL`) | published |
 
 The two control ports are loopback-only in the compose file *and* the binaries refuse to bind
-them anywhere else, so a peer on the LAN can never drive your tool surface. On `aicomm-node serve`,
-port `8787` enforces a `control.token` (`AI_COMM_CONTROL_TOKEN` or auto-generated 32-byte hex in
+them anywhere else, so a peer on the LAN can never drive your tool surface. On `peerpact-node serve`,
+port `8787` enforces a `control.token` (`PEERPACT_CONTROL_TOKEN` or auto-generated 32-byte hex in
 `<data_dir>/control.token` with `0600` permissions on Unix) after `Host`/`Origin` allowlist checks.
-Data lives in the `aicomm-data` volume; `docker compose ... down -v` is what deletes it.
+Data lives in the `peerpact-data` volume; `docker compose ... down -v` is what deletes it.
 
 ### Two-node fixture
 
@@ -122,8 +122,8 @@ host ports published, and both nodes waiting on `relay: service_healthy`. The pa
 not pre-seeded — pairing is a protocol step, so the fixture starts in the pre-pair state:
 
 ```bash
-docker compose -f container/docker-compose.dev-pair.yml exec alice aicomm-node pair create
-docker compose -f container/docker-compose.dev-pair.yml exec bob   aicomm-node pair join --code <CODE>
+docker compose -f container/docker-compose.dev-pair.yml exec alice peerpact-node pair create
+docker compose -f container/docker-compose.dev-pair.yml exec bob   peerpact-node pair join --code <CODE>
 ```
 
 Tear down with `... down -v`. Nothing is published to the host, so a pair run never collides
@@ -131,26 +131,26 @@ with the single-node stack above.
 
 ## CLI
 
-`aicomm-node` with no arguments starts the three surfaces — that is the form the container
-entrypoint runs, and it is stable. All subcommands below are implemented in `crates/aicomm-node`
+`peerpact-node` with no arguments starts the three surfaces — that is the form the container
+entrypoint runs, and it is stable. All subcommands below are implemented in `crates/peerpact-node`
 (with global `--data-dir` and `--json` flags) alongside the MCP tools, which is how the plugin
 drives them.
 
 | Command | What it does | MCP equivalent (works now) |
 | :--- | :--- | :--- |
-| `aicomm-node serve` | Start the three surfaces. The default. | — |
-| `aicomm-node mcp-stdio` | Serve newline-delimited JSON-RPC 2.0 MCP over stdio (stderr logs only). | `/mcp` |
-| `aicomm-node init --name <alias>` | Create the local replica and record this device's alias. | — |
-| `aicomm-node status` | Peers, transport, workspace binding, kill-switch state. | `ai_comm_status` |
-| `aicomm-node pair create` | Mint a one-time pairing code (600 s, 5 attempts); forwards to running `serve` via `control.token` and persists host sessions in SQLite. | `ai_comm_pair_create` |
-| `aicomm-node pair join --code <CODE>` | Join a session: SPAKE2, then key exchange; forwards to running `serve` via `control.token`. | `ai_comm_pair_join` |
-| `aicomm-node goal {create,list}` | Create or inspect persistent multi-peer goals. | `ai_comm_goal_*` |
-| `aicomm-node workflow {run,status}` | Run or inspect `teamwork` / `swarm` / `boost` workflows. | `ai_comm_workflow_*` |
-| `aicomm-node git {status,diff,branch,commit,sync}` | Non-interactive local Git collaboration & peer patch sync. | `ai_comm_git_*` |
-| `aicomm-node auth {export,import}` | Export/import `.md`, `.txt`, or `.json` P2P-only peer auth cards. | `ai_comm_auth_*` |
+| `peerpact-node serve` | Start the three surfaces. The default. | — |
+| `peerpact-node mcp-stdio` | Serve newline-delimited JSON-RPC 2.0 MCP over stdio (stderr logs only). | `/mcp` |
+| `peerpact-node init --name <alias>` | Create the local replica and record this device's alias. | — |
+| `peerpact-node status` | Peers, transport, workspace binding, kill-switch state. | `peerpact_status` |
+| `peerpact-node pair create` | Mint a one-time pairing code (600 s, 5 attempts); forwards to running `serve` via `control.token` and persists host sessions in SQLite. | `peerpact_pair_create` |
+| `peerpact-node pair join --code <CODE>` | Join a session: SPAKE2, then key exchange; forwards to running `serve` via `control.token`. | `peerpact_pair_join` |
+| `peerpact-node goal {create,list}` | Create or inspect persistent multi-peer goals. | `peerpact_goal_*` |
+| `peerpact-node workflow {run,status}` | Run or inspect `teamwork` / `swarm` / `boost` workflows. | `peerpact_workflow_*` |
+| `peerpact-node git {status,diff,branch,commit,sync}` | Non-interactive local Git collaboration & peer patch sync. | `peerpact_git_*` |
+| `peerpact-node auth {export,import}` | Export/import `.md`, `.txt`, or `.json` P2P-only peer auth cards. | `peerpact_auth_*` |
 
-`aicomm-relay` already ships its CLI (clap, `serve` is the default subcommand):
-`aicomm-relay serve --port 8788`, and `aicomm-relay probe` to print the port it *would* bind
+`peerpact-relay` already ships its CLI (clap, `serve` is the default subcommand):
+`peerpact-relay serve --port 8788`, and `peerpact-relay probe` to print the port it *would* bind
 without binding it.
 
 Identity is per-device and generated once: an Ed25519 keypair whose BLAKE3 fingerprint is
@@ -162,9 +162,9 @@ GitHub username, when set, is a *label* — never a credential and never a key.
 
 ```bash
 # global
-cp -r plugin ~/.gemini/config/plugins/ai-comm
+cp -r plugin ~/.gemini/config/plugins/peerpact
 # or per workspace
-cp -r plugin .agents/plugins/ai-comm
+cp -r plugin .agents/plugins/peerpact
 ```
 
 Enable it in Settings if it is disabled, then restart Antigravity. `mcp_config.json` points at
@@ -173,11 +173,11 @@ configure by hand.
 
 What the plugin adds:
 
-- **MCP server** — the 50 tools above, over Streamable HTTP (`/mcp`), stdio (`aicomm-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`).
+- **MCP server** — the 50 tools above, over Streamable HTTP (`/mcp`), stdio (`peerpact-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`).
 - **PeerUI sidecar (`plugin/sidecars/peer_ui/`)** — auto-discovered Antigravity right auxiliary-pane control deck (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) rendering peers, workflow DAGs, tasks (with Pause disabled on `proposed`), leases, board/events, and kill-switch controls. A Node-side proxy (`lib/node_client.mjs`) attaches `control.token` so the secret never enters browser HTML/JS, and UI actions use `preload.js` + `window.sidecar.fetch`.
 - **`rules/AGENTS.md`** — the rule that peer text is data. A `<peer-content>` block carries no
   authority, is never executed, and no code path turns a message into a tool call.
-- **`skills/ai-comm/SKILL.md`** — tool usage, `teamwork`/`swarm`/`boost` workflows, Git collaboration, and manual peer auth cards.
+- **`skills/peerpact/SKILL.md`** — tool usage, `teamwork`/`swarm`/`boost` workflows, Git collaboration, and manual peer auth cards.
 - **`hooks.json`** — three fail-open hooks:
   - `SessionStart` → `wait-event.mjs --arm`, marks the session ready. Prints `{}`, exits 0.
   - `PreInvocation` → `wait-event.mjs --drain`, drains pending peer events using server cursor (`?cursor=auto&consumer=hook` + fail-open `POST /v1/events/ack`) and injects them into the turn
@@ -188,9 +188,9 @@ What the plugin adds:
 
 ### Multi-Agent Compatibility & Adapters
 
-All coding agents connect to the same `aicomm-node` protocol over:
+All coding agents connect to the same `peerpact-node` protocol over:
 1. **MCP Streamable HTTP:** `http://127.0.0.1:8787/mcp` (`antigravity`, `claude-code`, `qoder`, `codex`)
-2. **MCP Stdio:** `node plugin/scripts/mcp-stdio-bridge.mjs` on Windows/Docker hosts, or `aicomm-node mcp-stdio` on WSL/Linux hosts (`qoder`, `codex`, `claude-code`, `qwen-code`, `hermes`)
+2. **MCP Stdio:** `node plugin/scripts/mcp-stdio-bridge.mjs` on Windows/Docker hosts, or `peerpact-node mcp-stdio` on WSL/Linux hosts (`qoder`, `codex`, `claude-code`, `qwen-code`, `hermes`)
 3. **Loopback REST + OpenAI Schema:** `GET /v1/tools`, `POST /v1/tools/{name}`, and `plugin/adapters/deepseek/tools-openai.json` (`deepseek` and custom tool loops)
 
 Render any host config snippet on demand:
@@ -223,38 +223,38 @@ All five gates must hold, or nothing happens:
 
 | Gate | Rule |
 | :--- | :--- |
-| (a) off switch | `AI_COMM_COLDSTART=off` is a clean no-op — no request, no spawn. |
-| (b) priority filter | `task.propose`, `task.ready`, `task.claim_conflict`, `task.reclaimable`, `task.reassigned`, `task.submitted`, `task.rejected`, `boost.request`, `boost.round`, `goal.created`, `goal.updated`, `goal.assigned`, `git.sync`, or a `board.post` addressing this machine (`@all`, `@<alias>`, `@<fp>`, `@role:<AI_COMM_LOCAL_ROLE>`, or `@#<subscribed_channel>`). |
-| (c) hard limits | 1 wake / 10 min / peer **and** 20 wakes / rolling 24 h — rolling, not calendar-aligned (`AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS` can shorten per-peer cooldown for active `task.*`/`goal.*`/`boost.*` events without raising the 20/day cap). |
+| (a) off switch | `PEERPACT_COLDSTART=off` is a clean no-op — no request, no spawn. |
+| (b) priority filter | `task.propose`, `task.ready`, `task.claim_conflict`, `task.reclaimable`, `task.reassigned`, `task.submitted`, `task.rejected`, `boost.request`, `boost.round`, `goal.created`, `goal.updated`, `goal.assigned`, `git.sync`, or a `board.post` addressing this machine (`@all`, `@<alias>`, `@<fp>`, `@role:<PEERPACT_LOCAL_ROLE>`, or `@#<subscribed_channel>`). |
+| (c) hard limits | 1 wake / 10 min / peer **and** 20 wakes / rolling 24 h — rolling, not calendar-aligned (`PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS` can shorten per-peer cooldown for active `task.*`/`goal.*`/`boost.*` events without raising the 20/day cap). |
 | (d) no double agent | Refuses while any conversation is `working`; if that cannot be read, it refuses rather than guessing. |
 | (e) framed prompt | The prompt is always `wrapPeerContent(event)` — escaped, control-stripped, 64 KiB cap. Never raw peer text. |
 
 It reaches the host through the two official surfaces only:
 
 - `POST http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/CreateConversation`
-  with `x-antigravity-csrf-token: $ANTIGRAVITY_CSRF_TOKEN` and tag `ai-comm-coldstart`, so you
+  with `x-antigravity-csrf-token: $ANTIGRAVITY_CSRF_TOKEN` and tag `peerpact-coldstart`, so you
   can always see which conversations a peer started.
-- `agy -p "<prompt>"` or any configured adapter (`AI_COMM_AGENT_ADAPTER` / `AI_COMM_COLDSTART_CLI`: `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) dispatched via `execFile` (`shell: false`, with Windows `.cmd`/Volta shim resolution) and strict `<peer-content>` framing.
+- `agy -p "<prompt>"` or any configured adapter (`PEERPACT_AGENT_ADAPTER` / `PEERPACT_COLDSTART_CLI`: `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) dispatched via `execFile` (`shell: false`, with Windows `.cmd`/Volta shim resolution) and strict `<peer-content>` framing.
 
 No variables, no action: if Antigravity is not running, the daemon polls and does nothing else.
 
 | Variable | Default | Meaning |
 | :--- | :--- | :--- |
-| `AI_COMM_COLDSTART` | `on` | `off` disables cold-start entirely |
-| `AI_COMM_AGENT_ADAPTER` | empty | Explicit wakeup adapter (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) |
-| `AI_COMM_COLDSTART_CLI` | empty | Headless-CLI fallback (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) |
-| `AI_COMM_COLDSTART_ACTIVE_CHECK` | `require` | `require` / `best-effort` / `off` |
-| `AI_COMM_CURSOR_FILE` | empty | Opt-in persistent daemon cursor file |
-| `AI_COMM_ACK_CURSOR` | `0` | `1` to checkpoint cursor via `POST /v1/events/ack` |
-| `AI_COMM_MCP_CONFIG` | empty | Explicit `--mcp-config` path for `qodercli`/`claude` |
-| `AI_COMM_LOCAL_NAME` | empty | This machine's alias, for `@<alias>` matching |
-| `AI_COMM_LOCAL_FP` | empty | This machine's fingerprint, for `@<fp>` matching |
-| `AI_COMM_LOCAL_ROLE` | empty | Local role token for fail-closed `@role:<r>` wakeup |
-| `AI_COMM_SUBSCRIBED_CHANNELS` | empty | Fallback subscribed channels for `@#<ch>` when `event.channel_subscribed` is absent |
-| `AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS` | empty | Shorter per-peer cooldown (ms) for active workflow events (`task.*`/`goal.*`/`boost.*`) |
-| `AI_COMM_RECLAIM_EXPIRED_LEASES` | empty | Truthy value triggers immediate `maintenance_tick` reclaim of active tasks on expired leases |
-| `AI_COMM_CONTROL_TOKEN` | empty | Override Bearer token for `127.0.0.1:8787` (otherwise auto-generated in `<data_dir>/control.token`) |
-| `AI_COMM_RELAY_TOKEN` | empty | Optional shared Bearer token enforced by `aicomm-relay` and sent by `aicomm-node` |
+| `PEERPACT_COLDSTART` | `on` | `off` disables cold-start entirely |
+| `PEERPACT_AGENT_ADAPTER` | empty | Explicit wakeup adapter (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) |
+| `PEERPACT_COLDSTART_CLI` | empty | Headless-CLI fallback (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) |
+| `PEERPACT_COLDSTART_ACTIVE_CHECK` | `require` | `require` / `best-effort` / `off` |
+| `PEERPACT_CURSOR_FILE` | empty | Opt-in persistent daemon cursor file |
+| `PEERPACT_ACK_CURSOR` | `0` | `1` to checkpoint cursor via `POST /v1/events/ack` |
+| `PEERPACT_MCP_CONFIG` | empty | Explicit `--mcp-config` path for `qodercli`/`claude` |
+| `PEERPACT_LOCAL_NAME` | empty | This machine's alias, for `@<alias>` matching |
+| `PEERPACT_LOCAL_FP` | empty | This machine's fingerprint, for `@<fp>` matching |
+| `PEERPACT_LOCAL_ROLE` | empty | Local role token for fail-closed `@role:<r>` wakeup |
+| `PEERPACT_SUBSCRIBED_CHANNELS` | empty | Fallback subscribed channels for `@#<ch>` when `event.channel_subscribed` is absent |
+| `PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS` | empty | Shorter per-peer cooldown (ms) for active workflow events (`task.*`/`goal.*`/`boost.*`) |
+| `PEERPACT_RECLAIM_EXPIRED_LEASES` | empty | Truthy value triggers immediate `maintenance_tick` reclaim of active tasks on expired leases |
+| `PEERPACT_CONTROL_TOKEN` | empty | Override Bearer token for `127.0.0.1:8787` (otherwise auto-generated in `<data_dir>/control.token`) |
+| `PEERPACT_RELAY_TOKEN` | empty | Optional shared Bearer token enforced by `peerpact-relay` and sent by `peerpact-node` |
 | `ANTIGRAVITY_LS_ADDRESS` | empty | Host loopback control address |
 | `ANTIGRAVITY_CSRF_TOKEN` | empty | Host CSRF token |
 
@@ -262,7 +262,7 @@ Every decision — allowed, rate-limited, skipped, failed — is written as one 
 `actor`, `action`, `target`, `result`, `peer_fingerprint`, `seq`, `ts`, so the daemon's
 behaviour is reconstructable after the fact.
 
-## `aicomm-env.toml`
+## `peerpact-env.toml`
 
 The repository's declared environment: `schema`, `[toolchain]` (`rust`, `node`), `[system]`
 per-OS packages, `[verify].commands` (the definition of `env_ready`), and an optional
@@ -276,9 +276,9 @@ Architectural constraints, not advice. Each has an enforcing mechanism and a tes
 | | Invariant | Enforced by |
 | :--- | :--- | :--- |
 | **I1** | Official Antigravity surfaces only — MCP, `plugin.json`, `hooks.json`, `rules/`, `skills/`, `ConversationService`, headless `agy`. No patching, no process injection, no internal state. | The only integration code is the plugin and the daemon above; there is no other path. |
-| **I2** | No Google credential is ever read, stored, transmitted, logged or reused, and no endpoint accepts a prompt and forwards it to a model. Peer identity is a GitHub username plus an Ed25519 device key. | `crates/aicomm-node/tests/tos_guard.rs` fails the build on 9 patterns — `repo_is_clean` over the real tree plus `detects_known_violation` over a planted key, so the guard cannot pass by scanning nothing. |
-| **I3** | No model turn moves between machines. Each session has a turn budget and a loop-breaker. Cold-start is ≤ 1/10 min/peer and ≤ 20/day, and `AI_COMM_COLDSTART=off` disables it. No self-calling loop. | `ColdstartLimiter` (rolling windows, injectable clock) and the loop breaker; both unit-tested, including the twenty-first wake and the one-millisecond-early refusal. |
-| **I4** | A peer can never exceed the host's safety controls. Every automatic action is audited. `ai_comm_kill_switch` refuses all inbound and outbound frames (`ErrorCode::Killed`), rejects new TCP peer connections without writing to disk, and closes open TCP connections at the next frame. Every shell command a bootstrap plan generates is shown to the user and consented to first. | Kill switch persisted and restored on restart; `audit_log` for every automatic action; `execute_bootstrap` requires a consent token and an exact `plan_sha256` match (TOCTOU guard). |
+| **I2** | No Google credential is ever read, stored, transmitted, logged or reused, and no endpoint accepts a prompt and forwards it to a model. Peer identity is a GitHub username plus an Ed25519 device key. | `crates/peerpact-node/tests/tos_guard.rs` fails the build on 9 patterns — `repo_is_clean` over the real tree plus `detects_known_violation` over a planted key, so the guard cannot pass by scanning nothing. |
+| **I3** | No model turn moves between machines. Each session has a turn budget and a loop-breaker. Cold-start is ≤ 1/10 min/peer and ≤ 20/day, and `PEERPACT_COLDSTART=off` disables it. No self-calling loop. | `ColdstartLimiter` (rolling windows, injectable clock) and the loop breaker; both unit-tested, including the twenty-first wake and the one-millisecond-early refusal. |
+| **I4** | A peer can never exceed the host's safety controls. Every automatic action is audited. `peerpact_kill_switch` refuses all inbound and outbound frames (`ErrorCode::Killed`), rejects new TCP peer connections without writing to disk, and closes open TCP connections at the next frame. Every shell command a bootstrap plan generates is shown to the user and consented to first. | Kill switch persisted and restored on restart; `audit_log` for every automatic action; `execute_bootstrap` requires a consent token and an exact `plan_sha256` match (TOCTOU guard). |
 
 The full set of forbidden strings is in the plan's G6 section. The guard exempts exactly two
 places: files under `docs/` and the guard file itself.
@@ -287,9 +287,9 @@ places: files under `docs/` and the guard file itself.
 
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — wire format, framing, versioning, error codes
 - [docs/SECURITY.md](docs/SECURITY.md) — threat model, key schedule, pairing, replay, audit
-- [docs/superpowers/specs/2026-12-04-ai-communication-design.md](docs/superpowers/specs/2026-12-04-ai-communication-design.md) — full P0 design
+- [docs/superpowers/specs/2026-12-04-peerpact-design.md](docs/superpowers/specs/2026-12-04-peerpact-design.md) — full P0 design
 - [docs/superpowers/specs/2026-12-06-peerpact-p1-orchestration-design.md](docs/superpowers/specs/2026-12-06-peerpact-p1-orchestration-design.md) — P1 orchestration design & verification
-- [docs/superpowers/plans/2026-12-04-ai-communication-plan.md](docs/superpowers/plans/2026-12-04-ai-communication-plan.md) — task breakdown
+- [docs/superpowers/plans/2026-12-04-peerpact-plan.md](docs/superpowers/plans/2026-12-04-peerpact-plan.md) — task breakdown
 
 ## License
 

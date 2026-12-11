@@ -1,5 +1,5 @@
 # PeerPact — Git normalization policy
-# Spec reference: docs/superpowers/specs/2026-12-04-ai-communication-design.md §7.5
+# Spec reference: docs/superpowers/specs/2026-12-04-peerpact-design.md §7.5
 # Rationale: content hash (BLAKE3) must be computed over LF-normalized bytes so
 # Windows and Ubuntu replicas converge to byte-identical workspace content.
 

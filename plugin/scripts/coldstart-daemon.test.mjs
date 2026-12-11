@@ -57,8 +57,8 @@ const CLOSE = '</peer-content>';
 const BASE_ENV = Object.freeze({
   ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999',
   ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token',
-  AI_COMM_LOCAL_NAME: 'mai-laptop',
-  AI_COMM_LOCAL_FP: '3f9a1c2b',
+  PEERPACT_LOCAL_NAME: 'mai-laptop',
+  PEERPACT_LOCAL_FP: '3f9a1c2b',
 });
 
 // The fixture peer's fingerprint must differ from the local one in `BASE_ENV`.
@@ -139,25 +139,25 @@ function startServer(handler) {
 }
 
 // ---------------------------------------------------------------------------
-// Gate (a) — AI_COMM_COLDSTART=off
+// Gate (a) — PEERPACT_COLDSTART=off
 // ---------------------------------------------------------------------------
 
 test('coldstart_is_on_unless_the_value_is_exactly_off', () => {
   assert.equal(coldstartEnabled({}), true);
-  assert.equal(coldstartEnabled({ AI_COMM_COLDSTART: undefined }), true);
-  assert.equal(coldstartEnabled({ AI_COMM_COLDSTART: 'on' }), true);
-  assert.equal(coldstartEnabled({ AI_COMM_COLDSTART: 'ON' }), true);
-  assert.equal(coldstartEnabled({ AI_COMM_COLDSTART: '' }), true);
-  assert.equal(coldstartEnabled({ AI_COMM_COLDSTART: 'off' }), false);
-  assert.equal(coldstartEnabled({ AI_COMM_COLDSTART: ' OFF ' }), false);
-  assert.equal(coldstartEnabled({ AI_COMM_COLDSTART: 'Off' }), false);
+  assert.equal(coldstartEnabled({ PEERPACT_COLDSTART: undefined }), true);
+  assert.equal(coldstartEnabled({ PEERPACT_COLDSTART: 'on' }), true);
+  assert.equal(coldstartEnabled({ PEERPACT_COLDSTART: 'ON' }), true);
+  assert.equal(coldstartEnabled({ PEERPACT_COLDSTART: '' }), true);
+  assert.equal(coldstartEnabled({ PEERPACT_COLDSTART: 'off' }), false);
+  assert.equal(coldstartEnabled({ PEERPACT_COLDSTART: ' OFF ' }), false);
+  assert.equal(coldstartEnabled({ PEERPACT_COLDSTART: 'Off' }), false);
 });
 
 test('gate_a_disabled_is_a_clean_noop_that_never_dispatches', async () => {
   let dispatched = 0;
   const outcome = await runOnce({
     event: event({ kind: 'task.propose', body: 'urgent' }),
-    env: { ...BASE_ENV, AI_COMM_COLDSTART: 'off' },
+    env: { ...BASE_ENV, PEERPACT_COLDSTART: 'off' },
     dispatch: () => {
       dispatched += 1;
       return { ok: true, reason: 'created', status: 200 };
@@ -174,7 +174,7 @@ test('gate_a_disabled_returns_before_the_transport_is_resolved', async () => {
   // resolution the reason would be `no-credentials` instead of `disabled`.
   const outcome = await runOnce({
     event: event({ kind: 'task.propose' }),
-    env: { AI_COMM_COLDSTART: 'off' },
+    env: { PEERPACT_COLDSTART: 'off' },
   });
   assert.equal(outcome.reason, 'disabled');
   assert.equal(outcome.missing, undefined);
@@ -203,7 +203,7 @@ test('gate_b_board_post_wakes_on_the_local_alias_and_fingerprint', () => {
   assert.equal(byAlias.wake, true);
   assert.equal(byAlias.reason, 'mention:local');
 
-  const byFp = shouldWake(event({ body: `ping @${BASE_ENV.AI_COMM_LOCAL_FP}` }), { env: BASE_ENV });
+  const byFp = shouldWake(event({ body: `ping @${BASE_ENV.PEERPACT_LOCAL_FP}` }), { env: BASE_ENV });
   assert.equal(byFp.wake, true);
   assert.equal(byFp.reason, 'mention:local');
 });
@@ -278,7 +278,7 @@ test('should_wake_tolerates_a_missing_event', () => {
 
 test('local_identity_reads_and_lowercases_both_handles', () => {
   assert.deepEqual(
-    localIdentity({ AI_COMM_LOCAL_NAME: '  Mai-Laptop ', AI_COMM_LOCAL_FP: '3F9A1C2B' }),
+    localIdentity({ PEERPACT_LOCAL_NAME: '  Mai-Laptop ', PEERPACT_LOCAL_FP: '3F9A1C2B' }),
     { name: 'mai-laptop', fp: '3f9a1c2b' },
   );
   assert.deepEqual(localIdentity({}), { name: '', fp: '' });
@@ -407,7 +407,7 @@ test('gate_c_a_failed_dispatch_still_spends_the_peers_budget', async () => {
 
   const first = await runOnce({
     event: event({ kind: 'task.propose' }),
-    env: { ...BASE_ENV, AI_COMM_COLDSTART_ACTIVE_CHECK: 'off' },
+    env: { ...BASE_ENV, PEERPACT_COLDSTART_ACTIVE_CHECK: 'off' },
     limiter,
     dispatch: failing,
   });
@@ -416,7 +416,7 @@ test('gate_c_a_failed_dispatch_still_spends_the_peers_budget', async () => {
 
   const second = await runOnce({
     event: event({ kind: 'task.propose', seq: 44 }),
-    env: { ...BASE_ENV, AI_COMM_COLDSTART_ACTIVE_CHECK: 'off' },
+    env: { ...BASE_ENV, PEERPACT_COLDSTART_ACTIVE_CHECK: 'off' },
     limiter,
     dispatch: failing,
   });
@@ -430,7 +430,7 @@ test('gate_c_run_once_reports_the_retry_delay_when_limited', async () => {
   limiter.tryAcquire(PEER_FP);
   const outcome = await runOnce({
     event: event({ kind: 'task.propose' }),
-    env: { ...BASE_ENV, AI_COMM_COLDSTART_ACTIVE_CHECK: 'off' },
+    env: { ...BASE_ENV, PEERPACT_COLDSTART_ACTIVE_CHECK: 'off' },
     limiter,
     dispatch: () => assert.fail('must not dispatch'),
   });
@@ -446,7 +446,7 @@ test('gate_c_run_once_reports_the_retry_delay_when_limited', async () => {
 test('gate_d_missing_credentials_are_a_clean_noop', async () => {
   const outcome = await runOnce({
     event: event({ kind: 'task.propose' }),
-    env: { AI_COMM_LOCAL_NAME: 'mai-laptop' },
+    env: { PEERPACT_LOCAL_NAME: 'mai-laptop' },
     dispatch: () => assert.fail('must not dispatch'),
   });
   assert.equal(outcome.status, 'noop');
@@ -466,16 +466,16 @@ test('gate_d_a_token_without_an_address_is_still_missing_credentials', async () 
 
 test('gate_d_the_agy_fallback_needs_an_explicit_opt_in', () => {
   assert.equal(resolveTransport({}).kind, 'none');
-  assert.equal(resolveTransport({ AI_COMM_COLDSTART_CLI: 'cli' }).kind, 'none');
-  assert.equal(resolveTransport({ AI_COMM_COLDSTART_CLI: 'AGY' }).kind, 'agy');
-  assert.equal(resolveTransport({ AI_COMM_COLDSTART_CLI: 'agy' }).kind, 'agy');
+  assert.equal(resolveTransport({ PEERPACT_COLDSTART_CLI: 'cli' }).kind, 'none');
+  assert.equal(resolveTransport({ PEERPACT_COLDSTART_CLI: 'AGY' }).kind, 'agy');
+  assert.equal(resolveTransport({ PEERPACT_COLDSTART_CLI: 'agy' }).kind, 'agy');
 });
 
 test('gate_d_the_host_rpc_wins_over_the_cli_fallback', () => {
   const transport = resolveTransport({
     ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234',
     ANTIGRAVITY_CSRF_TOKEN: 'token',
-    AI_COMM_COLDSTART_CLI: 'agy',
+    PEERPACT_COLDSTART_CLI: 'agy',
   });
   assert.equal(transport.kind, 'conversation-service');
   assert.equal(transport.address, '127.0.0.1:1234');
@@ -508,7 +508,7 @@ test('gate_d_best_effort_mode_proceeds_when_the_check_is_unreadable', async () =
   let dispatched = 0;
   const outcome = await runOnce({
     event: event({ kind: 'task.propose' }),
-    env: { ...BASE_ENV, AI_COMM_COLDSTART_ACTIVE_CHECK: 'best-effort' },
+    env: { ...BASE_ENV, PEERPACT_COLDSTART_ACTIVE_CHECK: 'best-effort' },
     limiter: new ColdstartLimiter(),
     activeCheck: async () => ({ state: 'unknown', detail: 'timeout' }),
     dispatch: () => {
@@ -524,7 +524,7 @@ test('gate_d_off_mode_skips_the_check_entirely', async () => {
   let checked = 0;
   const outcome = await runOnce({
     event: event({ kind: 'task.propose' }),
-    env: { ...BASE_ENV, AI_COMM_COLDSTART_ACTIVE_CHECK: 'off' },
+    env: { ...BASE_ENV, PEERPACT_COLDSTART_ACTIVE_CHECK: 'off' },
     limiter: new ColdstartLimiter(),
     activeCheck: async () => {
       checked += 1;
@@ -538,9 +538,9 @@ test('gate_d_off_mode_skips_the_check_entirely', async () => {
 
 test('gate_d_mode_defaults_to_require', () => {
   assert.equal(activeCheckMode({}), 'require');
-  assert.equal(activeCheckMode({ AI_COMM_COLDSTART_ACTIVE_CHECK: 'nonsense' }), 'require');
-  assert.equal(activeCheckMode({ AI_COMM_COLDSTART_ACTIVE_CHECK: 'OFF' }), 'off');
-  assert.equal(activeCheckMode({ AI_COMM_COLDSTART_ACTIVE_CHECK: 'best-effort' }), 'best-effort');
+  assert.equal(activeCheckMode({ PEERPACT_COLDSTART_ACTIVE_CHECK: 'nonsense' }), 'require');
+  assert.equal(activeCheckMode({ PEERPACT_COLDSTART_ACTIVE_CHECK: 'OFF' }), 'off');
+  assert.equal(activeCheckMode({ PEERPACT_COLDSTART_ACTIVE_CHECK: 'best-effort' }), 'best-effort');
 });
 
 test('gate_d_active_state_reads_a_nested_conversation_list', async () => {
@@ -619,7 +619,7 @@ test('gate_e_the_request_matches_the_spec_shape', () => {
 
   assert.equal(request.body.model, COLDSTART_MODEL);
   assert.deepEqual(request.body.tags, [CONVERSATION_TAG]);
-  assert.equal(request.body.title, 'ai-comm: task.propose từ mai-laptop');
+  assert.equal(request.body.title, 'peerpact: task.propose từ mai-laptop');
   assert.equal(request.body.prompt.length, 1);
   assert.match(request.body.prompt[0].text, /^[^\n]*\n<peer-content /);
   assert.ok(request.body.prompt[0].text.trimEnd().endsWith(CLOSE));
@@ -681,7 +681,7 @@ test('gate_e_a_hostile_title_source_cannot_span_lines', () => {
     { env: BASE_ENV },
   );
   assert.ok(!request.body.title.includes('\n'));
-  assert.ok(request.body.title.startsWith('ai-comm: '));
+  assert.ok(request.body.title.startsWith('peerpact: '));
 });
 
 test('dispatch_rejects_an_unwrapped_prompt_before_it_reaches_the_wire', async () => {
@@ -828,7 +828,7 @@ test('run_once_uses_the_agy_path_when_it_is_explicitly_enabled', async () => {
   const fake = fakeSpawn();
   const outcome = await runOnce({
     event: event({ kind: 'task.propose' }),
-    env: { AI_COMM_COLDSTART_CLI: 'agy', AI_COMM_LOCAL_NAME: 'mai-laptop' },
+    env: { PEERPACT_COLDSTART_CLI: 'agy', PEERPACT_LOCAL_NAME: 'mai-laptop' },
     limiter: new ColdstartLimiter(),
     dispatchAgy: (request) => dispatchAgy(request, { spawn: fake.spawn }),
   });
@@ -857,12 +857,12 @@ test('e2e_a_priority_event_creates_one_tagged_conversation', async () => {
       port: server.port,
       since: 0,
       env: {
-        AI_COMM_LOCAL_NAME: 'mai-laptop',
-        AI_COMM_LOCAL_FP: '3f9a1c2b',
+        PEERPACT_LOCAL_NAME: 'mai-laptop',
+        PEERPACT_LOCAL_FP: '3f9a1c2b',
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'csrf',
-        AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-        AI_COMM_CONTROL_TOKEN: '',
+        PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+        PEERPACT_CONTROL_TOKEN: '',
       },
       limiter: new ColdstartLimiter(),
       log: (record) => logged.push(record),
@@ -918,8 +918,8 @@ test('e2e_a_non_priority_event_creates_nothing_and_advances_the_cursor', async (
       env: {
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'csrf',
-        AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-        AI_COMM_CONTROL_TOKEN: '',
+        PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+        PEERPACT_CONTROL_TOKEN: '',
       },
       limiter: new ColdstartLimiter(),
       log: () => undefined,
@@ -962,8 +962,8 @@ test('e2e_the_daemon_refuses_to_wake_a_second_time_for_the_same_peer', async () 
       env: {
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'csrf',
-        AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-        AI_COMM_CONTROL_TOKEN: '',
+        PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+        PEERPACT_CONTROL_TOKEN: '',
       },
       limiter: clocked,
       log: () => undefined,
@@ -975,8 +975,8 @@ test('e2e_the_daemon_refuses_to_wake_a_second_time_for_the_same_peer', async () 
       env: {
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'csrf',
-        AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-        AI_COMM_CONTROL_TOKEN: '',
+        PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+        PEERPACT_CONTROL_TOKEN: '',
       },
       limiter: clocked,
       log: () => undefined,
@@ -1006,7 +1006,7 @@ test('e2e_a_dead_node_backs_off_instead_of_exiting', async () => {
     env: {
       ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
       ANTIGRAVITY_CSRF_TOKEN: 'csrf',
-      AI_COMM_CONTROL_TOKEN: '',
+      PEERPACT_CONTROL_TOKEN: '',
     },
     limiter: new ColdstartLimiter(),
     sleep: async (ms) => {
@@ -1032,7 +1032,7 @@ test('e2e_disabled_never_polls_v1_events', async () => {
     const outcome = await runLoop({
       once: true,
       port: server.port,
-      env: { AI_COMM_COLDSTART: 'off', AI_COMM_CONTROL_TOKEN: '' },
+      env: { PEERPACT_COLDSTART: 'off', PEERPACT_CONTROL_TOKEN: '' },
       log: () => undefined,
     });
     assert.equal(outcome.reason, 'disabled');
@@ -1067,7 +1067,7 @@ test('the_cli_entrypoint_is_a_noop_with_coldstart_disabled', async () => {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
       cwd: path.dirname(script),
-      env: { ...process.env, AI_COMM_COLDSTART: 'off', AI_COMM_CONTROL_TOKEN: '' },
+      env: { ...process.env, PEERPACT_COLDSTART: 'off', PEERPACT_CONTROL_TOKEN: '' },
     });
     let stdout = '';
     let stderr = '';
@@ -1169,7 +1169,7 @@ test('no_forbidden_provider_endpoint_appears_in_the_daemon_or_its_tests', async 
   // the plugin suite too, not only by the Rust gate.
   //
   // The needles are assembled from fragments rather than written out: this file
-  // lives in the tree that `crates/aicomm-node/tests/tos_guard.rs` scans, and a
+  // lives in the tree that `crates/peerpact-node/tests/tos_guard.rs` scans, and a
   // literal pattern here would be a violation of the very rule it checks.
   const { readFile } = await import('node:fs/promises');
   const files = [
@@ -1218,7 +1218,7 @@ test('gate_b_all_maximized_priority_kinds_wake_unless_self_authored', () => {
     assert.equal(wake.reason, `priority-kind:${kind}`);
 
     const selfWake = shouldWake(
-      event({ kind, author_fp: BASE_ENV.AI_COMM_LOCAL_FP, body: '@all' }),
+      event({ kind, author_fp: BASE_ENV.PEERPACT_LOCAL_FP, body: '@all' }),
       { env: BASE_ENV },
     );
     assert.equal(selfWake.wake, false, `self-authored ${kind} must never wake`);
@@ -1238,7 +1238,7 @@ test('gate_d_best_effort_proceeds_on_unsupported_but_still_blocks_on_working', a
 
   const allowed = await runOnce({
     event: event({ kind: 'goal.created' }),
-    env: { ...BASE_ENV, AI_COMM_COLDSTART_ACTIVE_CHECK: 'best-effort' },
+    env: { ...BASE_ENV, PEERPACT_COLDSTART_ACTIVE_CHECK: 'best-effort' },
     limiter: new ColdstartLimiter(),
     activeCheck: async () => ({ state: 'unsupported', detail: 'HTTP 404' }),
     dispatch: () => ({ ok: true, reason: 'created', status: 200 }),
@@ -1247,7 +1247,7 @@ test('gate_d_best_effort_proceeds_on_unsupported_but_still_blocks_on_working', a
 
   const stillBlocked = await runOnce({
     event: event({ kind: 'goal.created' }),
-    env: { ...BASE_ENV, AI_COMM_COLDSTART_ACTIVE_CHECK: 'best-effort' },
+    env: { ...BASE_ENV, PEERPACT_COLDSTART_ACTIVE_CHECK: 'best-effort' },
     limiter: new ColdstartLimiter(),
     activeCheck: async () => ({ state: 'working', detail: 'conv-busy' }),
     dispatch: () => assert.fail('best-effort must still block when working'),
@@ -1262,13 +1262,13 @@ test('adapters_resolve_and_dispatch_with_framed_prompts_only', async () => {
     ['agy', 'qodercli', 'codex', 'claude', 'qwen', 'deepseek', 'hermes'],
   );
 
-  assert.equal(resolveTransport({ AI_COMM_AGENT_ADAPTER: 'qodercli' }).kind, 'qodercli');
-  assert.equal(resolveTransport({ AI_COMM_AGENT_ADAPTER: 'qoder' }).kind, 'qodercli');
-  assert.equal(resolveTransport({ AI_COMM_COLDSTART_CLI: 'codex' }).kind, 'codex');
-  assert.equal(resolveTransport({ AI_COMM_COLDSTART_CLI: 'claude-code' }).kind, 'claude');
-  assert.equal(resolveTransport({ AI_COMM_COLDSTART_CLI: 'qwen' }).kind, 'qwen');
-  assert.equal(resolveTransport({ AI_COMM_COLDSTART_CLI: 'deepseek' }).kind, 'deepseek');
-  assert.equal(resolveTransport({ AI_COMM_COLDSTART_CLI: 'hermes' }).kind, 'hermes');
+  assert.equal(resolveTransport({ PEERPACT_AGENT_ADAPTER: 'qodercli' }).kind, 'qodercli');
+  assert.equal(resolveTransport({ PEERPACT_AGENT_ADAPTER: 'qoder' }).kind, 'qodercli');
+  assert.equal(resolveTransport({ PEERPACT_COLDSTART_CLI: 'codex' }).kind, 'codex');
+  assert.equal(resolveTransport({ PEERPACT_COLDSTART_CLI: 'claude-code' }).kind, 'claude');
+  assert.equal(resolveTransport({ PEERPACT_COLDSTART_CLI: 'qwen' }).kind, 'qwen');
+  assert.equal(resolveTransport({ PEERPACT_COLDSTART_CLI: 'deepseek' }).kind, 'deepseek');
+  assert.equal(resolveTransport({ PEERPACT_COLDSTART_CLI: 'hermes' }).kind, 'hermes');
 
   const req = buildCreateConversationRequest(
     event({ kind: 'git.sync', body: 'branch feat/m2 ready' }),
@@ -1312,7 +1312,7 @@ test('adapters_resolve_and_dispatch_with_framed_prompts_only', async () => {
 
   const outcome = await runOnce({
     event: event({ kind: 'goal.assigned', body: 'handle task' }),
-    env: { AI_COMM_AGENT_ADAPTER: 'qodercli', AI_COMM_MCP_CONFIG: '/tmp/qoder-mcp.json' },
+    env: { PEERPACT_AGENT_ADAPTER: 'qodercli', PEERPACT_MCP_CONFIG: '/tmp/qoder-mcp.json' },
     limiter: new ColdstartLimiter(),
     dispatchAdapter: (transport, request) => dispatchAdapter(transport, request, { spawn: fake.spawn }),
   });
@@ -1323,7 +1323,7 @@ test('adapters_resolve_and_dispatch_with_framed_prompts_only', async () => {
 });
 
 test('g6_cursor_holds_on_conversation_working_and_persists_with_opt_in_cursor_file_and_ack', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-cursor-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cursor-'));
   const cursorFile = path.join(dir, 'cursor.json');
   const seenSince = [];
   const acked = [];
@@ -1353,12 +1353,12 @@ test('g6_cursor_holds_on_conversation_working_and_persists_with_opt_in_cursor_fi
 
   try {
     const env = {
-      AI_COMM_LOCAL_NAME: 'mai-laptop',
-      AI_COMM_LOCAL_FP: '3f9a1c2b',
+      PEERPACT_LOCAL_NAME: 'mai-laptop',
+      PEERPACT_LOCAL_FP: '3f9a1c2b',
       ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
       ANTIGRAVITY_CSRF_TOKEN: 'csrf',
-      AI_COMM_COLDSTART_ACTIVE_CHECK: 'require',
-      AI_COMM_CONTROL_TOKEN: '',
+      PEERPACT_COLDSTART_ACTIVE_CHECK: 'require',
+      PEERPACT_CONTROL_TOKEN: '',
     };
     const limiter = new ColdstartLimiter();
 
@@ -1411,8 +1411,8 @@ test('g6_cursor_holds_on_conversation_working_and_persists_with_opt_in_cursor_fi
   }
 });
 
-test('f3_env_ai_comm_cursor_file_persists_when_options_env_is_omitted', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-env-cursor-'));
+test('f3_env_peerpact_cursor_file_persists_when_options_env_is_omitted', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-env-cursor-'));
   const cursorFile = path.join(dir, 'cli-cursor.json');
   const seenSince = [];
 
@@ -1430,23 +1430,23 @@ test('f3_env_ai_comm_cursor_file_persists_when_options_env_is_omitted', async ()
   });
 
   const savedEnv = {
-    AI_COMM_CURSOR_FILE: process.env.AI_COMM_CURSOR_FILE,
-    AI_COMM_LOCAL_NAME: process.env.AI_COMM_LOCAL_NAME,
-    AI_COMM_LOCAL_FP: process.env.AI_COMM_LOCAL_FP,
+    PEERPACT_CURSOR_FILE: process.env.PEERPACT_CURSOR_FILE,
+    PEERPACT_LOCAL_NAME: process.env.PEERPACT_LOCAL_NAME,
+    PEERPACT_LOCAL_FP: process.env.PEERPACT_LOCAL_FP,
     ANTIGRAVITY_LS_ADDRESS: process.env.ANTIGRAVITY_LS_ADDRESS,
     ANTIGRAVITY_CSRF_TOKEN: process.env.ANTIGRAVITY_CSRF_TOKEN,
-    AI_COMM_COLDSTART_ACTIVE_CHECK: process.env.AI_COMM_COLDSTART_ACTIVE_CHECK,
-    AI_COMM_CONTROL_TOKEN: process.env.AI_COMM_CONTROL_TOKEN,
+    PEERPACT_COLDSTART_ACTIVE_CHECK: process.env.PEERPACT_COLDSTART_ACTIVE_CHECK,
+    PEERPACT_CONTROL_TOKEN: process.env.PEERPACT_CONTROL_TOKEN,
   };
 
   try {
-    process.env.AI_COMM_CURSOR_FILE = cursorFile;
-    process.env.AI_COMM_LOCAL_NAME = 'mai-laptop';
-    process.env.AI_COMM_LOCAL_FP = '3f9a1c2b';
+    process.env.PEERPACT_CURSOR_FILE = cursorFile;
+    process.env.PEERPACT_LOCAL_NAME = 'mai-laptop';
+    process.env.PEERPACT_LOCAL_FP = '3f9a1c2b';
     process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${server.port}`;
     process.env.ANTIGRAVITY_CSRF_TOKEN = 'csrf';
-    process.env.AI_COMM_COLDSTART_ACTIVE_CHECK = 'off';
-    process.env.AI_COMM_CONTROL_TOKEN = '';
+    process.env.PEERPACT_COLDSTART_ACTIVE_CHECK = 'off';
+    process.env.PEERPACT_CONTROL_TOKEN = '';
 
     const limiter = new ColdstartLimiter();
     const first = await runLoop({ once: true, port: server.port, limiter, log: () => undefined });
@@ -1477,7 +1477,7 @@ test('gate_b_m3_priority_kinds_and_structured_role_channel_mentions', () => {
     assert.equal(decision.reason, `priority-kind:${kind}`);
 
     const selfWake = shouldWake(
-      event({ kind, author_fp: BASE_ENV.AI_COMM_LOCAL_FP, body: '@all' }),
+      event({ kind, author_fp: BASE_ENV.PEERPACT_LOCAL_FP, body: '@all' }),
       { env: BASE_ENV },
     );
     assert.equal(selfWake.wake, false, `self-authored ${kind} must never wake`);
@@ -1485,8 +1485,8 @@ test('gate_b_m3_priority_kinds_and_structured_role_channel_mentions', () => {
 
   const roleEnv = {
     ...BASE_ENV,
-    AI_COMM_LOCAL_ROLE: 'reviewer',
-    AI_COMM_SUBSCRIBED_CHANNELS: 'ops,alerts',
+    PEERPACT_LOCAL_ROLE: 'reviewer',
+    PEERPACT_SUBSCRIBED_CHANNELS: 'ops,alerts',
   };
 
   assert.equal(
@@ -1508,7 +1508,7 @@ test('gate_b_m3_priority_kinds_and_structured_role_channel_mentions', () => {
   assert.equal(
     shouldWake(event({ body: 'please check @role:reviewer' }), { env: BASE_ENV }).wake,
     false,
-    'unset AI_COMM_LOCAL_ROLE must not wake on @role:<r>',
+    'unset PEERPACT_LOCAL_ROLE must not wake on @role:<r>',
   );
 
   assert.equal(
@@ -1562,8 +1562,8 @@ test('gate_c_active_workflow_cooldown_scopes_workflow_events_without_raising_day
   const limiter = new ColdstartLimiter({ now: () => nowMs });
   const env = {
     ...BASE_ENV,
-    AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-    AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS: '120000',
+    PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+    PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS: '120000',
   };
   const dispatch = () => ({ ok: true, reason: 'created', status: 200 });
 
@@ -1607,7 +1607,7 @@ test('gate_c_active_workflow_cooldown_scopes_workflow_events_without_raising_day
   });
   assert.equal(workflowAfterCooldown.status, 'woken');
 
-  // PER_DAY_LIMIT = 20/24h is NEVER raised by AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS.
+  // PER_DAY_LIMIT = 20/24h is NEVER raised by PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS.
   // 2 wakes already recorded; fill remaining 18 wakes across distinct peers.
   for (let i = 0; i < 18; i += 1) {
     const res = await runOnce({
@@ -1632,8 +1632,8 @@ test('gate_c_active_workflow_cooldown_scopes_workflow_events_without_raising_day
 test('gate_b_unresolvable_role_and_channel_tokens_never_wake', () => {
   const env = {
     ...BASE_ENV,
-    AI_COMM_LOCAL_ROLE: 'reviewer',
-    AI_COMM_SUBSCRIBED_CHANNELS: 'ops',
+    PEERPACT_LOCAL_ROLE: 'reviewer',
+    PEERPACT_SUBSCRIBED_CHANNELS: 'ops',
   };
   for (const body of [
     'check @role:nonexistent',
@@ -1677,8 +1677,8 @@ test('gate_c_active_workflow_cooldown_applies_to_goal_and_boost_and_rejects_inva
   const dispatch = () => ({ ok: true, reason: 'created', status: 200 });
   const env = {
     ...BASE_ENV,
-    AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-    AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS: '60000',
+    PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+    PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS: '60000',
   };
 
   assert.equal(
@@ -1694,8 +1694,8 @@ test('gate_c_active_workflow_cooldown_applies_to_goal_and_boost_and_rejects_inva
   // Invalid negative/non-numeric cooldown falls back to full PER_PEER_WINDOW_MS.
   const invalidEnv = {
     ...BASE_ENV,
-    AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-    AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS: '-5',
+    PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+    PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS: '-5',
   };
   nowMs += 65_000;
   const blocked = await runOnce({
@@ -1714,8 +1714,8 @@ test('gate_c_day_limit_remains_20_even_with_tiny_active_workflow_cooldown', asyn
   const dispatch = () => ({ ok: true, reason: 'created', status: 200 });
   const env = {
     ...BASE_ENV,
-    AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-    AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS: '1',
+    PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+    PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS: '1',
   };
 
   for (let i = 0; i < 20; i += 1) {
@@ -1741,7 +1741,7 @@ test('gate_c_day_limit_remains_20_even_with_tiny_active_workflow_cooldown', asyn
 });
 
 test('run_loop_sends_control_token_on_node_poll_and_ack_but_not_host_rpc', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-cs-tok-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cs-tok-'));
   writeFileSync(path.join(dir, 'control.token'), 'cs-disk-token\n', 'utf8');
 
   const server = await startServer((req) => {
@@ -1760,12 +1760,12 @@ test('run_loop_sends_control_token_on_node_poll_and_ack_but_not_host_rpc', async
       since: 0,
       ackCursor: true,
       env: {
-        AI_COMM_LOCAL_NAME: 'mai-laptop',
-        AI_COMM_LOCAL_FP: '3f9a1c2b',
+        PEERPACT_LOCAL_NAME: 'mai-laptop',
+        PEERPACT_LOCAL_FP: '3f9a1c2b',
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'host-csrf',
-        AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-        AI_COMM_CONTROL_TOKEN: 'cs-env-token',
+        PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+        PEERPACT_CONTROL_TOKEN: 'cs-env-token',
       },
       limiter: new ColdstartLimiter(),
       log: () => undefined,
@@ -1787,12 +1787,12 @@ test('run_loop_sends_control_token_on_node_poll_and_ack_but_not_host_rpc', async
       since: 0,
       ackCursor: true,
       env: {
-        AI_COMM_LOCAL_NAME: 'mai-laptop',
-        AI_COMM_LOCAL_FP: '3f9a1c2b',
+        PEERPACT_LOCAL_NAME: 'mai-laptop',
+        PEERPACT_LOCAL_FP: '3f9a1c2b',
         ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.port}`,
         ANTIGRAVITY_CSRF_TOKEN: 'host-csrf',
-        AI_COMM_COLDSTART_ACTIVE_CHECK: 'off',
-        AI_COMM_DATA_DIR: dir,
+        PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+        PEERPACT_DATA_DIR: dir,
       },
       limiter: new ColdstartLimiter(),
       log: () => undefined,
@@ -1824,7 +1824,7 @@ test('run_loop_handles_401_and_403_cleanly_without_leaking_token', async () => {
         port: server.port,
         since: 0,
         env: {
-          AI_COMM_CONTROL_TOKEN: secretToken,
+          PEERPACT_CONTROL_TOKEN: secretToken,
         },
         sleep: async () => undefined,
         log: (record) => logs.push(record),

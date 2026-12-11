@@ -40,13 +40,13 @@ function parseBaseTarget(options = {}, env = process.env) {
     const basePath = parsed.pathname.replace(/\/+$/, '');
     return { host, port, basePath };
   }
-  const host = String(options.host || env.AI_COMM_HOST || '127.0.0.1').trim() || '127.0.0.1';
+  const host = String(options.host || env.PEERPACT_HOST || '127.0.0.1').trim() || '127.0.0.1';
   if (!ALLOWED_LOOPBACK_HOSTS.has(host)) {
     throw new Error(`Refusing non-loopback PeerPact node host: ${host}`);
   }
   const port = options.port !== undefined
     ? resolveMcpPort(options.port)
-    : resolveMcpPort(env.AI_COMM_PORT_MCP);
+    : resolveMcpPort(env.PEERPACT_PORT_MCP);
   return { host, port, basePath: '' };
 }
 
@@ -258,7 +258,7 @@ export function createNodeClient(options = {}) {
       const reason = nonEmptyString(params?.reason);
       if (projectId) body.project_id = projectId;
       if (reason) body.reason = reason;
-      return requestJson('POST', '/v1/tools/ai_comm_task_update', body);
+      return requestJson('POST', '/v1/tools/peerpact_task_update', body);
     },
 
     /**
@@ -279,7 +279,7 @@ export function createNodeClient(options = {}) {
       const body = { task_id: taskId, state: 'active' };
       const projectId = nonEmptyString(params?.project_id);
       if (projectId) body.project_id = projectId;
-      return requestJson('POST', '/v1/tools/ai_comm_task_update', body);
+      return requestJson('POST', '/v1/tools/peerpact_task_update', body);
     },
 
     /**
@@ -293,7 +293,7 @@ export function createNodeClient(options = {}) {
       const body = { engage };
       const reason = nonEmptyString(params?.reason);
       if (reason) body.reason = reason;
-      return requestJson('POST', '/v1/tools/ai_comm_kill_switch', body);
+      return requestJson('POST', '/v1/tools/peerpact_kill_switch', body);
     },
 
     /**
@@ -318,7 +318,7 @@ export function createNodeClient(options = {}) {
       if (projectId) body.project_id = projectId;
       if (channel) body.channel = channel;
       if (to) body.to = to;
-      return requestJson('POST', '/v1/tools/ai_comm_board_post', body);
+      return requestJson('POST', '/v1/tools/peerpact_board_post', body);
     },
 
     /**
@@ -365,7 +365,7 @@ export function createNodeClient(options = {}) {
       if (Number.isInteger(params?.turn_budget) && params.turn_budget > 0) {
         body.turn_budget = params.turn_budget;
       }
-      return requestJson('POST', '/v1/tools/ai_comm_workflow_run', body);
+      return requestJson('POST', '/v1/tools/peerpact_workflow_run', body);
     },
   };
 }

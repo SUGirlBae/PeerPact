@@ -23,7 +23,7 @@ export function buildInstallPlan(options = {}) {
   const stdio = selectMcpCommand({ platform, repoRoot, mcpUrl });
   const mcpEntry = transport === 'http'
     ? { type: 'http', url: mcpUrl }
-    : { command: stdio.command, args: stdio.args, env: { AI_COMM_MCP_URL: mcpUrl } };
+    : { command: stdio.command, args: stdio.args, env: { PEERPACT_MCP_URL: mcpUrl } };
 
   const waitScript = path.join(repoRoot, 'plugin', 'scripts', 'wait-event.mjs');
   const hooksPatch = {
@@ -47,8 +47,8 @@ export function buildInstallPlan(options = {}) {
     mcpEntry,
     hooksPatch,
     qodercliCommand: transport === 'http'
-      ? ['qodercli', 'mcp', 'add', '--transport', 'http', '--scope', scope, 'ai-comm', mcpUrl]
-      : ['qodercli', 'mcp', 'add', '--scope', scope, 'ai-comm', '--', stdio.command, ...stdio.args],
+      ? ['qodercli', 'mcp', 'add', '--transport', 'http', '--scope', scope, 'peerpact', mcpUrl]
+      : ['qodercli', 'mcp', 'add', '--scope', scope, 'peerpact', '--', stdio.command, ...stdio.args],
   };
 }
 
@@ -66,7 +66,7 @@ export function applyInstallPlan(plan, options = {}) {
 
   const mcpDoc = readJsonOrEmpty(plan.mcpPath);
   const mcpServers = mcpDoc.mcpServers && typeof mcpDoc.mcpServers === 'object' ? { ...mcpDoc.mcpServers } : {};
-  mcpServers['ai-comm'] = plan.mcpEntry;
+  mcpServers.peerpact = plan.mcpEntry;
   writeFileSync(plan.mcpPath, `${JSON.stringify({ ...mcpDoc, mcpServers }, null, 2)}\n`, 'utf8');
 
   const settingsDoc = readJsonOrEmpty(plan.settingsPath);

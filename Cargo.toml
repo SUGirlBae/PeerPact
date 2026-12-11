@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/aicomm-proto",
-    "crates/aicomm-crypto",
-    "crates/aicomm-store",
-    "crates/aicomm-transport",
-    "crates/aicomm-node",
-    "crates/aicomm-sync",
-    "crates/aicomm-relay",
+    "crates/peerpact-proto",
+    "crates/peerpact-crypto",
+    "crates/peerpact-store",
+    "crates/peerpact-transport",
+    "crates/peerpact-node",
+    "crates/peerpact-sync",
+    "crates/peerpact-relay",
 ]
 
 [workspace.package]
@@ -19,17 +19,17 @@ repository = "https://github.com/SUGirlBae/PeerPact"
 authors = ["SUGirlBae"]
 
 # Every entry below is used by at least one member, so cargo's
-# `unused_workspace_dependency` manifest lint stays silent. `aicomm-node` has no
+# `unused_workspace_dependency` manifest lint stays silent. `peerpact-node` has no
 # entry on purpose: it is a workspace member and a binary target, and nothing
 # depends on it by package name, so declaring it here would be dead weight.
 [workspace.dependencies]
 # Internal crates
-aicomm-proto = { path = "crates/aicomm-proto" }
-aicomm-crypto = { path = "crates/aicomm-crypto" }
-aicomm-store = { path = "crates/aicomm-store" }
-aicomm-transport = { path = "crates/aicomm-transport" }
-aicomm-sync = { path = "crates/aicomm-sync" }
-aicomm-relay = { path = "crates/aicomm-relay" }
+peerpact-proto = { path = "crates/peerpact-proto" }
+peerpact-crypto = { path = "crates/peerpact-crypto" }
+peerpact-store = { path = "crates/peerpact-store" }
+peerpact-transport = { path = "crates/peerpact-transport" }
+peerpact-sync = { path = "crates/peerpact-sync" }
+peerpact-relay = { path = "crates/peerpact-relay" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

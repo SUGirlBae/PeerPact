@@ -17,7 +17,7 @@
 // sequence is escaped before it is ever placed inside the frame.
 
 export const MAX_PEER_CONTENT_BYTES = 64 * 1024;
-export const TRUNCATION_MARKER = '\n[...truncated by ai-comm]';
+export const TRUNCATION_MARKER = '\n[...truncated by peerpact]';
 
 // Attributes are short by construction (a hostname, a fingerprint, a role). The
 // cap exists only so a hostile event cannot hand `escapeAttr` a megabyte string

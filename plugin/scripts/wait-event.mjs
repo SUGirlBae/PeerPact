@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Bridge between the local ai-comm node and the Antigravity host.
+// Bridge between the local PeerPact node and the Antigravity host.
 //
 // Three modes, one contract: print exactly one JSON object to stdout, then exit
 // 0. Any failure (node down, bad JSON, timeout, unexpected envelope) prints `{}`
@@ -24,7 +24,7 @@ import { controlAuthHeaders } from './lib/control-token.mjs';
 import { wrapPeerContent } from './lib/peer-content.mjs';
 
 const DEFAULT_PORT = 8787;
-const HOST = process.env.AI_COMM_HOST || '127.0.0.1';
+const HOST = process.env.PEERPACT_HOST || '127.0.0.1';
 const BLOCK_TIMEOUT_S = 240;
 
 // Hook budget is 5 s. The node answers instantly; the shorter timeout is there
@@ -266,7 +266,7 @@ export function render(events) {
  */
 export function request(method, path, options = {}) {
   const host = options.host || HOST;
-  const port = Number.isInteger(options.port) && options.port > 0 ? options.port : resolvePort(process.env.AI_COMM_PORT_MCP);
+  const port = Number.isInteger(options.port) && options.port > 0 ? options.port : resolvePort(process.env.PEERPACT_PORT_MCP);
   const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : HOOK_TIMEOUT_MS;
   const isPost = method.toUpperCase() === 'POST';
   const payload = options.body !== undefined
@@ -337,7 +337,7 @@ export async function run(parsed, target = {}) {
   const since = parsed && Number.isInteger(parsed.since) ? parsed.since : null;
   const base = {
     host: target.host || HOST,
-    port: target.port || resolvePort(process.env.AI_COMM_PORT_MCP),
+    port: target.port || resolvePort(process.env.PEERPACT_PORT_MCP),
     ...(target.token !== undefined ? { token: target.token } : {}),
     ...(target.env !== undefined ? { env: target.env } : {}),
     ...(target.dataDir !== undefined ? { dataDir: target.dataDir } : {}),

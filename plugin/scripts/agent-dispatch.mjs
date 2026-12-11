@@ -90,7 +90,7 @@ export function framedPromptOf(request) {
 
 /**
  * Choose stdio command for Windows (`node <repo>/plugin/scripts/mcp-stdio-bridge.mjs`)
- * vs WSL/Linux (`aicomm-node mcp-stdio`).
+ * vs WSL/Linux (`peerpact-node mcp-stdio`).
  *
  * @param {{ platform?: string, env?: Record<string, string | undefined>, repoRoot?: string,
  *   mcpUrl?: string }} [options]
@@ -102,8 +102,8 @@ export function selectMcpCommand(options = {}) {
   const repoRoot = options.repoRoot ?? REPO_ROOT;
   const mcpUrl = (typeof options.mcpUrl === 'string' && options.mcpUrl.trim() !== '')
     ? options.mcpUrl.trim()
-    : (env && typeof env.AI_COMM_MCP_URL === 'string' && env.AI_COMM_MCP_URL.trim() !== ''
-      ? env.AI_COMM_MCP_URL.trim()
+    : (env && typeof env.PEERPACT_MCP_URL === 'string' && env.PEERPACT_MCP_URL.trim() !== ''
+      ? env.PEERPACT_MCP_URL.trim()
       : DEFAULT_MCP_URL);
 
   if (platform === 'win32') {
@@ -117,7 +117,7 @@ export function selectMcpCommand(options = {}) {
   }
   return {
     mode: 'stdio',
-    command: 'aicomm-node',
+    command: 'peerpact-node',
     args: ['mcp-stdio'],
     url: mcpUrl,
   };
@@ -142,16 +142,16 @@ export function renderHostConfig(agent, options = {}) {
   if (id === 'codex') {
     const lines = transport === 'http'
       ? [
-          '[mcp_servers.ai_comm]',
+          '[mcp_servers.peerpact]',
           `url = ${JSON.stringify(mcpUrl)}`,
         ]
       : [
-          '[mcp_servers.ai_comm]',
+          '[mcp_servers.peerpact]',
           `command = ${JSON.stringify(stdio.command)}`,
           `args = [${stdio.args.map((a) => JSON.stringify(a)).join(', ')}]`,
           '',
-          '[mcp_servers.ai_comm.env]',
-          `AI_COMM_MCP_URL = ${JSON.stringify(mcpUrl)}`,
+          '[mcp_servers.peerpact.env]',
+          `PEERPACT_MCP_URL = ${JSON.stringify(mcpUrl)}`,
         ];
     const text = `${lines.join('\n')}\n`;
     return { agent: 'codex', format: 'toml', config: text, text };
@@ -160,18 +160,18 @@ export function renderHostConfig(agent, options = {}) {
   if (id === 'claude') {
     const entry = transport === 'http'
       ? { type: 'http', url: mcpUrl }
-      : { type: 'stdio', command: stdio.command, args: stdio.args, env: { AI_COMM_MCP_URL: mcpUrl } };
-    const config = { mcpServers: { 'ai-comm': entry } };
+      : { type: 'stdio', command: stdio.command, args: stdio.args, env: { PEERPACT_MCP_URL: mcpUrl } };
+    const config = { mcpServers: { peerpact: entry } };
     return { agent: 'claude-code', format: 'json', config, text: `${JSON.stringify(config, null, 2)}\n` };
   }
 
   if (id === 'qwen') {
     const entry = transport === 'http'
       ? { httpUrl: mcpUrl }
-      : { command: stdio.command, args: stdio.args, env: { AI_COMM_MCP_URL: mcpUrl } };
+      : { command: stdio.command, args: stdio.args, env: { PEERPACT_MCP_URL: mcpUrl } };
     const config = {
       $version: 4,
-      mcpServers: { 'ai-comm': entry },
+      mcpServers: { peerpact: entry },
     };
     return { agent: 'qwen-code', format: 'json', config, text: `${JSON.stringify(config, null, 2)}\n` };
   }
@@ -179,8 +179,8 @@ export function renderHostConfig(agent, options = {}) {
   if (id === 'qodercli') {
     const entry = transport === 'http'
       ? { type: 'http', url: mcpUrl }
-      : { command: stdio.command, args: stdio.args, env: { AI_COMM_MCP_URL: mcpUrl } };
-    const config = { mcpServers: { 'ai-comm': entry } };
+      : { command: stdio.command, args: stdio.args, env: { PEERPACT_MCP_URL: mcpUrl } };
+    const config = { mcpServers: { peerpact: entry } };
     return { agent: 'qoder', format: 'json', config, text: `${JSON.stringify(config, null, 2)}\n` };
   }
 
@@ -198,12 +198,12 @@ export function renderHostConfig(agent, options = {}) {
   if (id === 'hermes') {
     const entry = transport === 'http'
       ? { url: mcpUrl }
-      : { command: stdio.command, args: stdio.args, env: { AI_COMM_MCP_URL: mcpUrl } };
-    const config = { mcpServers: { 'ai-comm': entry } };
+      : { command: stdio.command, args: stdio.args, env: { PEERPACT_MCP_URL: mcpUrl } };
+    const config = { mcpServers: { peerpact: entry } };
     return { agent: 'hermes', format: 'json', config, text: `${JSON.stringify(config, null, 2)}\n` };
   }
 
-  const config = { mcpServers: { 'ai-comm': { url: mcpUrl } } };
+  const config = { mcpServers: { peerpact: { url: mcpUrl } } };
   return { agent: 'antigravity', format: 'json', config, text: `${JSON.stringify(config, null, 2)}\n` };
 }
 
@@ -227,7 +227,7 @@ export function buildAgentCommand(agent, request, options = {}) {
   const prompt = check.text;
   const env = options.env ?? process.env;
   const repoRoot = options.repoRoot ?? REPO_ROOT;
-  const explicitMcp = firstNonEmpty(options.mcpConfig, env && env.AI_COMM_MCP_CONFIG);
+  const explicitMcp = firstNonEmpty(options.mcpConfig, env && env.PEERPACT_MCP_CONFIG);
   const mcpConfig = explicitMcp || DEFAULT_QODER_MCP_CONFIG;
   const binaryOverride = firstNonEmpty(options.binary);
 

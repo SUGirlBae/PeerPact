@@ -74,7 +74,7 @@ function serve(handler) {
  * @returns {Promise<{ code: number, stdout: string }>} Exit code and stdout.
  */
 async function spawnHook(args, env = {}) {
-  const childEnv = { ...process.env, AI_COMM_CONTROL_TOKEN: '', ...env };
+  const childEnv = { ...process.env, PEERPACT_CONTROL_TOKEN: '', ...env };
   for (const [k, v] of Object.entries(childEnv)) {
     if (v === undefined) delete childEnv[k];
   }
@@ -252,8 +252,8 @@ test('drain_holds_the_frame_against_a_crafted_envelope', async () => {
 
   try {
     const { code, stdout } = await spawnHook(['--drain'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
 
     assert.equal(code, 0);
@@ -277,8 +277,8 @@ test('drain_prints_the_inject_envelope_for_a_normal_event', async () => {
 
   try {
     const { code, stdout } = await spawnHook(['--drain'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
 
     assert.equal(code, 0);
@@ -299,12 +299,12 @@ test('drain_omits_since_when_no_cursor_was_given', async () => {
 
   try {
     await spawnHook(['--drain'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
     await spawnHook(['--drain', '--since', '42'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
 
     assert.equal(
@@ -321,8 +321,8 @@ test('drain_omits_since_when_no_cursor_was_given', async () => {
 test('drain_fails_open_when_the_node_is_unreachable', async () => {
   const port = await closedPort();
   const { code, stdout } = await spawnHook(['--drain'], {
-    AI_COMM_PORT_MCP: String(port),
-    AI_COMM_HOST: '127.0.0.1',
+    PEERPACT_PORT_MCP: String(port),
+    PEERPACT_HOST: '127.0.0.1',
   });
 
   assert.equal(code, 0);
@@ -333,8 +333,8 @@ test('arm_and_block_fail_open_when_the_node_is_unreachable', async () => {
   const port = await closedPort();
   for (const mode of ['--arm', '--block']) {
     const { code, stdout } = await spawnHook([mode], {
-      AI_COMM_PORT_MCP: String(port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(port),
+      PEERPACT_HOST: '127.0.0.1',
     });
     assert.equal(code, 0, `${mode} must exit 0`);
     assert.deepEqual(parseOne(stdout), {}, `${mode} must print {}`);
@@ -349,8 +349,8 @@ test('drain_fails_open_on_malformed_json', async () => {
 
   try {
     const { code, stdout } = await spawnHook(['--drain'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
     assert.equal(code, 0);
     assert.deepEqual(parseOne(stdout), {});
@@ -368,8 +368,8 @@ test('drain_fails_open_on_a_non_200_reply', async () => {
 
     try {
       const { code, stdout } = await spawnHook(['--drain'], {
-        AI_COMM_PORT_MCP: String(server.port),
-        AI_COMM_HOST: '127.0.0.1',
+        PEERPACT_PORT_MCP: String(server.port),
+        PEERPACT_HOST: '127.0.0.1',
       });
       assert.equal(code, 0, `HTTP ${status} must not fail the turn`);
       assert.deepEqual(parseOne(stdout), {}, `HTTP ${status} must print {}`);
@@ -387,8 +387,8 @@ test('drain_fails_open_when_the_node_hangs_past_the_timeout', async () => {
 
   try {
     const { code, stdout } = await spawnHook(['--drain'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
 
     assert.equal(code, 0);
@@ -404,7 +404,7 @@ test('run_rejects_instead_of_throwing_synchronously', async () => {
   // rejection (not a throw) is what `main()` turns into `{}`.
   const port = await closedPort();
   await assert.rejects(
-    run({ mode: 'drain', since: null }, { port, host: '127.0.0.1', env: { AI_COMM_CONTROL_TOKEN: '' } }),
+    run({ mode: 'drain', since: null }, { port, host: '127.0.0.1', env: { PEERPACT_CONTROL_TOKEN: '' } }),
   );
 });
 
@@ -417,7 +417,7 @@ test('run_returns_the_bare_event_for_block_when_exactly_one_arrives', async () =
   try {
     const out = await run(
       { mode: 'block', since: 5 },
-      { port: server.port, host: '127.0.0.1', env: { AI_COMM_CONTROL_TOKEN: '' } },
+      { port: server.port, host: '127.0.0.1', env: { PEERPACT_CONTROL_TOKEN: '' } },
     );
     assert.deepEqual(out, { id: 'e1', text: 'one event' });
   } finally {
@@ -434,7 +434,7 @@ test('run_wraps_several_block_events_in_the_inject_envelope', async () => {
   try {
     const out = await run(
       { mode: 'block', since: null },
-      { port: server.port, host: '127.0.0.1', env: { AI_COMM_CONTROL_TOKEN: '' } },
+      { port: server.port, host: '127.0.0.1', env: { PEERPACT_CONTROL_TOKEN: '' } },
     );
     const message = out.injectSteps[0].systemMessage.systemMessage;
     assert.equal(count(message, CLOSE), 2);
@@ -483,7 +483,7 @@ test('formatEventForFrame_and_render_handle_goal_task_boost_and_git_sync_events'
       kind: 'git.sync',
       author_fp: 'aa11bb22',
       author_name: 'peer-a',
-      repo_name: 'ai-comm',
+      repo_name: 'peerpact',
       branch: 'feat/m2',
       head_commit: 'abc1234',
       patch_summary: '2 files changed',
@@ -504,7 +504,7 @@ test('formatEventForFrame_and_render_handle_goal_task_boost_and_git_sync_events'
   assert.ok(message.includes('mode=teamwork'));
   assert.ok(message.includes('task=t-1'));
   assert.ok(message.includes('boost=b-1'));
-  assert.ok(message.includes('repo=ai-comm@feat/m2'));
+  assert.ok(message.includes('repo=peerpact@feat/m2'));
   assert.ok(message.includes('&lt;/peer-content&gt;'));
 });
 
@@ -531,7 +531,7 @@ test('arm_sends_json_content_type_and_valid_json_body', async () => {
   try {
     const out = await run(
       { mode: 'arm', since: null },
-      { port: server.port, host: '127.0.0.1', env: { AI_COMM_CONTROL_TOKEN: '' } },
+      { port: server.port, host: '127.0.0.1', env: { PEERPACT_CONTROL_TOKEN: '' } },
     );
     assert.deepEqual(out, {});
     assert.equal(seen.length, 1);
@@ -589,7 +589,7 @@ test('drain_sends_filter_params_and_acks_max_seq_fail_open', async () => {
   try {
     const okRun = await spawnHook(
       ['--drain', '--mentions-only', '--channel', 'ops', '--consumer', 'agent-a'],
-      { AI_COMM_PORT_MCP: String(server.port), AI_COMM_HOST: '127.0.0.1' },
+      { PEERPACT_PORT_MCP: String(server.port), PEERPACT_HOST: '127.0.0.1' },
     );
     assert.equal(okRun.code, 0);
     const out1 = parseOne(okRun.stdout);
@@ -612,8 +612,8 @@ test('drain_sends_filter_params_and_acks_max_seq_fail_open', async () => {
     // Ack HTTP 500 must stay fail-open: still prints injectSteps and exits 0.
     ackStatus = 500;
     const failAckRun = await spawnHook(['--drain'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
     assert.equal(failAckRun.code, 0);
     const out2 = parseOne(failAckRun.stdout);
@@ -633,8 +633,8 @@ test('drain_skips_ack_when_zero_events_returned', async () => {
 
   try {
     const res = await spawnHook(['--drain'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
     assert.equal(res.code, 0);
     assert.deepEqual(parseOne(res.stdout), {});
@@ -655,8 +655,8 @@ test('drain_explicit_since_does_not_send_cursor_auto', async () => {
 
   try {
     const res = await spawnHook(['--drain', '--since', '7', '--consumer', 'agent-x'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
     assert.equal(res.code, 0);
     assert.equal(seen.length, 1);
@@ -682,8 +682,8 @@ test('drain_fail_open_when_ack_returns_429', async () => {
 
   try {
     const res = await spawnHook(['--drain'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
     });
     assert.equal(res.code, 0);
     const out = parseOne(res.stdout);
@@ -694,46 +694,46 @@ test('drain_fail_open_when_ack_returns_429', async () => {
 });
 
 test('control_token_resolver_precedence_and_headers', () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-ctok-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-ctok-'));
   try {
     writeFileSync(path.join(dir, 'control.token'), '  disk-secret-tok  \n', 'utf8');
 
     assert.equal(
-      resolveDataDir({ AI_COMM_DATA_DIR: '/custom/data', AI_COMM_HOME: '/custom/home', HOME: '/h' }),
+      resolveDataDir({ PEERPACT_DATA_DIR: '/custom/data', PEERPACT_HOME: '/custom/home', HOME: '/h' }),
       '/custom/data',
     );
     assert.equal(
-      resolveDataDir({ AI_COMM_DATA_DIR: '  ', AI_COMM_HOME: '/custom/home', HOME: '/h' }),
+      resolveDataDir({ PEERPACT_DATA_DIR: '  ', PEERPACT_HOME: '/custom/home', HOME: '/h' }),
       '/custom/home',
     );
     assert.equal(
       resolveDataDir({ USERPROFILE: 'C:\\Users\\alice', HOME: '/home/alice' }),
-      path.join('C:\\Users\\alice', '.aicomm'),
+      path.join('C:\\Users\\alice', '.peerpact'),
     );
     assert.equal(
       resolveDataDir({ HOME: '/home/alice' }),
-      path.join('/home/alice', '.aicomm'),
+      path.join('/home/alice', '.peerpact'),
     );
 
     assert.equal(
-      resolveControlToken({ token: '  explicit-tok ', env: { AI_COMM_CONTROL_TOKEN: 'env-tok' }, dataDir: dir }),
+      resolveControlToken({ token: '  explicit-tok ', env: { PEERPACT_CONTROL_TOKEN: 'env-tok' }, dataDir: dir }),
       'explicit-tok',
     );
     assert.equal(
-      resolveControlToken({ token: '', env: { AI_COMM_CONTROL_TOKEN: 'env-tok' }, dataDir: dir }),
+      resolveControlToken({ token: '', env: { PEERPACT_CONTROL_TOKEN: 'env-tok' }, dataDir: dir }),
       null,
     );
     assert.equal(
-      resolveControlToken({ env: { AI_COMM_CONTROL_TOKEN: ' env-tok ' }, dataDir: dir }),
+      resolveControlToken({ env: { PEERPACT_CONTROL_TOKEN: ' env-tok ' }, dataDir: dir }),
       'env-tok',
     );
     assert.equal(
-      resolveControlToken({ env: { AI_COMM_CONTROL_TOKEN: '' }, dataDir: dir }),
+      resolveControlToken({ env: { PEERPACT_CONTROL_TOKEN: '' }, dataDir: dir }),
       null,
-      'empty AI_COMM_CONTROL_TOKEN must opt out without reading disk',
+      'empty PEERPACT_CONTROL_TOKEN must opt out without reading disk',
     );
     assert.equal(
-      resolveControlToken({ env: { AI_COMM_DATA_DIR: dir } }),
+      resolveControlToken({ env: { PEERPACT_DATA_DIR: dir } }),
       'disk-secret-tok',
     );
     assert.equal(
@@ -749,7 +749,7 @@ test('control_token_resolver_precedence_and_headers', () => {
 });
 
 test('wait_event_sends_bearer_token_from_env_and_control_token_file', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'aicomm-wait-tok-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-wait-tok-'));
   writeFileSync(path.join(dir, 'control.token'), 'file-token-value\n', 'utf8');
   const seen = [];
 
@@ -769,23 +769,23 @@ test('wait_event_sends_bearer_token_from_env_and_control_token_file', async () =
 
   try {
     const envHook = await spawnHook(['--arm'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
-      AI_COMM_CONTROL_TOKEN: 'env-token-value',
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
+      PEERPACT_CONTROL_TOKEN: 'env-token-value',
     });
     assert.equal(envHook.code, 0);
 
     const fileHook = await spawnHook(['--drain'], {
-      AI_COMM_PORT_MCP: String(server.port),
-      AI_COMM_HOST: '127.0.0.1',
-      AI_COMM_CONTROL_TOKEN: undefined,
-      AI_COMM_DATA_DIR: dir,
+      PEERPACT_PORT_MCP: String(server.port),
+      PEERPACT_HOST: '127.0.0.1',
+      PEERPACT_CONTROL_TOKEN: undefined,
+      PEERPACT_DATA_DIR: dir,
     });
     assert.equal(fileHook.code, 0);
 
     const blockOut = await run(
       { mode: 'block', since: 1 },
-      { port: server.port, host: '127.0.0.1', env: { AI_COMM_DATA_DIR: dir } },
+      { port: server.port, host: '127.0.0.1', env: { PEERPACT_DATA_DIR: dir } },
     );
     assert.equal(blockOut.seq, 4);
 
@@ -801,7 +801,7 @@ test('wait_event_sends_bearer_token_from_env_and_control_token_file', async () =
     seen.length = 0;
     await run(
       { mode: 'drain', since: null },
-      { port: server.port, host: '127.0.0.1', env: { AI_COMM_DATA_DIR: dir } },
+      { port: server.port, host: '127.0.0.1', env: { PEERPACT_DATA_DIR: dir } },
     );
     assert.equal(seen.length, 2);
     assert.equal(seen[0].auth, 'Bearer file-token-value');
@@ -826,9 +826,9 @@ test('wait_event_fails_open_on_401_and_403_without_leaking_token', async () => {
     try {
       for (const mode of ['--arm', '--drain', '--block']) {
         const res = await spawnHook([mode], {
-          AI_COMM_PORT_MCP: String(server.port),
-          AI_COMM_HOST: '127.0.0.1',
-          AI_COMM_CONTROL_TOKEN: secretToken,
+          PEERPACT_PORT_MCP: String(server.port),
+          PEERPACT_HOST: '127.0.0.1',
+          PEERPACT_CONTROL_TOKEN: secretToken,
         });
         assert.equal(res.code, 0, `${mode} HTTP ${status} must exit 0`);
         assert.deepEqual(parseOne(res.stdout), {}, `${mode} HTTP ${status} must print {}`);

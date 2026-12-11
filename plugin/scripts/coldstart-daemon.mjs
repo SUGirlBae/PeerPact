@@ -7,12 +7,12 @@
 // to make that safe, and every one of them is enforced here rather than
 // documented and hoped for:
 //
-//   (a) `AI_COMM_COLDSTART=off` is a clean no-op — no request, no spawn, nothing.
+//   (a) `PEERPACT_COLDSTART=off` is a clean no-op — no request, no spawn, nothing.
 //   (b) only priority events wake anything: `task.propose`, `boost.request`, or a
 //       `board.post` that actually addresses this machine (`@all`, `@alias`, `@fp`).
 //   (c) hard rate limits: 1 wake / 10 min / peer and 20 wakes / rolling 24 h.
 //   (d) no new conversation while one is `working` — and if that cannot be
-//       established, no wake either (see `AI_COMM_COLDSTART_ACTIVE_CHECK`).
+//       established, no wake either (see `PEERPACT_COLDSTART_ACTIVE_CHECK`).
 //   (e) the prompt is always `wrapPeerContent(event)`, never the peer's raw text.
 //
 // Gate (e) is enforced twice: once where the prompt is built and again at the
@@ -57,7 +57,7 @@ const DEFAULT_QODER_MCP_CONFIG_PATH = path.resolve(
 );
 
 /** Tag every cold-start conversation carries, so the user can see its origin. */
-export const CONVERSATION_TAG = 'ai-comm-coldstart';
+export const CONVERSATION_TAG = 'peerpact-coldstart';
 
 /** The host's internal create-conversation RPC (§10.4). */
 export const CREATE_CONVERSATION_PATH = '/product.v1.ConversationService/CreateConversation';
@@ -153,7 +153,7 @@ const PROMPT_PREAMBLE =
  * @returns {boolean} True when the daemon may act.
  */
 export function coldstartEnabled(env = process.env) {
-  const raw = env && typeof env.AI_COMM_COLDSTART === 'string' ? env.AI_COMM_COLDSTART : '';
+  const raw = env && typeof env.PEERPACT_COLDSTART === 'string' ? env.PEERPACT_COLDSTART : '';
   return raw.trim().toLowerCase() !== 'off';
 }
 
@@ -169,7 +169,7 @@ export function localIdentity(env = process.env) {
     const value = env && typeof env[key] === 'string' ? env[key].trim() : '';
     return value.toLowerCase();
   };
-  return { name: read('AI_COMM_LOCAL_NAME'), fp: read('AI_COMM_LOCAL_FP') };
+  return { name: read('PEERPACT_LOCAL_NAME'), fp: read('PEERPACT_LOCAL_FP') };
 }
 
 /**
@@ -238,8 +238,8 @@ function bareChannelOf(ev) {
 }
 
 function subscribedChannelsFromEnv(env) {
-  const raw = env && typeof env.AI_COMM_SUBSCRIBED_CHANNELS === 'string'
-    ? env.AI_COMM_SUBSCRIBED_CHANNELS
+  const raw = env && typeof env.PEERPACT_SUBSCRIBED_CHANNELS === 'string'
+    ? env.PEERPACT_SUBSCRIBED_CHANNELS
     : '';
   const set = new Set();
   for (const part of raw.split(',')) {
@@ -298,7 +298,7 @@ export function shouldWake(event, options = {}) {
     return { wake: true, reason: 'mention:local', kind };
   }
 
-  const localRole = firstString(env && env.AI_COMM_LOCAL_ROLE).toLowerCase();
+  const localRole = firstString(env && env.PEERPACT_LOCAL_ROLE).toLowerCase();
   if (localRole !== '' && mentionTokens.includes(`@role:${localRole}`)) {
     return { wake: true, reason: `mention:@role:${localRole}`, kind };
   }
@@ -475,17 +475,17 @@ function normalizeAdapterName(raw) {
 /**
  * Resolve where a wake would go, without sending anything (gate d, availability).
  *
- * Explicit `AI_COMM_AGENT_ADAPTER` (when naming a supported adapter) or the host
+ * Explicit `PEERPACT_AGENT_ADAPTER` (when naming a supported adapter) or the host
  * RPC (`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`) selects the active
- * transport; `AI_COMM_COLDSTART_CLI` provides explicit fallback for headless
+ * transport; `PEERPACT_COLDSTART_CLI` provides explicit fallback for headless
  * hosts (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `hermes`).
  *
  * @param {Record<string, string | undefined>} [env] Environment to read.
  * @returns {{ kind: string, address?: string, token?: string, mcpConfig?: string, missing?: string[] }} Transport.
  */
 export function resolveTransport(env = process.env) {
-  const explicitAdapter = normalizeAdapterName(env && env.AI_COMM_AGENT_ADAPTER);
-  const mcpConfig = firstString(env && env.AI_COMM_MCP_CONFIG);
+  const explicitAdapter = normalizeAdapterName(env && env.PEERPACT_AGENT_ADAPTER);
+  const mcpConfig = firstString(env && env.PEERPACT_MCP_CONFIG);
   if (explicitAdapter !== '' && explicitAdapter !== 'conversation-service' && SUPPORTED_ADAPTERS.includes(explicitAdapter)) {
     return { kind: explicitAdapter, ...(mcpConfig ? { mcpConfig } : {}) };
   }
@@ -494,7 +494,7 @@ export function resolveTransport(env = process.env) {
   if (address !== '' && token !== '') {
     return { kind: 'conversation-service', address, token };
   }
-  const cli = normalizeAdapterName(env && env.AI_COMM_COLDSTART_CLI);
+  const cli = normalizeAdapterName(env && env.PEERPACT_COLDSTART_CLI);
   if (SUPPORTED_ADAPTERS.includes(cli)) {
     return { kind: cli, ...(mcpConfig ? { mcpConfig } : {}) };
   }
@@ -515,7 +515,7 @@ export function resolveTransport(env = process.env) {
  * @returns {'require' | 'best-effort' | 'off'} Policy.
  */
 export function activeCheckMode(env = process.env) {
-  const raw = firstString(env && env.AI_COMM_COLDSTART_ACTIVE_CHECK).toLowerCase();
+  const raw = firstString(env && env.PEERPACT_COLDSTART_ACTIVE_CHECK).toLowerCase();
   if (raw === 'off' || raw === 'best-effort') return raw;
   return 'require';
 }
@@ -584,7 +584,7 @@ export async function activeConversationState(transport, options = {}) {
  * Adapt a node `Event` to the shape `wrapPeerContent` reads.
  *
  * The two shapes are genuinely different, and the difference is load-bearing:
- * the node's `Event` (crates/aicomm-node/src/events.rs) carries `body: String`
+ * the node's `Event` (crates/peerpact-node/src/events.rs) carries `body: String`
  * plus `author_name`/`author_fp`, while the framing helper reads `text` plus
  * `peer_display_name`/`peer_fp`. Passing a node event straight to
  * `wrapPeerContent` therefore renders an empty block with `from="unknown-peer"`
@@ -632,7 +632,7 @@ export function peerContentView(event) {
  */
 function preambleForKind(kind) {
   if (kind.startsWith('goal.')) {
-    return `${PROMPT_PREAMBLE} Workflow goal event (${kind}) — coordinate via ai_comm_goal_list / ai_comm_workflow_status.`;
+    return `${PROMPT_PREAMBLE} Workflow goal event (${kind}) — coordinate via peerpact_goal_list / peerpact_workflow_status.`;
   }
   if (kind.startsWith('task.')) {
     return `${PROMPT_PREAMBLE} Task lifecycle event (${kind}) — inspect contract, acquire lease before editing, and report evidence.`;
@@ -641,7 +641,7 @@ function preambleForKind(kind) {
     return `${PROMPT_PREAMBLE} Bounded boost event (${kind}) — respond concisely within max_rounds/turn_budget.`;
   }
   if (kind === 'git.sync') {
-    return `${PROMPT_PREAMBLE} Peer git sync event (${kind}) — inspect staged patch/bundle via ai_comm_git_status/ai_comm_git_sync.`;
+    return `${PROMPT_PREAMBLE} Peer git sync event (${kind}) — inspect staged patch/bundle via peerpact_git_status/peerpact_git_sync.`;
   }
   return PROMPT_PREAMBLE;
 }
@@ -660,7 +660,7 @@ export function buildCreateConversationRequest(event, options = {}) {
     method: 'POST',
     headers: baseHeaders(token),
     body: {
-      title: `ai-comm: ${kind} từ ${peer}`,
+      title: `peerpact: ${kind} từ ${peer}`,
       model: COLDSTART_MODEL,
       tags: [CONVERSATION_TAG],
       prompt: [{ text: `${preambleForKind(kind)}\n${wrapped}` }],
@@ -720,7 +720,7 @@ export function buildAdapterCommand(adapter, request, options = {}) {
     return { ok: false, reason: `unsupported-adapter:${kind || 'unknown'}` };
   }
   const env = options.env ?? process.env;
-  const explicitMcp = firstString(options.mcpConfig, env && env.AI_COMM_MCP_CONFIG);
+  const explicitMcp = firstString(options.mcpConfig, env && env.PEERPACT_MCP_CONFIG);
   const cmd = buildAgentCommand(kind, request, {
     binary: options.binary,
     mcpConfig: explicitMcp || (kind === 'qodercli' ? DEFAULT_QODER_MCP_CONFIG_PATH : undefined),
@@ -774,7 +774,7 @@ export async function dispatchAdapter(transport, request, options = {}) {
 
 /**
  * Fallback wake through the official headless CLI, used only when
- * `AI_COMM_COLDSTART_CLI=agy` is set and the host RPC variables are absent.
+ * `PEERPACT_COLDSTART_CLI=agy` is set and the host RPC variables are absent.
  *
  * `spawn` is called with an argv array and no shell, so the peer's text can never
  * be re-parsed as a command — the whole body is one argument.
@@ -858,8 +858,8 @@ export async function runOnce(options = {}) {
   const peer = peerKeyFor(event);
   const checkOptions = {};
   if (isActiveWorkflowKind(decision.kind)) {
-    const rawCooldown = env && typeof env.AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS === 'string'
-      ? env.AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS.trim()
+    const rawCooldown = env && typeof env.PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS === 'string'
+      ? env.PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS.trim()
       : '';
     const parsedCooldown = Number(rawCooldown);
     if (Number.isInteger(parsedCooldown) && parsedCooldown > 0) {
@@ -1021,10 +1021,10 @@ export async function runLoop(options = {}) {
   const log = typeof options.log === 'function'
     ? options.log
     : (record) => process.stderr.write(`${JSON.stringify(record)}\n`);
-  const host = firstString(options.host) || firstString(env.AI_COMM_HOST) || DEFAULT_HOST;
+  const host = firstString(options.host) || firstString(env.PEERPACT_HOST) || DEFAULT_HOST;
   const port = Number.isInteger(options.port) && options.port > 0
     ? options.port
-    : resolvePort(env.AI_COMM_PORT_MCP);
+    : resolvePort(env.PEERPACT_PORT_MCP);
   const longPollS = positiveInt(options.longPollS, DEFAULT_LONG_POLL_S);
   const maxIterations = Number.isInteger(options.maxIterations) && options.maxIterations > 0
     ? options.maxIterations
@@ -1032,9 +1032,9 @@ export async function runLoop(options = {}) {
   const sleep = typeof options.sleep === 'function' ? options.sleep : defaultSleep;
   const cursorFile = typeof options.cursorFile === 'string'
     ? options.cursorFile.trim()
-    : firstString(env.AI_COMM_CURSOR_FILE);
+    : firstString(env.PEERPACT_CURSOR_FILE);
   const ackCursor = options.ackCursor === true
-    || ['1', 'true', 'on'].includes(firstString(env.AI_COMM_ACK_CURSOR).toLowerCase());
+    || ['1', 'true', 'on'].includes(firstString(env.PEERPACT_ACK_CURSOR).toLowerCase());
 
   if (!coldstartEnabled(env)) {
     const outcome = { status: 'noop', reason: 'disabled' };

@@ -22,138 +22,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aicomm-crypto"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "chacha20poly1305",
- "ed25519-dalek",
- "hex",
- "hkdf",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "aicomm-node"
-version = "0.1.0"
-dependencies = [
- "aicomm-crypto",
- "aicomm-proto",
- "aicomm-relay",
- "aicomm-store",
- "aicomm-sync",
- "aicomm-transport",
- "async-trait",
- "axum",
- "blake3",
- "clap",
- "hex",
- "http-body-util",
- "reqwest",
- "serde",
- "serde_json",
- "spake2",
- "sqlx",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tower",
- "tracing",
- "tracing-subscriber",
- "walkdir",
-]
-
-[[package]]
-name = "aicomm-proto"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "hex",
- "postcard",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "aicomm-relay"
-version = "0.1.0"
-dependencies = [
- "axum",
- "blake3",
- "clap",
- "ed25519-dalek",
- "futures-util",
- "hex",
- "http-body-util",
- "reqwest",
- "serde",
- "serde_json",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tower",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "aicomm-store"
-version = "0.1.0"
-dependencies = [
- "aicomm-proto",
- "sqlx",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "aicomm-sync"
-version = "0.1.0"
-dependencies = [
- "aicomm-proto",
- "blake3",
- "hex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "toml",
- "walkdir",
-]
-
-[[package]]
-name = "aicomm-transport"
-version = "0.1.0"
-dependencies = [
- "aicomm-proto",
- "async-trait",
- "blake3",
- "ed25519-dalek",
- "futures-util",
- "hex",
- "rand 0.8.8",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tracing",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1382,6 +1250,138 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "peerpact-crypto"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "hex",
+ "hkdf",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "peerpact-node"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "blake3",
+ "clap",
+ "hex",
+ "http-body-util",
+ "peerpact-crypto",
+ "peerpact-proto",
+ "peerpact-relay",
+ "peerpact-store",
+ "peerpact-sync",
+ "peerpact-transport",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "spake2",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "walkdir",
+]
+
+[[package]]
+name = "peerpact-proto"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "postcard",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "peerpact-relay"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "blake3",
+ "clap",
+ "ed25519-dalek",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "peerpact-store"
+version = "0.1.0"
+dependencies = [
+ "peerpact-proto",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "peerpact-sync"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "peerpact-proto",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+ "walkdir",
+]
+
+[[package]]
+name = "peerpact-transport"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "ed25519-dalek",
+ "futures-util",
+ "hex",
+ "peerpact-proto",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]

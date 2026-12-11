@@ -1,5 +1,5 @@
 {
-  "ai-comm-events": {
+  "peerpact-events": {
     "enabled": true,
     "SessionStart": [
       {
