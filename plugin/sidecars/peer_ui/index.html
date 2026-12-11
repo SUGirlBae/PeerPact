@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PeerPact</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="deck">
+    <header class="header">
+      <div class="header-row">
+        <div class="title-group">
+          <h1 class="deck-title">PeerPact</h1>
+          <span id="device-fp" class="badge mono" title="Local node fingerprint">---</span>
+          <span id="transport-state" class="badge" title="Transport state">offline</span>
+        </div>
+        <div class="header-actions">
+          <span id="live-status" class="live" role="status" title="Auto-refresh status">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-label">Connecting</span>
+          </span>
+          <button id="refresh-btn" type="button" class="ghost-btn sm" title="Refresh control deck">Refresh</button>
+          <button id="kill-switch-btn" type="button" class="danger-btn sm" aria-pressed="false">Engage Kill-Switch</button>
+        </div>
+      </div>
+
+      <div class="toolbar-row">
+        <label class="field-inline">
+          <span class="field-label">Project</span>
+          <input id="project-filter" type="text" class="input sm" placeholder="All projects" autocomplete="off">
+        </label>
+        <span id="events-summary" class="meta-text">0 pending · 0 dropped</span>
+      </div>
+
+      <div id="kill-banner" class="banner error hidden" role="alert">
+        <strong>Kill-switch engaged:</strong> all outbound peer network activity is stopped.
+      </div>
+      <div id="error-banner" class="banner warning hidden" role="alert"></div>
+
+      <nav class="tabs" role="tablist" aria-label="PeerPact deck sections">
+        <button type="button" role="tab" id="tabbtn-tasks" class="tab active" data-tab="tasks" aria-selected="true">
+          Tasks <span id="count-tasks" class="tab-count">0</span>
+        </button>
+        <button type="button" role="tab" id="tabbtn-workflow" class="tab" data-tab="workflow" aria-selected="false">
+          Workflow <span id="count-workflows" class="tab-count">0</span>
+        </button>
+        <button type="button" role="tab" id="tabbtn-peers" class="tab" data-tab="peers" aria-selected="false">
+          Peers &amp; Leases <span id="count-peers" class="tab-count">0</span>
+        </button>
+        <button type="button" role="tab" id="tabbtn-board" class="tab" data-tab="board" aria-selected="false">
+          Board <span id="count-board" class="tab-count">0</span>
+        </button>
+      </nav>
+    </header>
+
+    <main class="main">
+      <section id="tab-tasks" class="tab-body active" role="tabpanel" aria-labelledby="tabbtn-tasks">
+        <div id="tasks-list" class="stack"></div>
+      </section>
+
+      <section id="tab-workflow" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-workflow">
+        <div class="panel">
+          <h2 class="section-title">Run Workflow</h2>
+          <form id="workflow-form" class="form-grid">
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label">Mode</span>
+                <select id="wf-mode" class="input">
+                  <option value="teamwork">teamwork</option>
+                  <option value="swarm">swarm</option>
+                  <option value="boost">boost</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">Project ID</span>
+                <input id="wf-project" type="text" class="input" placeholder="default">
+              </label>
+            </div>
+            <label class="field">
+              <span class="field-label">Goal / Escalation</span>
+              <input id="wf-goal" type="text" class="input" placeholder="Describe the goal or boost question" required>
+            </label>
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label">Owned Paths (comma-separated)</span>
+                <input id="wf-paths" type="text" class="input mono" placeholder="src/a.rs, src/b.rs">
+              </label>
+              <label class="field">
+                <span class="field-label">Channel</span>
+                <input id="wf-channel" type="text" class="input" placeholder="general">
+              </label>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="primary-btn">Start Workflow</button>
+            </div>
+          </form>
+        </div>
+
+        <h2 class="section-title">Workflows &amp; Dependency DAG</h2>
+        <div id="workflows-list" class="stack"></div>
+
+        <h2 class="section-title">Goals</h2>
+        <div id="goals-list" class="stack"></div>
+      </section>
+
+      <section id="tab-peers" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-peers">
+        <h2 class="section-title">Peers</h2>
+        <div id="peers-list" class="stack"></div>
+
+        <h2 class="section-title">Active File Leases</h2>
+        <div id="leases-list" class="stack"></div>
+      </section>
+
+      <section id="tab-board" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-board">
+        <div class="panel">
+          <h2 class="section-title">Post to Board</h2>
+          <form id="board-form" class="form-grid">
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label">Project ID</span>
+                <input id="board-project" type="text" class="input" placeholder="default">
+              </label>
+              <label class="field">
+                <span class="field-label">Channel</span>
+                <input id="board-channel" type="text" class="input" placeholder="general">
+              </label>
+              <label class="field">
+                <span class="field-label">Unicast To (optional fp)</span>
+                <input id="board-to" type="text" class="input mono" placeholder="peer fp">
+              </label>
+            </div>
+            <label class="field">
+              <span class="field-label">Message</span>
+              <textarea id="board-text" class="input textarea" rows="2" placeholder="Write a board post..." required></textarea>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="primary-btn">Post Message</button>
+            </div>
+          </form>
+        </div>
+
+        <h2 class="section-title">Board Messages</h2>
+        <div id="board-list" class="stack"></div>
+
+        <h2 class="section-title">Recent Audit</h2>
+        <div id="audit-list" class="stack"></div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
