@@ -896,21 +896,33 @@ async fn dogfood_two_node_real_binaries_e2e() {
         .unwrap_or(0);
 
     let mock_bin_dir = tempfile::tempdir().expect("mock bin tempdir");
-    let mock_codex = mock_bin_dir.path().join("codex");
     let mock_log = mock_bin_dir.path().join("codex_args.log");
-    std::fs::write(
-        &mock_codex,
-        format!(
-            "#!/usr/bin/env sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
-            mock_log.display()
-        ),
-    )
-    .expect("write mock codex");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mock_codex = mock_bin_dir.path().join("codex");
+        std::fs::write(
+            &mock_codex,
+            "#!/usr/bin/env sh\nprintf '%s\\n' \"$@\" >> \"$PEERPACT_MOCK_CODEX_LOG\"\n",
+        )
+        .expect("write mock codex");
         std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755))
             .expect("chmod mock codex");
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(
+            mock_bin_dir.path().join("codex.mjs"),
+            r#"import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.PEERPACT_MOCK_CODEX_LOG, `${process.argv.slice(2).join('\n')}\n`);
+"#,
+        )
+        .expect("write mock codex Node entry point");
+        std::fs::write(
+            mock_bin_dir.path().join("codex.cmd"),
+            "@echo off\r\nnode \"%~dp0codex.mjs\" %*\r\n",
+        )
+        .expect("write mock codex Windows shim");
     }
 
     post_tool(
@@ -944,8 +956,11 @@ async fn dogfood_two_node_real_binaries_e2e() {
     }
 
     let coldstart_script = root.join("plugin/scripts/coldstart-daemon.mjs");
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let augmented_path = format!("{}:{orig_path}", mock_bin_dir.path().display());
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let augmented_path = std::env::join_paths(
+        std::iter::once(mock_bin_dir.path().to_path_buf()).chain(std::env::split_paths(&orig_path)),
+    )
+    .expect("prepend mock bin directory to PATH");
     let cs_out = Command::new("node")
         .arg(&coldstart_script)
         .arg("--once")
@@ -954,6 +969,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
         .arg("--since")
         .arg(since_seq.to_string())
         .env("PATH", augmented_path)
+        .env("PEERPACT_MOCK_CODEX_LOG", &mock_log)
         .env("PEERPACT_DATA_DIR", dir_b.path())
         .env("PEERPACT_AGENT_ADAPTER", "codex")
         .env("PEERPACT_COLDSTART_ACTIVE_CHECK", "off")
@@ -1067,24 +1083,17 @@ async fn dogfood_two_node_real_binaries_e2e() {
     }
 
     // PeerUI negative driver (missing + wrong control.token through handler.mjs + node_client.mjs)
-    let handler_url = format!(
-        "file://{}",
-        root.join("plugin/sidecars/peer_ui/lib/handler.mjs")
-            .display()
-    );
-    let client_url = format!(
-        "file://{}",
-        root.join("plugin/sidecars/peer_ui/lib/node_client.mjs")
-            .display()
-    );
+    let handler_path = root.join("plugin/sidecars/peer_ui/lib/handler.mjs");
+    let client_path = root.join("plugin/sidecars/peer_ui/lib/node_client.mjs");
     let neg_js = format!(
         r#"
 import assert from 'node:assert/strict';
-import {{ createNodeClient }} from '{client_url}';
-import {{ createPeerUiHandler }} from '{handler_url}';
+import {{ pathToFileURL }} from 'node:url';
+const {{ createNodeClient }} = await import(pathToFileURL(process.env.PEERUI_CLIENT_PATH).href);
+const {{ createPeerUiHandler }} = await import(pathToFileURL(process.env.PEERUI_HANDLER_PATH).href);
 const baseUrl = 'http://127.0.0.1:{a_mcp}';
 for (const [token, expected] of [['', 401], ['wrong-peerui-token', 403]]) {{
-  const nc = createNodeClient({{ baseUrl, token, dataDir: '/nonexistent-dogfood-dir', env: {{}} }});
+  const nc = createNodeClient({{ baseUrl, token, dataDir: process.env.PEERUI_DATA_DIR, env: {{}} }});
   const h = createPeerUiHandler({{ nodeClient: nc }});
   const rState = await h.dispatch({{ method: 'GET', url: '/api/state?project_id={PROJECT_ID}' }});
   assert.equal(rState.status, expected);
@@ -1102,6 +1111,9 @@ for (const [token, expected] of [['', 401], ['wrong-peerui-token', 403]]) {{
     );
     let neg_out = Command::new("node")
         .args(["--input-type=module", "-e", &neg_js])
+        .env("PEERUI_CLIENT_PATH", &client_path)
+        .env("PEERUI_HANDLER_PATH", &handler_path)
+        .env("PEERUI_DATA_DIR", mock_bin_dir.path().join("missing-data"))
         .output()
         .expect("run PeerUI negative JS");
     assert!(
@@ -1117,13 +1129,13 @@ for (const [token, expected] of [['', 401], ['wrong-peerui-token', 403]]) {{
     );
 
     // PeerUI positive driver (valid control.token loaded from dir_a)
-    let dir_a_str = dir_a.path().display().to_string();
     let pos_js = format!(
         r#"
 import assert from 'node:assert/strict';
-import {{ createNodeClient }} from '{client_url}';
-import {{ createPeerUiHandler }} from '{handler_url}';
-const nc = createNodeClient({{ baseUrl: 'http://127.0.0.1:{a_mcp}', dataDir: '{dir_a_str}', env: {{}} }});
+import {{ pathToFileURL }} from 'node:url';
+const {{ createNodeClient }} = await import(pathToFileURL(process.env.PEERUI_CLIENT_PATH).href);
+const {{ createPeerUiHandler }} = await import(pathToFileURL(process.env.PEERUI_HANDLER_PATH).href);
+const nc = createNodeClient({{ baseUrl: 'http://127.0.0.1:{a_mcp}', dataDir: process.env.PEERUI_DATA_DIR, env: {{}} }});
 const h = createPeerUiHandler({{ nodeClient: nc }});
 const st = await h.dispatch({{ method: 'GET', url: '/api/state?project_id={PROJECT_ID}' }});
 assert.equal(st.status, 200);
@@ -1142,6 +1154,9 @@ assert.equal(pause.status, 200);
     );
     let pos_out = Command::new("node")
         .args(["--input-type=module", "-e", &pos_js])
+        .env("PEERUI_CLIENT_PATH", &client_path)
+        .env("PEERUI_HANDLER_PATH", &handler_path)
+        .env("PEERUI_DATA_DIR", dir_a.path())
         .output()
         .expect("run PeerUI positive JS");
     assert!(
@@ -1162,9 +1177,10 @@ assert.equal(pause.status, 200);
     let pos_resume_kill_js = format!(
         r#"
 import assert from 'node:assert/strict';
-import {{ createNodeClient }} from '{client_url}';
-import {{ createPeerUiHandler }} from '{handler_url}';
-const nc = createNodeClient({{ baseUrl: 'http://127.0.0.1:{a_mcp}', dataDir: '{dir_a_str}', env: {{}} }});
+import {{ pathToFileURL }} from 'node:url';
+const {{ createNodeClient }} = await import(pathToFileURL(process.env.PEERUI_CLIENT_PATH).href);
+const {{ createPeerUiHandler }} = await import(pathToFileURL(process.env.PEERUI_HANDLER_PATH).href);
+const nc = createNodeClient({{ baseUrl: 'http://127.0.0.1:{a_mcp}', dataDir: process.env.PEERUI_DATA_DIR, env: {{}} }});
 const h = createPeerUiHandler({{ nodeClient: nc }});
 const res = await h.dispatch({{ method: 'POST', url: '/api/actions/task-resume', body: JSON.stringify({{ project_id: '{PROJECT_ID}', task_id: '{ui_tid}' }}) }});
 assert.equal(res.status, 200);
@@ -1174,6 +1190,9 @@ assert.equal(ksOn.status, 200);
     );
     let rk_out = Command::new("node")
         .args(["--input-type=module", "-e", &pos_resume_kill_js])
+        .env("PEERUI_CLIENT_PATH", &client_path)
+        .env("PEERUI_HANDLER_PATH", &handler_path)
+        .env("PEERUI_DATA_DIR", dir_a.path())
         .output()
         .expect("run PeerUI resume+kill JS");
     assert!(
@@ -1195,9 +1214,10 @@ assert.equal(ksOn.status, 200);
     let release_js = format!(
         r#"
 import assert from 'node:assert/strict';
-import {{ createNodeClient }} from '{client_url}';
-import {{ createPeerUiHandler }} from '{handler_url}';
-const nc = createNodeClient({{ baseUrl: 'http://127.0.0.1:{a_mcp}', dataDir: '{dir_a_str}', env: {{}} }});
+import {{ pathToFileURL }} from 'node:url';
+const {{ createNodeClient }} = await import(pathToFileURL(process.env.PEERUI_CLIENT_PATH).href);
+const {{ createPeerUiHandler }} = await import(pathToFileURL(process.env.PEERUI_HANDLER_PATH).href);
+const nc = createNodeClient({{ baseUrl: 'http://127.0.0.1:{a_mcp}', dataDir: process.env.PEERUI_DATA_DIR, env: {{}} }});
 const h = createPeerUiHandler({{ nodeClient: nc }});
 const ksOff = await h.dispatch({{ method: 'POST', url: '/api/actions/kill-switch', body: JSON.stringify({{ engage: false }}) }});
 assert.equal(ksOff.status, 200);
@@ -1205,6 +1225,9 @@ assert.equal(ksOff.status, 200);
     );
     let rel_out = Command::new("node")
         .args(["--input-type=module", "-e", &release_js])
+        .env("PEERUI_CLIENT_PATH", &client_path)
+        .env("PEERUI_HANDLER_PATH", &handler_path)
+        .env("PEERUI_DATA_DIR", dir_a.path())
         .output()
         .expect("release kill switch via PeerUI");
     assert!(rel_out.status.success());

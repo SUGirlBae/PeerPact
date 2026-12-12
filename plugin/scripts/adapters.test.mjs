@@ -501,6 +501,15 @@ test('windows_cmd_and_volta_shims_resolve_safely_without_shell', async () => {
     assert.equal(resolvedNpm.args[0], entryJs);
     assert.deepEqual(resolvedNpm.args.slice(1), ['-p', 'hi']);
 
+    for (const key of ['Path', 'pAtH']) {
+      const resolvedCase = resolveExecutableForExecFile('qwen', ['-p', 'hi'], {
+        platform: 'win32',
+        env: { [key]: npmBin },
+        execPath: process.execPath,
+      });
+      assert.deepEqual(resolvedCase, resolvedNpm, `${key} resolves the same safe shim`);
+    }
+
     if (process.platform === 'win32') {
       const req = framedRequest('hello shim');
       const liveRes = await dispatchAgent('qwen', req, {

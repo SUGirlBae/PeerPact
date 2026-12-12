@@ -336,7 +336,8 @@ function findBinaryOnWindowsPath(binary, env = process.env) {
     return null;
   }
 
-  const rawPath = env.PATH ?? env.Path ?? '';
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH');
+  const rawPath = (pathKey && env[pathKey]) ?? '';
   const dirs = rawPath.split(';').map((d) => d.trim()).filter(Boolean);
   const hasExt = /\.[a-z0-9]+$/i.test(binary);
   const exts = hasExt ? [''] : ['.exe', '.cmd', '.bat', ''];
