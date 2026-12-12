@@ -2946,10 +2946,17 @@ async fn offline_import_peer_auth_returns_promptly_without_300ms_stall() {
     let proj = "proj-offline-fast";
     let (node_a, id_a, _port_a, task_a, _dir_a) = make_tcp_node("AliceOffline").await;
 
-    // Reserve an unused loopback port so connections fail fast with ConnectionRefused.
-    let dead_probe = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    // Bind a listener that accepts and immediately drops connections, so the
+    // probe sees a fast EOF on every OS instead of a Windows SYN retransmit
+    // stall (~2s per attempt when the port is closed with nothing listening).
+    let dead_probe = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let dead_port = dead_probe.local_addr().unwrap().port();
-    drop(dead_probe);
+    let drop_task = tokio::spawn(async move {
+        while let Ok((_stream, _)) = dead_probe.accept().await {
+            // Dropping the socket at once ends the probe: the client sees an
+            // immediate close, and the outbox row stays unacked as before.
+        }
+    });
 
     let dir_b = tempfile::tempdir().unwrap();
     let store_b = Store::open(&dir_b.path().join("b.db")).await.unwrap();
@@ -3017,6 +3024,7 @@ async fn offline_import_peer_auth_returns_promptly_without_300ms_stall() {
             .unwrap();
     assert_eq!(acked_count, 0);
 
+    drop_task.abort();
     task_a.abort();
 }
 

@@ -725,12 +725,51 @@ fn relay_token() -> Option<String> {
 
 const KILLED_ACK: &str = r#"{"ok":false,"code":"killed"}"#;
 
+/// Total time budget for rejecting a connection while the kill switch is engaged.
+const KILLED_REJECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Largest number of in-flight frame bytes the reject path drains after the
+/// half-close, so the eventual close is a FIN instead of an RST.
+const MAX_KILLED_DRAIN_BYTES: usize = MAX_PEER_FRAME_BYTES.saturating_add(4);
+
 async fn write_ack(stream: &mut tokio::net::TcpStream, ack: &str) -> std::io::Result<()> {
     let bytes = ack.as_bytes();
     let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     stream.write_all(&len.to_be_bytes()).await?;
     stream.write_all(bytes).await?;
     stream.flush().await
+}
+
+/// Reject one connection while the kill switch is engaged without the TCP
+/// reset that would stop a slow client from ever reading [`KILLED_ACK`].
+///
+/// Writes the ack, half-closes the send side so the client sees EOF right
+/// after the ack, then drains whatever frame bytes are still in flight
+/// (bounded by [`MAX_KILLED_DRAIN_BYTES`]) so the eventual close is a FIN
+/// rather than an RST. The whole dance is bounded by [`KILLED_REJECT_TIMEOUT`]
+/// so a stuck peer cannot pin a task on the listener.
+async fn reject_killed_connection(mut stream: tokio::net::TcpStream) {
+    let reject = async {
+        if write_ack(&mut stream, KILLED_ACK).await.is_err() {
+            return;
+        }
+        // Half-close: the client now has the ack plus a clean EOF marker.
+        let _closed = stream.shutdown().await;
+        let mut leftover = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < MAX_KILLED_DRAIN_BYTES {
+            match stream.read(&mut leftover).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    };
+    if tokio::time::timeout(KILLED_REJECT_TIMEOUT, reject)
+        .await
+        .is_err()
+    {
+        tracing::debug!("kill-switch reject timed out");
+    }
 }
 
 /// Bind `0.0.0.0:{peer}` and accept connections until the task is dropped.
@@ -744,28 +783,13 @@ pub async fn serve_peer(node: SharedNode) -> std::io::Result<tokio::task::JoinHa
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     Ok(tokio::spawn(async move {
         loop {
-            let Ok((mut stream, _peer_addr)) = listener.accept().await else {
+            let Ok((stream, _peer_addr)) = listener.accept().await else {
                 // A failed accept is a transient resource problem, not a reason to
                 // stop serving the peers already connected.
                 continue;
             };
             if node.kill_switch.is_engaged() {
-                tokio::spawn(async move {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        write_ack(&mut stream, KILLED_ACK),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            tracing::debug!(error = %err, "kill-switch reject write failed");
-                        }
-                        Err(_) => {
-                            tracing::debug!("kill-switch reject write timed out");
-                        }
-                    }
-                });
+                tokio::spawn(reject_killed_connection(stream));
                 continue;
             }
             let node = Arc::clone(&node);
@@ -784,10 +808,8 @@ pub async fn serve_peer(node: SharedNode) -> std::io::Result<tokio::task::JoinHa
 async fn handle_connection(node: SharedNode, mut stream: tokio::net::TcpStream) {
     loop {
         if node.kill_switch.guard().is_err() {
-            if let Err(err) = write_ack(&mut stream, KILLED_ACK).await {
-                tracing::debug!(error = %err, "kill-switch ack write failed");
-            }
-            break;
+            reject_killed_connection(stream).await;
+            return;
         }
         let read = tokio::time::timeout(
             std::time::Duration::from_secs(PEER_READ_TIMEOUT_S),
@@ -809,23 +831,26 @@ async fn handle_connection(node: SharedNode, mut stream: tokio::net::TcpStream) 
         };
 
         if node.kill_switch.guard().is_err() {
-            if let Err(err) = write_ack(&mut stream, KILLED_ACK).await {
-                tracing::debug!(error = %err, "kill-switch ack write failed");
-            }
-            break;
+            reject_killed_connection(stream).await;
+            return;
         }
 
         let outcome = node.handle_inbound_frame(&frame).await;
-        let killed = matches!(outcome, Err(ErrorCode::Killed));
         let ok = outcome.is_ok();
-        let ack = match outcome {
+        let ack = match &outcome {
             Ok(outcome) => format!(
                 "{{\"ok\":true,\"written\":{},\"by\":\"{}\"}}",
                 outcome.written, node.device_fp
             ),
             Err(code) => format!("{{\"ok\":false,\"code\":\"{}\"}}", code.as_str()),
         };
-        if write_ack(&mut stream, &ack).await.is_err() || killed {
+        if matches!(outcome, Err(ErrorCode::Killed)) {
+            // A kill-switch rejection must still reach the client: linger on
+            // the socket long enough for the ack to be read, then half-close.
+            reject_killed_connection(stream).await;
+            return;
+        }
+        if write_ack(&mut stream, &ack).await.is_err() {
             return;
         }
         if ok && !node.kill_switch.is_engaged() {
@@ -1688,5 +1713,58 @@ mod tests {
             tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         );
         assert!(comp.is_opaque_relay_path("11223344"));
+    }
+
+    #[tokio::test]
+    async fn serve_peer_kill_switch_lingers_so_delayed_client_still_receives_killed_ack() {
+        use peerpact_store::Store;
+
+        // Grab an ephemeral port, then release it so `serve_peer` can rebind it.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("a.db")).await.unwrap();
+        let node = Arc::new(
+            crate::tools::Node::with_identity(
+                store,
+                crate::tools::Ports {
+                    peer: port,
+                    ..Default::default()
+                },
+                peerpact_crypto::Identity::generate(),
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        node.kill_switch.engage();
+        let peer_task = serve_peer(Arc::clone(&node)).await.unwrap();
+
+        // A delayed client: connect, pause long enough that the server has
+        // already written its reject ack and dropped the socket, then send a
+        // full frame the dead socket will never read.
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        client.write_all(&4096u32.to_be_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let payload = [0u8; 4096];
+        client.write_all(&payload).await.unwrap();
+        // Give any reset time to land before reading, so the regression this
+        // guards against is deterministic instead of a race with the ack bytes.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // The client must still read the length-prefixed KILLED_ACK.
+        let mut len = [0u8; 4];
+        client.read_exact(&mut len).await.unwrap();
+        let n = u32::from_be_bytes(len) as usize;
+        let mut ack = vec![0u8; n];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&ack), KILLED_ACK);
+
+        peer_task.abort();
     }
 }
