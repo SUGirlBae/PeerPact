@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // OpenAI Codex CLI adapter for PeerPact (`codex exec <framed_prompt>`).
 
-import { pathToFileURL } from 'node:url';
+import { isMainModule } from '../../scripts/lib/is-main.mjs';
 import { buildAgentCommand, dispatchAgent, renderHostConfig } from '../../scripts/agent-dispatch.mjs';
 
 // Codex CLI rejects `additionalContext` on PreToolUse; strictly omit PreToolUse.
@@ -26,7 +26,7 @@ export async function runCodex(request, options = {}) {
   return dispatchAgent('codex', request, options);
 }
 
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   const args = process.argv.slice(2);
   if (args.includes('--render-config')) {

@@ -98,17 +98,36 @@ test('Stop ignores ambient events until priority arrives without losing earlier 
   assert.match(out.reason, /priority/);
 });
 
-test('guard authenticates before resolving absolute path from deck workspace root', async (t) => {
+test('guard authenticates and enforces the peer-held lease matrix for every edit tool', async (t) => {
   const root = path.resolve(os.tmpdir(), 'peerpact-workspace');
   const f = await fixture(t, { deck: {
     device_fp: 'self', local_node: { workspace_root: root },
-    leases: [{ rel_path: 'src/held.rs', holder_fp: 'peer', expires_at: Date.now() + 60_000 }],
+    leases: [
+      { rel_path: 'src/held.rs', holder_fp: 'peer', expires_at: Date.now() + 60_000 },
+      { rel_path: 'src/own.rs', holder_fp: 'self', expires_at: Date.now() + 60_000 },
+    ],
     peers: [{ fingerprint: 'peer', display_name: 'Other peer' }],
   } });
-  const out = await run(parseArgs(['--guard']), { ...f.target, hookInput: { toolCall: { name: 'write_to_file', args: { TargetFile: path.join(root, 'src/held.rs') } } } });
-  assert.equal(out.decision, 'ask');
-  assert.match(out.reason, /src\/held.rs/);
-  assert.equal(f.requests[0].authorization, 'Bearer fixture-control');
+  for (const name of ['write_to_file', 'replace_file_content', 'multi_replace_file_content']) {
+    const guard = (file, mode = '') => run(parseArgs(['--guard']), {
+      ...f.target,
+      env: { ...f.target.env, PEERPACT_LEASE_GUARD: mode },
+      hookInput: { toolCall: { name, args: { TargetFile: path.join(root, file) } } },
+    });
+    const ask = await guard('src/held.rs');
+    assert.equal(ask.decision, 'ask', name);
+    assert.match(ask.reason, /src\/held.rs/);
+    assert.match(ask.reason, /Other peer \(peer\)/);
+    const denied = await guard('src/held.rs', 'deny');
+    assert.equal(denied.decision, 'deny', name);
+    assert.match(denied.reason, /src\/held.rs/);
+    assert.match(denied.reason, /Other peer \(peer\)/);
+    assert.deepEqual(await guard('src/held.rs', 'off'), {}, `${name}: guard off allows`);
+    assert.deepEqual(await guard('src/own.rs'), {}, `${name}: self lease allows`);
+    assert.deepEqual(await guard('src/unleased.rs'), {}, `${name}: unleased file allows`);
+  }
+  assert.equal(f.requests.length, 12);
+  assert.ok(f.requests.every((req) => req.path === '/v1/deck' && req.authorization === 'Bearer fixture-control'));
 });
 
 test('SessionStart injects bounded active workflow digest and can disable it', async (t) => {

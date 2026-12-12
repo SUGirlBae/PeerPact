@@ -7,7 +7,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { isMainModule } from '../../scripts/lib/is-main.mjs';
 import { assertSafeConfigPath, resolvePluginScript, resolveRoleGroupEnv, selectMcpCommand } from '../../scripts/agent-dispatch.mjs';
 
 export function buildInstallPlan(options = {}) {
@@ -115,7 +115,7 @@ export function applyInstallPlan(plan, options = {}) {
   };
 }
 
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   const args = process.argv.slice(2);
   const cfgIdx = args.indexOf('--config-dir');

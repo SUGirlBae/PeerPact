@@ -46,7 +46,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import os from 'node:os';
 import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { isMainModule } from './lib/is-main.mjs';
 
 import { buildAgentCommand, dispatchAgent } from './agent-dispatch.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
@@ -1724,7 +1725,7 @@ function runCommand(argv, options) {
 
 // Only run when executed directly; importing for tests must not start polling a
 // port the test never chose.
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   main().catch((error) => {
     process.stderr.write(`${JSON.stringify({ event: 'coldstart.fatal', detail: messageOf(error) })}\n`);

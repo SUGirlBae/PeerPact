@@ -1,6 +1,8 @@
 // Antigravity Aux-Pane Sidecar entrypoint for PeerPact (PeerUI).
 
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { createNodeClient } from './lib/node_client.mjs';
 import { createPeerUiHandler } from './lib/handler.mjs';
@@ -63,8 +65,21 @@ export function startPeerUiSidecar(options = {}) {
   return app.run().then((server) => ({ app, server, nodeClient, handler }));
 }
 
-const invokedDirectly =
-  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+// Keep this entrypoint check inline so the sidecar bundles independently.
+function isMainModule(metaUrl, argv1 = process.argv[1]) {
+  if (typeof metaUrl !== 'string' || !metaUrl.trim() || typeof argv1 !== 'string' || !argv1.trim()) return false;
+  let modulePath;
+  try { modulePath = fileURLToPath(metaUrl); } catch { return false; }
+  const canonical = (value) => {
+    const resolved = path.resolve(value);
+    let real;
+    try { real = (realpathSync.native ?? realpathSync)(resolved); } catch { real = resolved; }
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  };
+  return canonical(modulePath) === canonical(argv1);
+}
+
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   startPeerUiSidecar().catch((err) => {
     console.error('[peer_ui] failed to start sidecar:', err);

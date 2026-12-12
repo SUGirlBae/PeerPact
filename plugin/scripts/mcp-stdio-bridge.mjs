@@ -8,7 +8,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import readline from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { isMainModule } from './lib/is-main.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
 
 export const DEFAULT_MCP_URL = 'http://127.0.0.1:8787/mcp';
@@ -290,7 +290,7 @@ async function main() {
   await bridge.closed;
 }
 
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   main().catch((err) => {
     process.stderr.write(

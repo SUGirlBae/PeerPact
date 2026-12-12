@@ -18,7 +18,8 @@ import https from 'node:https';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { isMainModule } from '../../scripts/lib/is-main.mjs';
 import { framedPromptOf, resolveRoleGroupEnv } from '../../scripts/agent-dispatch.mjs';
 import { controlAuthHeaders } from '../../scripts/lib/control-token.mjs';
 import { wrapPeerContent } from '../../scripts/lib/peer-content.mjs';
@@ -559,7 +560,7 @@ async function main() {
   );
 }
 
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   main().catch((err) => {
     process.stderr.write(`${JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) })}\n`);

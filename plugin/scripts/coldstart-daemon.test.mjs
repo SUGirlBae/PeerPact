@@ -14,11 +14,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { EventEmitter } from 'node:events';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 
 import {
@@ -1045,6 +1045,80 @@ test('e2e_disabled_never_polls_v1_events', async () => {
     assert.equal(server.requests.length, 0);
   } finally {
     await server.close();
+  }
+});
+
+test('coldstart_cli_once_wakes_on_raw_unresolved_tag_mention_with_bearer_auth', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-coldstart-tag-'));
+  const logPath = path.join(dir, 'codex.calls.jsonl');
+  const recorder = path.join(dir, 'record-cli.cjs');
+  const token = 'fixture-tag-control';
+  const server = await startServer((req) => {
+    if (req.headers.authorization !== `Bearer ${token}`) return { status: 401, body: {} };
+    if (req.url?.startsWith('/v1/events/next')) return { body: { events: [{
+      seq: 77,
+      project_id: 'proj-cs-tagonly',
+      channel_id: 'proj-cs-tagonly:ops',
+      kind: 'board.post',
+      author_fp: 'bbbb2222',
+      author_name: 'TagSender',
+      body: 'NEED_TAG_BUILD @tag:rust-backend',
+      mentions: ['@tag:rust-backend'],
+    }] } };
+    return { body: {} };
+  });
+  try {
+    const recordingCode = `require('node:fs').appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2) }) + '\\n');\n`;
+    writeFileSync(recorder, recordingCode);
+    if (process.platform === 'win32') {
+      writeFileSync(path.join(dir, 'codex.cmd'), `@echo off\r\n"${process.execPath}" "${recorder}" %*\r\n`);
+    } else {
+      const binary = path.join(dir, 'codex');
+      writeFileSync(binary, `#!${process.execPath}\n${recordingCode}`);
+      chmodSync(binary, 0o755);
+    }
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key];
+    Object.assign(env, {
+      PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}`,
+      HOME: dir,
+      USERPROFILE: dir,
+      PEERPACT_DATA_DIR: path.join(dir, 'data'),
+      PEERPACT_LOCK_DIR: path.join(dir, 'locks'),
+      PEERPACT_CURSOR_FILE: path.join(dir, 'cursor.json'),
+      PEERPACT_ACK_CURSOR: 'off',
+      PEERPACT_HOST: '127.0.0.1',
+      PEERPACT_CONTROL_TOKEN: token,
+      PEERPACT_LOCAL_FP: 'aaaa1111',
+      PEERPACT_LOCAL_NAME: 'TagOnlyWorker',
+      PEERPACT_LOCAL_TAGS: 'rust-backend',
+      PEERPACT_AGENT_ADAPTER: 'codex',
+      PEERPACT_COLDSTART: 'on',
+      PEERPACT_COLDSTART_ACTIVE_CHECK: 'off',
+      PEERPACT_WORKER_BOOTSTRAP: 'off',
+    });
+    const script = fileURLToPath(new URL('./coldstart-daemon.mjs', import.meta.url));
+    const result = await new Promise((resolve) => {
+      execFile(process.execPath, [script, '--once', '--port', String(server.port), '--since', '0'], {
+        env, cwd: dir, timeout: 20_000, windowsHide: true,
+      }, (error, _stdout, stderr) => resolve({ code: error ? (error.code ?? -1) : 0, stderr }));
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stderr, /"result":"woken"/);
+    const polls = server.requests.filter((req) => req.url?.startsWith('/v1/events/next'));
+    assert.equal(polls.length, 1);
+    assert.equal(polls[0].headers.authorization, `Bearer ${token}`);
+    assert.ok(server.requests.every((req) => req.headers.authorization === `Bearer ${token}`));
+    assert.equal(new URL(polls[0].url, 'http://127.0.0.1').searchParams.get('since'), '0');
+    const calls = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(calls.length, 1);
+    const prompt = calls[0].argv.find((arg) => arg.includes('<peer-content '));
+    assert.ok(prompt, 'recording CLI must receive framed peer content');
+    assert.match(prompt, /NEED_TAG_BUILD @tag:rust-backend/);
+    assert.ok(prompt.trimEnd().endsWith('</peer-content>'));
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

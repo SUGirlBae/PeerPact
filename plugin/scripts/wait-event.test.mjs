@@ -13,10 +13,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import {
@@ -31,6 +31,7 @@ import {
 } from './wait-event.mjs';
 import { controlAuthHeaders, resolveControlToken, resolveDataDir } from './lib/control-token.mjs';
 import { wrapPeerContent } from './lib/peer-content.mjs';
+import { isMainModule } from './lib/is-main.mjs';
 
 const runFile = promisify(execFile);
 const SCRIPT = fileURLToPath(new URL('./wait-event.mjs', import.meta.url));
@@ -117,6 +118,64 @@ async function closedPort() {
   await probe.close();
   return probe.port;
 }
+
+test('isMainModule_matches_direct_relative_and_symlinked_paths', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-is-main-'));
+  try {
+    const direct = path.join(dir, 'entry.mjs');
+    writeFileSync(direct, '');
+    const linked = path.join(dir, 'linked');
+    symlinkSync(path.dirname(SCRIPT), linked, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(isMainModule(pathToFileURL(direct).href, direct), true);
+    assert.equal(isMainModule(pathToFileURL(SCRIPT).href, path.join(linked, 'wait-event.mjs')), true);
+    assert.equal(isMainModule(pathToFileURL(SCRIPT).href, path.relative(process.cwd(), SCRIPT)), true);
+    assert.equal(isMainModule(pathToFileURL(direct).href, SCRIPT), false);
+    const missing = path.join(dir, 'missing.mjs');
+    assert.equal(isMainModule(pathToFileURL(missing).href, missing), true);
+    if (process.platform === 'win32') assert.equal(isMainModule(pathToFileURL(direct).href, direct.toUpperCase()), true);
+    for (const value of ['', ' ', null]) {
+      assert.equal(isMainModule(value, direct), false);
+      assert.equal(isMainModule(pathToFileURL(direct).href, value), false);
+    }
+    assert.equal(isMainModule('not a file URL', direct), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('wait_event_executes_when_invoked_through_symlinked_plugin_dir', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-symlink-'));
+  const linkedPlugin = path.join(dir, 'linked-plugin');
+  const armRequests = [];
+  const srv = await serve((req, res) => {
+    if (req.url === '/v1/events/arm') armRequests.push(req.url);
+    req.resume();
+    res.setHeader('Content-Type', 'application/json');
+    res.end('{}');
+  });
+  try {
+    symlinkSync(path.resolve(path.dirname(SCRIPT), '..'), linkedPlugin,
+      process.platform === 'win32' ? 'junction' : 'dir');
+    const { stdout } = await runFile(process.execPath, [path.join(linkedPlugin, 'scripts', 'wait-event.mjs'), '--arm'], {
+      env: {
+        ...process.env,
+        PEERPACT_CONTROL_TOKEN: '',
+        PEERPACT_DATA_DIR: path.join(dir, 'data'),
+        PEERPACT_HOOK_STATE_DIR: path.join(dir, 'state'),
+        PEERPACT_SESSION_DIGEST: 'off',
+        PEERPACT_HOST: '127.0.0.1',
+        PEERPACT_PORT_MCP: String(srv.port),
+      },
+      timeout: 20_000,
+      windowsHide: true,
+    });
+    assert.deepEqual(parseOne(stdout), {});
+    assert.deepEqual(armRequests, ['/v1/events/arm']);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('resolvePort_rejects_empty_and_nonsense_values', () => {
   assert.equal(resolvePort(''), 8787);

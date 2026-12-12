@@ -32,7 +32,7 @@
 
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { isMainModule } from './lib/is-main.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
 import {
   acquireConversationLock,
@@ -890,7 +890,7 @@ async function main() {
 
 // Only run when executed directly; importing the module for tests must not fire
 // a request against a port the test never chose.
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   main();
 }
