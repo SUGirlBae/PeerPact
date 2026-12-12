@@ -3,7 +3,7 @@
     "peerpact": {
       "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/scripts/mcp-stdio-bridge.mjs"
+        "./scripts/mcp-stdio-bridge.mjs"
       ]
     }
   }

@@ -41,31 +41,37 @@ function toPosix(value) {
 /**
  * Convert a tool target into a workspace-relative POSIX key.
  *
- * Absolute paths are made relative to the first root that contains them (roots
- * are the hook payload's `cwd` and `workspacePaths`); relative paths are
- * normalised in place. A path that escapes every root, or that normalises to
- * nothing, yields `null` so the guard stays out of the way.
+ * Absolute paths are made relative to the first containing workspace root.
+ * Relative targets resolve against an absolute hook cwd when available.
+ * Paths outside every root, or empty/escaping relative keys, yield `null`.
  *
  * @param {string} target Raw path from the tool call.
  * @param {string[]} roots Candidate workspace roots.
+ * @param {{ cwd?: string }} [options] Hook working directory.
  * @returns {string | null} Relative POSIX key.
  */
-export function toLeaseKey(target, roots = []) {
+export function toLeaseKey(target, roots = [], options = {}) {
   if (typeof target !== 'string' || target.trim() === '') return null;
-  const raw = toPosix(target.trim());
-  const isAbsolute = raw.startsWith('/') || /^[A-Za-z]:\//.test(raw);
+  const isAbsolute = (value) => value.startsWith('/') || /^[A-Za-z]:\//.test(value);
+  const normalize = (value) => {
+    const drive = /^[A-Za-z]:/.exec(value)?.[0] ?? '';
+    return drive + path.posix.normalize(value.slice(drive.length));
+  };
+  let raw = toPosix(target.trim());
+  const cwd = typeof options.cwd === 'string' ? toPosix(options.cwd.trim()) : '';
+  if (!isAbsolute(raw) && isAbsolute(cwd)) raw = `${cwd}/${raw}`;
+  raw = normalize(raw);
   let relative = raw;
 
-  if (isAbsolute) {
+  if (isAbsolute(raw)) {
     relative = null;
     for (const root of roots) {
       if (typeof root !== 'string' || root.trim() === '') continue;
-      const rootPosix = toPosix(root.trim()).replace(/\/+$/, '');
-      if (rootPosix === '') continue;
-      const lowerRaw = raw.toLowerCase();
-      const lowerRoot = rootPosix.toLowerCase();
-      if (lowerRaw.startsWith(`${lowerRoot}/`)) {
-        relative = raw.slice(rootPosix.length + 1);
+      const rootPosix = normalize(toPosix(root.trim()));
+      if (!isAbsolute(rootPosix)) continue;
+      const prefix = `${rootPosix.replace(/\/+$/, '')}/`;
+      if (raw.toLowerCase().startsWith(prefix.toLowerCase())) {
+        relative = raw.slice(prefix.length);
         break;
       }
     }

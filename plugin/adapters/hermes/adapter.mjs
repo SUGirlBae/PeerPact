@@ -4,6 +4,15 @@
 import { pathToFileURL } from 'node:url';
 import { buildAgentCommand, dispatchAgent, renderHostConfig } from '../../scripts/agent-dispatch.mjs';
 
+export const HERMES_CAPABILITIES = Object.freeze({
+  id: 'hermes',
+  agentKey: 'hermes',
+  consumer: 'hermes',
+  hook_events: Object.freeze(['pre_llm_call']),
+  supports_roles: true,
+  supports_checkpoints: true,
+});
+
 export function buildHermesCommand(request, options = {}) {
   return buildAgentCommand('hermes', request, options);
 }

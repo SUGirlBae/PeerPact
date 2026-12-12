@@ -17,12 +17,17 @@
     "antigravity": {
       "id": "agy",
       "display_name": "Google Antigravity",
+      "consumer": "agy",
       "transports": ["http", "stdio", "conversation-service"],
+      "hook_events": ["SessionStart", "PreInvocation", "Stop"],
+      "supports_roles": true,
+      "supports_checkpoints": true,
       "config_paths": {
         "mcp": "plugin/mcp_config.json",
         "hooks": "plugin/hooks.json",
         "rules": "plugin/rules/AGENTS.md",
-        "skill": "plugin/skills/peerpact/SKILL.md"
+        "skill": "plugin/skills/peerpact/SKILL.md",
+        "host_plugin_dir": "~/.gemini/config/plugins/peerpact"
       },
       "cli": {
         "binary": "agy",
@@ -32,7 +37,11 @@
     "qoder": {
       "id": "qodercli",
       "display_name": "Qoder CLI / IDE",
+      "consumer": "qoder",
       "transports": ["stdio", "http"],
+      "hook_events": ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"],
+      "supports_roles": true,
+      "supports_checkpoints": true,
       "config_paths": {
         "mcp": "plugin/adapters/qoder/mcp.json",
         "hooks": "plugin/adapters/qoder/hooks.json",
@@ -58,11 +67,17 @@
     "codex": {
       "id": "codex",
       "display_name": "OpenAI Codex CLI",
+      "consumer": "codex",
       "transports": ["stdio", "http"],
+      "hook_events": ["SessionStart", "UserPromptSubmit", "Stop"],
+      "supports_roles": true,
+      "supports_checkpoints": true,
       "config_paths": {
         "mcp": "plugin/adapters/codex/config.toml",
+        "hooks": "plugin/adapters/codex/hooks.json",
         "adapter": "plugin/adapters/codex/adapter.mjs",
-        "host_user_config": "~/.codex/config.toml"
+        "host_user_config": "~/.codex/config.toml",
+        "host_user_hooks": "~/.codex/hooks.json"
       },
       "cli": {
         "binary": "codex",
@@ -72,11 +87,16 @@
     "claude-code": {
       "id": "claude",
       "display_name": "Claude Code",
+      "consumer": "claude",
       "transports": ["http", "stdio"],
+      "hook_events": ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"],
+      "supports_roles": true,
+      "supports_checkpoints": true,
       "config_paths": {
         "mcp": "plugin/adapters/claude-code/.mcp.json",
         "hooks": "plugin/adapters/claude-code/hooks.json",
         "adapter": "plugin/adapters/claude-code/adapter.mjs",
+        "host_user_settings": "~/.claude/settings.json",
         "host_project_mcp": ".mcp.json"
       },
       "cli": {
@@ -87,7 +107,11 @@
     "qwen-code": {
       "id": "qwen",
       "display_name": "Qwen Code",
+      "consumer": "qwen",
       "transports": ["stdio", "http"],
+      "hook_events": ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"],
+      "supports_roles": true,
+      "supports_checkpoints": true,
       "config_paths": {
         "settings": "plugin/adapters/qwen-code/settings.json",
         "adapter": "plugin/adapters/qwen-code/adapter.mjs",
@@ -101,7 +125,11 @@
     "deepseek": {
       "id": "deepseek",
       "display_name": "DeepSeek Tool Harness",
+      "consumer": "deepseek",
       "transports": ["rest", "stdio"],
+      "hook_events": ["pre_turn_drain", "post_loop_handoff"],
+      "supports_roles": true,
+      "supports_checkpoints": true,
       "config_paths": {
         "tools_schema": "plugin/adapters/deepseek/tools-openai.json",
         "adapter": "plugin/adapters/deepseek/adapter.mjs"
@@ -114,11 +142,17 @@
     "hermes": {
       "id": "hermes",
       "display_name": "Hermes Agent",
+      "consumer": "hermes",
       "transports": ["stdio", "http", "rest"],
+      "hook_events": ["pre_llm_call"],
+      "supports_roles": true,
+      "supports_checkpoints": true,
       "config_paths": {
         "skill": "plugin/adapters/hermes/SKILL.md",
         "mcp": "plugin/adapters/hermes/mcp_config.json",
-        "adapter": "plugin/adapters/hermes/adapter.mjs"
+        "hooks": "plugin/adapters/hermes/hooks.yaml",
+        "adapter": "plugin/adapters/hermes/adapter.mjs",
+        "host_user_config": "~/.hermes/config.yaml"
       },
       "cli": {
         "binary": "hermes",

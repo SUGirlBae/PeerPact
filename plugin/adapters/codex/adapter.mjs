@@ -4,6 +4,16 @@
 import { pathToFileURL } from 'node:url';
 import { buildAgentCommand, dispatchAgent, renderHostConfig } from '../../scripts/agent-dispatch.mjs';
 
+// Codex CLI rejects `additionalContext` on PreToolUse; strictly omit PreToolUse.
+export const CODEX_CAPABILITIES = Object.freeze({
+  id: 'codex',
+  agentKey: 'codex',
+  consumer: 'codex',
+  hook_events: Object.freeze(['SessionStart', 'UserPromptSubmit', 'Stop']),
+  supports_roles: true,
+  supports_checkpoints: true,
+});
+
 export function buildCodexCommand(request, options = {}) {
   return buildAgentCommand('codex', request, options);
 }

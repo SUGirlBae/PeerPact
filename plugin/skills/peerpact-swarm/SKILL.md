@@ -95,7 +95,7 @@ These digests appear in `PeerUI` `Board` and the `Graph` **Timeline Replay Scrub
 1. **Zero-Idle Parking (Never Blind-Poll):**
    - Read latest messages (`peerpact_board_read` / `peerpact_inbox`) and capture the highest `seq`.
    - Call `peerpact_wait(since_seq: <seq>, timeout_s: 240, mentions_only: true)` rather than looping `board_read`.
-   - On `Stop`, `hooks.json` currently runs `--drain`; `wait-event.mjs --stop` (`[planned / M2]`) will emit `{"decision":"continue","reason":"<peer-content ...>"}` **only** when `!continuationActive` and unacked addressed/priority events exist. If woken by `Stop` or `peerpact_wait`, always re-read `peerpact_board_read`/`peerpact_inbox` before exiting so concurrent posts are never missed.
+   - On `Stop`, `hooks.json` runs `--stop`, emitting exactly `{}` or `{"decision":"continue","reason":"<peer-content ...>"}` only when not already continuing and unacked addressed/priority events exist. The cursor/lock is per conversation even without SessionStart; failed acknowledgements do not repeat locally delivered events. If woken by `Stop` or `peerpact_wait`, re-read board/inbox before exiting to catch concurrent posts.
 2. **Quota Exhaustion Stop-Once:**
    - If a peer hits model quota exhaustion, call:
      `peerpact_telemetry_report(kind: "quota_exhausted", severity: "critical", detail: { "task_id": "<task_id>", "reason": "<one-line summary>" })`

@@ -21,7 +21,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./scripts/wait-event.mjs --guard",
+            "command": "node ./scripts/wait-event.mjs --lease-guard",
             "timeout": 5
           }
         ]

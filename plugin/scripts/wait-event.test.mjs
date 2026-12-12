@@ -534,11 +534,14 @@ test('arm_sends_json_content_type_and_valid_json_body', async () => {
       { port: server.port, host: '127.0.0.1', env: { PEERPACT_CONTROL_TOKEN: '' } },
     );
     assert.deepEqual(out, {});
-    assert.equal(seen.length, 1);
-    assert.equal(seen[0].method, 'POST');
-    assert.equal(seen[0].url, '/v1/events/arm');
-    assert.equal(seen[0].contentType, 'application/json');
-    assert.deepEqual(JSON.parse(seen[0].body), {});
+    const armRequests = seen.filter((request) => request.url === '/v1/events/arm');
+    assert.equal(armRequests.length, 1);
+    assert.equal(armRequests[0].method, 'POST');
+    assert.equal(armRequests[0].contentType, 'application/json');
+    assert.deepEqual(JSON.parse(armRequests[0].body), {});
+    assert.deepEqual(seen.map((request) => request.url).sort(), [
+      '/v1/deck', '/v1/events/arm', '/v1/tools/peerpact_board_read',
+    ]);
   } finally {
     await server.close();
   }
@@ -789,12 +792,16 @@ test('wait_event_sends_bearer_token_from_env_and_control_token_file', async () =
     );
     assert.equal(blockOut.seq, 4);
 
-    assert.equal(seen[0].url, '/v1/events/arm');
-    assert.equal(seen[0].auth, 'Bearer env-token-value');
-    assert.equal(seen[1].url, '/v1/events/pending?cursor=auto&consumer=hook');
-    assert.equal(seen[1].auth, 'Bearer file-token-value');
-    assert.equal(seen[2].url, '/v1/events/ack');
-    assert.equal(seen[2].auth, 'Bearer file-token-value');
+    const armRequest = seen.find((request) => request.url === '/v1/events/arm');
+    assert.equal(armRequest.auth, 'Bearer env-token-value');
+    for (const request of seen.filter((request) => request.url === '/v1/deck' || request.url === '/v1/tools/peerpact_board_read')) {
+      assert.equal(request.auth, 'Bearer env-token-value', `SessionStart auth for ${request.url}`);
+    }
+    const drainRequest = seen.find((request) => request.url === '/v1/events/pending?cursor=auto&consumer=hook');
+    assert.equal(drainRequest.auth, 'Bearer file-token-value');
+    const ackRequest = seen.find((request) => request.url === '/v1/events/ack');
+    assert.equal(ackRequest.auth, 'Bearer file-token-value');
+    assert.equal(seen.length, 6);
     const blockReq = seen.find((r) => r.url.startsWith('/v1/events/next'));
     assert.equal(blockReq.auth, 'Bearer file-token-value');
 

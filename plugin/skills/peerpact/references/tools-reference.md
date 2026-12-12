@@ -139,7 +139,7 @@ Keep the two tag systems distinct — they serve different scopes and use differ
 | **Regex & Cap** | `^[a-z0-9_-]{1,32}$` (ASCII lowercase only), max `16` tags per message | `^[a-z0-9][a-z0-9_:-]{0,31}$` (normalized ASCII lowercase only), max `16` tags per `(project_id, fingerprint)` |
 | **Storage & Sync** | `messages.body_json.tags` (`PeerFrame::Board`) | `local_device` KV (`member_tags.<project_id>.<fp>`, `local_member_tags.<project_id>`), synced via `PeerFrame::MemberTags` -> `FrameKind::Telemetry` |
 | **Authority Split** | Message author | **`self_tags`** (peer-authoritative via `PeerFrame::MemberTags`) vs **`local_tags`** (local coordinator annotations on a peer) vs **`tags`** (effective merged sorted deduplicated list) |
-| **Board Mention** | Filtered via `tag: "..."` | Mentioned via **`@tag:<tag>`** in `peerpact_board_post`, `peerpact_wait`, and `peerpact_inbox` (live M1); `coldstart-daemon.mjs` `@tag:` matching is `[planned / M2]` |
+| **Board Mention** | Filtered via `tag: "..."` | Mentioned via **`@tag:<tag>`** in `peerpact_board_post`, `peerpact_wait`, and `peerpact_inbox` (live M1); `coldstart-daemon.mjs` also matches `@tag:` from effective local/deck tags |
 
 ---
 
@@ -151,14 +151,14 @@ Middleware `guard_control_request` validates in order: `Host` loopback (`403 for
 
 | Method & Path | Consumer | Purpose |
 |---|---|---|
-| `POST /mcp` | `mcp-stdio-bridge.mjs` & `peerpact-node mcp-stdio --connect http://127.0.0.1:8787/mcp` *(4 checked-in configs live: `qoder`/`codex`/`qwen-code`/`hermes` via `mcp-stdio-bridge.mjs`; `claude-code/.mcp.json` & Antigravity `plugin/mcp_config.json` `[planned / M2]` use unauthenticated HTTP today; `claude-code/adapter.mjs --render-config` itself parses only `--http` and `--wsl`/`--linux`, emitting `mcp-stdio-bridge.mjs` on `win32` only and bare `["mcp-stdio"]` on Linux/WSL — on Linux/WSL edit rendered `args` to `["mcp-stdio", "--connect", "http://127.0.0.1:8787/mcp"]` or pass `--mcp-config` pointing to `mcp-stdio-bridge.mjs` since bare `mcp-stdio` ignores `PEERPACT_MCP_URL`, sets `control_token = None`, and runs an isolated embedded `Node`)* | Streamable HTTP JSON-RPC 2.0 MCP endpoint |
+| `POST /mcp` | Authenticated `mcp-stdio-bridge.mjs` (all checked-in MCP host configs), or `peerpact-node mcp-stdio --connect http://127.0.0.1:8787/mcp` | Streamable HTTP JSON-RPC 2.0 MCP endpoint; bare `mcp-stdio` starts a separate embedded node |
 | `POST /v1/events/arm` | `wait-event.mjs --arm` | Mark session hook ready |
-| `GET /v1/events/pending` | `wait-event.mjs --drain` *(live)* / `--stop` *(`[planned / M2]`)* | Read unacked events (`?since=N` or `?cursor=auto&consumer=<name>`) |
+| `GET /v1/events/pending` | `wait-event.mjs --drain` / `--stop` | Read unacked events (`?since=N` or `?cursor=auto&consumer=<name>`) |
 | `GET /v1/events/next` | `coldstart-daemon.mjs`, `--block` | Long-poll (`?since=N&timeout=240`) |
 | `POST /v1/events/ack` | Hooks & daemon (`PEERPACT_ACK_CURSOR`) | Monotonic `MAX` cursor checkpoint (`{ seq, consumer }`) |
 | `GET /v1/tools` | REST adapters (`deepseek/adapter.mjs`) | List all 50 tool schemas |
 | `POST /v1/tools/:name` | REST adapters, `PeerUI` proxy | Invoke any `peerpact_*` tool directly |
-| `GET /v1/deck` | `PeerUI` *(live)*, `PreToolUse --lease-guard` *(`[planned / M2]`)* | Full control-deck snapshot (`project_id` query): `local_node`, `peers`, `channels`, `goals`, `workflows`, `tasks`, `leases`, `board_messages`, `boost_sessions`, `telemetry_events`, `graph`, `pending_events`, `dropped_events`, `audit_tail` |
+| `GET /v1/deck` | `PeerUI`, `PreToolUse --lease-guard`, SessionStart digest | Full control-deck snapshot (`project_id` query): `local_node`, `peers`, `channels`, `goals`, `workflows`, `tasks`, `leases`, `board_messages`, `boost_sessions`, `telemetry_events`, `graph`, `pending_events`, `dropped_events`, `audit_tail` |
 | `GET /v1/graph` | Operators / `PeerUI` `Graph` tab *(`[planned / M4]`)* | Live M1 `GraphSnapshot` (`?project_id=&window_ms=&limit=`): `nodes`, `groups` (`channels`, `tags`, `roles`, `goals`), `edges` (12 kinds), chronological `flows`, `stats` |
 | `POST /v1/members/tags` | Operators / `PeerUI` tag editor *(`[planned / M4]`)* | Live M1 self or local coordinator peer tag editor (`{ project_id?, fingerprint?, tags?, add?, remove?, sync? }`; pass `"sync": false` to edit self tags locally while killed) |
 
@@ -226,13 +226,17 @@ Middleware `guard_control_request` validates in order: `Host` loopback (`403 for
 | `PEERPACT_RELAY_URL` / `PEERPACT_RELAY_TOKEN` | empty | Self-hosted relay URL and optional `/v1/relay/*` shared Bearer token |
 | `PEERPACT_PUBLIC_ENDPOINT` | empty | Default `host:port` embedded by `peerpact_auth_export` |
 | `PEERPACT_LOCAL_NAME` / `PEERPACT_LOCAL_FP` / `PEERPACT_LOCAL_ROLE` | empty | Local alias, fingerprint, and local-only role override for `@` wakeup matching |
-| `PEERPACT_LOCAL_TAGS` *(`[planned / M2]`)* | empty | Planned comma-separated local member tags for `coldstart-daemon.mjs` `@tag:` wakeup matching *(unread in current Rust/JS runtime)* |
+| `PEERPACT_LOCAL_TAGS` | empty | Comma-separated local member tags for cold-start `@tag:` wakeup matching |
+| `PEERPACT_LOCAL_GROUP` | empty | Local worker group; `@name` addresses `name` and numbered `name-N` workers |
 | `PEERPACT_SUBSCRIBED_CHANNELS` | empty | Comma-separated fallback channels for `@#<ch>` wakeup |
 | `PEERPACT_COLDSTART` | `on` (`"off"` disables) | Master switch for `coldstart-daemon.mjs` |
 | `PEERPACT_AGENT_ADAPTER` / `PEERPACT_COLDSTART_CLI` | empty | Wakeup adapter (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`) |
 | `PEERPACT_COLDSTART_ACTIVE_CHECK` | `require` (`best-effort`\|`off`) | Gate (d) active-conversation check policy |
 | `PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS` | `600_000` (10m) | Optional shorter per-peer cooldown for active workflow kinds (never raises `20/24h`) |
 | `PEERPACT_CURSOR_FILE` / `PEERPACT_ACK_CURSOR` | empty / `0` | Persistent local cold-start cursor file & node ack flag |
+| `PEERPACT_LOCK_DIR` | data directory or OS temporary directory | Shared per-adapter CLI mutex directory; abandoned ownership requires manual recovery |
+| `PEERPACT_SESSION_DIGEST` | on | `off` skips SessionStart deck digest; independent capsule fetch remains enabled |
+| `PEERPACT_LEASE_GUARD` | advisory | `deny` blocks detected foreign-lease conflicts; `off` disables the advisory guard |
 | `PEERPACT_MCP_CONFIG` | empty | Explicit `--mcp-config` path passed to `qodercli` / `claude` |
 | `PEERPACT_MAINTENANCE_INTERVAL_S` | `30` | Background `workflow::maintenance_tick` interval |
 | `PEERPACT_RECLAIM_EXPIRED_LEASES` | empty (`1`/`true`/`on`) | Immediately reclaim active tasks when advisory leases expire |

@@ -7,6 +7,14 @@ import { buildAgentCommand, dispatchAgent, renderHostConfig } from '../../script
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CLAUDE_MCP_CONFIG = path.join(HERE, '.mcp.json');
+export const CLAUDE_CAPABILITIES = Object.freeze({
+  id: 'claude',
+  agentKey: 'claude-code',
+  consumer: 'claude',
+  hook_events: Object.freeze(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop']),
+  supports_roles: true,
+  supports_checkpoints: true,
+});
 
 export function buildClaudeCommand(request, options = {}) {
   return buildAgentCommand('claude', request, options);

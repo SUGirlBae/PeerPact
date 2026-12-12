@@ -39,9 +39,12 @@
 // The authoritative copy lands in the node's `audit_log` table; this is the
 // host-side mirror for a daemon that has no database handle of its own.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import http from 'node:http';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { spawn as nodeSpawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -83,12 +86,17 @@ export const PRIORITY_KINDS = Object.freeze([
   'task.reclaimable',
   'task.reassigned',
   'task.submitted',
+  'task.verified',
   'task.rejected',
+  'task.stalled',
   'boost.request',
   'boost.round',
+  'boost.concluded',
+  'boost.budget_exhausted',
   'goal.created',
   'goal.updated',
   'goal.assigned',
+  'workflow.stalled',
   'git.sync',
 ]);
 
@@ -97,6 +105,8 @@ const ACTIVE_WORKFLOW_KINDS = new Set([
   'task.claim_conflict',
   'task.reclaimable',
   'task.reassigned',
+  'task.stalled',
+  'workflow.stalled',
 ]);
 
 function isActiveWorkflowKind(kind) {
@@ -139,6 +149,99 @@ export const AGY_TIMEOUT_MS = 10 * 60 * 1000;
 
 const DEFAULT_PORT = 8787;
 const DEFAULT_HOST = '127.0.0.1';
+const runOnceLockStorage = new AsyncLocalStorage();
+
+/** Resolve the shared, per-adapter CLI mutex path. */
+export function cliLockPath(adapter, options = {}) {
+  const env = options.env ?? process.env;
+  const kind = (normalizeAdapterName(adapter) || 'cli').replace(/[^a-z0-9_-]/gi, '_');
+  const dir = firstString(options.lockDir, env && env.PEERPACT_LOCK_DIR,
+    options.dataDir, env && env.PEERPACT_DATA_DIR) || os.tmpdir();
+  return path.join(dir, `peerpact-coldstart-${kind}.lock`);
+}
+
+/** A permission-denied PID probe still means that a process exists. */
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+/** Inspect without deleting; malformed/incomplete writes fail closed. */
+export function inspectCliLock(adapter, options = {}) {
+  const lockPath = cliLockPath(adapter, options);
+  let holder;
+  try {
+    holder = JSON.parse(readFileSync(lockPath, 'utf8'));
+  } catch (error) {
+    return { locked: error?.code !== 'ENOENT', stale: false, lockPath, holder: null };
+  }
+  if (!Number.isInteger(holder?.pid) || holder.pid <= 0 || !Number.isFinite(holder?.ts)) {
+    return { locked: true, stale: false, lockPath, holder: null };
+  }
+  const alive = (options.isPidAlive ?? isPidAlive)(holder.pid);
+  // Daemon death does not prove its spawned CLI has exited. Recovery therefore
+  // requires an operator to verify inactivity and remove the abandoned lock.
+  return { locked: true, stale: !alive, lockPath, holder };
+}
+
+// Serialize acquisition and release: an unlink must never erase a new owner.
+function withCliLockGuard(lockPath, operation) {
+  const guardPath = `${lockPath}.guard`;
+  try {
+    mkdirSync(path.dirname(lockPath), { recursive: true });
+    writeFileSync(guardPath, '', { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    return { acquired: false, lockPath, holder: null, detail: error?.code ?? 'lock-error' };
+  }
+  try {
+    return operation();
+  } finally {
+    try { unlinkSync(guardPath); } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+}
+
+/** Atomically acquire; an abandoned lock requires explicit operator recovery. */
+export function acquireCliLock(adapter, options = {}) {
+  const lockPath = cliLockPath(adapter, options);
+  return withCliLockGuard(lockPath, () => {
+    const status = inspectCliLock(adapter, options);
+    if (status.locked) return {
+      acquired: false, lockPath, holder: status.holder,
+      detail: status.stale ? 'cli-lock-owner-dead:manual-recovery-required' : undefined,
+    };
+    const holder = {
+      pid: process.pid,
+      ts: typeof options.now === 'function' ? options.now() : Date.now(),
+      token: randomUUID(),
+    };
+    try {
+      writeFileSync(lockPath, `${JSON.stringify(holder)}\n`, { flag: 'wx', mode: 0o600 });
+      return { acquired: true, lockPath, ...holder, holder };
+    } catch (error) {
+      return { acquired: false, lockPath, holder: status.holder, detail: error?.code ?? 'lock-error' };
+    }
+  });
+}
+
+/** Release only the matching acquisition, not another lock by the same PID. */
+export function releaseCliLock(lockPath, expected) {
+  if (!lockPath || !expected?.token) return;
+  withCliLockGuard(lockPath, () => {
+    try {
+      const holder = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (holder?.pid === expected.pid && holder?.token === expected.token) unlinkSync(lockPath);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  });
+}
 
 // The frame is the data boundary, so the sentence above it says what the block
 // is before the model reads it. It is framing, not a peer instruction, and it is
@@ -297,6 +400,18 @@ export function shouldWake(event, options = {}) {
   if (localTags.length > 0) {
     const hit = tagMentionsOf(mentionTokens).find((tag) => localTags.includes(tag));
     if (hit !== undefined) return { wake: true, reason: `mention:@tag:${hit}`, kind };
+  }
+
+  const localGroup = firstString(env && env.PEERPACT_LOCAL_GROUP).toLowerCase();
+  if (localGroup !== '') {
+    for (const token of mentionTokens) {
+      if (!/^@[a-z0-9_-]+$/.test(token) || token === '@all') continue;
+      const target = token.slice(1);
+      if (localGroup === target || (localGroup.startsWith(`${target}-`)
+        && /^\d+$/.test(localGroup.slice(target.length + 1)))) {
+        return { wake: true, reason: `mention:@${target}`, kind };
+      }
+    }
   }
 
   const bareChannel = bareChannelOf(ev);
@@ -537,6 +652,17 @@ export function activeCheckMode(env = process.env) {
  */
 export async function activeConversationState(transport, options = {}) {
   if (!transport || transport.kind !== 'conversation-service') {
+    const kind = normalizeAdapterName(transport?.kind);
+    if (SUPPORTED_ADAPTERS.includes(kind)) {
+      const lock = inspectCliLock(kind, options);
+      if (lock.locked || existsSync(`${lock.lockPath}.guard`)) {
+        return {
+          state: 'working',
+          detail: lock.stale ? `cli-lock:${kind}:owner-dead:manual-recovery-required`
+            : `cli-lock:${kind}:pid=${lock.holder?.pid ?? 'unknown'}`,
+        };
+      }
+    }
     return { state: 'idle', detail: 'no-host-rpc' };
   }
   const path = typeof options.path === 'string' && options.path !== ''
@@ -630,8 +756,23 @@ function preambleForKind(kind) {
   if (kind.startsWith('goal.')) {
     return `${PROMPT_PREAMBLE} Workflow goal event (${kind}) — coordinate via peerpact_goal_list / peerpact_workflow_status.`;
   }
+  if (kind === 'task.submitted') {
+    return `${PROMPT_PREAMBLE} Task verification gate (${kind}) — inspect submitted evidence and verify via peerpact_task_verify (verdict approve or request_changes); do not edit author owned_paths.`;
+  }
+  if (['task.stalled', 'workflow.stalled', 'task.reclaimable', 'task.reassigned'].includes(kind)) {
+    return `${PROMPT_PREAMBLE} Stall/reclaim event (${kind}) — diagnose blocker or claim cleanly, acquire lease before editing, and avoid repeating stall alerts.`;
+  }
+  if (kind === 'task.verified' || kind === 'task.rejected') {
+    return `${PROMPT_PREAMBLE} Task gate outcome (${kind}) — inspect verdict/findings, unblock downstream tasks, or address requested changes with evidence.`;
+  }
   if (kind.startsWith('task.')) {
-    return `${PROMPT_PREAMBLE} Task lifecycle event (${kind}) — inspect contract, acquire lease before editing, and report evidence.`;
+    return `${PROMPT_PREAMBLE} Task lifecycle event (${kind}) — inspect contract, call peerpact_lease_acquire before editing, and report [checkpoint]/[done]/[stall] with evidence.`;
+  }
+  if (kind === 'boost.budget_exhausted') {
+    return `${PROMPT_PREAMBLE} Boost budget exhausted (${kind}) — conclude via peerpact_boost_conclude with residual_risks; never extend max_rounds or turn_budget.`;
+  }
+  if (kind === 'boost.concluded') {
+    return `${PROMPT_PREAMBLE} Boost concluded (${kind}) — review conclusion and residual_risks via peerpact_workflow_status.`;
   }
   if (kind.startsWith('boost.')) {
     return `${PROMPT_PREAMBLE} Bounded boost event (${kind}) — respond concisely within max_rounds/turn_budget.`;
@@ -737,35 +878,115 @@ export function buildAdapterCommand(adapter, request, options = {}) {
  * @returns {Promise<{ ok: boolean, reason: string, status: number, detail?: string }>} Outcome.
  */
 export async function dispatchAdapter(transport, request, options = {}) {
-  const kind = transport && typeof transport.kind === 'string' ? transport.kind : '';
+  const kind = normalizeAdapterName(transport && typeof transport.kind === 'string' ? transport.kind : '');
   const cmd = buildAdapterCommand(kind, request, {
     ...options,
     mcpConfig: firstString(options.mcpConfig, transport && transport.mcpConfig),
   });
   if (!cmd.ok) return { ok: false, reason: cmd.reason, status: 0 };
 
-  if (typeof options.spawn === 'function') {
-    const result = await runCommand([cmd.binary, ...cmd.args], {
-      spawn: options.spawn,
-      timeoutMs: positiveInt(options.timeoutMs, AGY_TIMEOUT_MS),
-    });
-    if (result.code === 0) return { ok: true, reason: 'created', status: 0 };
-    return {
-      ok: false,
-      reason: result.timedOut ? 'cli-timeout' : 'cli-failed',
-      status: result.code,
-      detail: truncate(firstLine(result.stderr), 200),
-    };
+  const context = runOnceLockStorage.getStore();
+  const nested = context?.lockPath === cliLockPath(kind, options) ? context : null;
+  let lock = null;
+  if (options.useLock !== false && activeCheckMode(options.env ?? process.env) !== 'off') {
+    if (nested?.dispatching) return { ok: false, reason: 'conversation-working', status: 0 };
+    if (!nested) {
+      lock = acquireCliLock(kind, options);
+      if (!lock.acquired) return { ok: false, reason: 'conversation-working', status: 0, detail: lock.detail };
+    } else nested.dispatching = true;
   }
 
-  return dispatchAgent(
-    { kind, mcpConfig: firstString(options.mcpConfig, transport && transport.mcpConfig) },
-    request,
-    {
-      ...options,
-      timeoutMs: positiveInt(options.timeoutMs, AGY_TIMEOUT_MS),
-    },
-  );
+  const owner = nested ?? lock;
+  const confirmedClose = () => {
+    if (!owner) return;
+    owner.childClosed = true;
+    try {
+      releaseCliLock(owner.lockPath, owner);
+      owner.retainUntilClose = false;
+      owner.dispatching = false;
+    } catch (error) {
+      process.stderr.write(`${JSON.stringify({ event: 'coldstart.lock-release-failed', detail: messageOf(error) })}\n`);
+    }
+  };
+  try {
+    if (typeof options.spawn === 'function') {
+      if (owner) owner.childClosed = false;
+      const result = await runCommand([cmd.binary, ...cmd.args], {
+        spawn: options.spawn,
+        timeoutMs: positiveInt(options.timeoutMs, AGY_TIMEOUT_MS),
+        onClose: confirmedClose,
+      });
+      const retainLock = result.terminationUncertain && owner && !owner.childClosed;
+      if (retainLock) owner.retainUntilClose = true;
+      if (result.code === 0) return { ok: true, reason: 'created', status: 0 };
+      return {
+        ok: false,
+        reason: retainLock
+          ? 'cli-timeout-lock-retained'
+          : (result.timedOut ? 'cli-timeout' : 'cli-failed'),
+        status: result.code,
+        detail: retainLock
+          ? 'CLI termination unconfirmed; mutex retained until close. Manual recovery requires verifying the child has stopped.'
+          : truncate(firstLine(result.stderr), 200),
+      };
+    }
+
+    let invoked = false;
+    let spawnedChild = false;
+    if (owner) owner.childClosed = false;
+    const execFile = (binary, args, settings, callback) => {
+      let callbackSeen = false;
+      let deadline;
+      const forward = (...values) => {
+        if (callbackSeen) return;
+        callbackSeen = true;
+        if (deadline !== undefined) clearTimeout(deadline);
+        callback(...values);
+      };
+      // Keep dispatchAgent's executable resolver, env/cwd and output cap intact.
+      const execute = typeof options.execFile === 'function' ? options.execFile : nodeExecFile;
+      const child = execute(binary, args, settings, forward);
+      invoked = true;
+      spawnedChild = child?.pid !== undefined && child.pid !== null;
+      if (child && typeof child.prependOnceListener === 'function') child.prependOnceListener('close', confirmedClose);
+      else if (child && typeof child.once === 'function') child.once('close', confirmedClose);
+      else if (child && typeof child.on === 'function') {
+        let closeSeen = false;
+        child.on('close', () => {
+          if (closeSeen) return;
+          closeSeen = true;
+          confirmedClose();
+        });
+      }
+      if (!callbackSeen) {
+        deadline = setTimeout(() => forward(Object.assign(new Error('CLI deadline exceeded'), {
+          code: -1, killed: true, signal: 'SIGTERM',
+        })), positiveInt(settings.timeout, AGY_TIMEOUT_MS));
+      }
+      return child;
+    };
+    const result = await dispatchAgent(
+      { kind, mcpConfig: firstString(options.mcpConfig, transport && transport.mcpConfig) },
+      request,
+      {
+        ...options,
+        execFile,
+        timeoutMs: positiveInt(options.timeoutMs, AGY_TIMEOUT_MS),
+      },
+    );
+    if (invoked && spawnedChild && owner && !owner.childClosed) {
+      owner.retainUntilClose = true;
+      return {
+        ...result, ok: false,
+        reason: 'cli-termination-unconfirmed-lock-retained',
+        detail: 'CLI termination unconfirmed; mutex retained until close. Manual recovery requires verifying the child has stopped.',
+      };
+    }
+    return result;
+  } finally {
+    if (lock?.acquired && !lock.retainUntilClose) releaseCliLock(lock.lockPath, lock);
+    if (nested && !nested.retainUntilClose) nested.dispatching = false;
+  }
 }
 
 /**
@@ -789,8 +1010,8 @@ export async function dispatchAgy(request, options = {}) {
  *
  * Order is part of the design: availability and the working-conversation check
  * run before the limiter, so a no-op that never had a chance of waking anything
- * does not spend the peer's budget. Nothing here throws; every failure becomes a
- * `status` a caller can log and a supervisor can alert on.
+ * does not spend the peer's budget. Transport failures become status values;
+ * exceptions from injected collaborators propagate after releasing the mutex.
  *
  * @param {{ event?: unknown, env?: Record<string, string | undefined>, limiter?: ColdstartLimiter,
  *   transport?: object, identity?: object, dryRun?: boolean, dispatch?: Function,
@@ -816,7 +1037,8 @@ export async function runOnce(options = {}) {
   }
 
   const mode = activeCheckMode(env);
-  if (transport.kind === 'conversation-service' && mode !== 'off') {
+  const isCliAdapter = SUPPORTED_ADAPTERS.includes(normalizeAdapterName(transport.kind));
+  if ((transport.kind === 'conversation-service' || isCliAdapter) && mode !== 'off') {
     const check = typeof options.activeCheck === 'function'
       ? options.activeCheck
       : activeConversationState;
@@ -875,39 +1097,55 @@ export async function runOnce(options = {}) {
     };
   }
 
-  const permit = limiter.tryAcquire(peer, limiter.now(), checkOptions);
-  if (!permit.allowed) {
+  let lock = null;
+  if (isCliAdapter && mode !== 'off' && options.useLock !== false) {
+    lock = acquireCliLock(transport.kind, { ...options, env });
+    if (!lock.acquired) {
+      return { status: 'skipped', reason: 'conversation-working', kind: decision.kind, detail: lock.detail };
+    }
+  }
+  const executeWake = async () => {
+    const permit = limiter.tryAcquire(peer, limiter.now(), checkOptions);
+    if (!permit.allowed) {
+      return {
+        status: 'skipped',
+        reason: permit.reason,
+        kind: decision.kind,
+        peer,
+        retryAfterMs: permit.retryAfterMs,
+      };
+    }
+
+    let result;
+    if (transport.kind === 'conversation-service') {
+      const dispatch = typeof options.dispatch === 'function' ? options.dispatch : dispatchWake;
+      result = await dispatch(request, options);
+    } else if (transport.kind === 'agy' && typeof options.dispatchAgy === 'function') {
+      result = await options.dispatchAgy(request, options);
+    } else if (typeof options.dispatchAdapter === 'function') {
+      result = await options.dispatchAdapter(transport, request, options);
+    } else if (typeof options.dispatch === 'function') {
+      result = await options.dispatch(request, options);
+    } else {
+      result = await dispatchAdapter(transport, request, options);
+    }
+
+    const base = { kind: decision.kind, peer, seq: sequenceOf(event) };
+    if (result && result.ok) return { status: 'woken', reason: result.reason, ...base, detail: undefined };
     return {
-      status: 'skipped',
-      reason: permit.reason,
-      kind: decision.kind,
-      peer,
-      retryAfterMs: permit.retryAfterMs,
+      status: 'failed',
+      reason: result ? result.reason : 'no-result',
+      ...base,
+      detail: result ? result.detail : undefined,
     };
-  }
-
-  let result;
-  if (transport.kind === 'conversation-service') {
-    const dispatch = typeof options.dispatch === 'function' ? options.dispatch : dispatchWake;
-    result = await dispatch(request, options);
-  } else if (transport.kind === 'agy' && typeof options.dispatchAgy === 'function') {
-    result = await options.dispatchAgy(request, options);
-  } else if (typeof options.dispatchAdapter === 'function') {
-    result = await options.dispatchAdapter(transport, request, options);
-  } else if (typeof options.dispatch === 'function') {
-    result = await options.dispatch(request, options);
-  } else {
-    result = await dispatchAdapter(transport, request, options);
-  }
-
-  const base = { kind: decision.kind, peer, seq: sequenceOf(event) };
-  if (result && result.ok) return { status: 'woken', reason: result.reason, ...base, detail: undefined };
-  return {
-    status: 'failed',
-    reason: result ? result.reason : 'no-result',
-    ...base,
-    detail: result ? result.detail : undefined,
   };
+  try {
+    return lock
+      ? await runOnceLockStorage.run(Object.assign(lock, { dispatching: false }), executeWake)
+      : await executeWake();
+  } finally {
+    if (lock?.acquired && !lock.retainUntilClose) releaseCliLock(lock.lockPath, lock);
+  }
 }
 
 /**
@@ -1426,6 +1664,8 @@ function runCommand(argv, options) {
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timedOut = false;
+    let closed = false;
     let child;
     let timer;
 
@@ -1437,15 +1677,16 @@ function runCommand(argv, options) {
     };
 
     timer = setTimeout(() => {
+      timedOut = true;
       if (child && typeof child.kill === 'function') {
         try {
           child.kill('SIGKILL');
-        } catch {
-          // A child that has already exited cannot be killed; the close handler
-          // will settle this promise, and the timeout result below is a fallback.
+        } catch (error) {
+          stderr = `${stderr}\n${messageOf(error)}`;
         }
       }
-      finish({ code: -1, stdout, stderr, timedOut: true });
+      // Return at the deadline, but a kill request is not proof of termination.
+      finish({ code: -1, stdout, stderr, timedOut: true, terminationUncertain: !closed });
     }, timeoutMs);
 
     try {
@@ -1470,10 +1711,13 @@ function runCommand(argv, options) {
       });
     }
     child.on('error', (error) => {
-      finish({ code: -1, stdout, stderr: messageOf(error), timedOut: false });
+      // Failed kill/IPC errors do not establish that a spawned child exited.
+      stderr = `${stderr}\n${messageOf(error)}`;
     });
     child.on('close', (code) => {
-      finish({ code: typeof code === 'number' ? code : -1, stdout, stderr, timedOut: false });
+      closed = true;
+      if (typeof options.onClose === 'function') options.onClose();
+      finish({ code: typeof code === 'number' ? code : -1, stdout, stderr, timedOut });
     });
   });
 }

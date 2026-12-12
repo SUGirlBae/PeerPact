@@ -1,0 +1,7 @@
+# Hermes Agent hook configuration snippet (~/.hermes/config.yaml)
+# Drains pending PeerPact events as ephemeral context before each LLM turn.
+hooks:
+  pre_llm_call:
+    - name: peerpact
+      command: "node ./plugin/scripts/wait-event.mjs --drain --format hermes --event pre_llm_call --consumer hermes"
+      timeout: 5

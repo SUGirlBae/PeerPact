@@ -13,11 +13,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 
 import {
@@ -51,6 +52,7 @@ import {
   shouldWake,
 } from './coldstart-daemon.mjs';
 import { frameWorkerPrompt } from './agent-dispatch.mjs';
+import * as coldstart from './coldstart-daemon.mjs';
 
 const OPEN = '<peer-content ';
 const CLOSE = '</peer-content>';
@@ -1848,4 +1850,333 @@ test('run_loop_handles_401_and_403_cleanly_without_leaking_token', async () => {
       await server.close();
     }
   }
+});
+
+// Cross-process CLI activity and V2 routing regressions.
+test('cli_mutex_reports_live_holders_for_every_adapter_without_spending_budget', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-lock-'));
+  try {
+    for (const kind of SUPPORTED_ADAPTERS) {
+      const lock = coldstart.acquireCliLock(kind, { lockDir });
+      assert.equal(lock.acquired, true, kind);
+      assert.equal((await activeConversationState({ kind }, { lockDir })).state, 'working');
+      const limiter = new ColdstartLimiter();
+      const blocked = await runOnce({
+        event: event({ kind: 'task.propose' }),
+        env: { PEERPACT_AGENT_ADAPTER: kind }, lockDir, limiter,
+        dispatchAdapter: () => assert.fail('a live lock must prevent dispatch'),
+      });
+      assert.equal(blocked.reason, 'conversation-working', kind);
+      assert.equal(limiter.snapshot().day, 0);
+      coldstart.releaseCliLock(lock.lockPath, lock);
+      assert.equal((await activeConversationState({ kind }, { lockDir })).state, 'idle');
+    }
+  } finally { rmSync(lockDir, { recursive: true, force: true }); }
+});
+
+test('cli_mutex_retains_dead_live_and_incomplete_owners_until_explicit_recovery', () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-stale-'));
+  try {
+    const file = coldstart.cliLockPath('qoder', { lockDir });
+    assert.equal(file, path.join(lockDir, 'peerpact-coldstart-qodercli.lock'));
+    writeFileSync(file, JSON.stringify({ pid: 999999, ts: 1, token: 'dead' }));
+    assert.equal(coldstart.acquireCliLock('qodercli', { lockDir, isPidAlive: () => false }).acquired, false,
+      'dead daemon PID cannot prove an orphan CLI child is gone');
+    assert.equal(coldstart.inspectCliLock('qodercli', { lockDir, isPidAlive: () => false }).locked, true);
+    rmSync(file); // Explicit operator recovery, only for this isolated fixture.
+    const recovered = coldstart.acquireCliLock('qodercli', { lockDir });
+    assert.equal(recovered.acquired, true);
+    coldstart.releaseCliLock(file, { ...recovered, token: 'wrong-owner' });
+    assert.equal(existsSync(file), true, 'a stale release cannot remove a replacement lock');
+    coldstart.releaseCliLock(file, recovered);
+    writeFileSync(file, JSON.stringify({ pid: process.pid, ts: 1, token: 'live' }));
+    assert.equal(coldstart.acquireCliLock('qodercli', { lockDir }).acquired, false, 'an old live owner is still running');
+    writeFileSync(file, '');
+    assert.equal(coldstart.acquireCliLock('qodercli', { lockDir }).acquired, false, 'a partial wx write is not a stale owner');
+  } finally { rmSync(lockDir, { recursive: true, force: true }); }
+});
+
+test('cli_mutex_excludes_parallel_run_once_and_releases_after_rejection', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-parallel-'));
+  let finish;
+  const dispatched = new Promise((resolve) => { finish = resolve; });
+  const env = { PEERPACT_AGENT_ADAPTER: 'qwen' };
+  const options = { env, lockDir, event: event({ kind: 'task.propose' }), limiter: new ColdstartLimiter() };
+  const first = runOnce({ ...options, dispatchAdapter: () => dispatched });
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    const other = await runOnce({ ...options, limiter: new ColdstartLimiter(), dispatchAdapter: () => assert.fail('overlap') });
+    assert.equal(other.reason, 'conversation-working');
+    finish({ ok: true, reason: 'created' });
+    assert.equal((await first).status, 'woken');
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+    await assert.rejects(runOnce({ ...options, limiter: new ColdstartLimiter(), dispatchAdapter: async () => { throw new Error('dispatch rejected'); } }), /dispatch rejected/);
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+  } finally {
+    finish({ ok: true, reason: 'created' });
+    await first;
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('cli_mutex_direct_dispatch_excludes_parallel_spawns_and_cleans_up', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-spawn-'));
+  let finish;
+  const request = buildCreateConversationRequest(event({ kind: 'task.propose' }), { env: BASE_ENV });
+  const first = dispatchAdapter({ kind: 'qwen' }, request, {
+    lockDir,
+    spawn: () => ({
+      stdout: { on() {} }, stderr: { on() {} }, kill() {},
+      on(name, callback) { if (name === 'close') finish = () => callback(0); },
+    }),
+  });
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    const second = await dispatchAdapter({ kind: 'qwen' }, request, { lockDir, spawn: () => assert.fail('overlapping spawn') });
+    assert.equal(second.reason, 'conversation-working');
+    finish();
+    assert.equal((await first).ok, true);
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+  } finally {
+    finish?.();
+    await first;
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('cli_mutex_timeout_retains_direct_dispatch_until_slow_or_failed_kill_closes', async () => {
+  for (const kill of [() => false, () => { throw new Error('kill failed'); }]) {
+    const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-timeout-'));
+    let close;
+    const request = buildCreateConversationRequest(event({ kind: 'task.propose' }), { env: BASE_ENV });
+    try {
+      const result = await dispatchAdapter({ kind: 'qwen' }, request, {
+        lockDir, timeoutMs: 10,
+        spawn: () => ({
+          stdout: { on() {} }, stderr: { on() {} }, kill,
+          on(name, callback) { if (name === 'close') close = () => callback(-1); },
+        }),
+      });
+      assert.equal(result.reason, 'cli-timeout-lock-retained');
+      assert.match(result.detail, /manual recovery/i);
+      assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, true);
+      assert.equal((await dispatchAdapter({ kind: 'qwen' }, request, {
+        lockDir, spawn: () => assert.fail('unconfirmed termination must exclude overlap'),
+      })).reason, 'conversation-working');
+      close();
+      assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+    } finally {
+      close?.();
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('cli_mutex_timeout_close_before_dispatch_continuation_does_not_orphan_lock', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-timeout-race-'));
+  let close;
+  try {
+    const request = buildCreateConversationRequest(event({ kind: 'task.propose' }), { env: BASE_ENV });
+    const result = await dispatchAdapter({ kind: 'qwen' }, request, {
+      lockDir, timeoutMs: 10,
+      spawn: () => ({
+        stdout: { on() {} }, stderr: { on() {} },
+        kill() { process.nextTick(() => close()); return true; },
+        on(name, callback) { if (name === 'close') close = () => callback(-1); },
+      }),
+    });
+    assert.equal(result.reason, 'cli-timeout');
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+  } finally {
+    close?.();
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('cli_mutex_timeout_retains_run_once_owner_until_confirmed_close', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-nested-timeout-'));
+  let close;
+  try {
+    const result = await runOnce({
+      event: event({ kind: 'task.propose' }), env: { PEERPACT_AGENT_ADAPTER: 'qwen' },
+      lockDir, limiter: new ColdstartLimiter(), timeoutMs: 10,
+      spawn: () => ({
+        stdout: { on() {} }, stderr: { on() {} }, kill() { return false; },
+        on(name, callback) { if (name === 'close') close = () => callback(-1); },
+      }),
+    });
+    assert.equal(result.reason, 'cli-timeout-lock-retained');
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, true);
+    close();
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+  } finally {
+    close?.();
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('cli_mutex_execfile_callback_before_close_retains_owner_and_dispatch_options', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-execfile-'));
+  let close;
+  try {
+    const env = { ...process.env, PEERPACT_AGENT_ADAPTER: 'qwen', PEERPACT_TEST_CHILD: 'kept' };
+    const result = await runOnce({
+      event: event({ kind: 'task.propose' }), env, lockDir,
+      cwd: lockDir, limiter: new ColdstartLimiter(), timeoutMs: 25,
+      execFile: (_binary, _args, settings, callback) => {
+        assert.equal(settings.env.PEERPACT_TEST_CHILD, 'kept');
+        assert.equal(settings.cwd, lockDir);
+        assert.equal(settings.maxBuffer, 4 * 1024 * 1024);
+        assert.equal(settings.timeout, 25);
+        assert.equal(settings.shell, false);
+        setImmediate(() => callback(Object.assign(new Error('kill denied'), { code: 'EPERM' }), '', 'kill denied'));
+        return { pid: process.pid, on(name, handler) { if (name === 'close') close = () => handler(-1); } };
+      },
+    });
+    assert.equal(result.reason, 'cli-termination-unconfirmed-lock-retained');
+    assert.match(result.detail, /manual recovery/i);
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, true);
+    close();
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+  } finally {
+    close?.();
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('cli_mutex_execfile_deadline_is_bounded_and_normal_close_releases', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-execfile-deadline-'));
+  let close;
+  try {
+    const request = buildCreateConversationRequest(event({ kind: 'task.propose' }), { env: BASE_ENV });
+    const result = await dispatchAdapter({ kind: 'qwen' }, request, {
+      lockDir, timeoutMs: 10,
+      execFile: () => ({ pid: process.pid, on(name, handler) { if (name === 'close') close = () => handler(-1); } }),
+    });
+    assert.equal(result.reason, 'cli-termination-unconfirmed-lock-retained');
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, true);
+    close();
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+    const normal = await dispatchAdapter({ kind: 'qwen' }, request, {
+      lockDir, timeoutMs: 100,
+      execFile: (_binary, _args, _settings, callback) => {
+        const child = { pid: process.pid, on(name, handler) { if (name === 'close') close = () => handler(0); } };
+        setImmediate(() => { callback(null, 'done'); close(); });
+        return child;
+      },
+    });
+    assert.equal(normal.ok, true);
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+  } finally {
+    close?.();
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('cli_mutex_nested_dispatch_does_not_deadlock_and_off_keeps_explicit_policy', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-nested-'));
+  try {
+    const fake = fakeSpawn();
+    const options = { lockDir, event: event({ kind: 'task.propose' }), limiter: new ColdstartLimiter() };
+    const nested = await runOnce({
+      ...options, env: { PEERPACT_AGENT_ADAPTER: 'qwen' },
+      dispatchAdapter: (transport, request) => dispatchAdapter(transport, request, { lockDir, spawn: fake.spawn }),
+    });
+    assert.equal(nested.status, 'woken');
+    const lock = coldstart.acquireCliLock('qwen', { lockDir });
+    const off = await runOnce({
+      ...options, limiter: new ColdstartLimiter(),
+      env: { PEERPACT_AGENT_ADAPTER: 'qwen', PEERPACT_COLDSTART_ACTIVE_CHECK: 'off' },
+      dispatchAdapter: () => ({ ok: true, reason: 'created' }),
+    });
+    assert.equal(off.status, 'woken');
+    coldstart.releaseCliLock(lock.lockPath, lock);
+  } finally { rmSync(lockDir, { recursive: true, force: true }); }
+});
+
+test('v2_group_numbered_prefix_preserves_tag_role_and_channel_namespaces', () => {
+  const env = { ...BASE_ENV, PEERPACT_LOCAL_GROUP: 'worker-2', PEERPACT_LOCAL_TAGS: 'review', PEERPACT_LOCAL_ROLE: 'builder' };
+  for (const [mention, wake] of [['@worker', true], ['@worker-2', true], ['@worker-1', false], ['@worker-20', false], ['@work', false], ['@tag:review', true], ['@role:builder', true], ['@tag:worker', false], ['@#worker', false]]) {
+    assert.equal(shouldWake(event({ body: `Ping ${mention}` }), { env }).wake, wake, mention);
+  }
+  assert.equal(shouldWake(event({ body: '', mentions: ['@worker'] }), { env }).wake, true);
+  assert.equal(shouldWake(event({ body: '@worker', author_fp: BASE_ENV.PEERPACT_LOCAL_FP }), { env }).reason, 'self-authored');
+  assert.equal(shouldWake(event({ body: '@worker' }), { env: { ...env, PEERPACT_LOCAL_GROUP: 'worker-east' } }).wake, false);
+});
+
+test('v2_lifecycle_events_wake_and_stalls_use_the_bounded_workflow_cooldown', async () => {
+  for (const kind of ['task.verified', 'task.stalled', 'workflow.stalled', 'boost.concluded', 'boost.budget_exhausted']) {
+    assert.equal(shouldWake(event({ kind }), { env: BASE_ENV }).wake, true, kind);
+    assert.equal(shouldWake(event({ kind, author_fp: BASE_ENV.PEERPACT_LOCAL_FP }), { env: BASE_ENV }).wake, false);
+  }
+  let now = 100000;
+  const limiter = new ColdstartLimiter({ now: () => now });
+  const options = {
+    env: { ...BASE_ENV, PEERPACT_COLDSTART_ACTIVE_CHECK: 'off', PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS: '60000' },
+    limiter, dispatch: () => ({ ok: true, reason: 'created' }),
+  };
+  assert.equal((await runOnce({ ...options, event: event({ kind: 'task.stalled' }) })).status, 'woken');
+  now += 65000;
+  assert.equal((await runOnce({ ...options, event: event({ kind: 'workflow.stalled' }) })).status, 'woken');
+});
+
+test('v2_lifecycle_preambles_direct_verification_stalls_and_budget_limits', () => {
+  for (const [kind, required] of [
+    ['task.submitted', /peerpact_task_verify[\s\S]*owned_paths/],
+    ['task.stalled', /avoid repeating stall alerts/],
+    ['workflow.stalled', /avoid repeating stall alerts/],
+    ['boost.budget_exhausted', /peerpact_boost_conclude[\s\S]*never extend/],
+    ['boost.concluded', /residual_risks/],
+  ]) {
+    const text = buildCreateConversationRequest(event({ kind }), { env: BASE_ENV }).body.prompt[0].text;
+    assert.match(text, required, kind);
+    assert.equal(count(text, OPEN), 1);
+    assert.equal(count(text, CLOSE), 1);
+  }
+});
+
+
+test('cli_mutex_execfile_close_observer_precedes_callback_reentrant_dispatch', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-order-'));
+  try {
+    const request = buildCreateConversationRequest(event({ kind: 'task.propose' }), { env: BASE_ENV });
+    const child = new EventEmitter();
+    child.pid = process.pid;
+    let reentrant;
+    const outcome = await dispatchAdapter({ kind: 'qwen' }, request, {
+      lockDir, timeoutMs: 100,
+      execFile: (_binary, _args, _settings, callback) => {
+        child.on('close', () => {
+          callback(null, 'done');
+          reentrant = dispatchAdapter({ kind: 'qwen' }, request, {
+            lockDir, execFile: (_b, _a, _s, cb) => { cb(null, 'nested'); },
+          });
+        });
+        setImmediate(() => child.emit('close', 0));
+        return child;
+      },
+    });
+    assert.equal(outcome.ok, true);
+    assert.equal((await reentrant).ok, true, 'close must clear old ownership before callback starts new dispatch');
+  } finally { rmSync(lockDir, { recursive: true, force: true }); }
+});
+
+test('cli_mutex_execfile_no_pid_spawn_failure_and_undefined_mock_release_owner', async () => {
+  const lockDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-cli-spawnfail-'));
+  try {
+    const request = buildCreateConversationRequest(event({ kind: 'task.propose' }), { env: BASE_ENV });
+    const missing = await dispatchAdapter({ kind: 'qwen' }, request, {
+      lockDir, execFile: (_b, _a, _s, callback) => {
+        setImmediate(() => callback(Object.assign(new Error('missing'), { code: 'ENOENT' })));
+        return new EventEmitter();
+      },
+    });
+    assert.equal(missing.reason, 'cli-failed');
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+    const mocked = await dispatchAdapter({ kind: 'qwen' }, request, {
+      lockDir, execFile: (_b, _a, _s, callback) => { callback(null, 'done'); },
+    });
+    assert.equal(mocked.ok, true);
+    assert.equal(coldstart.inspectCliLock('qwen', { lockDir }).locked, false);
+  } finally { rmSync(lockDir, { recursive: true, force: true }); }
 });

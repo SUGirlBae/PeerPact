@@ -4,6 +4,15 @@
 import { pathToFileURL } from 'node:url';
 import { buildAgentCommand, dispatchAgent, renderHostConfig } from '../../scripts/agent-dispatch.mjs';
 
+export const QWEN_CAPABILITIES = Object.freeze({
+  id: 'qwen',
+  agentKey: 'qwen-code',
+  consumer: 'qwen',
+  hook_events: Object.freeze(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop']),
+  supports_roles: true,
+  supports_checkpoints: true,
+});
+
 export function buildQwenCommand(request, options = {}) {
   return buildAgentCommand('qwen', request, options);
 }

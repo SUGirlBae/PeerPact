@@ -13,20 +13,20 @@
 // folder under the OS temp dir. Everything here fails soft: callers treat a
 // `false`/`null` result as "no state available" and carry on.
 
+import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-/** A lock older than this is assumed to belong to a crashed hook and is taken over. */
+/** Historical timing constant; ownership is never reclaimed solely by age. */
 export const LOCK_STALE_MS = 15_000;
 
 /**
@@ -129,49 +129,60 @@ export function writeConversationState(dir, conversationId, state) {
  * lock makes the second one back off instead of handing the same unread events
  * to the model twice.
  *
+ * The lock never expires by age: interrupted or malformed ownership requires
+ * operator recovery after verifying no hook still owns it. Ownership tokens
+ * prevent an old release from deleting a later generation.
+ *
  * @param {string} dir State directory.
  * @param {string} conversationId Safe conversation id.
- * @param {{ staleMs?: number, now?: () => number }} [options] Overrides.
  * @returns {(() => void) | null} Release function, or `null` when held elsewhere.
  */
-export function acquireConversationLock(dir, conversationId, options = {}) {
-  const staleMs = Number.isInteger(options.staleMs) && options.staleMs > 0 ? options.staleMs : LOCK_STALE_MS;
-  const now = typeof options.now === 'function' ? options.now : Date.now;
+export function acquireConversationLock(dir, conversationId) {
   const file = lockPath(dir, conversationId);
-  try {
-    mkdirSync(dir, { recursive: true });
-  } catch {
-    return null;
-  }
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const guard = `${file}.guard`;
+  const withGuard = (operation) => {
+    let fd;
     try {
-      const fd = openSync(file, 'wx');
+      mkdirSync(dir, { recursive: true });
+      fd = openSync(guard, 'wx', 0o600);
+    } catch {
+      return null;
+    }
+    try {
+      return operation();
+    } finally {
+      closeSync(fd);
+      try { unlinkSync(guard); } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+    }
+  };
+  try {
+    return withGuard(() => {
+      const owner = { pid: process.pid, token: randomUUID() };
+      let fd;
       try {
-        writeFileSync(fd, String(process.pid));
+        fd = openSync(file, 'wx', 0o600);
+        writeFileSync(fd, JSON.stringify(owner));
+      } catch {
+        return null;
       } finally {
-        closeSync(fd);
+        if (fd !== undefined) closeSync(fd);
       }
       return () => {
         try {
-          unlinkSync(file);
-        } catch {
-          // Already gone: nothing left to release.
+          const released = withGuard(() => {
+            const current = JSON.parse(readFileSync(file, 'utf8'));
+            if (current?.pid === owner.pid && current?.token === owner.token) unlinkSync(file);
+            return true;
+          });
+          if (released === null) process.stderr.write('peerpact: conversation mutex retained while release guard is held\n');
+        } catch (error) {
+          if (error?.code !== 'ENOENT') process.stderr.write('peerpact: conversation mutex retained after release failure\n');
         }
       };
-    } catch (err) {
-      if (!err || err.code !== 'EEXIST') return null;
-      try {
-        if (now() - statSync(file).mtimeMs > staleMs) {
-          unlinkSync(file);
-          continue;
-        }
-      } catch {
-        // The holder released between our open and stat; retry once.
-        continue;
-      }
-      return null;
-    }
+    });
+  } catch {
+    return null;
   }
-  return null;
 }

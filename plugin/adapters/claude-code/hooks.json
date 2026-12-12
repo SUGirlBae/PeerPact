@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./plugin/scripts/wait-event.mjs --arm",
+            "command": "node ./plugin/scripts/wait-event.mjs --arm --format claude --event SessionStart --consumer claude",
             "timeout": 5
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./plugin/scripts/wait-event.mjs --drain",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain --format claude --event UserPromptSubmit --consumer claude",
             "timeout": 5
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./plugin/scripts/wait-event.mjs --drain",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain --format claude --event PreToolUse --consumer claude",
             "timeout": 5
           }
         ]
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./plugin/scripts/wait-event.mjs --drain",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain --format claude --event Stop --consumer claude",
             "timeout": 5
           }
         ]

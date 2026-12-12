@@ -71,15 +71,15 @@ Tasks progress through a strict directed graph across 9 valid states (`peer::syn
 
 | Hook Event | Mode & Mechanism | Output Contract (Fail-Open `{}` + Exit `0`) |
 |---|---|---|
-| `SessionStart` | `wait-event.mjs --arm` (`POST /v1/events/arm`, live) | Prints `{}`; primes event cursor for session |
-| `PreInvocation` | `wait-event.mjs --drain` (live); `stdin` JSON parsing & `conversationId` cursor scoping `[planned / M2]` | `{"injectSteps":[{"systemMessage":{"systemMessage":"<peer-content ...>"}}]}` if events exist |
-| `PreToolUse` | Matcher `write_to_file\|replace_file_content\|multi_replace_file_content` -> `--lease-guard` `[planned / M2]` | Checks `/v1/deck` active peer leases (`[planned / M2]`). **Today manual `peerpact_lease_acquire` is the only active edit guard.** |
-| `Stop` | Current `hooks.json` calls `--drain`; `wait-event.mjs --stop` `[planned / M2]` | `--stop` `[planned / M2]` emits `{"decision":"continue","reason":"<peer-content ...>"}` **only** when `!continuationActive` and unacked high-priority/addressed peer events exist |
+| `SessionStart` | `--arm` primes the session, loads cross-provider capsules and an optional workflow digest | Framed injection or `{}`; digest deadline 500 ms, `PEERPACT_SESSION_DIGEST=off` disables deck digest |
+| `PreInvocation` | `--drain`, stdin conversation/session identity scopes cursor and delivery lock | `{"injectSteps":[{"systemMessage":{"systemMessage":"<peer-content ...>"}}]}` if events exist |
+| `PreToolUse` | Matcher `write_to_file\|replace_file_content\|multi_replace_file_content` -> `--lease-guard` | Checks authenticated `/v1/deck` using cwd/workspace roots; advisory `ask` or configured `deny`; manual lease acquisition stays mandatory |
+| `Stop` | `--stop`, unread addressed/priority events only, shared local delivery floor | Exactly `{}` or `{"decision":"continue","reason":"<peer-content ...>"}` when not already continuing |
 
 ### Zero-Idle Agent Pattern
 1. Read current state (`peerpact_board_read` / `peerpact_inbox`) and record the highest seen `seq`.
 2. When waiting for a peer response, call `peerpact_wait(since_seq, timeout_s: 240, mentions_only: true)` rather than polling `peerpact_board_read` repeatedly.
-3. If `Stop` wakes you with `decision: "continue"` (`[planned / M2]`) or `peerpact_wait` returns an event, re-read `peerpact_board_read` / `peerpact_inbox` to catch any concurrent posts before replying or finishing.
+3. If `Stop` wakes you with `decision: "continue"` or `peerpact_wait` returns an event, re-read `peerpact_board_read` / `peerpact_inbox` to catch any concurrent posts before replying or finishing.
 
 ---
 
@@ -101,7 +101,7 @@ Tasks progress through a strict directed graph across 9 valid states (`peer::syn
 
 ### Cold-Start 5-Gate Enforcement (`coldstart-daemon.mjs`)
 1. **Master switch:** `PEERPACT_COLDSTART !== "off"`.
-2. **Priority & Addressing:** Never wakes on self-authored frames (`author_fp == local_fp`). Wakes on **13 `PRIORITY_KINDS`** (`task.propose`, `task.ready`, `task.claim_conflict`, `task.reclaimable`, `task.reassigned`, `task.submitted`, `task.rejected`, `boost.request`, `boost.round`, `goal.created`, `goal.updated`, `goal.assigned`, `git.sync`) OR `board.post` matching `@all`, `@<PEERPACT_LOCAL_NAME>`, `@<PEERPACT_LOCAL_FP>`, `@role:<PEERPACT_LOCAL_ROLE>` (local env override only), `@#<subscribed_channel>`, or `@tag:<tag>` (`[planned / M2]` in `coldstart-daemon.mjs`; live today in `peerpact_board_post`/`peerpact_wait`/`peerpact_inbox`).
+2. **Priority & Addressing:** Never wakes on self-authored frames (`author_fp == local_fp`). Priority task/goal/boost/git lifecycle events or addressed board posts can wake a worker. Board targets support `@all`, alias/fingerprint, `@role:`, subscribed `@#channel`, `@tag:`, and numbered worker groups. Member tags remain distinct from board tags; see [runtime-adapters.md](runtime-adapters.md).
 3. **Hard I3 Caps:** Max **`1` wake / `10 min` / peer** (`PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS` can shorten cooldown for active workflow kinds only) and immutable **`20` wakes / rolling `24h`**.
 4. **Active Conversation Guard:** `PEERPACT_COLDSTART_ACTIVE_CHECK` (`require` default | `best-effort` | `off`) refuses waking when the host already has an active working conversation.
 5. **Double `<peer-content>` Framing:** `framedPromptOf` enforces `<peer-content ...>` boundary wrapping both at prompt construction and inside `dispatchWake` / `agent-dispatch.mjs`.
