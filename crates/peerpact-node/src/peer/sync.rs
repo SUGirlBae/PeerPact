@@ -310,6 +310,9 @@ async fn apply_board(
         rel_path: Option<String>,
         bytes: Option<Vec<u8>>,
     }
+    if attachments.len() > crate::tools::MAX_BOARD_ATTACHMENTS {
+        return Err(ErrorCode::VersionUnsupported);
+    }
     let mut validated_attachments = Vec::with_capacity(attachments.len());
     for att in attachments {
         if att.size_bytes > limit_u64 {
@@ -630,6 +633,7 @@ type ExistingTaskRow = (
     Option<String>,
     Option<String>,
     String,
+    i64,
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -681,6 +685,8 @@ fn extract_reclaim(contract_json: &str) -> Option<ReclaimInfo> {
     })
 }
 
+const MAX_CLAIM_CLOCK_SKEW_MS: i64 = 60_000;
+
 async fn apply_task(
     node: &Node,
     author_fp: &str,
@@ -694,15 +700,15 @@ async fn apply_task(
     // table: a peer must not bypass `proposed -> ... -> submitted -> verified`
     // or mutate terminal states.
     let existing_row: Option<ExistingTaskRow> = sqlx::query_as(
-        "SELECT project_id, state, contract_json, assignee_fp, verifier_fp, author_fp
-         FROM tasks WHERE task_id = ?",
+        "SELECT project_id, state, contract_json, assignee_fp, verifier_fp, author_fp,
+         created_at FROM tasks WHERE task_id = ?",
     )
     .bind(task_id)
     .fetch_optional(node.store.pool())
     .await
     .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
 
-    if let Some((ref row_project_id, _, _, _, _, _)) = existing_row {
+    if let Some((ref row_project_id, _, _, _, _, _, _)) = existing_row {
         if row_project_id != project_id {
             return Err(ErrorCode::NotPaired);
         }
@@ -710,9 +716,10 @@ async fn apply_task(
 
     let now = peerpact_store::now_ms();
     let in_reclaim = extract_reclaim(contract_json);
+    let in_claim = extract_claim(contract_json);
 
     // C4 idempotent proposed -> proposed reclaim handling.
-    if let Some((_, ref ex_state, ref ex_contract, _, _, _)) = existing_row {
+    if let Some((_, ref ex_state, ref ex_contract, _, _, _, _)) = existing_row {
         if ex_state == "proposed" && state == "proposed" {
             if let Some(ref in_r) = in_reclaim {
                 let ex_pass = extract_reclaim(ex_contract).map_or(0, |r| r.pass);
@@ -732,15 +739,22 @@ async fn apply_task(
     let mut is_lease_expired_reclaim = false;
     let mut is_quota_exhausted_reclaim = false;
     let mut clear_quota_reclaim_assignee = false;
-    if let Some((_, ref ex_state, ref ex_contract, ref ex_assignee, _, ref row_author_fp)) =
+    let mut is_circuit_breaker_cancel = false;
+    if let Some((_, ref ex_state, ref ex_contract, ref ex_assignee, _, ref row_author_fp, _)) =
         existing_row
     {
-        if ex_state == "active" && state == "proposed" {
+        let existing_reclaim = extract_reclaim(ex_contract);
+        // A full ordinary cancellation may carry unchanged historical metadata;
+        // only a new reclaim is eligible for the circuit-breaker exception.
+        let has_new_reclaim = in_reclaim.is_some() && in_reclaim != existing_reclaim;
+        if ex_state == "active"
+            && (state == "proposed" || (state == "cancelled" && has_new_reclaim))
+        {
             let Some(ref in_r) = in_reclaim else {
                 return Err(ErrorCode::ConsentRequired);
             };
-            let ex_pass = extract_reclaim(ex_contract).map_or(0, |r| r.pass);
-            if in_r.pass != ex_pass + 1 {
+            let ex_pass = existing_reclaim.map_or(0, |r| r.pass);
+            if ex_pass.checked_add(1) != Some(in_r.pass) {
                 return Err(ErrorCode::ConsentRequired);
             }
             if ex_assignee.as_deref() != Some(in_r.dead_owner_fp.as_str()) {
@@ -769,26 +783,57 @@ async fn apply_task(
             if !authorized {
                 return Err(ErrorCode::ConsentRequired);
             }
-            is_lease_expired_reclaim = in_r.reason == "lease_expired";
-            is_quota_exhausted_reclaim = in_r.reason == "quota_exhausted";
-            if is_quota_exhausted_reclaim {
-                let incoming_has_replacement = !contract_json.is_empty()
-                    && serde_json::from_str::<serde_json::Value>(contract_json)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("assigned_to")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty() && *s != in_r.dead_owner_fp.as_str())
-                                .map(|_| ())
-                        })
-                        .is_some();
-                clear_quota_reclaim_assignee = !incoming_has_replacement;
+            if state == "proposed" {
+                is_lease_expired_reclaim = in_r.reason == "lease_expired";
+                is_quota_exhausted_reclaim = in_r.reason == "quota_exhausted";
+                if is_quota_exhausted_reclaim {
+                    let incoming_has_replacement = !contract_json.is_empty()
+                        && serde_json::from_str::<serde_json::Value>(contract_json)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("assigned_to")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty() && *s != in_r.dead_owner_fp.as_str())
+                                    .map(|_| ())
+                            })
+                            .is_some();
+                    clear_quota_reclaim_assignee = !incoming_has_replacement;
+                }
+            }
+            if state == "cancelled" {
+                if in_r.pass < 3 {
+                    return Err(ErrorCode::ConsentRequired);
+                }
+                is_circuit_breaker_cancel = true;
+            }
+        }
+    }
+    let row_created_at: Option<i64> = existing_row.as_ref().map(|row| row.6);
+
+    // Reject spoofed senders, nonpositive claims, and implausibly pre-creation
+    // timestamps before tie-break / swarm-claim evaluation. This replica's row
+    // creation-time permits delayed claims for already-known tasks, but old
+    // proposal+claim catch-up beyond 60s is rejected. In-bound timestamps remain
+    // self-reported, not consensus time.
+    if matches!(state, "accepted" | "active") {
+        if let Some(ref claim) = in_claim {
+            if claim.fp.as_str() != author_fp {
+                return Err(ErrorCode::ConsentRequired);
+            }
+            if claim.ts_ms <= 0 {
+                return Err(ErrorCode::ConsentRequired);
+            }
+            if let Some(created_at) = row_created_at {
+                let min_claim_ts = created_at.saturating_sub(MAX_CLAIM_CLOCK_SKEW_MS).max(1);
+                if claim.ts_ms < min_claim_ts {
+                    return Err(ErrorCode::ConsentRequired);
+                }
             }
         }
     }
 
-    let tie_break = if let Some((_, ref ex_state, ref ex_contract, _, _, _)) = existing_row {
+    let tie_break = if let Some((_, ref ex_state, ref ex_contract, _, _, _, _)) = existing_row {
         if matches!(ex_state.as_str(), "accepted" | "active")
             && matches!(state, "accepted" | "active")
         {
@@ -807,12 +852,14 @@ async fn apply_task(
 
     let is_valid_swarm_claim = existing_row
         .as_ref()
-        .is_some_and(|(_, s, _, _, _, _)| s == "proposed")
+        .is_some_and(|(_, s, _, _, _, _, _)| s == "proposed")
         && state == "active"
         && extract_claim(contract_json).is_some_and(|c| author_fp.is_empty() || c.fp == author_fp);
 
     if tie_break.is_none() && !is_valid_swarm_claim {
-        let existing_state = existing_row.as_ref().map(|(_, s, _, _, _, _)| s.as_str());
+        let existing_state = existing_row
+            .as_ref()
+            .map(|(_, s, _, _, _, _, _)| s.as_str());
         if !is_valid_task_transition(existing_state, state) {
             return Err(ErrorCode::VersionUnsupported);
         }
@@ -863,10 +910,10 @@ async fn apply_task(
             (eff_state, val.to_string(), Some(winner_fp), true, conflict)
         } else {
             let mut merged = match existing_row {
-                Some((_, _, ref existing_contract, _, _, _)) if !contract_json.is_empty() => {
+                Some((_, _, ref existing_contract, _, _, _, _)) if !contract_json.is_empty() => {
                     merge_contract_json(existing_contract, contract_json)
                 }
-                Some((_, _, ref existing_contract, _, _, _)) => existing_contract.clone(),
+                Some((_, _, ref existing_contract, _, _, _, _)) => existing_contract.clone(),
                 None => incoming_contract,
             };
             let clear_assignee =
@@ -899,12 +946,30 @@ async fn apply_task(
         };
     let existing_assignee = existing_row
         .as_ref()
-        .and_then(|(_, _, _, assignee, _, _)| assignee.as_deref());
+        .and_then(|(_, _, _, assignee, _, _, _)| assignee.as_deref());
     let effective_assignee = if is_tie_break {
         incoming_assignee.as_deref()
     } else {
         existing_assignee.or(incoming_assignee.as_deref())
     };
+
+    // Critical #2 (C2): require actor authorization for inbound terminal/pause transitions
+    // (`declined`, `blocked`, `cancelled`) unless it is a valid circuit-breaker reclaim.
+    if matches!(effective_state, "declined" | "blocked" | "cancelled") && !is_circuit_breaker_cancel
+    {
+        let row_author = existing_row
+            .as_ref()
+            .map(|(_, _, _, _, _, a, _)| a.as_str())
+            .unwrap_or("");
+        let assigned = existing_assignee.map(str::trim).filter(|s| !s.is_empty());
+        let authorized = !author_fp.is_empty()
+            && (!row_author.is_empty() && author_fp == row_author
+                || assigned == Some(author_fp)
+                || (effective_state == "declined" && assigned.is_none()));
+        if !authorized {
+            return Err(ErrorCode::ConsentRequired);
+        }
+    }
 
     if !is_tie_break
         && !is_lease_expired_reclaim
@@ -2058,6 +2123,301 @@ mod tests {
         )
         .expect("node");
         (node, dir)
+    }
+
+    async fn review_seed_task(
+        node: &Node,
+        id: &str,
+        state: &str,
+        assignee: Option<&str>,
+        contract: &str,
+        created: i64,
+    ) {
+        node.store
+            .upsert_project("review", "review", None)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tasks (task_id, project_id, title, state, contract_json, author_fp, assignee_fp, created_at, updated_at) VALUES (?, 'review', 'review', ?, ?, 'author', ?, ?, ?)")
+            .bind(id).bind(state).bind(contract).bind(assignee).bind(created).bind(created)
+            .execute(node.store.pool()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn review_claim_sender_and_timestamp_are_checked_before_tie_break() {
+        let (node, _dir) = test_node().await;
+        let created = peerpact_store::now_ms();
+        let existing = serde_json::json!({"claim": {"ts_ms": created, "fp": "worker"}, "assigned_to": "worker"}).to_string();
+        for (idx, sender, fp, ts) in [
+            (0, "intruder", "worker", created - 1),
+            (1, "intruder", "intruder", 0),
+            (2, "intruder", "intruder", -1),
+            (
+                3,
+                "intruder",
+                "intruder",
+                created - MAX_CLAIM_CLOCK_SKEW_MS - 1,
+            ),
+            (4, "", "intruder", created - 1),
+        ] {
+            let id = format!("claim-{idx}");
+            review_seed_task(&node, &id, "active", Some("worker"), &existing, created).await;
+            let incoming = serde_json::json!({"claim": {"ts_ms": ts, "fp": fp}}).to_string();
+            assert_eq!(
+                apply_task(&node, sender, "review", &id, "review", "active", &incoming)
+                    .await
+                    .unwrap_err(),
+                ErrorCode::ConsentRequired
+            );
+            let row: (String, String) =
+                sqlx::query_as("SELECT assignee_fp, contract_json FROM tasks WHERE task_id = ?")
+                    .bind(&id)
+                    .fetch_one(node.store.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(row, ("worker".to_owned(), existing.clone()));
+        }
+        // The inclusive skew boundary remains a valid authenticated concurrent claim.
+        review_seed_task(
+            &node,
+            "claim-valid",
+            "active",
+            Some("worker"),
+            &existing,
+            created,
+        )
+        .await;
+        let claim = serde_json::json!({"claim": {"ts_ms": created - MAX_CLAIM_CLOCK_SKEW_MS, "fp": "intruder"}}).to_string();
+        let outcome = apply_task(
+            &node,
+            "intruder",
+            "review",
+            "claim-valid",
+            "review",
+            "active",
+            &claim,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.event.unwrap().kind, "task.claim_conflict");
+        let winner: String =
+            sqlx::query_scalar("SELECT assignee_fp FROM tasks WHERE task_id = 'claim-valid'")
+                .fetch_one(node.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(winner, "intruder");
+    }
+
+    #[tokio::test]
+    async fn review_pause_decline_cancel_authorization_and_ordinary_cancel() {
+        let (node, _dir) = test_node().await;
+        for (idx, from, to) in [
+            (0, "accepted", "declined"),
+            (1, "active", "blocked"),
+            (2, "active", "cancelled"),
+        ] {
+            let id = format!("unauthorized-{idx}");
+            review_seed_task(&node, &id, from, Some("worker"), "{}", 1).await;
+            assert_eq!(
+                apply_task(&node, "intruder", "review", &id, "review", to, "{}")
+                    .await
+                    .unwrap_err(),
+                ErrorCode::ConsentRequired
+            );
+            let state: String = sqlx::query_scalar("SELECT state FROM tasks WHERE task_id = ?")
+                .bind(&id)
+                .fetch_one(node.store.pool())
+                .await
+                .unwrap();
+            assert_eq!(state, from);
+        }
+        for (idx, actor, from, to, assigned) in [
+            (0, "author", "active", "cancelled", Some("worker")),
+            (1, "worker", "active", "cancelled", Some("worker")),
+            (2, "author", "active", "blocked", Some("worker")),
+            (3, "worker", "accepted", "declined", Some("worker")),
+            (4, "intruder", "proposed", "declined", None),
+        ] {
+            let id = format!("authorized-{idx}");
+            review_seed_task(&node, &id, from, assigned, "{}", 1).await;
+            apply_task(&node, actor, "review", &id, "review", to, "{}")
+                .await
+                .unwrap();
+            let row: (String, Option<String>) =
+                sqlx::query_as("SELECT state, assignee_fp FROM tasks WHERE task_id = ?")
+                    .bind(&id)
+                    .fetch_one(node.store.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(row.0, to);
+            if to == "cancelled" {
+                assert!(row.1.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_circuit_breaker_requires_next_pass_dead_owner_and_sender() {
+        let (node, _dir) = test_node().await;
+        let old = serde_json::json!({"reclaim": {"pass": 2, "dead_owner_fp": "worker", "reason": "quota_exhausted"}}).to_string();
+        for (idx, sender, pass, owner, accepted) in [
+            (0, "author", 3, "worker", true),
+            (1, "worker", 3, "worker", true),
+            (2, "intruder", 3, "worker", false),
+            (3, "author", 4, "worker", false),
+            (4, "author", 3, "other", false),
+            (5, "intruder", 2, "worker", false),
+            (6, "author", 2, "other", false),
+        ] {
+            let id = format!("circuit-{idx}");
+            review_seed_task(&node, &id, "active", Some("worker"), &old, 1).await;
+            let contract = serde_json::json!({"reclaim": {"pass": pass, "dead_owner_fp": owner, "reason": "quota_exhausted"}}).to_string();
+            let result = apply_task(
+                &node,
+                sender,
+                "review",
+                &id,
+                "review",
+                "cancelled",
+                &contract,
+            )
+            .await;
+            if accepted {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert_eq!(result.unwrap_err(), ErrorCode::ConsentRequired);
+            }
+        }
+        review_seed_task(
+            &node,
+            "circuit-too-early",
+            "active",
+            Some("worker"),
+            "{}",
+            1,
+        )
+        .await;
+        let early = serde_json::json!({"reclaim": {"pass": 1, "dead_owner_fp": "worker", "reason": "quota_exhausted"}}).to_string();
+        assert_eq!(
+            apply_task(
+                &node,
+                "author",
+                "review",
+                "circuit-too-early",
+                "review",
+                "cancelled",
+                &early
+            )
+            .await
+            .unwrap_err(),
+            ErrorCode::ConsentRequired
+        );
+    }
+
+    #[tokio::test]
+    async fn review_ordinary_cancel_preserves_historical_reclaim_and_overflow_is_rejected() {
+        let (node, _dir) = test_node().await;
+        for (idx, sender, pass) in [
+            (0, "author", 1),
+            (1, "worker", 1),
+            (2, "author", 2),
+            (3, "worker", 2),
+        ] {
+            let id = format!("historical-cancel-{idx}");
+            let old = serde_json::json!({"reclaim":{"pass":pass,"dead_owner_fp":"old-worker","reason":"quota_exhausted"},"assigned_to":"worker"}).to_string();
+            review_seed_task(&node, &id, "active", Some("worker"), &old, 1).await;
+            apply_task(&node, sender, "review", &id, "review", "cancelled", &old)
+                .await
+                .unwrap();
+            let row: (String, Option<String>) =
+                sqlx::query_as("SELECT state, assignee_fp FROM tasks WHERE task_id = ?")
+                    .bind(id)
+                    .fetch_one(node.store.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(row, ("cancelled".into(), None));
+        }
+        let historical = serde_json::json!({"reclaim":{"pass":2,"dead_owner_fp":"old-worker","reason":"quota_exhausted"},"assigned_to":"worker"}).to_string();
+        review_seed_task(
+            &node,
+            "historical-intruder",
+            "active",
+            Some("worker"),
+            &historical,
+            1,
+        )
+        .await;
+        assert_eq!(
+            apply_task(
+                &node,
+                "intruder",
+                "review",
+                "historical-intruder",
+                "review",
+                "cancelled",
+                &historical
+            )
+            .await
+            .unwrap_err(),
+            ErrorCode::ConsentRequired
+        );
+        let old = serde_json::json!({"reclaim":{"pass":i64::MAX,"dead_owner_fp":"worker","reason":"quota_exhausted"}}).to_string();
+        review_seed_task(&node, "overflow", "active", Some("worker"), &old, 1).await;
+        let incoming = serde_json::json!({"reclaim":{"pass":1,"dead_owner_fp":"worker","reason":"quota_exhausted"}}).to_string();
+        assert_eq!(
+            apply_task(
+                &node,
+                "author",
+                "review",
+                "overflow",
+                "review",
+                "cancelled",
+                &incoming
+            )
+            .await
+            .unwrap_err(),
+            ErrorCode::ConsentRequired
+        );
+    }
+
+    #[tokio::test]
+    async fn review_inbound_board_rejects_seventeen_empty_attachments_before_writes() {
+        let (node, _dir) = test_node().await;
+        let empty = BoardAttachment {
+            hash: blake3::hash(b"").to_hex().to_string(),
+            size_bytes: 0,
+            mime: None,
+            rel_path: None,
+            bytes_hex: Some(String::new()),
+        };
+        for count in [17, 16] {
+            let frame = PeerFrame::Board {
+                project_id: "review".into(),
+                channel: "general".into(),
+                msg_id: format!("attachments-{count}"),
+                text: "empty attachments".into(),
+                seq: Some(1),
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                markers: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
+                attachments: vec![empty.clone(); count],
+            };
+            let result = apply(&node, "worker", &frame).await;
+            if count == 17 {
+                assert_eq!(result.unwrap_err(), ErrorCode::VersionUnsupported);
+                assert!(node.blobs.list().unwrap().is_empty());
+                for table in ["messages", "artifact_blobs", "projects"] {
+                    let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                        .fetch_one(node.store.pool())
+                        .await
+                        .unwrap();
+                    assert_eq!(count, 0, "{table}");
+                }
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        }
     }
 
     #[tokio::test]

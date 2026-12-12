@@ -14,12 +14,12 @@
 // `false`/`null` result as "no state available" and carry on.
 
 import { randomUUID } from 'node:crypto';
+import { writeFileAtomic } from './atomic-write.mjs';
 import {
   closeSync,
   mkdirSync,
   openSync,
   readFileSync,
-  renameSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -113,9 +113,7 @@ export function writeConversationState(dir, conversationId, state) {
   try {
     mkdirSync(dir, { recursive: true });
     const target = statePath(dir, conversationId);
-    const tmp = `${target}.tmp.${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify({ ...state, updated_at: Date.now() })}\n`, 'utf8');
-    renameSync(tmp, target);
+    writeFileAtomic(target, `${JSON.stringify({ ...state, updated_at: Date.now() })}\n`, { encoding: 'utf8' });
     return true;
   } catch {
     return false;

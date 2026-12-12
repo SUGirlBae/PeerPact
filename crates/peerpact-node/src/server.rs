@@ -673,7 +673,10 @@ async fn deck_handler(
                 }
                 Value::Object(map)
             }
-            Err(_) => json!({}),
+            Err(err) => {
+                tracing::warn!(error = %err, "deck hook cursor query failed");
+                json!({})
+            }
         };
 
     let handoff_channel_id = format!("{project_id}:handoff");
@@ -682,7 +685,16 @@ async fn deck_handler(
                 created_at, received_at
          FROM messages
          WHERE project_id = ?
-           AND (channel_id = ? OR body_json LIKE '%context_handoff%')
+           AND (channel_id = ? OR CASE WHEN json_valid(body_json) THEN (
+                (json_type(body_json, '$.markers') = 'array'
+                 AND EXISTS (SELECT 1 FROM json_each(body_json, '$.markers') AS m
+                        WHERE m.type = 'object'
+                          AND CASE WHEN m.type = 'object'
+                                   THEN json_extract(m.value, '$.kind') END = 'context_handoff'))
+                OR (json_type(body_json, '$.tags') = 'array'
+                    AND EXISTS (SELECT 1 FROM json_each(body_json, '$.tags') AS t
+                                WHERE t.type = 'text' AND t.atom = 'auto-stop'))
+              ) ELSE 0 END)
          ORDER BY created_at DESC, rowid DESC LIMIT 50",
     )
     .bind(&project_id)
@@ -740,7 +752,10 @@ async fn deck_handler(
                 Value::Object(obj)
             })
             .collect::<Vec<Value>>(),
-        Err(_) => Vec::new(),
+        Err(err) => {
+            tracing::warn!(error = %err, project_id = %project_id, "deck capsule query failed");
+            Vec::new()
+        }
     };
 
     let auto_handoff_on_stop =
@@ -1250,6 +1265,116 @@ pub fn state_for(node: Node) -> ApiState {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn review_deck_capsules_require_structured_markers_or_tags() {
+        use http_body_util::BodyExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = peerpact_store::Store::open(&dir.path().join("replica.db"))
+            .await
+            .unwrap();
+        store
+            .upsert_project("review", "review", None)
+            .await
+            .unwrap();
+        store
+            .ensure_channel("review:general", "review", "general")
+            .await
+            .unwrap();
+        store
+            .ensure_channel("review:handoff", "review", "handoff")
+            .await
+            .unwrap();
+        for (idx, id, channel, body) in [
+            (0, "malformed", "general", "{not json context_handoff"),
+            (
+                1,
+                "prose",
+                "general",
+                r#"{"text":"context_handoff mentioned in prose"}"#,
+            ),
+            (
+                2,
+                "scalar-marker",
+                "general",
+                r#"{"markers":["context_handoff",null,42],"text":"not a capsule"}"#,
+            ),
+            (
+                3,
+                "marker",
+                "general",
+                r#"{"markers":[{"kind":"context_handoff"}],"text":"capsule"}"#,
+            ),
+            (
+                4,
+                "tag",
+                "general",
+                r#"{"tags":["auto-stop"],"text":"capsule"}"#,
+            ),
+            (
+                5,
+                "wrong-marker",
+                "general",
+                r#"{"markers":[{"kind":"other","text":"context_handoff"}]}"#,
+            ),
+            (6, "handoff-channel", "handoff", "plain channel handoff"),
+            (
+                7,
+                "scalar-fields",
+                "general",
+                r#"{"markers":"context_handoff","tags":{"kind":"auto-stop"}}"#,
+            ),
+            (
+                8,
+                "context-handoff-tag",
+                "general",
+                r#"{"tags":["context_handoff"],"text":"not a capsule"}"#,
+            ),
+        ] {
+            store
+                .insert_message(&peerpact_store::NewMessage {
+                    msg_id: id,
+                    project_id: "review",
+                    channel_id: &format!("review:{channel}"),
+                    seq: Some(idx + 1),
+                    author_fp: "worker",
+                    kind: "board",
+                    body_json: body,
+                    ref_seq: None,
+                    created_at: idx + 1,
+                })
+                .await
+                .unwrap();
+        }
+        let node = Node::new(
+            store,
+            crate::tools::Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+        let response = deck_handler(
+            State(state_for(node)),
+            Query(DeckQuery {
+                project_id: Some("review".into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let mut ids: Vec<&str> = body["data"]["capsules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["msg_id"].as_str().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["handoff-channel", "marker", "tag"]);
+    }
 
     #[tokio::test]
     async fn sync_settings_safety_fails_closed_on_invalid_or_unreadable_values() {

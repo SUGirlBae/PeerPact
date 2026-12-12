@@ -132,6 +132,8 @@ export async function fetchNodeTools(baseUrl = DEFAULT_REST_BASE, options = {}) 
     token: options.token,
     env: options.env ?? process.env,
     dataDir: options.dataDir,
+    url: baseUrl,
+    allowNonLoopback: options.allowNonLoopback,
   });
   const res = await httpJson('GET', `${baseUrl.replace(/\/+$/, '')}/v1/tools`, undefined, authHeaders);
   if (res.status < 200 || res.status > 299) {
@@ -146,6 +148,8 @@ export async function invokeNodeTool(name, args = {}, baseUrl = DEFAULT_REST_BAS
     token: options.token,
     env: options.env ?? process.env,
     dataDir: options.dataDir,
+    url: baseUrl,
+    allowNonLoopback: options.allowNonLoopback,
   });
   const res = await httpJson('POST', `${baseUrl.replace(/\/+$/, '')}/v1/tools/${safeName}`, args, authHeaders);
   return { status: res.status, result: res.body };
@@ -200,6 +204,8 @@ export async function drainPendingDeepSeekEvents(restBase = DEFAULT_REST_BASE, o
     token: options.token,
     env: options.env ?? process.env,
     dataDir: options.dataDir,
+    url: base,
+    allowNonLoopback: options.allowNonLoopback,
   });
   try {
     const res = await httpJson(
@@ -308,6 +314,8 @@ async function maybePublishDeepSeekHandoff(content, restBase, options = {}) {
     token: options.token,
     env,
     dataDir: options.dataDir,
+    url: base,
+    allowNonLoopback: options.allowNonLoopback,
   });
 
   try {
@@ -440,6 +448,7 @@ export async function runDeepSeekLoop(promptText, options = {}) {
       dataDir: options.dataDir,
       sessionId: options.sessionId,
       conversationId: options.conversationId,
+      allowNonLoopback: options.allowNonLoopback,
     });
     receivedHandoff ||= drained.containsHandoff === true;
     if (drained.count > 0 && drained.framed !== '') {
@@ -505,6 +514,7 @@ export async function runDeepSeekLoop(promptText, options = {}) {
         env,
         dataDir: options.dataDir,
         autoHandoff: !receivedHandoff && options.autoHandoff !== false,
+        allowNonLoopback: options.allowNonLoopback,
       });
       return {
         ok: true,
@@ -524,6 +534,7 @@ export async function runDeepSeekLoop(promptText, options = {}) {
         token: options.controlToken,
         env,
         dataDir: options.dataDir,
+        allowNonLoopback: options.allowNonLoopback,
       });
       messages.push({
         role: 'tool',

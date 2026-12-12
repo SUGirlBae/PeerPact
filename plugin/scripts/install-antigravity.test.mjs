@@ -29,11 +29,12 @@ function fixture(run) {
   const home = path.join(root, 'home');
   const target = path.join(home, 'plugins', 'peerpact');
   try {
-    fs.mkdirSync(path.join(source, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(source, 'scripts', 'lib'), { recursive: true });
     fs.mkdirSync(path.join(source, 'skills', 'peerpact'), { recursive: true });
     fs.mkdirSync(home);
     assert.ok(fs.existsSync(installer), 'installer implementation is missing');
     fs.copyFileSync(installer, path.join(source, 'scripts', 'install-antigravity.mjs'));
+    fs.copyFileSync(fileURLToPath(new URL('./lib/atomic-write.mjs', import.meta.url)), path.join(source, 'scripts', 'lib', 'atomic-write.mjs'));
     fs.writeFileSync(path.join(source, 'plugin.json'), JSON.stringify(manifest));
     fs.writeFileSync(path.join(source, 'hooks.json'), '{"hooks":{}}\n');
     fs.writeFileSync(path.join(source, 'mcp_config.json'), '{"mcpServers":{}}\n');

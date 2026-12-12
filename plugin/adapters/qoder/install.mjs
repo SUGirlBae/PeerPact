@@ -4,10 +4,11 @@
 // and `project` scope `mcpServers` from `<projectDir>/.mcp.json`.
 // Defaults to dry-run preview unless `--apply` is explicitly passed.
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isMainModule } from '../../scripts/lib/is-main.mjs';
+import { copyFileAtomic, writeFileAtomic } from '../../scripts/lib/atomic-write.mjs';
 import { assertSafeConfigPath, resolvePluginScript, resolveRoleGroupEnv, selectMcpCommand } from '../../scripts/agent-dispatch.mjs';
 
 export function buildInstallPlan(options = {}) {
@@ -70,7 +71,7 @@ function backupOnce(filePath) {
   if (!existsSync(filePath)) return null;
   const bakPath = `${filePath}.peerpact.bak`;
   if (!existsSync(bakPath)) {
-    copyFileSync(filePath, bakPath);
+    copyFileAtomic(filePath, bakPath);
   }
   return bakPath;
 }
@@ -91,7 +92,7 @@ export function applyInstallPlan(plan, options = {}) {
   const mcpDoc = readJsonOrEmpty(plan.mcpPath);
   const mcpServers = mcpDoc.mcpServers && typeof mcpDoc.mcpServers === 'object' ? { ...mcpDoc.mcpServers } : {};
   mcpServers['peerpact'] = plan.mcpEntry;
-  writeFileSync(plan.mcpPath, `${JSON.stringify({ ...mcpDoc, mcpServers }, null, 2)}\n`, 'utf8');
+  writeFileAtomic(plan.mcpPath, `${JSON.stringify({ ...mcpDoc, mcpServers }, null, 2)}\n`, 'utf8');
 
   const settingsBackup = plan.settingsPath === plan.mcpPath ? mcpBackup : backupOnce(plan.settingsPath);
   const settingsDoc = readJsonOrEmpty(plan.settingsPath);
@@ -103,8 +104,8 @@ export function applyInstallPlan(plan, options = {}) {
     const filtered = current.filter((item) => !owned.has(JSON.stringify(item)));
     existingHooks[eventName] = [...filtered, ...entries];
   }
-  writeFileSync(plan.settingsPath, `${JSON.stringify({ ...settingsDoc, hooks: existingHooks }, null, 2)}\n`, 'utf8');
-  writeFileSync(`${plan.settingsPath}.peerpact.installed.json`, `${JSON.stringify({ mcpEntry: plan.scope === 'user' ? plan.mcpEntry : undefined, hooksPatch: plan.hooksPatch })}\n`, 'utf8');
+  writeFileAtomic(plan.settingsPath, `${JSON.stringify({ ...settingsDoc, hooks: existingHooks }, null, 2)}\n`, 'utf8');
+  writeFileAtomic(`${plan.settingsPath}.peerpact.installed.json`, `${JSON.stringify({ mcpEntry: plan.scope === 'user' ? plan.mcpEntry : undefined, hooksPatch: plan.hooksPatch })}\n`, 'utf8');
 
   return {
     applied: true,

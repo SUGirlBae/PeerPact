@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { copyFileAtomic, writeFileAtomic } from './lib/atomic-write.mjs';
 
 const markerName = '.peerpact-install.json';
 const source = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
@@ -14,6 +15,12 @@ function stat(file) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+function samePath(a, b) {
+  const left = path.resolve(a);
+  const right = path.resolve(b);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
 function within(root, file) {
@@ -56,7 +63,7 @@ function validateTarget(target) {
   const systemDirs = process.platform === 'win32'
     ? ['Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', '$Recycle.Bin', 'System Volume Information'].map((dir) => path.join(root, dir))
     : ['/bin', '/sbin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/proc', '/sys', '/usr', '/var'];
-  if (resolved === root || within(resolved, home) || containers.some((dir) => path.relative(dir, resolved) === '') || systemDirs.some((dir) => within(dir, resolved))) {
+  if (samePath(resolved, root) || within(resolved, home) || containers.some((dir) => samePath(dir, resolved)) || systemDirs.some((dir) => within(dir, resolved))) {
     throw new Error(`Unsafe root/system/home target: ${target}`);
   }
   if (within(source, resolved) || within(resolved, source)) throw new Error(`Unsafe source-overlap target: ${target}`);
@@ -129,7 +136,7 @@ function inspect(target) {
       if (error.code !== 'ENOENT') throw error;
       throw new Error('Drifted or dangling target link');
     }
-    if (linked !== source) throw new Error('Conflicting target link: source mismatch');
+    if (!samePath(linked, source)) throw new Error('Conflicting target link: source mismatch');
     return { mode: 'symlink', empty: false, record: null };
   }
   if (!info.isDirectory()) throw new Error('Conflicting target file: expected directory');
@@ -182,13 +189,13 @@ function apply(target, state, assets, mode) {
   for (const rel of assets.directories) fs.mkdirSync(path.join(target, rel), { recursive: true });
   for (const [rel, digest] of Object.entries(assets.files)) {
     const destination = path.join(target, rel);
-    if (!stat(destination) || hash(destination) !== digest) fs.copyFileSync(path.join(source, rel), destination);
+    if (!stat(destination) || hash(destination) !== digest) copyFileAtomic(path.join(source, rel), destination);
   }
   // Retain hashes for removed assets: never delete user files or forget their ownership.
   const record = { version: 1, name: 'peerpact', mode: 'copy', files: { ...state.record?.files, ...assets.files } };
   const marker = path.join(target, markerName);
   const content = `${JSON.stringify(record, null, 2)}\n`;
-  if (!stat(marker) || fs.readFileSync(marker, 'utf8') !== content) fs.writeFileSync(marker, content, { flag: stat(marker) ? 'w' : 'wx' });
+  if (!stat(marker) || fs.readFileSync(marker, 'utf8') !== content) writeFileAtomic(marker, content, { encoding: 'utf8' });
 }
 
 try {

@@ -42,7 +42,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
@@ -51,6 +51,7 @@ import { isMainModule } from './lib/is-main.mjs';
 
 import { buildAgentCommand, dispatchAgent } from './agent-dispatch.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
+import { writeFileAtomic } from './lib/atomic-write.mjs';
 import {
   extractMentionTokens,
   mentionTextOf,
@@ -144,6 +145,8 @@ export const BACKOFF_CAP_MS = 30_000;
 
 /** Deadline for a control-plane call that is not a long poll. */
 export const CONTROL_TIMEOUT_MS = 10_000;
+/** Hard cap on one HTTP response body; larger replies are destroyed and rejected. */
+export const MAX_RESPONSE_BYTES = 1024 * 1024;
 
 /** Ceiling for one `agy` run. Long, because a headless turn can legitimately take minutes. */
 export const AGY_TIMEOUT_MS = 10 * 60 * 1000;
@@ -1225,9 +1228,7 @@ function writeCursorFile(cursorFile, since) {
   try {
     const dir = path.dirname(cursorFile);
     if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
-    const tmp = `${cursorFile}.tmp.${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify({ since, updated_at: Date.now() })}\n`, 'utf8');
-    renameSync(tmp, cursorFile);
+    writeFileAtomic(cursorFile, `${JSON.stringify({ since, updated_at: Date.now() })}\n`, { encoding: 'utf8' });
   } catch {
     // Cursor persistence is fail-open; never crash the wakeup daemon.
   }
@@ -1241,7 +1242,7 @@ async function ackNodeCursor(host, port, since, authOptions = {}) {
       headers: {
         'content-type': 'application/json',
         accept: 'application/json',
-        ...controlAuthHeaders(authOptions),
+        ...controlAuthHeaders({ ...authOptions, host }),
       },
       body: JSON.stringify({ seq: since }),
       timeoutMs: 2_000,
@@ -1280,7 +1281,7 @@ export async function fetchNodeLocalTags(host, port, authOptions = {}) {
     const response = await httpRequest({
       method: 'GET',
       url: `http://${host}:${port}/v1/deck`,
-      headers: { accept: 'application/json', ...controlAuthHeaders(authOptions) },
+      headers: { accept: 'application/json', ...controlAuthHeaders({ ...authOptions, host }) },
       timeoutMs: 2_000,
     });
     if (response.status !== 200) return null;
@@ -1353,6 +1354,8 @@ export async function runLoop(options = {}) {
     token: options.controlToken,
     env,
     dataDir: options.dataDir,
+    allowNonLoopback: options.allowNonLoopback,
+    host,
   };
 
   let since = Number.isInteger(options.since) && options.since >= 0
@@ -1455,11 +1458,16 @@ export function resolvePort(value) {
  * @returns {Promise<{ status: number, text: string }>} Response.
  */
 export function httpRequest(spec) {
+  const maxBytes = MAX_RESPONSE_BYTES;
   return new Promise((resolve, reject) => {
     let settled = false;
+    let deadline = null;
+    let req = null;
+    // Single completion handler: settle once and always clear the wall-clock timer.
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
+      if (deadline) clearTimeout(deadline);
       fn(value);
     };
 
@@ -1477,7 +1485,7 @@ export function httpRequest(spec) {
       headers['content-length'] = String(Buffer.byteLength(payload, 'utf8'));
     }
 
-    const req = http.request(
+    req = http.request(
       {
         host: target.hostname,
         port: target.port === '' ? 80 : Number(target.port),
@@ -1487,8 +1495,16 @@ export function httpRequest(spec) {
       },
       (res) => {
         let raw = '';
+        let bytes = 0;
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
+          bytes += Buffer.byteLength(chunk, 'utf8');
+          if (bytes > maxBytes) {
+            finish(reject, new Error('response_too_large'));
+            res.destroy();
+            req.destroy();
+            return;
+          }
           raw += chunk;
         });
         res.on('error', (error) => finish(reject, error));
@@ -1496,10 +1512,10 @@ export function httpRequest(spec) {
       },
     );
 
-    req.setTimeout(positiveInt(spec.timeoutMs, CONTROL_TIMEOUT_MS), () => {
+    deadline = setTimeout(() => {
       finish(reject, new Error('timeout'));
       req.destroy();
-    });
+    }, positiveInt(spec.timeoutMs, CONTROL_TIMEOUT_MS));
     req.on('error', (error) => finish(reject, error));
     if (payload !== null) req.write(payload);
     req.end();

@@ -57,6 +57,9 @@ use crate::workflow::{self, GoalCreateParams, SubtaskPlan, WorkflowRunParams};
 /// Maximum inline blob size (64 KiB) supported by `peerpact_file_send` and `peerpact_sync_now`.
 pub const INLINE_BLOB_LIMIT: usize = 64 * 1024;
 
+/// Maximum number of attachments accepted on a single `peerpact_board_post`.
+pub const MAX_BOARD_ATTACHMENTS: usize = 16;
+
 const KEY_PAIR_HOST_SESSIONS: &str = "pair.host_sessions.v1";
 const KEY_PAIR_HOST_REQUEST: &str = "pair.host_request.v1";
 const KEY_PAIR_JOINER_RESPONSE: &str = "pair.joiner_response.v1";
@@ -2341,6 +2344,16 @@ impl Node {
             }
         };
         let text = egress.text;
+        if text.len() > 65_536 {
+            return mcp::err_with_hint(
+                ErrorCode::VersionUnsupported,
+                format!(
+                    "message is {} bytes after redaction, limit 65536",
+                    text.len()
+                ),
+                "split the message or attach a file",
+            );
+        }
         let mut total_redacted_count = egress.redacted_count;
         let mut all_redacted_kinds = egress.redacted_kinds;
 
@@ -2383,6 +2396,13 @@ impl Node {
             let Some(att_arr) = raw_att_val.as_array() else {
                 return mcp::err(ErrorCode::ConsentRequired, "attachments must be an array");
             };
+            if att_arr.len() > MAX_BOARD_ATTACHMENTS {
+                return mcp::err_with_hint(
+                    ErrorCode::VersionUnsupported,
+                    "attachments exceed the item limit",
+                    "reduce the attachment count",
+                );
+            }
             let mut total_inline_bytes = 0usize;
             let mut total_redacted_inline_bytes = 0usize;
             for item in att_arr {
@@ -3792,6 +3812,18 @@ impl Node {
                     );
                 }
             }
+        } else if effective_next == "blocked" {
+            // Pause is reserved for the task author or its assignee, even when unassigned.
+            let assigned = assignee_fp
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if assigned != Some(self.device_fp.as_str()) && author_fp != self.device_fp {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    format!("task {task_id} can only be blocked by its author or assignee"),
+                );
+            }
         } else if effective_next == "declined" {
             if let Some(assigned) = assignee_fp
                 .as_deref()
@@ -3886,67 +3918,93 @@ impl Node {
             sqlx::query(
                 "UPDATE tasks
                  SET state = ?, assignee_fp = COALESCE(assignee_fp, ?), updated_at = ?
-                 WHERE task_id = ? AND state = ?",
+                 WHERE project_id = ? AND task_id = ? AND state = ? AND assignee_fp IS ?",
             )
             .bind(effective_next)
             .bind(&self.device_fp)
             .bind(now)
+            .bind(&project_id)
             .bind(&task_id)
             .bind(&current_state)
+            .bind(assignee_fp.as_deref())
             .execute(self.store.pool())
             .await
         } else if matches!(effective_next, "verified" | "rejected") {
             sqlx::query(
-                "UPDATE tasks SET state = ?, contract_json = ?, verifier_fp = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+                "UPDATE tasks SET state = ?, contract_json = ?, verifier_fp = ?, updated_at = ? WHERE project_id = ? AND task_id = ? AND state = ? AND assignee_fp IS ?",
             )
             .bind(effective_next)
             .bind(&updated_contract_json)
             .bind(Some(&self.device_fp))
             .bind(now)
+            .bind(&project_id)
             .bind(&task_id)
             .bind(&current_state)
+            .bind(assignee_fp.as_deref())
             .execute(self.store.pool())
             .await
         } else if matches!(effective_next, "submitted" | "declined") {
             sqlx::query(
-                "UPDATE tasks SET state = ?, contract_json = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+                "UPDATE tasks SET state = ?, contract_json = ?, updated_at = ? WHERE project_id = ? AND task_id = ? AND state = ? AND assignee_fp IS ?",
             )
             .bind(effective_next)
             .bind(&updated_contract_json)
             .bind(now)
+            .bind(&project_id)
             .bind(&task_id)
             .bind(&current_state)
+            .bind(assignee_fp.as_deref())
             .execute(self.store.pool())
             .await
         } else {
             sqlx::query(
-                "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+                "UPDATE tasks SET state = ?, updated_at = ? WHERE project_id = ? AND task_id = ? AND state = ? AND assignee_fp IS ?",
             )
             .bind(effective_next)
             .bind(now)
+            .bind(&project_id)
             .bind(&task_id)
             .bind(&current_state)
+            .bind(assignee_fp.as_deref())
             .execute(self.store.pool())
             .await
         };
         match result {
             Ok(outcome) if outcome.rows_affected() == 0 => {
-                let observed: Result<Option<String>, sqlx::Error> =
-                    sqlx::query_scalar("SELECT state FROM tasks WHERE task_id = ?")
-                        .bind(&task_id)
-                        .fetch_optional(self.store.pool())
-                        .await;
+                let observed: Result<Option<(String, Option<String>)>, sqlx::Error> =
+                    sqlx::query_as(
+                        "SELECT state, assignee_fp FROM tasks WHERE project_id = ? AND task_id = ?",
+                    )
+                    .bind(&project_id)
+                    .bind(&task_id)
+                    .fetch_optional(self.store.pool())
+                    .await;
                 match observed {
                     Ok(None) => mcp::err_with_hint(
                         ErrorCode::NotPaired,
                         format!("no task {task_id} on this replica"),
                         "propose the task first with peerpact_task_propose",
                     ),
-                    Ok(Some(observed_state)) => mcp::err_with_hint(
-                        ErrorCode::VersionUnsupported,
-                        format!("task {task_id} is now {observed_state}, not {current_state}"),
-                        "the task changed since this call read it; re-read and retry once",
-                    ),
+                    Ok(Some((observed_state, observed_assignee))) => {
+                        let assignee_same = observed_assignee.as_deref().map(str::trim)
+                            == assignee_fp.as_deref().map(str::trim);
+                        if observed_state != current_state || !assignee_same {
+                            return mcp::err_with_hint(
+                                ErrorCode::VersionUnsupported,
+                                format!(
+                                    "task {task_id} changed concurrently (state {current_state} -> {observed_state})"
+                                ),
+                                "the task changed since this call read it; re-read and retry once",
+                            );
+                        }
+                        mcp::err_with_hint(
+                            ErrorCode::VersionUnsupported,
+                            format!(
+                                "task {task_id} update affected no rows despite matching state"
+                            ),
+                            "the task changed since this call read it; re-read and retry once",
+                        )
+                    }
                     Err(err) => store_error(StoreError::Sqlx(err)),
                 }
             }
@@ -4581,6 +4639,21 @@ impl Node {
                 ),
                 "split files <= 64 KiB or transfer commits via peerpact_git_sync",
             );
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            match egress_guard::inspect_and_redact(text, EgressMode::FailClosed) {
+                Ok(_) => {}
+                Err(violation) => {
+                    return mcp::err_with_hint(
+                        ErrorCode::ConsentRequired,
+                        format!(
+                            "{rel_posix} contains a live secret ({})",
+                            violation.kinds.join(", ")
+                        ),
+                        "remove the secret or send via peerpact_board_post with auto_redact=true",
+                    );
+                }
+            }
         }
         let hash = match self.blobs.put(&bytes) {
             Ok(hash) => hash,

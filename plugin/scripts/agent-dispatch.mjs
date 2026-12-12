@@ -6,21 +6,19 @@
 
 import { execFile as nodeExecFile } from 'node:child_process';
 import {
-  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   statSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainModule } from './lib/is-main.mjs';
+import { copyFileAtomic, writeFileAtomic } from './lib/atomic-write.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -763,7 +761,7 @@ export function assertSafeConfigPath(filePath) {
   while (true) {
     try {
       const info = lstatSync(current);
-      if (info.isSymbolicLink() || (current === resolved && info.isFile() && info.nlink !== 1)) {
+      if (info.isSymbolicLink() || (current === resolved && (!info.isFile() || info.nlink !== 1))) {
         throw new Error(`Refusing linked configuration path: ${current}`);
       }
       if (current !== resolved && !info.isDirectory()) throw new Error(`Invalid configuration ancestor: ${current}`);
@@ -774,30 +772,13 @@ export function assertSafeConfigPath(filePath) {
   }
 }
 
-function writeFileAtomic(filePath, data, encoding) {
-  let mode = 0o600;
-  try {
-    mode = lstatSync(filePath).mode & 0o777;
-  } catch (err) {
-    if (err?.code !== 'ENOENT') throw err;
-  }
-  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
-  try {
-    writeFileSync(tempPath, data, { encoding, flag: 'wx', mode });
-    renameSync(tempPath, filePath);
-  } catch (err) {
-    try { unlinkSync(tempPath); } catch (cleanupErr) { if (cleanupErr?.code !== 'ENOENT') err.cleanupError = cleanupErr; }
-    throw err;
-  }
-}
-
 function backupFileOnce(filePath) {
   assertSafeConfigPath(filePath);
   assertSafeConfigPath(`${filePath}.peerpact.bak`);
   if (!existsSync(filePath)) return null;
   const bakPath = `${filePath}.peerpact.bak`;
   if (!existsSync(bakPath)) {
-    copyFileSync(filePath, bakPath);
+    copyFileAtomic(filePath, bakPath);
   }
   return bakPath;
 }
@@ -851,8 +832,8 @@ function mergeJsonSettings(filePath, { mcpEntry, hooksPatch, ensureVersion4 = fa
     }
     next.hooks = hooks;
   }
-  writeFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-  writeFileSync(`${filePath}.peerpact.installed.json`, `${JSON.stringify({ mcpEntry, hooksPatch })}\n`, 'utf8');
+  writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  writeFileAtomic(`${filePath}.peerpact.installed.json`, `${JSON.stringify({ mcpEntry, hooksPatch })}\n`, 'utf8');
   return { backupPath };
 }
 
@@ -949,8 +930,8 @@ function mergeCodexConfigToml(configPath, renderedTomlText) {
     '# END peerpact',
   ].join('\n');
   const combined = stripped === '' ? `${block}\n` : `${stripped}\n\n${block}\n`;
-  writeFileSync(configPath, combined, 'utf8');
-  writeFileSync(installedPath, combined, { encoding: 'utf8', mode: 0o600 });
+  writeFileAtomic(configPath, combined, 'utf8');
+  writeFileAtomic(installedPath, combined, { encoding: 'utf8', mode: 0o600 });
   return { backupPath };
 }
 
@@ -1150,8 +1131,8 @@ function mergeHermesYaml(configPath, { stdio, mcpUrl, hookCommand, transport, ro
   }
 
   const rendered = `${lines.join('\n')}\n`;
-  writeFileSync(configPath, rendered, 'utf8');
-  writeFileSync(installedPath, rendered, { encoding: 'utf8', mode: 0o600 });
+  writeFileAtomic(configPath, rendered, 'utf8');
+  writeFileAtomic(installedPath, rendered, { encoding: 'utf8', mode: 0o600 });
   return { backupPath };
 }
 
@@ -1176,41 +1157,72 @@ function uninstallHermesYaml(configPath) {
   return { restoredFromBackup: restore };
 }
 
-function assertPluginCopySafe(srcDir, dstDir) {
-  assertSafeConfigPath(dstDir);
+function isInstallArtifact(name) {
+  return name.endsWith('.peerpact.bak') || name.endsWith('.peerpact.installed')
+    || name.endsWith('.peerpact.installed.json') || name.includes('.tmp.');
+}
+
+function assertOwnedConfig(filePath, rendered) {
+  if (!existsSync(filePath)) return;
+  const current = readFileSync(filePath);
+  const installedPath = `${filePath}.peerpact.installed`;
+  const owned = existsSync(installedPath) && current.equals(readFileSync(installedPath));
+  if (!owned && !current.equals(Buffer.from(rendered))) {
+    throw new Error(`Refusing unowned or modified plugin configuration: ${filePath}`);
+  }
+}
+
+function restoreOwnedConfig(filePath) {
+  const installedPath = `${filePath}.peerpact.installed`;
+  const bakPath = `${filePath}.peerpact.bak`;
+  if (!existsSync(filePath) || !existsSync(installedPath)
+    || !readFileSync(filePath).equals(readFileSync(installedPath))) return false;
+  const restore = existsSync(bakPath);
+  if (restore) {
+    copyFileAtomic(bakPath, filePath);
+    unlinkSync(bakPath);
+  } else unlinkSync(filePath);
+  unlinkSync(installedPath);
+  return restore;
+}
+
+function assertPluginCopySafe(srcDir, dstDir, { owned = false, skipFiles = new Set() } = {}) {
+  // Validate the destination's directory ancestors via its ownership marker.
+  assertSafeConfigPath(path.join(dstDir, '.peerpact.installed'));
   try {
     const targetStat = lstatSync(dstDir);
     if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) throw new Error(`Unsafe plugin destination: ${dstDir}`);
   } catch (err) { if (err?.code !== 'ENOENT') throw err; }
   for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
-    if (entry.name.endsWith('.peerpact.bak') || entry.name.includes('.tmp.')) continue;
     const src = path.join(srcDir, entry.name);
     const dst = path.join(dstDir, entry.name);
+    if (isInstallArtifact(entry.name)) continue;
     if (entry.isSymbolicLink()) throw new Error(`Refusing plugin source symlink: ${src}`);
-    assertSafeConfigPath(dst);
+    if (skipFiles.has(entry.name)) continue;
     if (entry.isDirectory()) {
-      assertPluginCopySafe(src, dst);
+      assertPluginCopySafe(src, dst, { owned });
     } else if (entry.isFile()) {
+      assertSafeConfigPath(dst);
       let targetStat;
       try { targetStat = lstatSync(dst); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
       if (targetStat && (!targetStat.isFile() || targetStat.isSymbolicLink() || targetStat.nlink !== 1
-        || !readFileSync(src).equals(readFileSync(dst)))) {
+        || (!owned && !readFileSync(src).equals(readFileSync(dst))))) {
         throw new Error(`Refusing to overwrite modified plugin file: ${dst}`);
       }
     }
   }
 }
 
-function copyDirClean(srcDir, dstDir) {
+function copyDirClean(srcDir, dstDir, { skipFiles = new Set() } = {}) {
   mkdirSync(dstDir, { recursive: true });
   for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
-    if (entry.name.endsWith('.peerpact.bak') || entry.name.includes('.tmp.')) continue;
+    if (isInstallArtifact(entry.name) || skipFiles.has(entry.name)) continue;
     const src = path.join(srcDir, entry.name);
     const dst = path.join(dstDir, entry.name);
     if (entry.isDirectory()) {
       copyDirClean(src, dst);
     } else if (entry.isFile()) {
-      copyFileSync(src, dst);
+      copyFileAtomic(src, dst);
     }
   }
 }
@@ -1261,22 +1273,37 @@ export function installAdapterConfig(agent, options = {}) {
           ? path.join(options.repoRoot.trim(), 'plugin')
           : PLUGIN_ROOT);
       const hooksPath = path.join(targetDir, 'hooks.json');
-      for (const target of [hooksPath, `${hooksPath}.peerpact.bak`, `${hooksPath}.peerpact.installed`, path.join(targetDir, 'mcp_config.json')]) assertSafeConfigPath(target);
-      if (path.resolve(sourceDir) !== path.resolve(targetDir)) assertPluginCopySafe(sourceDir, targetDir);
-      const backupPath = backupFileOnce(hooksPath);
-      if (path.resolve(sourceDir) !== path.resolve(targetDir)) {
-        copyDirClean(sourceDir, targetDir);
-      } else {
-        const hooksDoc = safeReadJson(hooksPath) ?? {};
-        if (hooksDoc['peerpact-events']) {
-          hooksDoc['peerpact-events'].enabled = true;
-          writeFileSync(hooksPath, `${JSON.stringify(hooksDoc, null, 2)}\n`, 'utf8');
-        }
-      }
-      writeFileSync(`${hooksPath}.peerpact.installed`, readFileSync(hooksPath));
       const mcpConfigPath = path.join(targetDir, 'mcp_config.json');
+      const markerPath = path.join(targetDir, '.peerpact.installed');
+      for (const filePath of [hooksPath, mcpConfigPath]) {
+        for (const target of [filePath, `${filePath}.peerpact.bak`, `${filePath}.peerpact.installed`]) assertSafeConfigPath(target);
+      }
+      assertSafeConfigPath(markerPath);
       const renderedMcp = renderHostConfig('antigravity', options);
-      writeFileSync(mcpConfigPath, renderedMcp.text, 'utf8');
+      const sourceHooksPath = path.join(sourceDir, 'hooks.json');
+      assertSafeConfigPath(sourceHooksPath);
+      const sourceHooks = readFileSync(sourceHooksPath);
+      const hooksDoc = JSON.parse(sourceHooks.toString('utf8'));
+      if (hooksDoc?.['peerpact-events']) hooksDoc['peerpact-events'].enabled = true;
+      const renderedHooks = `${JSON.stringify(hooksDoc, null, 2)}\n`;
+      // Compare source bytes as well: formatting alone must not make an identical
+      // unowned copy look customized. Both config checks precede mkdir/backups.
+      assertOwnedConfig(hooksPath, sourceHooks);
+      assertOwnedConfig(mcpConfigPath, renderedMcp.text);
+      const sameDir = path.resolve(sourceDir) === path.resolve(targetDir);
+      if (!sameDir) assertPluginCopySafe(sourceDir, targetDir, {
+        owned: existsSync(markerPath) && lstatSync(markerPath).isFile(),
+        skipFiles: new Set(['hooks.json', 'mcp_config.json']),
+      });
+      mkdirSync(targetDir, { recursive: true });
+      const backupPath = backupFileOnce(hooksPath);
+      backupFileOnce(mcpConfigPath);
+      if (!sameDir) copyDirClean(sourceDir, targetDir, { skipFiles: new Set(['hooks.json', 'mcp_config.json']) });
+      writeFileAtomic(hooksPath, renderedHooks, 'utf8');
+      copyFileAtomic(hooksPath, `${hooksPath}.peerpact.installed`);
+      writeFileAtomic(mcpConfigPath, renderedMcp.text, 'utf8');
+      copyFileAtomic(mcpConfigPath, `${mcpConfigPath}.peerpact.installed`);
+      writeFileAtomic(markerPath, 'PeerPact plugin copy\n', 'utf8');
       return {
         ok: true,
         agent: 'antigravity',
@@ -1432,35 +1459,20 @@ export function uninstallAdapterConfig(agent, options = {}) {
     if (id === 'agy') {
       const targetDir = path.join(homeDir, '.gemini', 'config', 'plugins', 'peerpact');
       const hooksPath = path.join(targetDir, 'hooks.json');
-      for (const target of [hooksPath, `${hooksPath}.peerpact.bak`, `${hooksPath}.peerpact.installed`, path.join(targetDir, 'mcp_config.json')]) assertSafeConfigPath(target);
-      const bakPath = `${hooksPath}.peerpact.bak`;
-      const installedPath = `${hooksPath}.peerpact.installed`;
-      if (existsSync(bakPath) && existsSync(installedPath)
-        && readFileSync(hooksPath).equals(readFileSync(installedPath))) {
-        writeFileAtomic(hooksPath, readFileSync(bakPath));
-        unlinkSync(bakPath);
-        unlinkSync(installedPath);
-        return {
-          ok: true,
-          agent: 'antigravity',
-          configPath: targetDir,
-          restoredFromBackup: true,
-          message: `Restored Antigravity hooks.json from backup in ${targetDir}.`,
-        };
+      const mcpConfigPath = path.join(targetDir, 'mcp_config.json');
+      for (const filePath of [hooksPath, mcpConfigPath]) {
+        for (const target of [filePath, `${filePath}.peerpact.bak`, `${filePath}.peerpact.installed`]) assertSafeConfigPath(target);
       }
-      if (existsSync(hooksPath)) {
-        const doc = safeReadJson(hooksPath) ?? {};
-        if (doc['peerpact-events']) {
-          doc['peerpact-events'].enabled = false;
-          writeFileAtomic(hooksPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
-        }
-      }
+      // Restore independently; a user-edited hook must not prevent restoration
+      // of an untouched MCP config (or vice versa), nor be rewritten itself.
+      const hooksRestored = restoreOwnedConfig(hooksPath);
+      const mcpRestored = restoreOwnedConfig(mcpConfigPath);
       return {
         ok: true,
         agent: 'antigravity',
         configPath: targetDir,
-        restoredFromBackup: false,
-        message: `Disabled Antigravity PeerPact hooks in ${hooksPath}.`,
+        restoredFromBackup: hooksRestored || mcpRestored,
+        message: `Removed untouched owned Antigravity MCP and hooks; preserved user edits in ${targetDir}.`,
       };
     }
 

@@ -373,6 +373,8 @@ export function request(method, path, options = {}) {
       token: options.token,
       env: options.env ?? process.env,
       dataDir: options.dataDir,
+      host,
+      allowNonLoopback: options.allowNonLoopback,
     }),
   };
   if (payload !== null) {
@@ -437,6 +439,38 @@ const MAX_STDIN_BYTES = 1024 * 1024;
 // A hook may print at most this many peer events in one `Stop` reason; the rest
 // stay unacked and arrive on the next turn.
 const STOP_REASON_MAX_EVENT_BYTES = 8 * 1024;
+const STOP_REASON_MAX_EVENTS = 16;
+const STOP_REASON_MAX_BYTES = 32 * 1024;
+
+/**
+ * Pick the prefix (by ascending seq) of `events` that fits one Stop reason.
+ *
+ * @param {object[]} events Unread events.
+ * @returns {{ delivered: object[], blocks: string[] }} Delivered events and their framed blocks.
+ */
+export function boundStopDelivery(events) {
+  const ordered = events
+    .map((event, index) => ({ event, index }))
+    .sort((a, b) => {
+      const sa = Number.isInteger(a.event.seq) ? a.event.seq : -1;
+      const sb = Number.isInteger(b.event.seq) ? b.event.seq : -1;
+      return sa - sb || a.index - b.index;
+    })
+    .map((entry) => entry.event);
+  const delivered = [];
+  const blocks = [];
+  let total = 0;
+  for (const event of ordered) {
+    if (delivered.length >= STOP_REASON_MAX_EVENTS) break;
+    const block = wrapPeerContent(formatEventForFrame(event), { maxBytes: STOP_REASON_MAX_EVENT_BYTES });
+    const size = Buffer.byteLength(block, 'utf8') + (blocks.length > 0 ? 1 : 0);
+    if (blocks.length > 0 && total + size > STOP_REASON_MAX_BYTES) break;
+    delivered.push(event);
+    blocks.push(block);
+    total += size;
+  }
+  return { delivered, blocks };
+}
 
 /**
  * Reduce the host's hook payload to the fields this script reads.
@@ -617,7 +651,10 @@ async function seedConversation(base, conversationId, stateDir, options = {}) {
   if (!current.ok) return 'unavailable';
   if (current.state && Number.isFinite(current.state.seeded_at)) return 'existing';
   const head = options.ackHead === true ? await headSeq(base) : 0;
-  if (head > 0) await ackConsumer(base, head, conversationConsumer(conversationId));
+  const consumer = typeof options.consumer === 'string' && options.consumer !== ''
+    ? options.consumer
+    : conversationConsumer(conversationId);
+  if (head > 0) await ackConsumer(base, head, consumer);
   const written = writeConversationState(stateDir, conversationId, {
     ...(current.state ?? {}),
     seeded_at: Date.now(),
@@ -667,7 +704,7 @@ async function runStop(parsed, hook, base, stateDir) {
   try {
     let floor = -1;
     if (cid) {
-      await seedConversation(base, cid, stateDir);
+      await seedConversation(base, cid, stateDir, { consumer });
       const { state } = readConversationState(stateDir, cid);
       if (state && Number.isInteger(state.last_continued_seq)) floor = state.last_continued_seq;
     }
@@ -690,7 +727,13 @@ async function runStop(parsed, hook, base, stateDir) {
     ));
     const events = everything.length > 0 ? everything : addressed;
 
-    const maxSeq = maxSeqOf(events);
+    // One Stop reason is bounded: at most STOP_REASON_MAX_EVENTS events and
+    // STOP_REASON_MAX_BYTES of UTF-8 in aggregate (the first block is always
+    // delivered; it is individually capped). The cursor only advances past what
+    // is delivered, so the tail stays queued for the next turn.
+    const { delivered, blocks } = boundStopDelivery(events);
+
+    const maxSeq = maxSeqOf(delivered);
     if (maxSeq !== null) {
       const persisted = cid ? recordDeliveryFloor(stateDir, cid, maxSeq) : false;
       const acked = await ackConsumer(base, maxSeq, consumer);
@@ -699,10 +742,6 @@ async function runStop(parsed, hook, base, stateDir) {
       if (cid && !persisted && !acked) return {};
     }
 
-    const blocks = events.map((e) => wrapPeerContent(
-      formatEventForFrame(e),
-      { maxBytes: STOP_REASON_MAX_EVENT_BYTES },
-    ));
     const format = normalizeFormat(parsed?.format);
     if (format === 'plain') return blocks.join('\n');
     if (format === 'hermes') return { context: blocks.join('\n'), ephemeral: true };
@@ -784,6 +823,7 @@ export async function run(parsed, target = {}) {
     ...(target.token !== undefined ? { token: target.token } : {}),
     ...(target.env !== undefined ? { env: target.env } : {}),
     ...(target.dataDir !== undefined ? { dataDir: target.dataDir } : {}),
+    ...(target.allowNonLoopback !== undefined ? { allowNonLoopback: target.allowNonLoopback } : {}),
   };
   const hook = normalizeHookInput(target.hookInput);
   const env = target.env ?? process.env;
@@ -800,12 +840,7 @@ export async function run(parsed, target = {}) {
       const release = acquireConversationLock(stateDir, scope.stateId);
       if (release) {
         try {
-          const current = readConversationState(stateDir, scope.stateId);
-          if (!current.state?.seeded_at) {
-            const head = await headSeq(base);
-            if (head > 0) await ackConsumer(base, head, scope.consumer);
-            writeConversationState(stateDir, scope.stateId, { ...(current.state ?? {}), seeded_at: Date.now() });
-          }
+          await seedConversation(base, scope.stateId, stateDir, { ackHead: true, consumer: scope.consumer });
         } catch {
           // Seeding is an optimisation; the session is armed either way.
         } finally { release(); }
@@ -828,7 +863,7 @@ export async function run(parsed, target = {}) {
     try {
       let floor = -1;
       if (scoped) {
-        await seedConversation(base, scoped, stateDir);
+        await seedConversation(base, scoped, stateDir, { consumer });
         const { state } = readConversationState(stateDir, scoped);
         if (Number.isInteger(state?.last_continued_seq)) floor = state.last_continued_seq;
       }

@@ -613,6 +613,46 @@ async fn save_workflow(node: &Node, status: &WorkflowStatus) -> Result<(), Workf
     Ok(())
 }
 
+/// Reject outbound goal/subtask text that carries a live secret (`FailClosed`).
+/// Runs before any DB write or peer send so nothing is persisted or broadcast.
+fn guard_workflow_egress<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    what: &str,
+) -> Result<(), WorkflowError> {
+    for text in texts {
+        if let Err(violation) = crate::egress_guard::inspect_and_redact(
+            text,
+            crate::egress_guard::EgressMode::FailClosed,
+        ) {
+            return Err(WorkflowError::with_hint(
+                ErrorCode::ConsentRequired,
+                format!(
+                    "{what} contains a live secret ({})",
+                    violation.kinds.join(", ")
+                ),
+                "remove the secret before creating or broadcasting the workflow",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn subtask_egress_texts(subtasks: &[SubtaskPlan]) -> Vec<&str> {
+    let mut texts = Vec::new();
+    for sub in subtasks {
+        texts.push(sub.title.as_str());
+        texts.push(sub.description.as_str());
+        texts.extend(sub.acceptance.iter().map(String::as_str));
+        texts.extend(sub.owned_paths.iter().map(String::as_str));
+        texts.extend(sub.depends_on.iter().map(String::as_str));
+        texts.extend(sub.task_id.as_deref());
+        texts.extend(sub.assigned_to.as_deref());
+        texts.extend(sub.evidence.as_deref());
+        texts.push(sub.state.as_str());
+    }
+    texts
+}
+
 /// Create a persistent goal (and optionally broadcast it to paired peers).
 ///
 /// # Errors
@@ -642,6 +682,15 @@ pub async fn goal_create(
     } else {
         params.project_id.trim().to_owned()
     };
+    {
+        let mut texts = vec![
+            project_id.as_str(),
+            title.as_str(),
+            params.description.as_str(),
+        ];
+        texts.extend(subtask_egress_texts(&params.subtasks));
+        guard_workflow_egress(texts, "goal")?;
+    }
 
     let parent_goal_id = match params.parent_goal_id {
         Some(raw) => {
@@ -874,6 +923,7 @@ pub(crate) async fn workflow_run_with_options(
         .filter(|s| !s.is_empty())
         .unwrap_or("general")
         .to_owned();
+    guard_workflow_egress([project_id.as_str(), channel.as_str()], "workflow metadata")?;
 
     let peers = if params.peers.is_empty() {
         node.established_peers_for(&project_id)
@@ -957,6 +1007,12 @@ pub(crate) async fn workflow_run_with_options(
     )?;
     validate_subtask_paths(node, &subtasks)?;
 
+    {
+        let mut texts = vec![goal_title.as_str()];
+        texts.extend(subtask_egress_texts(&subtasks));
+        guard_workflow_egress(texts, "workflow goal or subtask")?;
+    }
+
     let workflow_id = next_unique_id("wf", &node.device_fp);
     let goal_id = next_unique_id("goal", &node.device_fp);
     resolve_and_validate_subtask_dag(node, &project_id, &mode, &mut subtasks).await?;
@@ -977,6 +1033,35 @@ pub(crate) async fn workflow_run_with_options(
             .or_else(|| sharded_prefix.as_ref().map(|p| format!("{p}-{}", idx + 1)));
         subtask_roles_meta.push((role, group));
     }
+
+    // Roles and groups also enter task contracts in teamwork mode (without a brief).
+    let mut metadata_texts = Vec::new();
+    metadata_texts.extend(coordinator_role.as_deref());
+    metadata_texts.extend(sharded_prefix.as_deref());
+    for (role, group) in &subtask_roles_meta {
+        metadata_texts.extend(role.as_deref());
+        metadata_texts.extend(group.as_deref());
+    }
+    guard_workflow_egress(metadata_texts, "workflow metadata")?;
+
+    // Format and inspect the complete brief before any task/project write or send;
+    // metadata such as roles and handles can carry secrets too.
+    let swarm_brief = if mode == "swarm" {
+        let peer_handles = resolve_swarm_peer_handles(node, &project_id, &peers).await;
+        let brief = format_swarm_brief(
+            &goal_id,
+            &goal_title,
+            &peer_handles,
+            &subtasks,
+            sharded_prefix.as_deref(),
+            verify_gate,
+            &subtask_roles_meta,
+        );
+        guard_workflow_egress([brief.as_str()], "swarm brief")?;
+        brief
+    } else {
+        String::new()
+    };
 
     node.store
         .upsert_project(&project_id, &project_id, None)
@@ -1121,16 +1206,7 @@ pub(crate) async fn workflow_run_with_options(
             }
         }
 
-        let peer_handles = resolve_swarm_peer_handles(node, &project_id, &peers).await;
-        let brief = format_swarm_brief(
-            &goal_id,
-            &goal_title,
-            &peer_handles,
-            &subtasks,
-            sharded_prefix.as_deref(),
-            verify_gate,
-            &subtask_roles_meta,
-        );
+        let brief = swarm_brief;
         let brief_mentions = if peers.is_empty() {
             vec!["@all".to_owned()]
         } else {
@@ -4049,6 +4125,200 @@ mod tests {
     use super::*;
     use crate::tools::Ports;
     use peerpact_store::Store;
+
+    async fn review_test_node() -> (Node, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("replica.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+        (node, dir)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ReviewDbSnapshot {
+        counts: std::collections::BTreeMap<&'static str, i64>,
+        local_device: Vec<(String, String)>,
+    }
+
+    async fn review_snapshot_db(node: &Node) -> ReviewDbSnapshot {
+        let mut counts = std::collections::BTreeMap::new();
+        for table in [
+            "projects",
+            "channels",
+            "tasks",
+            "messages",
+            "outbox",
+            "boost_sessions",
+            "peers",
+        ] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(node.store.pool())
+                .await
+                .unwrap();
+            counts.insert(table, count);
+        }
+        let local_device = sqlx::query_as("SELECT k, v FROM local_device ORDER BY k, v")
+            .fetch_all(node.store.pool())
+            .await
+            .unwrap();
+        ReviewDbSnapshot {
+            counts,
+            local_device,
+        }
+    }
+
+    async fn review_assert_db_unchanged(node: &Node, before: &ReviewDbSnapshot) {
+        assert_eq!(&review_snapshot_db(node).await, before);
+    }
+
+    #[tokio::test]
+    async fn review_goal_text_egress_fails_closed_before_writes() {
+        for field in [
+            "project_id",
+            "title",
+            "description",
+            "subtask_title",
+            "subtask_description",
+            "subtask_evidence",
+        ] {
+            let (node, _dir) = review_test_node().await;
+            let mut value = json!({"project_id":"review", "title":"safe goal", "description":"safe description", "workflow_mode":"teamwork", "dispatch":true, "subtasks":[{"title":"safe subtask", "description":"safe detail"}]});
+            let secret = "GITHUB_TOKEN=secret_value";
+            match field {
+                "project_id" => value["project_id"] = json!(secret),
+                "title" => value["title"] = json!(secret),
+                "description" => value["description"] = json!(secret),
+                "subtask_title" => value["subtasks"][0]["title"] = json!(secret),
+                "subtask_description" => value["subtasks"][0]["description"] = json!(secret),
+                _ => value["subtasks"][0]["evidence"] = json!(secret),
+            }
+            let before = review_snapshot_db(&node).await;
+            let err = goal_create(&node, serde_json::from_value(value).unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConsentRequired, "{field}");
+            review_assert_db_unchanged(&node, &before).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn review_workflow_text_egress_fails_closed_before_writes() {
+        for mode in ["teamwork", "swarm", "boost"] {
+            for field in [
+                "goal",
+                "subtask_title",
+                "subtask_description",
+                "subtask_evidence",
+            ] {
+                let (node, _dir) = review_test_node().await;
+                let mut value = json!({"mode":mode, "goal":"safe goal", "project_id":"review", "subtasks":[{"title":"safe subtask", "description":"safe detail"}]});
+                let secret = "GITHUB_TOKEN=secret_value";
+                match field {
+                    "goal" => value["goal"] = json!(secret),
+                    "subtask_title" => value["subtasks"][0]["title"] = json!(secret),
+                    "subtask_description" => value["subtasks"][0]["description"] = json!(secret),
+                    _ => value["subtasks"][0]["evidence"] = json!(secret),
+                }
+                let before = review_snapshot_db(&node).await;
+                let err = workflow_run(&node, serde_json::from_value(value).unwrap())
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::ConsentRequired, "{mode}/{field}");
+                review_assert_db_unchanged(&node, &before).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_workflow_metadata_egress_fails_closed_before_writes() {
+        for mode in ["teamwork", "swarm", "boost"] {
+            for field in [
+                "project_id",
+                "channel",
+                "coordinator_role",
+                "sharded_prefix",
+                "subtask_role",
+                "subtask_group",
+            ] {
+                let (node, _dir) = review_test_node().await;
+                let mut value = json!({"mode":mode, "goal":"safe goal", "project_id":"review", "channel":"workflow", "subtasks":[{"title":"safe subtask"}]});
+                let secret = "GITHUB_TOKEN=secret_value".to_owned();
+                let mut options = WorkflowRunOptions::default();
+                match field {
+                    "project_id" => value["project_id"] = json!(secret),
+                    "channel" => value["channel"] = json!(secret),
+                    "coordinator_role" => options.coordinator_role = Some(secret),
+                    "sharded_prefix" => options.sharded_prefix = Some(secret),
+                    "subtask_role" => options.subtask_meta.push(SubtaskMetaOption {
+                        role: Some(secret),
+                        group: None,
+                    }),
+                    _ => options.subtask_meta.push(SubtaskMetaOption {
+                        role: None,
+                        group: Some(secret),
+                    }),
+                }
+                let params = serde_json::from_value(value).unwrap();
+                let before = review_snapshot_db(&node).await;
+                let err = workflow_run_with_options(&node, params, options)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::ConsentRequired, "{mode}/{field}");
+                assert!(err.message.contains("workflow metadata"), "{err:?}");
+                review_assert_db_unchanged(&node, &before).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_workflow_channel_egress_fails_closed_in_paired_project() {
+        let (node, _dir) = review_test_node().await;
+        node.store
+            .upsert_project("review", "review", None)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO peers (project_id, fingerprint, display_name, github_username, os_arch, role, pubkey, paired_at, last_seen_at, trust_state) VALUES ('review', '11223344', 'peer-1', NULL, 'linux-x86_64', 'collaborator', X'00', 1000, 1000, 'pinned')")
+            .execute(node.store.pool()).await.unwrap();
+        let params = serde_json::from_value(json!({"mode":"swarm", "goal":"safe goal", "project_id":"review", "channel":"GITHUB_TOKEN=supersecret123", "peers":["11223344"], "subtasks":[{"title":"safe subtask"}]})).unwrap();
+        let before = review_snapshot_db(&node).await;
+        for table in ["tasks", "messages", "outbox", "channels"] {
+            assert_eq!(before.counts[table], 0, "{table}");
+        }
+        let err = workflow_run_with_options(&node, params, WorkflowRunOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConsentRequired);
+        assert!(err.message.contains("workflow metadata"), "{err:?}");
+        review_assert_db_unchanged(&node, &before).await;
+    }
+
+    #[tokio::test]
+    async fn review_formatted_swarm_brief_egress_precedes_task_writes() {
+        let (node, _dir) = review_test_node().await;
+        node.store
+            .upsert_project("review", "review", None)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO peers (project_id, fingerprint, display_name, github_username, os_arch, role, pubkey, paired_at, last_seen_at, trust_state) VALUES ('review', '11223344', 'GITHUB_TOKEN=secret_value', NULL, 'linux-x86_64', 'collaborator', X'00', 1000, 1000, 'pinned')")
+            .execute(node.store.pool()).await.unwrap();
+        let params = serde_json::from_value(json!({"mode":"swarm", "goal":"safe goal", "project_id":"review", "peers":["11223344"], "subtasks":[{"title":"safe subtask"}]})).unwrap();
+        let before = review_snapshot_db(&node).await;
+        for table in ["tasks", "messages", "outbox", "channels"] {
+            assert_eq!(before.counts[table], 0, "{table}");
+        }
+        let err = workflow_run_with_options(&node, params, WorkflowRunOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConsentRequired);
+        assert!(err.message.contains("swarm brief"), "{err:?}");
+        review_assert_db_unchanged(&node, &before).await;
+    }
 
     #[tokio::test]
     async fn concurrent_stall_alerts_remain_capped_for_unchanged_task_stamp() {

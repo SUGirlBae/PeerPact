@@ -198,8 +198,15 @@ test('registry_and_all_concrete_adapter_configs_are_structurally_valid', () => {
 
   // Claude Code .mcp.json + hooks.json
   const claudeMcp = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'adapters/claude-code/.mcp.json'), 'utf8'));
-  assert.equal(claudeMcp.mcpServers.peerpact.type, 'http');
-  assert.equal(claudeMcp.mcpServers.peerpact.url, 'http://127.0.0.1:8787/mcp');
+  // Authenticated stdio bridge (same shape as the qoder/hermes templates), never bare unauthenticated HTTP.
+  assert.deepEqual(claudeMcp.mcpServers.peerpact, {
+    command: 'node',
+    args: ['plugin/scripts/mcp-stdio-bridge.mjs'],
+    env: { PEERPACT_MCP_URL: 'http://127.0.0.1:8787/mcp' },
+  });
+  assert.equal(claudeMcp.mcpServers.peerpact.type, undefined);
+  assert.equal(claudeMcp.mcpServers.peerpact.url, undefined);
+  assert.ok(existsSync(path.join(REPO_ROOT, claudeMcp.mcpServers.peerpact.args[0])), 'bridge path resolves from repo root');
   const claudeHooks = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'adapters/claude-code/hooks.json'), 'utf8'));
   assert.ok(Array.isArray(claudeHooks.hooks.SessionStart));
 
@@ -256,6 +263,19 @@ test('tools_openai_json_contains_all_50_tools_with_valid_openai_schemas', () => 
   assert.equal(authExport.properties.display_name.type, 'string');
   const authImport = tools.find((t) => t.function.name === 'peerpact_auth_import').function.parameters;
   assert.equal(authImport.properties.format.type, 'string');
+});
+
+test('tools_openai_json_descriptions_match_mcp_rs_tool_summaries_for_all_50_tools', () => {
+  const src = readFileSync(path.join(REPO_ROOT, 'crates', 'peerpact-node', 'src', 'mcp.rs'), 'utf8');
+  const summaries = new Map();
+  const re = /name:\s*"(peerpact_[a-z0-9_]+)",\s*group:[^\n]*\n\s*summary:\s*"((?:[^"\\]|\\.)*)"/g;
+  for (const m of src.matchAll(re)) summaries.set(m[1], JSON.parse(`"${m[2]}"`));
+  assert.equal(summaries.size, 50, 'parsed one ToolSpec summary per tool');
+  const tools = loadOpenAiTools();
+  assert.equal(tools.length, 50);
+  for (const item of tools) {
+    assert.equal(item.function.description, summaries.get(item.function.name), `description drift: ${item.function.name}`);
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -112,11 +112,10 @@ fn cross_language_schema_parity_with_deepseek_openai_and_registry() {
             Some(spec.name),
             "tool index {idx} name mismatch"
         );
-        assert!(
-            func["description"]
-                .as_str()
-                .is_some_and(|d| !d.trim().is_empty()),
-            "{} missing description",
+        assert_eq!(
+            func["description"].as_str(),
+            Some(spec.summary),
+            "{} description differs from MCP",
             spec.name
         );
 
@@ -390,11 +389,15 @@ fn concrete_adapter_configs_and_plugin_manifests_are_valid() {
     // 4. Claude Code .mcp.json & hooks.json
     let claude_mcp = read_json(&root.join("plugin/adapters/claude-code/.mcp.json"));
     assert_eq!(
-        claude_mcp["mcpServers"]["peerpact"]["type"].as_str(),
-        Some("http")
+        claude_mcp["mcpServers"]["peerpact"]["command"].as_str(),
+        Some("node")
     );
     assert_eq!(
-        claude_mcp["mcpServers"]["peerpact"]["url"].as_str(),
+        claude_mcp["mcpServers"]["peerpact"]["args"][0].as_str(),
+        Some("plugin/scripts/mcp-stdio-bridge.mjs")
+    );
+    assert_eq!(
+        claude_mcp["mcpServers"]["peerpact"]["env"]["PEERPACT_MCP_URL"].as_str(),
         Some("http://127.0.0.1:8787/mcp")
     );
 

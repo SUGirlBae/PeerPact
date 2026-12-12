@@ -10,6 +10,7 @@
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isIP } from 'node:net';
 
 /**
  * Resolve the PeerPact data directory from environment variables.
@@ -65,12 +66,65 @@ export function resolveControlToken(options = {}) {
 }
 
 /**
+ * True when `host` names this machine's loopback interface (`localhost`,
+ * `127.0.0.0/8`, `::1`, or an IPv4-mapped loopback). Accepts a bare hostname,
+ * a bracketed IPv6 literal, or `host:port`.
+ *
+ * @param {unknown} host Hostname or IP literal.
+ * @returns {boolean} Whether the host is loopback.
+ */
+export function isLoopbackHost(host) {
+  if (typeof host !== 'string') return false;
+  let h = host.trim().toLowerCase();
+  if (h === '') return false;
+  if (h.startsWith('[')) {
+    const end = h.indexOf(']');
+    if (end === -1 || !/^(?::\d{1,5})?$/.test(h.slice(end + 1))) return false;
+    h = h.slice(1, end);
+  } else if ((h.match(/:/g) || []).length === 1) {
+    const colon = h.indexOf(':');
+    if (!/^\d{1,5}$/.test(h.slice(colon + 1))) return false;
+    h = h.slice(0, colon);
+  }
+  if (h.endsWith('.')) h = h.slice(0, -1);
+  if (h === 'localhost') return true;
+  if (h === '::1' || h === '0:0:0:0:0:0:0:1') return true;
+  const mapped = /^::ffff:(?:(\d{1,3}(?:\.\d{1,3}){3})|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(h);
+  if (mapped) {
+    if (mapped[1]) h = mapped[1];
+    else return (parseInt(mapped[2], 16) >> 8) === 127;
+  }
+  if (isIP(h) !== 4) return false;
+  return Number(h.split('.')[0]) === 127;
+}
+
+function destinationIsLoopback(options) {
+  if (options.host !== undefined && !isLoopbackHost(options.host)) return false;
+  if (options.url !== undefined) {
+    try {
+      const parsed = options.url instanceof URL ? options.url : new URL(String(options.url));
+      if (!isLoopbackHost(parsed.hostname)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Build Authorization header object for loopback node requests.
  *
- * @param {{ token?: string | null, env?: Record<string, string | undefined>, dataDir?: string }} [options]
+ * When the caller supplies the destination (`host` and/or `url`) and it is not
+ * loopback, the bearer token is withheld unless `allowNonLoopback === true`.
+ * Callers that supply neither keep the legacy behaviour.
+ *
+ * @param {{ token?: string | null, env?: Record<string, string | undefined>, dataDir?: string,
+ *   host?: string, url?: string | URL, allowNonLoopback?: boolean }} [options]
  * @returns {{ Authorization: string } | Record<string, never>} Header map.
  */
 export function controlAuthHeaders(options = {}) {
-  const tok = resolveControlToken(options);
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.allowNonLoopback !== true && !destinationIsLoopback(opts)) return {};
+  const tok = resolveControlToken(opts);
   return tok ? { Authorization: `Bearer ${tok}` } : {};
 }

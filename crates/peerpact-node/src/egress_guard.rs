@@ -215,14 +215,18 @@ fn scan_pem_private_keys(text: &str, lower: &str, out: &mut Vec<Finding>) {
                     }
                     let next_nl = text[cur..].find('\n').map_or(text.len(), |idx| cur + idx);
                     let line = text[cur..next_nl].trim_end_matches('\r');
-                    if line.len() >= 16
-                        && line
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-                    {
+                    let is_b64_line = line
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+                    if line.len() >= 16 && is_b64_line {
                         block_end = next_nl;
                         cur = next_nl;
                     } else {
+                        // The final line of a PEM body is usually shorter than a full
+                        // line; scrub it too when it is valid base64 following the body.
+                        if block_end > line_end && is_valid_short_base64_tail(line) {
+                            block_end = next_nl;
+                        }
                         break;
                     }
                 }
@@ -239,6 +243,20 @@ fn scan_pem_private_keys(text: &str, lower: &str, out: &mut Vec<Finding>) {
             offset = start + begin_marker.len();
         }
     }
+}
+
+/// A short final PEM body line: non-empty, `=` only as up to two trailing pad
+/// bytes, and a length that is a multiple of four.
+fn is_valid_short_base64_tail(line: &str) -> bool {
+    if line.is_empty() || !line.len().is_multiple_of(4) {
+        return false;
+    }
+    let body = line.trim_end_matches('=');
+    line.len() - body.len() <= 2
+        && !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
 }
 
 fn scan_tos_literals(lower: &str, out: &mut Vec<Finding>) {
@@ -324,31 +342,65 @@ fn scan_google_oauth_tokens(text: &str, out: &mut Vec<Finding>) {
     }
 }
 
-fn consume_optional_assignment_value(bytes: &[u8], after_name: usize) -> usize {
+/// Returns the `(span_start, end)` byte span to redact for an env-var name found at
+/// `start..name_end`. The span covers a quoted key (`"NAME"`), and the optional
+/// `=`/`:` assignment value (bare, or quoted with escapes; an unclosed quote
+/// consumes through the end of the line). A missing or empty value yields a
+/// name-only span.
+fn consume_optional_assignment_value(
+    bytes: &[u8],
+    start: usize,
+    name_end: usize,
+) -> (usize, usize) {
+    let mut span_start = start;
+    let mut after_name = name_end;
+    if start > 0
+        && name_end < bytes.len()
+        && matches!(bytes[start - 1], b'"' | b'\'')
+        && bytes[start - 1] == bytes[name_end]
+    {
+        span_start = start - 1;
+        after_name = name_end + 1;
+    }
+    let name_only = (span_start, after_name);
+
     let mut pos = after_name;
     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
     if pos >= bytes.len() || !matches!(bytes[pos], b'=' | b':') {
-        return after_name;
+        return name_only;
     }
     pos += 1;
     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
     if pos >= bytes.len() {
-        return after_name;
+        return name_only;
     }
     if matches!(bytes[pos], b'"' | b'\'') {
         let quote = bytes[pos];
         let mut q = pos + 1;
         while q < bytes.len() && bytes[q] != quote && bytes[q] != b'\n' && bytes[q] != b'\r' {
+            if bytes[q] == b'\\' && q + 1 < bytes.len() && !matches!(bytes[q + 1], b'\n' | b'\r') {
+                q += 1;
+            }
             q += 1;
         }
-        if q < bytes.len() && bytes[q] == quote && q > pos + 1 {
-            return q + 1;
+        let q = q.min(bytes.len());
+        if q == pos + 1 && q < bytes.len() && bytes[q] == quote {
+            // Empty quoted value: nothing to hide beyond the name.
+            return name_only;
         }
-        return after_name;
+        if q <= pos + 1 {
+            return name_only;
+        }
+        // Closed quote: include it. Unclosed quote: consume through end of line.
+        return if q < bytes.len() && bytes[q] == quote {
+            (span_start, q + 1)
+        } else {
+            (span_start, q)
+        };
     }
     let val_start = pos;
     while pos < bytes.len()
@@ -358,9 +410,9 @@ fn consume_optional_assignment_value(bytes: &[u8], after_name: usize) -> usize {
         pos += 1;
     }
     if pos > val_start {
-        pos
+        (span_start, pos)
     } else {
-        after_name
+        name_only
     }
 }
 
@@ -396,9 +448,9 @@ fn scan_env_secrets(text: &str, lower: &str, out: &mut Vec<Finding>) {
                 || (has_ident_boundary_before(bytes, start)
                     && has_ident_boundary_after(bytes, name_end))
             {
-                let end = consume_optional_assignment_value(bytes, name_end);
+                let (span_start, end) = consume_optional_assignment_value(bytes, start, name_end);
                 out.push(Finding {
-                    start,
+                    start: span_start,
                     end,
                     kind,
                     fail_closed: true,
@@ -786,6 +838,66 @@ fn is_preceded_by_version_word(text: &str, start: usize) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_env_assignments_redact_quoted_keys_values_and_unclosed_values() {
+        for (input, expected) in [
+            (
+                r#"{"PEERPACT_CONTROL_TOKEN": "supersecret123"}"#,
+                "{[REDACTED:CONTROL_TOKEN]}",
+            ),
+            ("{'GITHUB_TOKEN': 'tok_value'}", "{[REDACTED:GH_TOKEN]}"),
+            (
+                r#"GITHUB_TOKEN="first\"still_secret" next"#,
+                "[REDACTED:GH_TOKEN] next",
+            ),
+            (
+                "GITHUB_TOKEN='first\\'still_secret' next",
+                "[REDACTED:GH_TOKEN] next",
+            ),
+            (
+                "GITHUB_TOKEN=\"unclosed secret\nclean next line",
+                "[REDACTED:GH_TOKEN]\nclean next line",
+            ),
+            (
+                "GITHUB_TOKEN='unclosed secret\r\nclean",
+                "[REDACTED:GH_TOKEN]\r\nclean",
+            ),
+            (r#"{"GITHUB_TOKEN": ""}"#, "{[REDACTED:GH_TOKEN]: \"\"}"),
+            ("GITHUB_TOKEN=", "[REDACTED:GH_TOKEN]="),
+            ("GITHUB_TOKEN", "[REDACTED:GH_TOKEN]"),
+            (
+                "GITHUB_TOKEN=bare_secret; clean",
+                "[REDACTED:GH_TOKEN]; clean",
+            ),
+        ] {
+            let result = inspect_and_redact(input, EgressMode::AutoRedact).unwrap();
+            assert_eq!(result.text, expected, "input: {input:?}");
+            assert_eq!(result.redacted_count, 1);
+            assert!(inspect_and_redact(input, EgressMode::FailClosed).is_err());
+        }
+        let unicode = inspect_and_redact(
+            "雪 {\"GITHUB_TOKEN\": \"秘密\\\"续\"} 后",
+            EgressMode::AutoRedact,
+        )
+        .unwrap();
+        assert_eq!(unicode.text, "雪 {[REDACTED:GH_TOKEN]} 后");
+    }
+
+    #[test]
+    fn review_truncated_pem_scrubs_final_short_base64_line() {
+        let pem_header = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        for tail in ["AQID", "AQI=", "AQ=="] {
+            let text = format!("{pem_header}\nQUJDREVGR0hJSktM\n{tail}\nordinary prose");
+            let result = inspect_and_redact(&text, EgressMode::AutoRedact).unwrap();
+            assert_eq!(result.text, "[REDACTED:PRIVATE_KEY]\nordinary prose");
+            assert!(inspect_and_redact(&text, EgressMode::FailClosed).is_err());
+        }
+        // Do not consume short prose or a blank separator as key payload.
+        let text = format!("{pem_header}\nQUJDREVGR0hJSktM\nend\n");
+        let result = inspect_and_redact(&text, EgressMode::AutoRedact).unwrap();
+        assert_eq!(result.text, "[REDACTED:PRIVATE_KEY]\nend\n");
+    }
 
     #[test]
     fn clean_prose_and_code_pass_both_modes() {

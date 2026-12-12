@@ -708,7 +708,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_goal_create",
-      "description": "Create a persistent goal, optionally decomposing and dispatching subtasks across peers",
+      "description": "Create a persistent goal and optionally dispatch it to paired peers",
       "parameters": {
         "type": "object",
         "properties": {
@@ -731,7 +731,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_goal_list",
-      "description": "List goals and sub-goal progress for a project",
+      "description": "List goals and sub-goal progress for a project_id",
       "parameters": {
         "type": "object",
         "properties": {
@@ -748,7 +748,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_workflow_run",
-      "description": "Start autonomous teamwork, swarm, or boost workflow across paired peers",
+      "description": "Start autonomous teamwork, swarm, or boost workflow across peers",
       "parameters": {
         "type": "object",
         "properties": {
@@ -772,7 +772,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_workflow_status",
-      "description": "Read workflow, goal, subtask, lease, and completion state",
+      "description": "Read workflow, goal, subtask, lease, and boost completion state",
       "parameters": {
         "type": "object",
         "properties": {
@@ -789,7 +789,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_git_status",
-      "description": "Inspect local Git branch, ahead/behind counts, and staged/unstaged/untracked paths",
+      "description": "Local Git branch, ahead/behind, staged/unstaged/untracked paths",
       "parameters": {
         "type": "object",
         "properties": {
@@ -805,7 +805,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_git_diff",
-      "description": "Inspect bounded local Git unified diff (working tree, staged, or base..head)",
+      "description": "Bounded local Git unified diff for working tree, staged, or refs",
       "parameters": {
         "type": "object",
         "properties": {
@@ -825,7 +825,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_git_branch",
-      "description": "List, create, switch, or delete local Git branches safely",
+      "description": "List, create, switch, or delete local Git branches",
       "parameters": {
         "type": "object",
         "properties": {
@@ -844,7 +844,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_git_commit",
-      "description": "Stage explicit paths and commit locally with secret exclusion guard",
+      "description": "Stage validated paths and create a local Git commit",
       "parameters": {
         "type": "object",
         "properties": {
@@ -864,7 +864,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_git_sync",
-      "description": "Package and send local Git patches/bundles or inspect/apply peer Git sync bundles",
+      "description": "Push local Git patch bundle to peers, inspect inbox, or apply to peer branch",
       "parameters": {
         "type": "object",
         "properties": {
@@ -886,7 +886,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_auth_export",
-      "description": "Export P2P-only manual peer auth file (.md, .txt, or .json) excluding all host/Google credentials",
+      "description": "Export a signed manual peer auth card in md, txt, or json",
       "parameters": {
         "type": "object",
         "properties": {
@@ -910,7 +910,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_auth_import",
-      "description": "Verify and import a manual peer auth file (.md, .txt, or .json) and establish pinned peer session",
+      "description": "Verify and import a manual peer auth card (.md, .txt, or .json)",
       "parameters": {
         "type": "object",
         "properties": {
