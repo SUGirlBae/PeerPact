@@ -12,6 +12,7 @@ import {
   buildAgentCommand,
   dispatchAgent,
   framedPromptOf,
+  frameWorkerPrompt,
   loadRegistry,
   normalizeAgentName,
   PLUGIN_ROOT,
@@ -146,14 +147,20 @@ function framedRequest(bodyText = 'please check tests', kind = 'task.propose') {
 
 test('plugin_mcp_config_and_hooks_match_contract', () => {
   const mcpConfig = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
-  assert.equal(mcpConfig.mcpServers.peerpact.url, 'http://127.0.0.1:8787/mcp');
+  assert.equal(mcpConfig.mcpServers.peerpact.command, 'node');
+  assert.equal(mcpConfig.mcpServers.peerpact.args[0], '${PLUGIN_ROOT}/scripts/mcp-stdio-bridge.mjs');
 
   const hooks = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'hooks.json'), 'utf8'));
   const entry = hooks['peerpact-events'];
   assert.equal(entry.enabled, true);
   assert.equal(entry.SessionStart[0].command, 'node ./scripts/wait-event.mjs --arm');
   assert.equal(entry.PreInvocation[0].command, 'node ./scripts/wait-event.mjs --drain');
-  assert.equal(entry.Stop[0].command, 'node ./scripts/wait-event.mjs --drain');
+  assert.equal(
+    entry.PreToolUse[0].matcher,
+    'write_to_file|replace_file_content|multi_replace_file_content',
+  );
+  assert.equal(entry.PreToolUse[0].hooks[0].command, 'node ./scripts/wait-event.mjs --guard');
+  assert.equal(entry.Stop[0].command, 'node ./scripts/wait-event.mjs --stop');
   assert.equal(entry.Stop[0].timeout, 5);
 });
 
@@ -366,6 +373,7 @@ test('agent_dispatch_builds_commands_and_selects_windows_vs_wsl_bridge', () => {
 
   const req = framedRequest('ship M5b');
   const prompt = req.body.prompt[0].text;
+  const framedPrompt = frameWorkerPrompt(prompt);
 
   // Exact qodercli flag ordering (-p is boolean before -- <prompt>)
   const qoderCmd = buildQoderCommand(req, { mcpConfig: '/tmp/qoder-mcp.json' });
@@ -379,27 +387,27 @@ test('agent_dispatch_builds_commands_and_selects_windows_vs_wsl_bridge', () => {
     'json',
     '-p',
     '--',
-    prompt,
+    framedPrompt,
   ]);
 
   const defaultQoderCmd = buildAgentCommand('qodercli', req);
   assert.equal(defaultQoderCmd.ok, true);
   assert.match(defaultQoderCmd.args[1], /adapters[\\/]qoder[\\/]mcp\.json$/);
 
-  assert.deepEqual(buildCodexCommand(req).args, ['exec', prompt]);
+  assert.deepEqual(buildCodexCommand(req).args, ['exec', framedPrompt]);
   assert.deepEqual(buildClaudeCommand(req, { mcpConfig: '/tmp/.mcp.json' }).args, [
     '-p',
-    prompt,
+    framedPrompt,
     '--mcp-config',
     '/tmp/.mcp.json',
   ]);
-  assert.deepEqual(buildQwenCommand(req).args, ['-p', prompt]);
-  assert.deepEqual(buildHermesCommand(req).args, ['-z', prompt]);
+  assert.deepEqual(buildQwenCommand(req).args, ['-p', framedPrompt]);
+  assert.deepEqual(buildHermesCommand(req).args, ['-z', framedPrompt]);
 
   const dsCmd = buildAgentCommand('deepseek', req);
   assert.equal(dsCmd.ok, true);
   assert.equal(dsCmd.args[1], '--prompt');
-  assert.equal(dsCmd.args[2], prompt);
+  assert.equal(dsCmd.args[2], framedPrompt);
 
   // Gate (e) rejects unwrapped prompts
   assert.equal(framedPromptOf('raw text').ok, false);

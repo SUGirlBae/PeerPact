@@ -1,13 +1,25 @@
 #!/usr/bin/env node
 // Bridge between the local PeerPact node and the Antigravity host.
 //
-// Three modes, one contract: print exactly one JSON object to stdout, then exit
+// Five modes, one contract: print exactly one JSON object to stdout, then exit
 // 0. Any failure (node down, bad JSON, timeout, unexpected envelope) prints `{}`
 // and still exits 0, so a broken bridge can never break an agent turn.
 //
 //   --arm    POST /v1/events/arm, mark the session ready, print `{}`.
 //   --drain  GET  /v1/events/pending?since=<seq>, print injectSteps if any.
 //   --block  GET  /v1/events/next?since=<seq>&timeout=240, print the event.
+//   --stop   `Stop` hook: print `{}` or a strict StopHookResult
+//            (`{decision:"continue", reason}`) when unread addressed/priority
+//            peer events exist and the host is not already continuing.
+//   --guard  `PreToolUse` hook: print `{}` or `{decision:"ask", reason}` when a
+//            file-edit tool targets a path leased by another peer (fail-open).
+//
+// Hooks receive the Antigravity payload as JSON on stdin (`conversationId`,
+// `hookEventName`, `invocationNum`, `continuationActive`, `toolCall`, ...). When
+// a `conversationId` is present the event cursor is scoped to it
+// (`consumer=hook:<conversationId>`), so two conversations never steal each
+// other's events. Output keys are limited to what the host schema accepts: it
+// parses hook output strictly and fails open on unknown keys.
 //
 // `--since` is optional and belongs to the caller. When it is absent the query
 // string omits it entirely and the node answers from its own stored cursor;
@@ -21,6 +33,19 @@
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { controlAuthHeaders } from './lib/control-token.mjs';
+import {
+  acquireConversationLock,
+  readConversationState,
+  resolveStateDir,
+  safeConversationId,
+  writeConversationState,
+} from './lib/hook-state.mjs';
+import {
+  findLeaseConflict,
+  leaseDecision,
+  leaseTargetPath,
+  toLeaseKey,
+} from './lib/lease-guard.mjs';
 import { wrapPeerContent } from './lib/peer-content.mjs';
 
 const DEFAULT_PORT = 8787;
@@ -76,7 +101,11 @@ export function parseArgs(argv) {
       ? 'drain'
       : args.includes('--block')
         ? 'block'
-        : '';
+        : args.includes('--stop')
+          ? 'stop'
+          : args.includes('--guard')
+            ? 'guard'
+            : '';
   let since = null;
   const at = args.indexOf('--since');
   if (at !== -1) {
@@ -116,6 +145,7 @@ export function buildQuery(params = {}) {
   if (typeof params.channel === 'string' && params.channel.trim() !== '') {
     parts.push(`channel=${encodeURIComponent(params.channel.trim())}`);
   }
+  if (Number.isInteger(params.limit) && params.limit > 0) parts.push(`limit=${params.limit}`);
   if (Number.isInteger(params.timeout) && params.timeout > 0) parts.push(`timeout=${params.timeout}`);
   return parts.length === 0 ? '' : `?${parts.join('&')}`;
 }
@@ -325,11 +355,325 @@ export function request(method, path, options = {}) {
   });
 }
 
+/** How long to wait for the host to finish writing its JSON payload to stdin. */
+export const STDIN_TIMEOUT_MS = 800;
+const MAX_STDIN_BYTES = 1024 * 1024;
+
+// A hook may print at most this many peer events in one `Stop` reason; the rest
+// stay unacked and arrive on the next turn.
+const STOP_REASON_MAX_EVENT_BYTES = 8 * 1024;
+
+/**
+ * Reduce the host's hook payload to the fields this script reads.
+ *
+ * Unknown shapes degrade to an empty object: a hook must never throw because a
+ * newer host added or renamed a key.
+ *
+ * @param {unknown} raw Parsed stdin JSON.
+ * @returns {{ conversationId?: string, hookEventName?: string, invocationNum?: number,
+ *   continuationActive: boolean, terminationReason?: string, toolCall?: object,
+ *   artifactDirectoryPath?: string, cwd?: string, workspacePaths: string[] }} Normalised input.
+ */
+export function normalizeHookInput(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {
+    continuationActive: src.continuationActive === true,
+    workspacePaths: Array.isArray(src.workspacePaths)
+      ? src.workspacePaths.filter((p) => typeof p === 'string' && p.trim() !== '')
+      : [],
+  };
+  const conversationId = safeConversationId(src.conversationId);
+  if (conversationId !== null) out.conversationId = conversationId;
+  if (typeof src.hookEventName === 'string') out.hookEventName = src.hookEventName;
+  if (Number.isInteger(src.invocationNum)) out.invocationNum = src.invocationNum;
+  if (typeof src.terminationReason === 'string') out.terminationReason = src.terminationReason;
+  if (src.toolCall && typeof src.toolCall === 'object') out.toolCall = src.toolCall;
+  if (typeof src.artifactDirectoryPath === 'string' && src.artifactDirectoryPath.trim() !== '') {
+    out.artifactDirectoryPath = src.artifactDirectoryPath.trim();
+  }
+  if (typeof src.cwd === 'string' && src.cwd.trim() !== '') out.cwd = src.cwd.trim();
+  return out;
+}
+
+/**
+ * Read the hook payload the host writes to stdin.
+ *
+ * Resolves as soon as the buffered text parses as a JSON object (the host closes
+ * the pipe right after writing, but there is no reason to wait for it), at end of
+ * stream, or after `timeoutMs`, whichever comes first. A TTY, a closed pipe, a
+ * non-JSON body, or an oversized body all resolve to `{}`.
+ *
+ * @param {NodeJS.ReadableStream & { isTTY?: boolean }} [stream] Input stream.
+ * @param {{ timeoutMs?: number, maxBytes?: number }} [options] Overrides.
+ * @returns {Promise<object>} Normalised hook input.
+ */
+export function readHookInput(stream = process.stdin, options = {}) {
+  const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : STDIN_TIMEOUT_MS;
+  const maxBytes = Number.isInteger(options.maxBytes) && options.maxBytes > 0
+    ? options.maxBytes
+    : MAX_STDIN_BYTES;
+
+  return new Promise((resolve) => {
+    if (!stream || stream.isTTY === true || typeof stream.on !== 'function') {
+      resolve(normalizeHookInput({}));
+      return;
+    }
+    let buffer = '';
+    let done = false;
+    let timer = null;
+
+    const tryParse = () => {
+      try {
+        const value = JSON.parse(buffer);
+        return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+      } catch {
+        return undefined;
+      }
+    };
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      if (timer !== null) clearTimeout(timer);
+      stream.removeListener('data', onData);
+      stream.removeListener('end', onEnd);
+      stream.removeListener('error', onError);
+      // Let the process exit even if the host keeps the pipe open.
+      if (typeof stream.pause === 'function') stream.pause();
+      resolve(normalizeHookInput(value));
+    };
+    function onData(chunk) {
+      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (Buffer.byteLength(buffer, 'utf8') > maxBytes) {
+        finish({});
+        return;
+      }
+      const parsed = tryParse();
+      if (parsed !== undefined) finish(parsed);
+    }
+    function onEnd() {
+      finish(tryParse() ?? {});
+    }
+    function onError() {
+      finish({});
+    }
+
+    if (typeof stream.setEncoding === 'function') stream.setEncoding('utf8');
+    stream.on('data', onData);
+    stream.on('end', onEnd);
+    stream.on('error', onError);
+    timer = setTimeout(() => finish(tryParse() ?? {}), timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+}
+
+function conversationConsumer(conversationId) {
+  return `hook:${conversationId}`;
+}
+
+function maxSeqOf(events) {
+  const seqs = events.map((e) => e.seq).filter((s) => Number.isInteger(s) && s >= 0);
+  return seqs.length > 0 ? Math.max(...seqs) : null;
+}
+
+async function ackConsumer(base, seq, consumer) {
+  try {
+    await request('POST', '/v1/events/ack', {
+      ...base,
+      timeoutMs: Math.min(1_500, HOOK_TIMEOUT_MS),
+      body: { seq, consumer },
+    });
+    return true;
+  } catch {
+    // Best-effort fail-open ack: transient failure must not drop injected hook output.
+    return false;
+  }
+}
+
+/**
+ * Highest event seq currently queued on the node.
+ *
+ * Pages through `/v1/events/pending` because the node caps one page; the loop
+ * is bounded so a runaway log cannot stall a 5 s hook.
+ *
+ * @param {object} base Request target.
+ * @returns {Promise<number>} Head seq, 0 when the queue is empty.
+ */
+async function headSeq(base) {
+  const PAGE = 128;
+  let since = 0;
+  let head = 0;
+  for (let page = 0; page < 32; page += 1) {
+    const payload = await request('GET', `/v1/events/pending${buildQuery({ since, limit: PAGE })}`, {
+      ...base,
+      timeoutMs: HOOK_TIMEOUT_MS,
+    });
+    const events = eventsOf(payload);
+    const max = maxSeqOf(events);
+    if (max === null) break;
+    head = Math.max(head, max);
+    if (events.length < PAGE || max <= since) break;
+    since = max;
+  }
+  return head;
+}
+
+/**
+ * Fast-forward a conversation's cursor to the head of the queue, once.
+ *
+ * Without this a brand-new conversation (new consumer, cursor 0) would be fed
+ * the node's whole event history. The marker lives in the hook state file, so
+ * later hooks of the same conversation leave the cursor alone.
+ *
+ * @param {object} base Request target.
+ * @param {string} conversationId Safe conversation id.
+ * @param {string} stateDir Hook state directory.
+ * @returns {Promise<'seeded' | 'existing' | 'unavailable'>} What happened.
+ */
+async function seedConversation(base, conversationId, stateDir) {
+  const current = readConversationState(stateDir, conversationId);
+  if (!current.ok) return 'unavailable';
+  if (current.state && Number.isFinite(current.state.seeded_at)) return 'existing';
+  const head = await headSeq(base);
+  if (head > 0) await ackConsumer(base, head, conversationConsumer(conversationId));
+  const written = writeConversationState(stateDir, conversationId, {
+    ...(current.state ?? {}),
+    seeded_at: Date.now(),
+  });
+  return written ? 'seeded' : 'unavailable';
+}
+
+/**
+ * `Stop` hook: keep the agent alive when peers wrote to it while it worked.
+ *
+ * Emits `{}` (let the agent stop) unless all of these hold:
+ *   - the host is not already continuing because of an earlier `Stop` hook,
+ *   - the node reports unread events that are addressed to this machine or are
+ *     priority workflow kinds (the node's own `mentions_only` filter decides),
+ *   - no other `Stop` hook of this conversation is mid-flight (race lock).
+ * Then it returns the strict `{decision:"continue", reason}` shape with every
+ * unread event framed as `<peer-content>` and acks them, so they are delivered
+ * exactly once.
+ *
+ * @param {{ consumer?: string }} parsed Parsed argv.
+ * @param {ReturnType<typeof normalizeHookInput>} hook Hook input.
+ * @param {object} base Request target.
+ * @param {string} stateDir Hook state directory.
+ * @returns {Promise<object>} Hook output.
+ */
+async function runStop(parsed, hook, base, stateDir) {
+  if (hook.continuationActive === true) return {};
+
+  const cid = hook.conversationId;
+  const consumer = parsed?.consumer ?? (cid ? conversationConsumer(cid) : 'hook');
+  const release = cid ? acquireConversationLock(stateDir, cid) : null;
+  if (cid && release === null) return {};
+
+  try {
+    let floor = -1;
+    if (cid && parsed?.consumer === undefined) {
+      if (await seedConversation(base, cid, stateDir) === 'seeded') return {};
+      const { state } = readConversationState(stateDir, cid);
+      if (state && Number.isInteger(state.last_continued_seq)) floor = state.last_continued_seq;
+    }
+    const unread = (payload) => eventsOf(payload).filter((e) => !Number.isInteger(e.seq) || e.seq > floor);
+    const common = { cursor: 'auto', consumer };
+
+    const addressed = unread(await request(
+      'GET',
+      `/v1/events/pending${buildQuery({ ...common, mentionsOnly: true })}`,
+      { ...base, timeoutMs: HOOK_TIMEOUT_MS },
+    ));
+    if (addressed.length === 0) return {};
+
+    // Deliver everything unread, not just the addressed subset: the cursor is one
+    // integer, so acking past the addressed events would silently drop the rest.
+    const everything = unread(await request(
+      'GET',
+      `/v1/events/pending${buildQuery(common)}`,
+      { ...base, timeoutMs: HOOK_TIMEOUT_MS },
+    ));
+    const events = everything.length > 0 ? everything : addressed;
+
+    const maxSeq = maxSeqOf(events);
+    if (maxSeq !== null) {
+      if (cid) {
+        const { state } = readConversationState(stateDir, cid);
+        writeConversationState(stateDir, cid, { ...(state ?? {}), last_continued_seq: maxSeq });
+      }
+      await ackConsumer(base, maxSeq, consumer);
+    }
+
+    const blocks = events.map((e) => wrapPeerContent(
+      formatEventForFrame(e),
+      { maxBytes: STOP_REASON_MAX_EVENT_BYTES },
+    ));
+    return {
+      decision: 'continue',
+      reason: `PeerPact: ${events.length} unread peer event(s) arrived before you stopped. `
+        + `Handle them (reply on the board or continue the task), then stop.\n${blocks.join('\n')}`,
+    };
+  } finally {
+    if (release) release();
+  }
+}
+
+/**
+ * `PreToolUse` hook: warn before a file edit collides with a peer's lease.
+ *
+ * Strictly advisory and fail-open: any problem (node down, unknown payload,
+ * unmappable path, unknown local fingerprint) yields `{}`. A conflict yields
+ * `{decision:"ask", reason}`; `PEERPACT_LEASE_GUARD=deny` hardens that to `deny`
+ * and `=off` disables the guard.
+ *
+ * @param {ReturnType<typeof normalizeHookInput>} hook Hook input.
+ * @param {object} base Request target.
+ * @param {Record<string, string | undefined>} env Environment.
+ * @returns {Promise<object>} Hook output.
+ */
+async function runGuard(hook, base, env) {
+  const setting = typeof env.PEERPACT_LEASE_GUARD === 'string'
+    ? env.PEERPACT_LEASE_GUARD.trim().toLowerCase()
+    : '';
+  if (setting === 'off') return {};
+
+  const target = leaseTargetPath(hook.toolCall);
+  if (target === null) return {};
+  const key = toLeaseKey(target, [hook.cwd, ...hook.workspacePaths].filter(Boolean));
+  if (key === null) return {};
+
+  const projectId = typeof env.PEERPACT_PROJECT_ID === 'string' ? env.PEERPACT_PROJECT_ID.trim() : '';
+  const query = projectId !== '' ? `?project_id=${encodeURIComponent(projectId)}` : '';
+  const payload = await request('GET', `/v1/deck${query}`, {
+    ...base,
+    timeoutMs: Math.min(2_000, HOOK_TIMEOUT_MS),
+  });
+  const deck = payload && typeof payload === 'object' && payload.data && typeof payload.data === 'object'
+    ? payload.data
+    : payload;
+  const selfFp = typeof deck?.device_fp === 'string' && deck.device_fp !== ''
+    ? deck.device_fp
+    : (typeof deck?.local_node?.fingerprint === 'string' ? deck.local_node.fingerprint : '');
+  if (selfFp === '') return {};
+
+  const conflict = findLeaseConflict(deck.leases, key, {
+    selfFp,
+    now: Date.now(),
+    ...(projectId !== '' ? { projectId } : {}),
+  });
+  if (conflict === null) return {};
+  return leaseDecision(conflict, key, { peers: deck.peers, mode: setting === 'deny' ? 'deny' : 'ask' });
+}
+
 /**
  * Run one bridge mode.
  *
- * @param {{ mode: string, since: number | null }} parsed Parsed argv.
- * @param {{ host?: string, port?: number }} [target] Optional override for tests.
+ * @param {{ mode: string, since: number | null, consumer?: string, channel?: string,
+ *   mentionsOnly?: boolean }} parsed Parsed argv.
+ * @param {{ host?: string, port?: number, token?: string, env?: object, dataDir?: string,
+ *   hookInput?: object, stateDir?: string }} [target] Optional overrides for tests.
+ *   `hookInput` is the (raw or normalised) hook stdin payload.
  * @returns {Promise<object>} The object to print.
  */
 export async function run(parsed, target = {}) {
@@ -342,17 +686,37 @@ export async function run(parsed, target = {}) {
     ...(target.env !== undefined ? { env: target.env } : {}),
     ...(target.dataDir !== undefined ? { dataDir: target.dataDir } : {}),
   };
+  const hook = normalizeHookInput(target.hookInput);
+  const env = target.env ?? process.env;
+  const stateDir = resolveStateDir({
+    artifactDirectoryPath: hook.artifactDirectoryPath,
+    env,
+    override: target.stateDir,
+  });
 
   if (mode === 'arm') {
     await request('POST', '/v1/events/arm', { ...base, timeoutMs: HOOK_TIMEOUT_MS });
+    if (hook.conversationId && parsed?.consumer === undefined) {
+      try {
+        await seedConversation(base, hook.conversationId, stateDir);
+      } catch {
+        // Seeding is an optimisation; the session is armed either way.
+      }
+    }
     return {};
   }
 
   if (mode === 'drain') {
     const hasExplicitSince = Number.isInteger(since) && since >= 0;
-    const consumer = parsed && typeof parsed.consumer === 'string' && parsed.consumer.trim() !== ''
+    const explicitConsumer = parsed && typeof parsed.consumer === 'string' && parsed.consumer.trim() !== ''
       ? parsed.consumer.trim()
       : undefined;
+    const scoped = explicitConsumer === undefined && !hasExplicitSince && hook.conversationId
+      ? hook.conversationId
+      : undefined;
+    const consumer = explicitConsumer ?? (scoped ? conversationConsumer(scoped) : undefined);
+    if (scoped && await seedConversation(base, scoped, stateDir) === 'seeded') return {};
+
     const channel = parsed && typeof parsed.channel === 'string' && parsed.channel.trim() !== ''
       ? parsed.channel.trim()
       : undefined;
@@ -368,20 +732,17 @@ export async function run(parsed, target = {}) {
       timeoutMs: HOOK_TIMEOUT_MS,
     });
     const events = eventsOf(payload);
-    const seqs = events.map((e) => e.seq).filter((s) => Number.isInteger(s) && s >= 0);
-    if (seqs.length > 0) {
-      const maxSeq = Math.max(...seqs);
-      try {
-        await request('POST', '/v1/events/ack', {
-          ...base,
-          timeoutMs: Math.min(1_500, HOOK_TIMEOUT_MS),
-          body: { seq: maxSeq, consumer: consumer ?? 'hook' },
-        });
-      } catch {
-        // Best-effort fail-open ack: transient failure must not drop injected hook output.
-      }
-    }
+    const maxSeq = maxSeqOf(events);
+    if (maxSeq !== null) await ackConsumer(base, maxSeq, consumer ?? 'hook');
     return render(events);
+  }
+
+  if (mode === 'stop') {
+    return runStop(parsed, hook, base, stateDir);
+  }
+
+  if (mode === 'guard') {
+    return runGuard(hook, base, env);
   }
 
   if (mode === 'block') {
@@ -398,9 +759,13 @@ export async function run(parsed, target = {}) {
   return {};
 }
 
+const HOOK_MODES = new Set(['arm', 'drain', 'stop', 'guard']);
+
 async function main() {
   try {
-    const out = await run(parseArgs(process.argv.slice(2)));
+    const parsed = parseArgs(process.argv.slice(2));
+    const hookInput = HOOK_MODES.has(parsed.mode) ? await readHookInput(process.stdin) : {};
+    const out = await run(parsed, { hookInput });
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } catch {
     process.stdout.write('{}\n');

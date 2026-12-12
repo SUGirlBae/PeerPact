@@ -9,7 +9,8 @@
 //
 //   (a) `PEERPACT_COLDSTART=off` is a clean no-op — no request, no spawn, nothing.
 //   (b) only priority events wake anything: `task.propose`, `boost.request`, or a
-//       `board.post` that actually addresses this machine (`@all`, `@alias`, `@fp`).
+//       `board.post` that actually addresses this machine (`@all`, `@alias`, `@fp`,
+//       `@role:<role>`, `@#<channel>`, or `@tag:<tag>` for one of its member tags).
 //   (c) hard rate limits: 1 wake / 10 min / peer and 20 wakes / rolling 24 h.
 //   (d) no new conversation while one is `working` — and if that cannot be
 //       established, no wake either (see `PEERPACT_COLDSTART_ACTIVE_CHECK`).
@@ -46,6 +47,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { buildAgentCommand, dispatchAgent } from './agent-dispatch.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
+import {
+  extractMentionTokens,
+  mentionTextOf,
+  parseTagList,
+  tagMentionsOf,
+} from './lib/event-routing.mjs';
 import { stripControl, wrapPeerContent } from './lib/peer-content.mjs';
 
 const DEFAULT_QODER_MCP_CONFIG_PATH = path.resolve(
@@ -201,29 +208,7 @@ export function mentionsLocal(text, identity = {}) {
   return false;
 }
 
-function extractMentionTokens(text, explicitMentions) {
-  const tokens = [];
-  if (typeof text === 'string' && text !== '') {
-    for (const token of text.split(/\s+/)) {
-      const trimmed = token
-        .replace(/^[("'[<{,]+/, '')
-        .replace(/[:;,.)\]}>"']+$/, '');
-      if (trimmed.startsWith('@') && trimmed.length >= 2) {
-        tokens.push(trimmed.toLowerCase());
-      }
-    }
-  }
-  if (Array.isArray(explicitMentions)) {
-    for (const entry of explicitMentions) {
-      if (typeof entry !== 'string') continue;
-      const trimmed = entry.trim().toLowerCase();
-      if (trimmed.startsWith('@') && trimmed.length >= 2) {
-        tokens.push(trimmed);
-      }
-    }
-  }
-  return tokens;
-}
+// Mention tokenising lives in `lib/event-routing.mjs`, shared with the hooks.
 
 function bareChannelOf(ev) {
   const projectId = firstString(ev.project_id);
@@ -301,6 +286,17 @@ export function shouldWake(event, options = {}) {
   const localRole = firstString(env && env.PEERPACT_LOCAL_ROLE).toLowerCase();
   if (localRole !== '' && mentionTokens.includes(`@role:${localRole}`)) {
     return { wake: true, reason: `mention:@role:${localRole}`, kind };
+  }
+
+  // `@tag:<tag>` addresses every machine whose member tags include <tag>. The
+  // tag set comes from the caller (the loop reads it from the node) and falls
+  // back to PEERPACT_LOCAL_TAGS; a machine with no tags is never tag-addressed.
+  const localTags = options.tags !== undefined
+    ? parseTagList(options.tags)
+    : parseTagList(env && env.PEERPACT_LOCAL_TAGS);
+  if (localTags.length > 0) {
+    const hit = tagMentionsOf(mentionTokens).find((tag) => localTags.includes(tag));
+    if (hit !== undefined) return { wake: true, reason: `mention:@tag:${hit}`, kind };
   }
 
   const bareChannel = bareChannelOf(ev);
@@ -809,7 +805,7 @@ export async function runOnce(options = {}) {
   if (!coldstartEnabled(env)) return { status: 'noop', reason: 'disabled' };
 
   const event = options.event ?? null;
-  const decision = shouldWake(event, { env, identity: options.identity });
+  const decision = shouldWake(event, { env, identity: options.identity, tags: options.tags });
   if (!decision.wake) {
     return { status: 'noop', reason: decision.reason, kind: decision.kind };
   }
@@ -1016,6 +1012,78 @@ async function ackNodeCursor(host, port, since, authOptions = {}) {
   }
 }
 
+/** How long node-reported local tags are trusted before the next `/v1/deck` read. */
+export const LOCAL_TAG_TTL_MS = 15_000;
+
+/**
+ * Whether an event carries at least one valid `@tag:<tag>` mention, so the
+ * daemon only asks the node for its local tags when the answer can matter.
+ *
+ * @param {unknown} event Event from `/v1/events/next`.
+ * @returns {boolean} True when a tag mention is present.
+ */
+export function eventMentionsAnyTag(event) {
+  const ev = event && typeof event === 'object' ? event : null;
+  if (ev === null || firstString(ev.kind) !== 'board.post') return false;
+  return tagMentionsOf(extractMentionTokens(mentionTextOf(ev), ev.mentions)).length > 0;
+}
+
+/**
+ * Read this node's own member tags from `GET /v1/deck` (`local_node.tags`).
+ *
+ * @param {string} host Node host.
+ * @param {number} port Node port.
+ * @param {{ token?: string, env?: object, dataDir?: string }} authOptions Control-token options.
+ * @returns {Promise<string[] | null>} Normalised tags, or `null` when unavailable.
+ */
+export async function fetchNodeLocalTags(host, port, authOptions = {}) {
+  try {
+    const response = await httpRequest({
+      method: 'GET',
+      url: `http://${host}:${port}/v1/deck`,
+      headers: { accept: 'application/json', ...controlAuthHeaders(authOptions) },
+      timeoutMs: 2_000,
+    });
+    if (response.status !== 200) return null;
+    const body = JSON.parse(response.text);
+    const deck = body && typeof body === 'object' && body.data && typeof body.data === 'object' ? body.data : body;
+    const tags = deck && deck.local_node && deck.local_node.tags;
+    return Array.isArray(tags) ? parseTagList(tags) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tiny TTL cache for the node's local tags, merged with `PEERPACT_LOCAL_TAGS`.
+ *
+ * A failed read keeps the last known tags (or the env-only set), so a node
+ * restart never turns tag routing into a crash or an accidental wake-everyone.
+ *
+ * @param {{ now?: () => number, ttlMs?: number, fetchTags?: Function }} [options] Injectables.
+ * @returns {{ get: Function, invalidate: () => void }} Cache handle.
+ */
+export function createLocalTagCache(options = {}) {
+  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const ttlMs = Number.isInteger(options.ttlMs) && options.ttlMs >= 0 ? options.ttlMs : LOCAL_TAG_TTL_MS;
+  const fetchTags = typeof options.fetchTags === 'function' ? options.fetchTags : fetchNodeLocalTags;
+  let fetchedAt = -Infinity;
+  let nodeTags = [];
+  return {
+    async get(host, port, authOptions, env) {
+      if (now() - fetchedAt >= ttlMs) {
+        const fresh = await fetchTags(host, port, authOptions);
+        if (Array.isArray(fresh)) nodeTags = parseTagList(fresh);
+        fetchedAt = now();
+      }
+      return parseTagList([...parseTagList(env && env.PEERPACT_LOCAL_TAGS), ...nodeTags]);
+    },
+    invalidate() {
+      fetchedAt = -Infinity;
+    },
+  };
+}
+
 export async function runLoop(options = {}) {
   const env = options.env ?? process.env;
   const log = typeof options.log === 'function'
@@ -1053,6 +1121,7 @@ export async function runLoop(options = {}) {
     : (cursorFile !== '' ? readCursorFile(cursorFile) : 0);
   let attempt = 0;
   let last = { status: 'noop', reason: 'no-event' };
+  const tagCache = createLocalTagCache({ now: options.now, ttlMs: options.tagTtlMs, fetchTags: options.fetchTags });
 
   for (let iteration = 0; iteration < maxIterations; iteration += 1) {
     let event = null;
@@ -1084,7 +1153,12 @@ export async function runLoop(options = {}) {
     }
 
     const seq = sequenceOf(event);
-    last = await runOnce({ ...options, env, event });
+    if (eventKind(event) === 'member.tags') tagCache.invalidate();
+    let tags = options.tags;
+    if (tags === undefined && eventMentionsAnyTag(event)) {
+      tags = await tagCache.get(host, port, authOpts, env);
+    }
+    last = await runOnce({ ...options, env, event, ...(tags !== undefined ? { tags } : {}) });
     log(auditRecord(last, event));
 
     const holdForWorking = last.status === 'skipped' && last.reason === 'conversation-working';

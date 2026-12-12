@@ -15,10 +15,22 @@
         "timeout": 5
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/wait-event.mjs --guard",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "type": "command",
-        "command": "node ./scripts/wait-event.mjs --drain",
+        "command": "node ./scripts/wait-event.mjs --stop",
         "timeout": 5
       }
     ]

@@ -1,7 +1,10 @@
 {
   "mcpServers": {
     "peerpact": {
-      "url": "http://127.0.0.1:8787/mcp"
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-stdio-bridge.mjs"
+      ]
     }
   }
 }

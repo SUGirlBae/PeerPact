@@ -290,8 +290,12 @@ fn concrete_adapter_configs_and_plugin_manifests_are_valid() {
     // 1. Canonical plugin/mcp_config.json & plugin/hooks.json
     let plugin_mcp = read_json(&root.join("plugin/mcp_config.json"));
     assert_eq!(
-        plugin_mcp["mcpServers"]["peerpact"]["url"].as_str(),
-        Some("http://127.0.0.1:8787/mcp")
+        plugin_mcp["mcpServers"]["peerpact"]["command"].as_str(),
+        Some("node")
+    );
+    assert_eq!(
+        plugin_mcp["mcpServers"]["peerpact"]["args"][0].as_str(),
+        Some("${PLUGIN_ROOT}/scripts/mcp-stdio-bridge.mjs")
     );
 
     let plugin_hooks = read_json(&root.join("plugin/hooks.json"));
@@ -306,8 +310,16 @@ fn concrete_adapter_configs_and_plugin_manifests_are_valid() {
         Some("node ./scripts/wait-event.mjs --drain")
     );
     assert_eq!(
+        events_cfg["PreToolUse"][0]["matcher"].as_str(),
+        Some("write_to_file|replace_file_content|multi_replace_file_content")
+    );
+    assert_eq!(
+        events_cfg["PreToolUse"][0]["hooks"][0]["command"].as_str(),
+        Some("node ./scripts/wait-event.mjs --guard")
+    );
+    assert_eq!(
         events_cfg["Stop"][0]["command"].as_str(),
-        Some("node ./scripts/wait-event.mjs --drain")
+        Some("node ./scripts/wait-event.mjs --stop")
     );
     assert_eq!(events_cfg["Stop"][0]["timeout"].as_u64(), Some(5));
 

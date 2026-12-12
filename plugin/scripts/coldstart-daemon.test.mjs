@@ -50,6 +50,7 @@ import {
   runOnce,
   shouldWake,
 } from './coldstart-daemon.mjs';
+import { frameWorkerPrompt } from './agent-dispatch.mjs';
 
 const OPEN = '<peer-content ';
 const CLOSE = '</peer-content>';
@@ -811,7 +812,10 @@ test('agy_receives_the_prompt_as_one_argument_and_never_through_a_shell', async 
   assert.equal(result.ok, true);
   assert.equal(fake.calls.length, 1);
   assert.equal(fake.calls[0].binary, 'agy');
-  assert.deepEqual(fake.calls[0].args.slice(0, 2), ['-p', request.body.prompt[0].text]);
+  assert.deepEqual(
+    fake.calls[0].args.slice(0, 2),
+    ['-p', frameWorkerPrompt(request.body.prompt[0].text)],
+  );
   assert.equal(fake.calls[0].settings.shell, false);
 });
 
@@ -1275,6 +1279,7 @@ test('adapters_resolve_and_dispatch_with_framed_prompts_only', async () => {
     { env: BASE_ENV },
   );
   const prompt = req.body.prompt[0].text;
+  const framedPrompt = frameWorkerPrompt(prompt);
 
   const defaultQoderCmd = buildAdapterCommand('qodercli', req);
   assert.equal(defaultQoderCmd.ok, true);
@@ -1291,13 +1296,13 @@ test('adapters_resolve_and_dispatch_with_framed_prompts_only', async () => {
     'json',
     '-p',
     '--',
-    prompt,
+    framedPrompt,
   ]);
 
-  assert.deepEqual(buildAdapterCommand('codex', req).args, ['exec', prompt]);
-  assert.deepEqual(buildAdapterCommand('claude', req).args, ['-p', prompt]);
-  assert.deepEqual(buildAdapterCommand('qwen', req).args, ['-p', prompt]);
-  assert.deepEqual(buildAdapterCommand('hermes', req).args, ['-z', prompt]);
+  assert.deepEqual(buildAdapterCommand('codex', req).args, ['exec', framedPrompt]);
+  assert.deepEqual(buildAdapterCommand('claude', req).args, ['-p', framedPrompt]);
+  assert.deepEqual(buildAdapterCommand('qwen', req).args, ['-p', framedPrompt]);
+  assert.deepEqual(buildAdapterCommand('hermes', req).args, ['-z', framedPrompt]);
 
   // Gate (e) refuses unwrapped prompts before spawning any adapter.
   const fake = fakeSpawn();
