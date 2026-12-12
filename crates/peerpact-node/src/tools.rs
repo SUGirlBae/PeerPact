@@ -3735,10 +3735,10 @@ impl Node {
         let requested_project = str_arg(args, "project_id")
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let existing: Option<(String, String, String, Option<String>)> =
+        let existing: Option<(String, String, String, Option<String>, String)> =
             if let Some(pid) = requested_project {
                 match sqlx::query_as(
-                    "SELECT project_id, contract_json, state, assignee_fp
+                    "SELECT project_id, contract_json, state, assignee_fp, author_fp
                      FROM tasks WHERE project_id = ? AND task_id = ?",
                 )
                 .bind(pid)
@@ -3751,7 +3751,7 @@ impl Node {
                 }
             } else {
                 match sqlx::query_as(
-                    "SELECT project_id, contract_json, state, assignee_fp
+                    "SELECT project_id, contract_json, state, assignee_fp, author_fp
                      FROM tasks WHERE task_id = ?",
                 )
                 .bind(&task_id)
@@ -3762,7 +3762,8 @@ impl Node {
                     Err(err) => return store_error(StoreError::Sqlx(err)),
                 }
             };
-        let Some((project_id, existing_contract_json, current_state, assignee_fp)) = existing
+        let Some((project_id, existing_contract_json, current_state, assignee_fp, author_fp)) =
+            existing
         else {
             return mcp::err_with_hint(
                 ErrorCode::NotPaired,
@@ -3776,6 +3777,34 @@ impl Node {
                 ErrorCode::VersionUnsupported,
                 format!("invalid task transition {current_state} -> {effective_next}"),
             );
+        }
+
+        if matches!(effective_next, "accepted" | "active" | "submitted") {
+            if let Some(assigned) = assignee_fp
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if assigned != self.device_fp {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        format!("task {task_id} is assigned to {assigned}"),
+                    );
+                }
+            }
+        } else if effective_next == "declined" {
+            if let Some(assigned) = assignee_fp
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if assigned != self.device_fp && author_fp != self.device_fp {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        format!("task {task_id} is assigned to {assigned}"),
+                    );
+                }
+            }
         }
 
         if matches!(effective_next, "accepted" | "active" | "submitted") {
@@ -14101,6 +14130,97 @@ mod tests {
             ErrorCode::RateLimited
         );
         let _ = pub_b;
+    }
+
+    #[tokio::test]
+    async fn task_worker_transitions_require_the_existing_assignee() {
+        for (tool, source, project_id) in [
+            ("peerpact_task_accept", "proposed", None),
+            ("peerpact_task_update", "accepted", Some("p1")),
+            ("peerpact_task_submit", "active", None),
+        ] {
+            let node = node().await;
+            let proposed = node
+                .call(
+                    "peerpact_task_propose",
+                    &json!({"project_id": "p1", "title": "assigned work", "assigned_to": "other-fp"}),
+                )
+                .await;
+            assert!(mcp::is_ok(&proposed), "{proposed}");
+            let task_id = proposed["data"]["task_id"].as_str().unwrap();
+            sqlx::query("UPDATE tasks SET state = ? WHERE task_id = ?")
+                .bind(source)
+                .bind(task_id)
+                .execute(node.store.pool())
+                .await
+                .unwrap();
+            let result = node
+                .call(
+                    tool,
+                    &json!({"task_id": task_id, "project_id": project_id, "evidence": "proof"}),
+                )
+                .await;
+            assert_eq!(
+                mcp::error_code(&result),
+                Some(ErrorCode::ConsentRequired),
+                "{tool}: {result}"
+            );
+            let row: (String, Option<String>) =
+                sqlx::query_as("SELECT state, assignee_fp FROM tasks WHERE task_id = ?")
+                    .bind(task_id)
+                    .fetch_one(node.store.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(row, (source.to_owned(), Some("other-fp".to_owned())));
+        }
+    }
+
+    #[tokio::test]
+    async fn task_accept_allows_unassigned_and_self_assigned_work() {
+        for assigned_to in [None, Some("aabbccdd")] {
+            let node = node().await;
+            let proposed = node
+                .call(
+                    "peerpact_task_propose",
+                    &json!({"project_id": "p1", "title": "claimable work", "assigned_to": assigned_to}),
+                )
+                .await;
+            assert!(mcp::is_ok(&proposed), "{proposed}");
+            let task_id = proposed["data"]["task_id"].as_str().unwrap();
+            let result = node
+                .call("peerpact_task_accept", &json!({"task_id": task_id}))
+                .await;
+            assert!(mcp::is_ok(&result), "{result}");
+        }
+    }
+
+    #[tokio::test]
+    async fn task_decline_requires_assignee_or_original_author() {
+        let node = node().await;
+        let proposed = node
+            .call(
+                "peerpact_task_propose",
+                &json!({"project_id": "p1", "title": "assigned work", "assigned_to": "other-fp"}),
+            )
+            .await;
+        assert!(mcp::is_ok(&proposed), "{proposed}");
+        let task_id = proposed["data"]["task_id"].as_str().unwrap();
+        sqlx::query("UPDATE tasks SET author_fp = 'author-fp' WHERE task_id = ?")
+            .bind(task_id)
+            .execute(node.store.pool())
+            .await
+            .unwrap();
+        let args = json!({"task_id": task_id, "reason": "cannot take this work"});
+        let denied = node.call("peerpact_task_decline", &args).await;
+        assert_eq!(mcp::error_code(&denied), Some(ErrorCode::ConsentRequired));
+        sqlx::query("UPDATE tasks SET author_fp = ? WHERE task_id = ?")
+            .bind(&node.device_fp)
+            .bind(task_id)
+            .execute(node.store.pool())
+            .await
+            .unwrap();
+        let allowed = node.call("peerpact_task_decline", &args).await;
+        assert!(mcp::is_ok(&allowed), "{allowed}");
     }
 
     #[tokio::test]

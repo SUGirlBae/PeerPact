@@ -906,6 +906,18 @@ async fn apply_task(
         existing_assignee.or(incoming_assignee.as_deref())
     };
 
+    if !is_tie_break
+        && !is_lease_expired_reclaim
+        && !is_quota_exhausted_reclaim
+        && matches!(effective_state, "accepted" | "active" | "submitted")
+    {
+        if let Some(assigned) = existing_assignee.map(str::trim).filter(|s| !s.is_empty()) {
+            if !author_fp.is_empty() && assigned != author_fp {
+                return Err(ErrorCode::ConsentRequired);
+            }
+        }
+    }
+
     if matches!(effective_state, "verified" | "rejected") {
         let Some(assignee) = effective_assignee else {
             return Err(ErrorCode::ConsentRequired);
@@ -2576,6 +2588,35 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, ErrorCode::NotPaired);
+    }
+
+    #[tokio::test]
+    async fn apply_task_worker_transitions_require_the_existing_assignee() {
+        let (node, _dir) = test_node().await;
+        let frame = |state: &str| PeerFrame::Task {
+            project_id: "p1".into(),
+            task_id: "assigned-task".into(),
+            title: "Assigned work".into(),
+            state: state.into(),
+            contract_json: r#"{"assigned_to":"worker-fp"}"#.into(),
+        };
+        apply(&node, "author-fp", &frame("proposed")).await.unwrap();
+        for (source, next) in [
+            ("proposed", "accepted"),
+            ("accepted", "active"),
+            ("active", "submitted"),
+        ] {
+            let denied = apply(&node, "intruder-fp", &frame(next)).await;
+            assert_eq!(denied.unwrap_err(), ErrorCode::ConsentRequired, "{next}");
+            let row: (String, Option<String>) = sqlx::query_as(
+                "SELECT state, assignee_fp FROM tasks WHERE task_id = 'assigned-task'",
+            )
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+            assert_eq!(row, (source.to_owned(), Some("worker-fp".to_owned())));
+            apply(&node, "worker-fp", &frame(next)).await.unwrap();
+        }
     }
 
     #[tokio::test]

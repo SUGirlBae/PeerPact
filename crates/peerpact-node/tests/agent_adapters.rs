@@ -159,6 +159,11 @@ fn cross_language_schema_parity_with_deepseek_openai_and_registry() {
         }
 
         let rust_schema = mcp::input_schema(spec);
+        assert_eq!(
+            params, &rust_schema,
+            "{} parameters drifted from Rust mcp::input_schema",
+            spec.name
+        );
         assert_eq!(mcp_tools[idx]["name"].as_str(), Some(spec.name));
         assert_eq!(mcp_tools[idx]["inputSchema"], rust_schema);
 

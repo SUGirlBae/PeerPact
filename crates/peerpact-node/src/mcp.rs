@@ -109,21 +109,50 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Lifecycle,
         summary: "Mint a six-character pairing code for a project",
         required: &["project_id"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "role",
+            json_type: "string",
+            description: "Default role for the joining peer (owner, collaborator, observer)",
+        }],
     },
     ToolSpec {
         name: "peerpact_pair_join",
         group: ToolGroup::Lifecycle,
         summary: "Enter a code, run SPAKE2 and verify the GitHub identity",
         required: &["code"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project identifier",
+            },
+            ToolArgSpec {
+                name: "response",
+                json_type: "string",
+                description: "Serialized PairingResponse JSON for round 2",
+            },
+            ToolArgSpec {
+                name: "github_username",
+                json_type: "string",
+                description: "Optional GitHub username label",
+            },
+            ToolArgSpec {
+                name: "repo",
+                json_type: "string",
+                description: "Optional owner/repo slug",
+            },
+        ],
     },
     ToolSpec {
         name: "peerpact_pair_approve",
         group: ToolGroup::Lifecycle,
         summary: "Owner approves a fingerprint with a role",
         required: &["fingerprint", "role"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project identifier",
+        }],
     },
     ToolSpec {
         name: "peerpact_pair_revoke",
@@ -679,7 +708,11 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::File,
         summary: "Fetch a blob by hash into the workspace",
         required: &["hash"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "rel_path",
+            json_type: "string",
+            description: "Destination relative path inside workspace",
+        }],
     },
     ToolSpec {
         name: "peerpact_blob_list",
@@ -701,7 +734,11 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Workspace,
         summary: "Bind a local abs_root to a project",
         required: &["abs_root"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project identifier",
+        }],
     },
     ToolSpec {
         name: "peerpact_workspace_status",
@@ -771,14 +808,22 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Env,
         summary: "Report missing or broken tooling plus a plan",
         required: &[],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project identifier",
+        }],
     },
     ToolSpec {
         name: "peerpact_env_bootstrap",
         group: ToolGroup::Env,
         summary: "Run an approved plan with plan_sha256 and consent_token",
         required: &["plan_sha256", "consent_token"],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Project identifier",
+        }],
     },
     // Operations (4).
     ToolSpec {
@@ -786,7 +831,23 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Ops,
         summary: "Send telemetry the agent knows and the core does not",
         required: &["kind"],
-        optional: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project identifier",
+            },
+            ToolArgSpec {
+                name: "severity",
+                json_type: "string",
+                description: "info, warn, error, or critical",
+            },
+            ToolArgSpec {
+                name: "detail",
+                json_type: "object",
+                description: "Structured telemetry payload",
+            },
+        ],
     },
     ToolSpec {
         name: "peerpact_diagnostics",
@@ -800,14 +861,22 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Ops,
         summary: "Read audit_log, filtered by actor or action",
         required: &[],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "limit",
+            json_type: "integer",
+            description: "Maximum audit entries to return",
+        }],
     },
     ToolSpec {
         name: "peerpact_kill_switch",
         group: ToolGroup::Ops,
         summary: "Stop all network activity immediately",
         required: &[],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "engage",
+            json_type: "boolean",
+            description: "true to engage, false to release",
+        }],
     },
     // Autonomous goals and workflows (4).
     ToolSpec {
