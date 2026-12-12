@@ -60,7 +60,7 @@ function validateTarget(target) {
     throw new Error(`Unsafe root/system/home target: ${target}`);
   }
   if (within(source, resolved) || within(resolved, source)) throw new Error(`Unsafe source-overlap target: ${target}`);
-  if (process.platform === 'win32' && /[:*?"<>|]/.test(resolved.slice(root.length))) throw new Error(`Unsafe target: ${target}`);
+  if (process.platform === 'win32' && (/[. ]$/.test(path.basename(target)) || /[:*?"<>|]/.test(resolved.slice(root.length)))) throw new Error(`Unsafe target: ${target}`);
   return resolved;
 }
 

@@ -167,8 +167,10 @@ test('Windows case aliases cannot replace protected plugin containers', { skip: 
   const container = path.join(home, '.gemini', 'config', 'plugins');
   fs.mkdirSync(container, { recursive: true });
   const before = snapshot(root);
-  refuses(cli(['--apply', '--target', path.join(home, '.gemini', 'config', 'PLUGINS')]), /unsafe|target/i);
-  assert.deepEqual(snapshot(root), before);
+  for (const name of ['PLUGINS', 'plugins.', 'plugins ']) {
+    refuses(cli(['--apply', '--target', path.join(home, '.gemini', 'config', name)]), /unsafe|target/i);
+    assert.deepEqual(snapshot(root), before);
+  }
 }));
 
 test('unowned nonempty directories and regular files are never overwritten', () => fixture(({ root, target, cli }) => {
