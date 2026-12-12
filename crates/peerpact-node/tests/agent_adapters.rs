@@ -227,7 +227,11 @@ fn cross_language_schema_parity_with_deepseek_openai_and_registry() {
     );
     assert_eq!(
         registry["stdio_transports"]["linux_wsl"]["command"].as_str(),
-        Some("peerpact-node")
+        Some("node")
+    );
+    assert_eq!(
+        registry["stdio_transports"]["linux_wsl"]["args"][0].as_str(),
+        Some("plugin/scripts/mcp-stdio-bridge.mjs")
     );
 
     let adapters = registry["adapters"]
@@ -295,7 +299,7 @@ fn concrete_adapter_configs_and_plugin_manifests_are_valid() {
     );
     assert_eq!(
         plugin_mcp["mcpServers"]["peerpact"]["args"][0].as_str(),
-        Some("${PLUGIN_ROOT}/scripts/mcp-stdio-bridge.mjs")
+        Some("./scripts/mcp-stdio-bridge.mjs")
     );
 
     let plugin_hooks = read_json(&root.join("plugin/hooks.json"));
@@ -315,7 +319,7 @@ fn concrete_adapter_configs_and_plugin_manifests_are_valid() {
     );
     assert_eq!(
         events_cfg["PreToolUse"][0]["hooks"][0]["command"].as_str(),
-        Some("node ./scripts/wait-event.mjs --guard")
+        Some("node ./scripts/wait-event.mjs --lease-guard")
     );
     assert_eq!(
         events_cfg["Stop"][0]["command"].as_str(),

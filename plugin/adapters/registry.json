@@ -9,8 +9,8 @@
       "args": ["plugin/scripts/mcp-stdio-bridge.mjs"]
     },
     "linux_wsl": {
-      "command": "peerpact-node",
-      "args": ["mcp-stdio"]
+      "command": "node",
+      "args": ["plugin/scripts/mcp-stdio-bridge.mjs"]
     }
   },
   "adapters": {
@@ -19,7 +19,7 @@
       "display_name": "Google Antigravity",
       "consumer": "agy",
       "transports": ["http", "stdio", "conversation-service"],
-      "hook_events": ["SessionStart", "PreInvocation", "Stop"],
+      "hook_events": ["SessionStart", "PreInvocation", "PreToolUse", "Stop"],
       "supports_roles": true,
       "supports_checkpoints": true,
       "config_paths": {
