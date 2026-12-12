@@ -107,6 +107,20 @@ impl EventQueue {
         let _prev = self.inner.seq.fetch_max(min_seq, Ordering::SeqCst);
     }
 
+    /// Highest event sequence number allocated or currently present in the queue.
+    #[must_use]
+    pub fn head_seq(&self) -> i64 {
+        let allocated = self.inner.seq.load(Ordering::SeqCst);
+        let queued_max = self
+            .inner
+            .events
+            .lock()
+            .ok()
+            .and_then(|queue| queue.iter().map(|event| event.seq).max())
+            .unwrap_or(0);
+        allocated.max(queued_max)
+    }
+
     /// Push an event and wake every waiter.
     pub fn push(&self, event: Event) {
         if let Ok(mut queue) = self.inner.events.lock() {

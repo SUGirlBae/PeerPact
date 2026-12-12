@@ -513,6 +513,7 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         },
         PeerFrame::Boost {
             project_id: "proj-a".into(),
@@ -630,6 +631,7 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .unwrap();
@@ -659,6 +661,7 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .unwrap();
@@ -1200,6 +1203,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                 markers: Vec::new(),
                 ref_seq: None,
                 thread_id: None,
+                attachments: Vec::new(),
             },
         )
         .unwrap();
@@ -1224,6 +1228,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .unwrap();
@@ -1262,6 +1267,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                         markers: Vec::new(),
                         ref_seq: None,
                         thread_id: None,
+                        attachments: Vec::new(),
                     },
                 )
                 .unwrap();
@@ -1285,6 +1291,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                     markers: Vec::new(),
                     ref_seq: None,
                     thread_id: None,
+                    attachments: Vec::new(),
                 },
             )
             .unwrap();
@@ -1313,6 +1320,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .unwrap();
@@ -1812,6 +1820,7 @@ async fn p0_10_offline_50_messages_flush_without_duplicates() {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .await

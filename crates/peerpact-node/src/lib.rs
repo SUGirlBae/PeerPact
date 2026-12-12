@@ -13,6 +13,7 @@
 //! * [`rate_limit`] — the loop breaker: 30/min/peer and 600/h/project.
 //! * [`events`] — the queue behind the hook drain and `peerpact_wait`.
 //! * [`blob`] — content-addressed storage keyed by BLAKE3.
+//! * [`egress_guard`] — outbound secret and PII inspection/redaction guard.
 //! * [`identity`] — the persisted Ed25519 + X25519 keypair under
 //!   `$PEERPACT_DATA_DIR/identity.key`, so a node keeps one fingerprint across
 //!   restarts instead of minting a new one every boot.
@@ -27,6 +28,7 @@
 #![deny(missing_docs)]
 
 pub mod blob;
+pub mod egress_guard;
 pub mod events;
 pub mod git_collab;
 pub mod graph;
@@ -42,6 +44,7 @@ pub mod tools;
 pub mod workflow;
 
 pub use blob::BlobStore;
+pub use egress_guard::{inspect_and_redact, EgressMode, EgressOutcome, EgressViolation};
 pub use events::{Event, EventQueue, EVENT_QUEUE_CAPACITY};
 pub use git_collab::{
     apply_inbound_git_sync, git_branch, git_commit, git_diff, git_status, git_sync,
@@ -70,16 +73,18 @@ pub use member_tags::{
     PeerMemberTagsRecord, MAX_MEMBER_TAGS,
 };
 pub use peer::{
-    normalise_relay_url, BoardMarker, DirectTcpSink, FrameSink, GithubCheckWire,
+    normalise_relay_url, BoardAttachment, BoardMarker, DirectTcpSink, FrameSink, GithubCheckWire,
     InProcessRelaySink, InboundOutcome, PairingProof, PairingRequest, PairingResponse, PeerFrame,
     PendingPairing, RelayHttpSink, SealedFrame, SessionState, Spake2Side, SubmitReceipt,
     SyncPayload,
 };
 pub use rate_limit::{LimitKind, RateLimited, RateLimiter};
 pub use server::{ApiState, Metrics};
-pub use tools::{Node, Ports, SharedNode};
+pub use tools::{wrap_peer_content, Node, Ports, SharedNode};
 pub use workflow::{
     boost_advance_round, goal_create, goal_list, handle_goal_frame, handle_task_event,
-    maintenance_tick, swarm_claim_subgoal, workflow_run, workflow_status, GoalCreateParams,
-    GoalRecord, MaintenanceReport, SubtaskPlan, WorkflowError, WorkflowRunParams, WorkflowStatus,
+    maintenance_tick, swarm_claim_subgoal, workflow_run, workflow_status, BoostProgress,
+    GoalCreateParams, GoalRecord, LeaseSummary, MaintenanceReport, ResidualRisk, StallDiagnostic,
+    SubtaskPlan, WorkflowAttentionItem, WorkflowError, WorkflowOverview, WorkflowPhase,
+    WorkflowRunParams, WorkflowStatus,
 };

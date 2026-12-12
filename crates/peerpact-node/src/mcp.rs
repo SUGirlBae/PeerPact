@@ -223,6 +223,16 @@ pub const TOOLS: [ToolSpec; 50] = [
                 json_type: "string",
                 description: "Optional target peer fingerprint for project-scoped unicast",
             },
+            ToolArgSpec {
+                name: "attachments",
+                json_type: "array",
+                description: "Optional content-addressed blob attachments (<=64 KiB total inline)",
+            },
+            ToolArgSpec {
+                name: "auto_redact",
+                json_type: "boolean",
+                description: "Automatically redact detected secrets and PII as [REDACTED:<KIND>] instead of failing closed",
+            },
         ],
     },
     ToolSpec {
@@ -486,6 +496,17 @@ pub const TOOLS: [ToolSpec; 50] = [
                 json_type: "boolean",
                 description: "When true, deliver only to assigned_to within project_id",
             },
+            ToolArgSpec {
+                name: "role",
+                json_type: "string",
+                description:
+                    "Optional worker role (author, verifier, reviewer, researcher, coordinator)",
+            },
+            ToolArgSpec {
+                name: "group",
+                json_type: "string",
+                description: "Optional sharded pool/group prefix (e.g. worker for worker-1..k)",
+            },
         ],
     },
     ToolSpec {
@@ -504,11 +525,18 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Task,
         summary: "Decline a task with a reason",
         required: &["task_id", "reason"],
-        optional: &[ToolArgSpec {
-            name: "project_id",
-            json_type: "string",
-            description: "Project scope (defaults to 'default' or unique match)",
-        }],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project scope (defaults to 'default' or unique match)",
+            },
+            ToolArgSpec {
+                name: "findings",
+                json_type: "array",
+                description: "Optional structured defect or rejection findings",
+            },
+        ],
     },
     ToolSpec {
         name: "peerpact_task_update",
@@ -544,11 +572,29 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Task,
         summary: "Verify and close a task",
         required: &["task_id"],
-        optional: &[ToolArgSpec {
-            name: "project_id",
-            json_type: "string",
-            description: "Project scope (defaults to 'default' or unique match)",
-        }],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Project scope (defaults to 'default' or unique match)",
+            },
+            ToolArgSpec {
+                name: "verdict",
+                json_type: "string",
+                description:
+                    "Gate verdict: \"approve\" (default -> verified) or \"request_changes\" (-> rejected)",
+            },
+            ToolArgSpec {
+                name: "evidence",
+                json_type: "string",
+                description: "Optional verification evidence summary or #seq reference",
+            },
+            ToolArgSpec {
+                name: "findings",
+                json_type: "array",
+                description: "Optional structured verification or review findings",
+            },
+        ],
     },
     // Boost (3).
     ToolSpec {
@@ -607,11 +653,18 @@ pub const TOOLS: [ToolSpec; 50] = [
         group: ToolGroup::Boost,
         summary: "Conclude or decline",
         required: &["boost_id"],
-        optional: &[ToolArgSpec {
-            name: "conclusion",
-            json_type: "string",
-            description: "Final conclusion summary",
-        }],
+        optional: &[
+            ToolArgSpec {
+                name: "conclusion",
+                json_type: "string",
+                description: "Final conclusion summary",
+            },
+            ToolArgSpec {
+                name: "residual_risks",
+                json_type: "array",
+                description: "Optional residual risk summaries on early or budgeted conclusion",
+            },
+        ],
     },
     // Files and blobs (4).
     ToolSpec {
@@ -858,6 +911,32 @@ pub const TOOLS: [ToolSpec; 50] = [
                 name: "channel",
                 json_type: "string",
                 description: "Board channel for swarm coordination (defaults to \"general\")",
+            },
+            ToolArgSpec {
+                name: "roles",
+                json_type: "array",
+                description: "Optional positional subtask roles (nested role takes precedence)",
+            },
+            ToolArgSpec {
+                name: "groups",
+                json_type: "array",
+                description: "Optional positional subtask groups (nested group takes precedence)",
+            },
+            ToolArgSpec {
+                name: "verify_gate",
+                json_type: "boolean",
+                description:
+                    "Advisory workflow-level verification gate policy in overview/brief (default true)",
+            },
+            ToolArgSpec {
+                name: "coordinator_role",
+                json_type: "string",
+                description: "Optional coordinator/lead role label recorded in workflow metadata",
+            },
+            ToolArgSpec {
+                name: "sharded_prefix",
+                json_type: "string",
+                description: "Optional group prefix for sharded worker pools (<prefix>-1..k)",
             },
         ],
     },

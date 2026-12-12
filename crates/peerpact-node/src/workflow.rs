@@ -254,6 +254,124 @@ pub struct LeaseSummary {
     pub expires_at: i64,
 }
 
+/// Current lifecycle phase of a workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowPhase {
+    /// Display label (`Queued`, `In Progress`, `Verification / Review`, `Completed`, or `Tripped`).
+    pub label: String,
+    /// 1-based current phase index.
+    pub index: usize,
+    /// Total number of phases (`4`).
+    pub total: usize,
+}
+
+/// Ranked attention item surfaced in [`WorkflowOverview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowAttentionItem {
+    /// Stable identifier for deduplication.
+    pub id: String,
+    /// Attention category (`decision`, `failure`, `review`, `stuck`, `quota`, `error`, `fyi`).
+    pub kind: String,
+    /// Severity rank (`high`, `med`, `low`).
+    pub severity: String,
+    /// Short summary headline.
+    pub title: String,
+    /// Detailed context or remediation hint.
+    pub detail: String,
+    /// Linked task identifier, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Structured references (`#seq`, task ids, boost ids).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<Value>,
+}
+
+/// Structured diagnostic for a stalled task produced by [`maintenance_tick`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StallDiagnostic {
+    /// Stalled task identifier.
+    pub task_id: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Root-cause classification (`idle_active`, `unverified_submission`, `blocked_dependency`, `idle_assigned`).
+    pub reason: String,
+    /// Responsible peer fingerprint (`assignee_fp` or `verifier_fp`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_fp: Option<String>,
+    /// Latest board sequence number authored by `owner_fp`, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<i64>,
+    /// Elapsed idle duration in milliseconds.
+    pub idle_ms: i64,
+    /// Number of stall alerts emitted for this `updated_at` stamp (`1..=3`).
+    pub alert_count: i64,
+}
+
+/// Unresolved risk recorded by circuit breakers (`reclaim.pass >= 3`) or budgeted `boost` conclusion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResidualRisk {
+    /// Linked task identifier, if task-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Linked boost identifier, if boost-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boost_id: Option<String>,
+    /// Short risk title.
+    pub title: String,
+    /// Reason or summary of the residual risk.
+    pub reason: String,
+    /// Reclaim pass count when triggered by task circuit breaker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<i64>,
+    /// Previous owner fingerprint when triggered by task reclaim/circuit breaker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_owner_fp: Option<String>,
+    /// Reference board sequence number, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_seq: Option<i64>,
+}
+
+/// Synthesized workflow progress, attention strip, and circuit-breaker status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowOverview {
+    /// Concise status headline.
+    pub headline: String,
+    /// Current workflow phase.
+    pub phase: WorkflowPhase,
+    /// Completed/terminal subtask or unit count.
+    pub progress_done: usize,
+    /// Total subtask or unit count.
+    pub progress_total: usize,
+    /// Task counts keyed by lifecycle state.
+    #[serde(default)]
+    pub counts: std::collections::BTreeMap<String, usize>,
+    /// Ranked attention items (`decision > failure > review > stuck > quota > error > fyi`).
+    #[serde(default)]
+    pub attention: Vec<WorkflowAttentionItem>,
+    /// Residual risks from tripped circuit breakers or concluded/exhausted boosts.
+    #[serde(default)]
+    pub residual_risks: Vec<ResidualRisk>,
+    /// Whether a circuit breaker (`reclaim.pass >= 3` or exhausted boost) has tripped.
+    #[serde(default)]
+    pub circuit_breaker_tripped: bool,
+}
+
+/// Optional per-subtask role/group metadata passed internally by [`crate::tools`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SubtaskMetaOption {
+    pub role: Option<String>,
+    pub group: Option<String>,
+}
+
+/// Crate-internal options for [`workflow_run_with_options`] preserving [`WorkflowRunParams`] stability.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WorkflowRunOptions {
+    pub verify_gate: Option<bool>,
+    pub coordinator_role: Option<String>,
+    pub sharded_prefix: Option<String>,
+    pub subtask_meta: Vec<SubtaskMetaOption>,
+}
+
 /// Boost session progress surfaced inside [`WorkflowStatus`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoostProgress {
@@ -265,8 +383,14 @@ pub struct BoostProgress {
     pub max_rounds: i64,
     /// Turn budget (`<= 30`).
     pub turn_budget: i64,
+    /// Cumulative turns consumed across the boost session.
+    #[serde(default)]
+    pub turns_used: i64,
     /// Current state (`open`, `active`, `concluded`, `declined`, `budget_exhausted`).
     pub state: String,
+    /// Escalation question for the boost session, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     /// Conclusion text, if concluded.
     #[serde(default)]
     pub conclusion: Option<String>,
@@ -308,6 +432,15 @@ pub struct WorkflowStatus {
     /// `[stall]` marker messages aggregated from the board channel.
     #[serde(default)]
     pub stall_markers: Vec<String>,
+    /// `[checkpoint]` marker messages aggregated from the board channel.
+    #[serde(default)]
+    pub checkpoint_markers: Vec<String>,
+    /// Synthesized workflow overview (phase, progress, attention, residual risks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<WorkflowOverview>,
+    /// Residual risks aggregated from circuit-breaker tasks or boost conclusion.
+    #[serde(default)]
+    pub residual_risks: Vec<ResidualRisk>,
     /// Creation timestamp (ms since Unix epoch).
     pub created_at: i64,
     /// Last update timestamp (ms since Unix epoch).
@@ -333,6 +466,15 @@ pub struct MaintenanceReport {
     pub killed: bool,
     /// Timestamp when the tick completed (ms since Unix epoch).
     pub checked_at: i64,
+    /// Task ids reclaimed by expired-lease CAS during this tick.
+    #[serde(default)]
+    pub reclaimed_tasks: Vec<String>,
+    /// Structured stall diagnostics detected during this tick.
+    #[serde(default)]
+    pub stall_diagnostics: Vec<StallDiagnostic>,
+    /// Task ids that tripped the circuit breaker (`state = 'cancelled'`, `reclaim.pass >= 3`).
+    #[serde(default)]
+    pub circuit_breakers_tripped: Vec<String>,
 }
 
 fn validate_mode(mode: &str) -> Result<&str, WorkflowError> {
@@ -354,6 +496,18 @@ fn goal_key(project_id: &str, goal_id: &str) -> String {
 
 fn workflow_key(workflow_id: &str) -> String {
     format!("workflow.{workflow_id}")
+}
+
+fn workflow_meta_key(workflow_id: &str) -> String {
+    format!("workflow_meta.{workflow_id}")
+}
+
+pub(crate) fn boost_risks_key(boost_id: &str) -> String {
+    format!("boost_risks.{boost_id}")
+}
+
+fn stall_alerts_key(task_id: &str) -> String {
+    format!("stall_alerts.{task_id}")
 }
 
 fn parse_goal_json(raw: &str) -> Option<GoalRecord> {
@@ -617,6 +771,23 @@ pub async fn goal_list(
     project_id: Option<&str>,
     state_filter: Option<&str>,
 ) -> Result<Vec<GoalRecord>, WorkflowError> {
+    goal_list_inner(node, project_id, state_filter, true).await
+}
+
+pub(crate) async fn goal_list_snapshot(
+    node: &Node,
+    project_id: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GoalRecord>, WorkflowError> {
+    goal_list_inner(node, project_id, state_filter, false).await
+}
+
+async fn goal_list_inner(
+    node: &Node,
+    project_id: Option<&str>,
+    state_filter: Option<&str>,
+    persist: bool,
+) -> Result<Vec<GoalRecord>, WorkflowError> {
     let filter_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
     let rows = sqlx::query("SELECT v FROM local_device WHERE k LIKE 'goal.%' ORDER BY k")
         .fetch_all(node.store.pool())
@@ -636,7 +807,7 @@ pub async fn goal_list(
             }
         }
         let changed = refresh_goal_subtasks_from_db(node, &mut goal).await?;
-        if changed {
+        if persist && changed {
             save_goal(node, &goal).await?;
         }
         if let Some(expected) = filter {
@@ -670,6 +841,14 @@ pub async fn goal_list(
 pub async fn workflow_run(
     node: &Node,
     params: WorkflowRunParams,
+) -> Result<WorkflowStatus, WorkflowError> {
+    workflow_run_with_options(node, params, WorkflowRunOptions::default()).await
+}
+
+pub(crate) async fn workflow_run_with_options(
+    node: &Node,
+    params: WorkflowRunParams,
+    options: WorkflowRunOptions,
 ) -> Result<WorkflowStatus, WorkflowError> {
     node.kill_switch
         .guard()
@@ -754,6 +933,20 @@ pub async fn workflow_run(
         (0, 0)
     };
 
+    let verify_gate = options.verify_gate.unwrap_or(true);
+    let coordinator_role = options
+        .coordinator_role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let sharded_prefix = options
+        .sharded_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let mut subtasks = build_subtasks(
         node,
         &mode,
@@ -768,6 +961,23 @@ pub async fn workflow_run(
     let goal_id = next_unique_id("goal", &node.device_fp);
     resolve_and_validate_subtask_dag(node, &project_id, &mode, &mut subtasks).await?;
 
+    let mut subtask_roles_meta = Vec::with_capacity(subtasks.len());
+    for (idx, _sub) in subtasks.iter().enumerate() {
+        let meta = options.subtask_meta.get(idx);
+        let role = meta
+            .and_then(|m| m.role.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let group = meta
+            .and_then(|m| m.group.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| sharded_prefix.as_ref().map(|p| format!("{p}-{}", idx + 1)));
+        subtask_roles_meta.push((role, group));
+    }
+
     node.store
         .upsert_project(&project_id, &project_id, None)
         .await?;
@@ -780,26 +990,33 @@ pub async fn workflow_run(
     let mut boost_progress: Option<BoostProgress> = None;
 
     if mode == "teamwork" {
-        for subtask in &mut subtasks {
+        for (idx, subtask) in subtasks.iter_mut().enumerate() {
             let task_id = subtask
                 .task_id
                 .clone()
                 .unwrap_or_else(|| next_unique_id("task", &node.device_fp));
             subtask.task_id = Some(task_id.clone());
             subtask.state = "proposed".to_owned();
-            let contract_json = json!({
-                "task_id": task_id,
-                "goal_id": goal_id,
-                "workflow_id": workflow_id,
-                "title": subtask.title,
-                "description": subtask.description,
-                "owned_paths": subtask.owned_paths,
-                "acceptance": subtask.acceptance,
-                "depends_on": subtask.depends_on,
-                "assigned_to": subtask.assigned_to,
-                "author_fp": node.device_fp,
-            })
-            .to_string();
+            let (ref role_opt, ref group_opt) = subtask_roles_meta[idx];
+            let mut contract_map = serde_json::Map::new();
+            contract_map.insert("task_id".to_owned(), json!(task_id));
+            contract_map.insert("goal_id".to_owned(), json!(goal_id));
+            contract_map.insert("workflow_id".to_owned(), json!(workflow_id));
+            contract_map.insert("title".to_owned(), json!(subtask.title));
+            contract_map.insert("description".to_owned(), json!(subtask.description));
+            contract_map.insert("owned_paths".to_owned(), json!(subtask.owned_paths));
+            contract_map.insert("acceptance".to_owned(), json!(subtask.acceptance));
+            contract_map.insert("depends_on".to_owned(), json!(subtask.depends_on));
+            contract_map.insert("assigned_to".to_owned(), json!(subtask.assigned_to));
+            contract_map.insert("author_fp".to_owned(), json!(node.device_fp));
+            contract_map.insert("verify_gate".to_owned(), json!(verify_gate));
+            if let Some(ref role) = role_opt {
+                contract_map.insert("role".to_owned(), json!(role));
+            }
+            if let Some(ref group) = group_opt {
+                contract_map.insert("group".to_owned(), json!(group));
+            }
+            let contract_json = Value::Object(contract_map).to_string();
             let verifier_fp = subtask
                 .assigned_to
                 .as_deref()
@@ -837,26 +1054,33 @@ pub async fn workflow_run(
             }
         }
     } else if mode == "swarm" {
-        for subtask in &mut subtasks {
+        for (idx, subtask) in subtasks.iter_mut().enumerate() {
             let task_id = subtask
                 .task_id
                 .clone()
                 .unwrap_or_else(|| next_unique_id("swarm", &node.device_fp));
             subtask.task_id = Some(task_id.clone());
             subtask.state = "proposed".to_owned();
-            let contract_json = json!({
-                "task_id": task_id,
-                "goal_id": goal_id,
-                "workflow_id": workflow_id,
-                "mode": "swarm",
-                "title": subtask.title,
-                "owned_paths": subtask.owned_paths,
-                "acceptance": subtask.acceptance,
-                "depends_on": subtask.depends_on,
-                "assigned_to": subtask.assigned_to,
-                "author_fp": node.device_fp,
-            })
-            .to_string();
+            let (ref role_opt, ref group_opt) = subtask_roles_meta[idx];
+            let mut contract_map = serde_json::Map::new();
+            contract_map.insert("task_id".to_owned(), json!(task_id));
+            contract_map.insert("goal_id".to_owned(), json!(goal_id));
+            contract_map.insert("workflow_id".to_owned(), json!(workflow_id));
+            contract_map.insert("mode".to_owned(), json!("swarm"));
+            contract_map.insert("title".to_owned(), json!(subtask.title));
+            contract_map.insert("owned_paths".to_owned(), json!(subtask.owned_paths));
+            contract_map.insert("acceptance".to_owned(), json!(subtask.acceptance));
+            contract_map.insert("depends_on".to_owned(), json!(subtask.depends_on));
+            contract_map.insert("assigned_to".to_owned(), json!(subtask.assigned_to));
+            contract_map.insert("author_fp".to_owned(), json!(node.device_fp));
+            contract_map.insert("verify_gate".to_owned(), json!(verify_gate));
+            if let Some(ref role) = role_opt {
+                contract_map.insert("role".to_owned(), json!(role));
+            }
+            if let Some(ref group) = group_opt {
+                contract_map.insert("group".to_owned(), json!(group));
+            }
+            let contract_json = Value::Object(contract_map).to_string();
             let verifier_fp = subtask
                 .assigned_to
                 .as_deref()
@@ -898,7 +1122,15 @@ pub async fn workflow_run(
         }
 
         let peer_handles = resolve_swarm_peer_handles(node, &project_id, &peers).await;
-        let brief = format_swarm_brief(&goal_id, &goal_title, &peer_handles, &subtasks);
+        let brief = format_swarm_brief(
+            &goal_id,
+            &goal_title,
+            &peer_handles,
+            &subtasks,
+            sharded_prefix.as_deref(),
+            verify_gate,
+            &subtask_roles_meta,
+        );
         let brief_mentions = if peers.is_empty() {
             vec!["@all".to_owned()]
         } else {
@@ -945,6 +1177,7 @@ pub async fn workflow_run(
             markers: brief_markers,
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         };
         if let Err(code) = node.send_frame(&project_id, &board_frame).await {
             tracing::debug!(code = code.as_str(), "swarm brief stayed in the outbox");
@@ -990,10 +1223,36 @@ pub async fn workflow_run(
             rounds_used: 0,
             max_rounds,
             turn_budget,
+            turns_used: 0,
             state: "open".to_owned(),
+            question: Some(goal_title.clone()),
             conclusion: None,
         });
     }
+
+    let subtask_roles_json: Vec<Value> = subtasks
+        .iter()
+        .enumerate()
+        .map(|(idx, sub)| {
+            let (ref role, ref group) = subtask_roles_meta[idx];
+            json!({
+                "index": idx,
+                "task_id": sub.task_id,
+                "role": role,
+                "group": group,
+            })
+        })
+        .collect();
+    let wf_meta_json = json!({
+        "verify_gate": verify_gate,
+        "coordinator_role": coordinator_role,
+        "sharded_prefix": sharded_prefix,
+        "subtask_roles": subtask_roles_json,
+    })
+    .to_string();
+    node.store
+        .set_local(&workflow_meta_key(&workflow_id), &wf_meta_json)
+        .await?;
 
     let goal_state = "open".to_owned();
     let goal_record = GoalRecord {
@@ -1030,7 +1289,7 @@ pub async fn workflow_run(
         tracing::debug!(code = code.as_str(), "goal frame stayed in the outbox");
     }
 
-    let status = WorkflowStatus {
+    let mut status = WorkflowStatus {
         workflow_id: workflow_id.clone(),
         project_id: project_id.clone(),
         mode: mode.clone(),
@@ -1044,9 +1303,14 @@ pub async fn workflow_run(
         boost: boost_progress,
         done_markers: Vec::new(),
         stall_markers: Vec::new(),
+        checkpoint_markers: Vec::new(),
+        overview: None,
+        residual_risks: Vec::new(),
         created_at: now,
         updated_at: now,
     };
+    let overview = build_workflow_overview(node, &status, verify_gate, &[]).await;
+    status.overview = Some(overview);
     save_workflow(node, &status).await?;
 
     let _audit = node
@@ -1444,6 +1708,7 @@ pub async fn boost_advance_round(
                 "boost budget_exhausted frame stayed in outbox"
             );
         }
+        let _reconciled = reconcile_boost_state_change(node, &boost.boost_id).await;
         return Err(WorkflowError::with_hint(
             ErrorCode::BudgetExhausted,
             format!(
@@ -1542,7 +1807,9 @@ pub async fn boost_advance_round(
     boost.rounds_used = actual_rounds;
     boost.max_rounds = actual_max;
     boost.turn_budget = actual_budget;
+    boost.turns_used = next_turns;
     boost.state = actual_state.clone();
+    boost.question = Some(status.goal_title.clone());
     boost.conclusion = actual_conclusion;
 
     if actual_state == "concluded" {
@@ -1561,6 +1828,10 @@ pub async fn boost_advance_round(
     } else {
         status.state = "active".to_owned();
     }
+    let verify_gate = load_workflow_verify_gate(node, &status.workflow_id).await;
+    let boost_risks = load_boost_risks(node, &status.boost).await;
+    status.residual_risks = boost_risks.clone();
+    status.overview = Some(build_workflow_overview(node, &status, verify_gate, &boost_risks).await);
     status.updated_at = now;
     save_workflow(node, &status).await?;
 
@@ -1633,7 +1904,9 @@ pub async fn handle_goal_frame(
             let concluded = if let Some(ref boost_id) = matched_boost_id {
                 sqlx::query_scalar::<_, i64>(
                     "SELECT 1 FROM boost_sessions
-                     WHERE boost_id = ? AND project_id = ? AND state = 'concluded' LIMIT 1",
+                     WHERE boost_id = ? AND project_id = ?
+                       AND (state = 'concluded' OR (state = 'budget_exhausted' AND conclusion IS NOT NULL AND TRIM(conclusion) != ''))
+                     LIMIT 1",
                 )
                 .bind(boost_id)
                 .bind(project_id)
@@ -1644,7 +1917,9 @@ pub async fn handle_goal_frame(
             } else {
                 sqlx::query_scalar::<_, i64>(
                     "SELECT 1 FROM boost_sessions
-                     WHERE project_id = ? AND state = 'concluded' LIMIT 1",
+                     WHERE project_id = ?
+                       AND (state = 'concluded' OR (state = 'budget_exhausted' AND conclusion IS NOT NULL AND TRIM(conclusion) != ''))
+                     LIMIT 1",
                 )
                 .bind(project_id)
                 .fetch_optional(node.store.pool())
@@ -1740,6 +2015,23 @@ pub async fn handle_goal_frame(
 
     save_goal(node, &record).await.map_err(|e| e.code)?;
 
+    let wf_rows = sqlx::query("SELECT v FROM local_device WHERE k LIKE 'workflow.%' ORDER BY k")
+        .fetch_all(node.store.pool())
+        .await
+        .map_err(sqlx_to_error_code)?;
+    for row in wf_rows {
+        let Ok(raw_wf) = row.try_get::<String, _>("v") else {
+            continue;
+        };
+        if let Ok(mut wf) = serde_json::from_str::<WorkflowStatus>(&raw_wf) {
+            if wf.project_id == record.project_id && wf.goal_id == record.goal_id {
+                if let Err(err) = reconcile_workflow(node, &mut wf).await {
+                    tracing::debug!(error = %err, workflow_id = %wf.workflow_id, "failed to reconcile workflow after goal frame");
+                }
+            }
+        }
+    }
+
     let _audit = node
         .store
         .audit(
@@ -1834,6 +2126,12 @@ pub(crate) async fn handle_task_event_with_flush(
                     wf.subtasks = goal.subtasks.clone();
                     wf.state = goal.state.clone();
                     wf.updated_at = now;
+                    let verify_gate = load_workflow_verify_gate(node, wf_id).await;
+                    let boost_risks = load_boost_risks(node, &wf.boost).await;
+                    let overview =
+                        build_workflow_overview(node, &wf, verify_gate, &boost_risks).await;
+                    wf.residual_risks = overview.residual_risks.clone();
+                    wf.overview = Some(overview);
                     save_workflow(node, &wf).await.map_err(|e| e.code)?;
                 }
             }
@@ -1984,6 +2282,7 @@ pub async fn maintenance_tick(node: &Node) -> Result<MaintenanceReport, Workflow
         let holder: String = row.try_get("holder_fp").map_err(StoreError::Sqlx)?;
         expired_holders.insert((pid, holder));
     }
+    let mut reclaimed_tasks = Vec::new();
     if !expired_holders.is_empty() {
         sqlx::query("DELETE FROM file_leases WHERE expires_at <= ?")
             .bind(now)
@@ -2024,9 +2323,10 @@ pub async fn maintenance_tick(node: &Node) -> Result<MaintenanceReport, Workflow
             if has_live_lease {
                 continue;
             }
-            if reclaim_on_lease_expiry_env || now.saturating_sub(updated_at) >= STALL_IDLE_MS {
-                let _reclaimed =
-                    reclaim_stale_task(node, &pid, &tid, "lease_expired", None).await?;
+            if (reclaim_on_lease_expiry_env || now.saturating_sub(updated_at) >= STALL_IDLE_MS)
+                && reclaim_stale_task(node, &pid, &tid, "lease_expired", None).await?
+            {
+                reclaimed_tasks.push(tid);
             }
         }
     }
@@ -2094,6 +2394,190 @@ pub async fn maintenance_tick(node: &Node) -> Result<MaintenanceReport, Workflow
         stalled_tasks.push(task_id);
     }
 
+    // 2.5. Structured StallDiagnostic + <=3 alert cap (`stall_alerts.<task_id>`).
+    let alert_cutoff = now - STALL_IDLE_MS;
+    let alert_rows = sqlx::query(
+        "SELECT task_id, project_id, state, author_fp, assignee_fp, verifier_fp, contract_json, updated_at
+         FROM tasks
+         WHERE state IN ('proposed','accepted','active','blocked','submitted') AND updated_at <= ?
+         ORDER BY updated_at ASC, task_id ASC",
+    )
+    .bind(alert_cutoff)
+    .fetch_all(node.store.pool())
+    .await
+    .map_err(StoreError::Sqlx)?;
+
+    let mut stall_diagnostics = Vec::new();
+    for row in alert_rows {
+        let task_id: String = row.try_get("task_id").map_err(StoreError::Sqlx)?;
+        let project_id: String = row.try_get("project_id").map_err(StoreError::Sqlx)?;
+        let state: String = row.try_get("state").map_err(StoreError::Sqlx)?;
+        let author_fp: String = row.try_get("author_fp").map_err(StoreError::Sqlx)?;
+        let assignee_fp: Option<String> = row.try_get("assignee_fp").map_err(StoreError::Sqlx)?;
+        let verifier_fp: Option<String> = row.try_get("verifier_fp").map_err(StoreError::Sqlx)?;
+        let contract_json: String = row.try_get("contract_json").map_err(StoreError::Sqlx)?;
+        let updated_at: i64 = row.try_get("updated_at").map_err(StoreError::Sqlx)?;
+
+        let has_blocking_deps = !node
+            .unverified_blocking_deps(&project_id, &contract_json)
+            .await?
+            .is_empty();
+        let reason = if state == "submitted" {
+            "unverified_submission"
+        } else if state == "blocked" || has_blocking_deps {
+            "blocked_dependency"
+        } else if state == "active" {
+            "idle_active"
+        } else {
+            "idle_assigned"
+        };
+
+        let clean_assignee = assignee_fp
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let clean_verifier = verifier_fp
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let clean_author = Some(author_fp.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let owner_fp = if reason == "unverified_submission" {
+            clean_verifier.clone().or(clean_author)
+        } else {
+            clean_assignee.clone().or(clean_author)
+        };
+        let last_seq = if let Some(ref fp) = owner_fp {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT seq FROM messages
+                 WHERE project_id = ? AND author_fp = ? AND seq IS NOT NULL
+                 ORDER BY seq DESC, rowid DESC LIMIT 1",
+            )
+            .bind(&project_id)
+            .bind(fp)
+            .fetch_optional(node.store.pool())
+            .await
+            .map_err(StoreError::Sqlx)?
+        } else {
+            None
+        };
+
+        let idle_ms = now.saturating_sub(updated_at);
+        let alert_key = stall_alerts_key(&task_id);
+        let observed_alert = node.store.get_local(&alert_key).await?;
+        let prev_count = observed_alert
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| {
+                if v.get("stamp").and_then(Value::as_i64) == Some(updated_at) {
+                    v.get("count").and_then(Value::as_i64)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+            .clamp(0, 3);
+
+        let alert_count = if prev_count < 3 {
+            let next_count = prev_count + 1;
+            let alert_state = json!({
+                "stamp": updated_at,
+                "count": next_count,
+                "last_alert_at": now,
+            })
+            .to_string();
+            // Claim one alert atomically; concurrent ticks must not overwrite a newer count.
+            let claimed = sqlx::query(
+                "INSERT INTO local_device (k, v)
+                 SELECT ?, ? WHERE EXISTS (
+                     SELECT 1 FROM tasks
+                     WHERE task_id = ? AND project_id = ? AND updated_at = ?
+                       AND state IN ('proposed','accepted','active','blocked','submitted')
+                 )
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE local_device.v = ?",
+            )
+            .bind(&alert_key)
+            .bind(&alert_state)
+            .bind(&task_id)
+            .bind(&project_id)
+            .bind(updated_at)
+            .bind(observed_alert.as_deref())
+            .execute(node.store.pool())
+            .await
+            .map_err(StoreError::Sqlx)?;
+            if claimed.rows_affected() == 0 {
+                continue;
+            }
+
+            let mentions = owner_fp
+                .as_ref()
+                .map(|fp| vec![format!("@{fp}")])
+                .unwrap_or_default();
+            let ev = crate::events::Event {
+                seq: node.events.allocate_seq(),
+                project_id: project_id.clone(),
+                channel_id: format!("{project_id}:tasks"),
+                kind: "task.stalled".to_owned(),
+                author_fp: node.device_fp.clone(),
+                author_name: node.device_fp.clone(),
+                body: json!({
+                    "task_id": task_id,
+                    "project_id": project_id,
+                    "state": state,
+                    "reason": reason,
+                    "owner_fp": owner_fp,
+                    "idle_ms": idle_ms,
+                    "alert_count": next_count,
+                    "last_seq": last_seq,
+                })
+                .to_string(),
+                received_at: now,
+                mentions,
+                tags: Vec::new(),
+                ref_seq: last_seq,
+                thread_id: None,
+                channel_subscribed: None,
+            };
+            node.events.push(ev);
+            next_count
+        } else {
+            prev_count
+        };
+
+        stall_diagnostics.push(StallDiagnostic {
+            task_id,
+            project_id,
+            reason: reason.to_owned(),
+            owner_fp,
+            last_seq,
+            idle_ms,
+            alert_count,
+        });
+    }
+
+    // 2.6. Collect circuit-breaker cancelled tasks (`reclaim.pass >= 3`).
+    let cb_rows = sqlx::query(
+        "SELECT task_id, contract_json FROM tasks WHERE state = 'cancelled' ORDER BY task_id",
+    )
+    .fetch_all(node.store.pool())
+    .await
+    .map_err(StoreError::Sqlx)?;
+    let mut circuit_breakers_tripped = Vec::new();
+    for row in cb_rows {
+        let tid: String = row.try_get("task_id").map_err(StoreError::Sqlx)?;
+        let c_json: String = row.try_get("contract_json").map_err(StoreError::Sqlx)?;
+        let pass = serde_json::from_str::<Value>(&c_json)
+            .ok()
+            .and_then(|v| v.get("reclaim")?.get("pass")?.as_i64())
+            .unwrap_or(0);
+        if pass >= 3 {
+            circuit_breakers_tripped.push(tid);
+        }
+    }
+
     // 3. Reconcile active workflows.
     let wf_rows = sqlx::query("SELECT v FROM local_device WHERE k LIKE 'workflow.%' ORDER BY k")
         .fetch_all(node.store.pool())
@@ -2126,6 +2610,9 @@ pub async fn maintenance_tick(node: &Node) -> Result<MaintenanceReport, Workflow
         online_peers: node.peers_online(),
         killed,
         checked_at: now,
+        reclaimed_tasks,
+        stall_diagnostics,
+        circuit_breakers_tripped,
     })
 }
 
@@ -2638,26 +3125,60 @@ fn format_swarm_brief(
     goal_title: &str,
     peer_handles: &[String],
     subtasks: &[SubtaskPlan],
+    sharded_prefix: Option<&str>,
+    verify_gate: bool,
+    subtask_roles_meta: &[(Option<String>, Option<String>)],
 ) -> String {
-    let mentions = if peer_handles.is_empty() {
+    let mut mention_tokens = Vec::new();
+    if let Some(prefix) = sharded_prefix {
+        mention_tokens.push(format!("@{prefix}"));
+    }
+    for handle in peer_handles {
+        let tok = format!("@{handle}");
+        if !mention_tokens.contains(&tok) {
+            mention_tokens.push(tok);
+        }
+    }
+    let mentions = if mention_tokens.is_empty() {
         "@all".to_owned()
     } else {
-        peer_handles
-            .iter()
-            .map(|p| format!("@{p}"))
-            .collect::<Vec<_>>()
-            .join(" ")
+        mention_tokens.join(" ")
+    };
+    let gate_hint = if verify_gate {
+        "independent verification required (verifier_fp != assignee_fp)"
+    } else {
+        "advisory verify_gate=false (self-checked overview mode)"
     };
     let mut lines = vec![format!(
-        "[swarm:{goal_id}] {mentions} Goal: {goal_title} (claim an unowned sub-goal, acquire lease, report completion with evidence or blockers)"
+        "[swarm:{goal_id}] {mentions} Goal: {goal_title} (claim unowned slice, acquire lease, post [checkpoint]/[done]/[stall] citing #seq; {gate_hint})"
     )];
+    if let Some(prefix) = sharded_prefix {
+        if !subtasks.is_empty() {
+            lines.push(format!(
+                "  pool: @{prefix} ({prefix}-1..{n})",
+                n = subtasks.len()
+            ));
+        }
+    }
     for (idx, sub) in subtasks.iter().enumerate() {
         let paths = if sub.owned_paths.is_empty() {
             "unscoped".to_owned()
         } else {
             sub.owned_paths.join(", ")
         };
-        lines.push(format!("  {}. {} [{}]", idx + 1, sub.title, paths));
+        let meta_hint = match subtask_roles_meta.get(idx) {
+            Some((Some(role), Some(group))) => format!(" (role: {role}, group: {group})"),
+            Some((Some(role), None)) => format!(" (role: {role})"),
+            Some((None, Some(group))) => format!(" (group: {group})"),
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "  {}. {} [{}]{}",
+            idx + 1,
+            sub.title,
+            paths,
+            meta_hint
+        ));
     }
     lines.join("\n")
 }
@@ -2691,9 +3212,9 @@ async fn refresh_goal_subtasks_from_db(
             sub.assigned_to = assignee;
             changed = true;
         }
-        if sub.evidence.is_none() {
-            if let Ok(val) = serde_json::from_str::<Value>(&contract_json) {
-                if let Some(ev) = val.get("evidence").and_then(Value::as_str) {
+        if let Ok(val) = serde_json::from_str::<Value>(&contract_json) {
+            if let Some(ev) = val.get("evidence").and_then(Value::as_str) {
+                if sub.evidence.as_deref() != Some(ev) {
                     sub.evidence = Some(ev.to_owned());
                     changed = true;
                 }
@@ -2714,9 +3235,24 @@ fn recompute_goal_state(goal: &mut GoalRecord) {
     {
         return;
     }
-    if goal.subtasks.iter().all(|s| s.state == "verified") {
+    let all_terminal = goal
+        .subtasks
+        .iter()
+        .all(|s| matches!(s.state.as_str(), "verified" | "cancelled"));
+    let any_cancelled = goal.subtasks.iter().any(|s| s.state == "cancelled");
+    if all_terminal && any_cancelled {
+        if goal.subtasks.iter().all(|s| s.state == "cancelled") {
+            goal.state = "cancelled".to_owned();
+        } else {
+            goal.state = "failed".to_owned();
+        }
+    } else if goal.subtasks.iter().all(|s| s.state == "verified") {
         goal.state = "completed".to_owned();
-    } else if goal.subtasks.iter().any(|s| s.state == "blocked") {
+    } else if goal
+        .subtasks
+        .iter()
+        .any(|s| matches!(s.state.as_str(), "rejected" | "declined" | "blocked"))
+    {
         goal.state = "blocked".to_owned();
     } else if goal.subtasks.iter().any(|s| {
         matches!(
@@ -2725,45 +3261,399 @@ fn recompute_goal_state(goal: &mut GoalRecord) {
         )
     }) {
         goal.state = "active".to_owned();
+    } else {
+        goal.state = "open".to_owned();
     }
 }
 
+async fn load_workflow_verify_gate(node: &Node, workflow_id: &str) -> bool {
+    node.store
+        .get_local(&workflow_meta_key(workflow_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("verify_gate").and_then(Value::as_bool))
+        .unwrap_or(true)
+}
+
+async fn load_boost_risks(node: &Node, boost: &Option<BoostProgress>) -> Vec<ResidualRisk> {
+    let Some(ref b) = boost else {
+        return Vec::new();
+    };
+    node.store
+        .get_local(&boost_risks_key(&b.boost_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<ResidualRisk>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn attention_kind_rank(kind: &str) -> usize {
+    match kind {
+        "decision" => 0,
+        "failure" => 1,
+        "review" => 2,
+        "stuck" => 3,
+        "quota" => 4,
+        "error" => 5,
+        _ => 6,
+    }
+}
+
+pub(crate) fn attention_severity_rank(severity: &str) -> usize {
+    match severity {
+        "high" => 0,
+        "med" => 1,
+        _ => 2,
+    }
+}
+
+pub(crate) fn sort_and_cap_attention(items: &mut Vec<WorkflowAttentionItem>, max_items: usize) {
+    let mut seen = HashSet::new();
+    items.retain(|item| seen.insert(item.id.clone()));
+    items.sort_by(|a, b| {
+        attention_kind_rank(&a.kind)
+            .cmp(&attention_kind_rank(&b.kind))
+            .then_with(|| {
+                attention_severity_rank(&a.severity).cmp(&attention_severity_rank(&b.severity))
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if items.len() > max_items {
+        items.truncate(max_items);
+    }
+}
+
+async fn build_workflow_overview(
+    node: &Node,
+    status: &WorkflowStatus,
+    verify_gate: bool,
+    boost_risks: &[ResidualRisk],
+) -> WorkflowOverview {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for key in [
+        "proposed",
+        "accepted",
+        "active",
+        "blocked",
+        "submitted",
+        "verified",
+        "rejected",
+        "declined",
+        "cancelled",
+    ] {
+        counts.insert(key.to_owned(), 0);
+    }
+
+    let mut attention: Vec<WorkflowAttentionItem> = Vec::new();
+    let mut residual_risks: Vec<ResidualRisk> = boost_risks.to_vec();
+    let mut circuit_breaker_tripped = false;
+
+    for sub in &status.subtasks {
+        *counts.entry(sub.state.clone()).or_insert(0) += 1;
+        let Some(ref task_id) = sub.task_id else {
+            continue;
+        };
+        let row = sqlx::query(
+            "SELECT contract_json, assignee_fp, verifier_fp, updated_at
+             FROM tasks WHERE task_id = ? AND project_id = ?",
+        )
+        .bind(task_id)
+        .bind(&status.project_id)
+        .fetch_optional(node.store.pool())
+        .await
+        .ok()
+        .flatten();
+        let (contract_val, assignee_fp, verifier_fp) = if let Some(r) = row {
+            let c_str: String = r.try_get("contract_json").unwrap_or_default();
+            let c_val = serde_json::from_str::<Value>(&c_str).unwrap_or(Value::Null);
+            let asg: Option<String> = r.try_get("assignee_fp").ok().flatten();
+            let ver: Option<String> = r.try_get("verifier_fp").ok().flatten();
+            (c_val, asg, ver)
+        } else {
+            (Value::Null, sub.assigned_to.clone(), None)
+        };
+
+        let reclaim_pass = contract_val
+            .get("reclaim")
+            .and_then(|r| r.get("pass"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if sub.state == "cancelled" && reclaim_pass >= 3 {
+            circuit_breaker_tripped = true;
+            let dead_owner_fp = contract_val
+                .get("reclaim")
+                .and_then(|r| r.get("dead_owner_fp"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let reason = contract_val
+                .get("reclaim")
+                .and_then(|r| r.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("circuit_breaker")
+                .to_owned();
+            let ref_seq = if let Some(ref owner) = dead_owner_fp {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT seq FROM messages
+                     WHERE project_id = ? AND author_fp = ? AND seq IS NOT NULL
+                     ORDER BY seq DESC, rowid DESC LIMIT 1",
+                )
+                .bind(&status.project_id)
+                .bind(owner)
+                .fetch_optional(node.store.pool())
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            residual_risks.push(ResidualRisk {
+                task_id: Some(task_id.clone()),
+                boost_id: None,
+                title: sub.title.clone(),
+                reason: reason.clone(),
+                pass: Some(reclaim_pass),
+                dead_owner_fp,
+                ref_seq,
+            });
+            attention.push(WorkflowAttentionItem {
+                id: format!("cb:{task_id}"),
+                kind: "failure".to_owned(),
+                severity: "high".to_owned(),
+                title: format!("Circuit breaker tripped: {}", sub.title),
+                detail: format!(
+                    "Task {task_id} cancelled after reclaim pass {reclaim_pass} ({reason})"
+                ),
+                task_id: Some(task_id.clone()),
+                refs: ref_seq
+                    .map(|s| vec![json!(format!("#{s}"))])
+                    .unwrap_or_default(),
+            });
+        } else if matches!(sub.state.as_str(), "blocked" | "rejected" | "declined") {
+            let detail = contract_val
+                .get("decline_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    contract_val
+                        .get("findings")
+                        .and_then(Value::as_array)
+                        .filter(|arr| !arr.is_empty())
+                        .map(|arr| format!("{} finding(s) reported", arr.len()))
+                })
+                .unwrap_or_else(|| format!("Task {task_id} is {}", sub.state));
+            attention.push(WorkflowAttentionItem {
+                id: format!("fail:{task_id}"),
+                kind: "failure".to_owned(),
+                severity: "high".to_owned(),
+                title: format!("Task {}: {}", sub.state, sub.title),
+                detail,
+                task_id: Some(task_id.clone()),
+                refs: Vec::new(),
+            });
+        } else if sub.state == "submitted" && verify_gate {
+            let missing_independent_verifier = verifier_fp
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                || verifier_fp.as_deref() == assignee_fp.as_deref();
+            let detail = if missing_independent_verifier {
+                format!("Task {task_id} submitted without a distinct verifier_fp assigned")
+            } else {
+                format!("Task {task_id} awaiting independent verification")
+            };
+            attention.push(WorkflowAttentionItem {
+                id: format!("review:{task_id}"),
+                kind: "review".to_owned(),
+                severity: "high".to_owned(),
+                title: format!("Awaiting verification: {}", sub.title),
+                detail,
+                task_id: Some(task_id.clone()),
+                refs: Vec::new(),
+            });
+        }
+    }
+
+    if let Some(ref boost) = status.boost {
+        if boost.state == "budget_exhausted" {
+            attention.push(WorkflowAttentionItem {
+                id: format!("quota:{}", boost.boost_id),
+                kind: "quota".to_owned(),
+                severity: "high".to_owned(),
+                title: format!("Boost budget exhausted ({}/{})", boost.rounds_used, boost.max_rounds),
+                detail: format!(
+                    "Boost {} reached budget ({}/{} rounds, {}/{} turns); conclude with residual risks",
+                    boost.boost_id, boost.rounds_used, boost.max_rounds, boost.turns_used, boost.turn_budget
+                ),
+                task_id: None,
+                refs: vec![json!(boost.boost_id)],
+            });
+        }
+    }
+
+    for (idx, stall_msg) in status.stall_markers.iter().enumerate() {
+        attention.push(WorkflowAttentionItem {
+            id: format!("stall:{}:{}", status.workflow_id, idx),
+            kind: "stuck".to_owned(),
+            severity: "med".to_owned(),
+            title: "Board [stall] reported".to_owned(),
+            detail: stall_msg.clone(),
+            task_id: None,
+            refs: Vec::new(),
+        });
+    }
+
+    sort_and_cap_attention(&mut attention, 20);
+
+    let (progress_done, progress_total) = if status.subtasks.is_empty() {
+        let done = usize::from(status.state == "completed");
+        (done, 1)
+    } else {
+        let done = status
+            .subtasks
+            .iter()
+            .filter(|s| matches!(s.state.as_str(), "verified" | "cancelled"))
+            .count();
+        (done, status.subtasks.len())
+    };
+
+    let boost_exhausted = status
+        .boost
+        .as_ref()
+        .is_some_and(|b| b.state == "budget_exhausted" && status.state != "completed");
+
+    let phase = if circuit_breaker_tripped
+        || status.state == "failed"
+        || status.state == "budget_exhausted"
+        || boost_exhausted
+    {
+        WorkflowPhase {
+            label: "Tripped".to_owned(),
+            index: 4,
+            total: 4,
+        }
+    } else if matches!(status.state.as_str(), "completed" | "cancelled") {
+        WorkflowPhase {
+            label: "Completed".to_owned(),
+            index: 4,
+            total: 4,
+        }
+    } else if status
+        .subtasks
+        .iter()
+        .any(|s| matches!(s.state.as_str(), "submitted" | "rejected" | "declined"))
+        || status.state == "blocked"
+    {
+        WorkflowPhase {
+            label: "Verification / Review".to_owned(),
+            index: 3,
+            total: 4,
+        }
+    } else if status.state == "active"
+        || status
+            .subtasks
+            .iter()
+            .any(|s| matches!(s.state.as_str(), "accepted" | "active" | "verified"))
+        || status.boost.as_ref().is_some_and(|b| b.rounds_used > 0)
+    {
+        WorkflowPhase {
+            label: "In Progress".to_owned(),
+            index: 2,
+            total: 4,
+        }
+    } else {
+        WorkflowPhase {
+            label: "Queued".to_owned(),
+            index: 1,
+            total: 4,
+        }
+    };
+
+    let headline = format!(
+        "[{}] {} — {} ({}/{})",
+        status.mode, status.goal_title, phase.label, progress_done, progress_total
+    );
+
+    WorkflowOverview {
+        headline,
+        phase,
+        progress_done,
+        progress_total,
+        counts,
+        attention,
+        residual_risks,
+        circuit_breaker_tripped,
+    }
+}
+
+pub(crate) async fn reconcile_workflow_snapshot(
+    node: &Node,
+    status: &WorkflowStatus,
+) -> Result<WorkflowStatus, WorkflowError> {
+    let mut snapshot = status.clone();
+    reconcile_workflow_inner(node, &mut snapshot, false).await?;
+    Ok(snapshot)
+}
+
 async fn reconcile_workflow(node: &Node, status: &mut WorkflowStatus) -> Result<(), WorkflowError> {
+    reconcile_workflow_inner(node, status, true).await
+}
+
+async fn reconcile_workflow_inner(
+    node: &Node,
+    status: &mut WorkflowStatus,
+    persist: bool,
+) -> Result<(), WorkflowError> {
     let now = peerpact_store::now_ms();
     let mut dirty = false;
 
     if let Some(ref mut boost) = status.boost {
         let row = sqlx::query(
-            "SELECT rounds_used, max_rounds, turn_budget, state, conclusion
+            "SELECT rounds_used, max_rounds, turn_budget, state, question, conclusion
              FROM boost_sessions WHERE boost_id = ?",
         )
         .bind(&boost.boost_id)
         .fetch_optional(node.store.pool())
         .await
         .map_err(StoreError::Sqlx)?;
+        let turns_used = node.read_boost_turns(&boost.boost_id).await;
         if let Some(row) = row {
             let rounds_used: i64 = row.try_get("rounds_used").map_err(StoreError::Sqlx)?;
             let max_rounds: i64 = row.try_get("max_rounds").map_err(StoreError::Sqlx)?;
             let turn_budget: i64 = row.try_get("turn_budget").map_err(StoreError::Sqlx)?;
             let state: String = row.try_get("state").map_err(StoreError::Sqlx)?;
+            let question: Option<String> = row.try_get("question").ok();
             let conclusion: Option<String> = row.try_get("conclusion").map_err(StoreError::Sqlx)?;
             if boost.rounds_used != rounds_used
+                || boost.max_rounds != max_rounds
+                || boost.turn_budget != turn_budget
+                || boost.turns_used != turns_used
                 || boost.state != state
                 || boost.conclusion != conclusion
+                || boost.question != question
             {
                 boost.rounds_used = rounds_used;
                 boost.max_rounds = max_rounds;
                 boost.turn_budget = turn_budget;
+                boost.turns_used = turns_used;
                 boost.state = state.clone();
-                boost.conclusion = conclusion;
+                boost.question = question;
+                boost.conclusion = conclusion.clone();
                 dirty = true;
             }
             if state == "concluded" && status.state != "completed" {
                 status.state = "completed".to_owned();
                 dirty = true;
-            } else if state == "budget_exhausted" && status.state != "budget_exhausted" {
-                status.state = "budget_exhausted".to_owned();
-                dirty = true;
+            } else if state == "budget_exhausted" {
+                if conclusion.is_some() && status.state == "completed" {
+                    // Concluded after exhaustion: preserve workflow completed state.
+                } else if conclusion.is_none() && status.state != "budget_exhausted" {
+                    status.state = "budget_exhausted".to_owned();
+                    dirty = true;
+                }
             } else if state == "active" && status.state == "open" {
                 status.state = "active".to_owned();
                 dirty = true;
@@ -2771,11 +3661,10 @@ async fn reconcile_workflow(node: &Node, status: &mut WorkflowStatus) -> Result<
         }
     }
 
-    let boost_is_concluded = status.mode == "boost"
-        && status
-            .boost
-            .as_ref()
-            .is_some_and(|b| b.state == "concluded");
+    let boost_is_finished = status.mode == "boost"
+        && status.boost.as_ref().is_some_and(|b| {
+            b.state == "concluded" || (b.state == "budget_exhausted" && b.conclusion.is_some())
+        });
 
     if let Some(raw_goal) = node
         .store
@@ -2784,7 +3673,7 @@ async fn reconcile_workflow(node: &Node, status: &mut WorkflowStatus) -> Result<
     {
         if let Some(mut goal) = parse_goal_json(&raw_goal) {
             let goal_changed = refresh_goal_subtasks_from_db(node, &mut goal).await?;
-            if goal_changed {
+            if persist && goal_changed {
                 goal.updated_at = now;
                 save_goal(node, &goal).await?;
             }
@@ -2795,10 +3684,16 @@ async fn reconcile_workflow(node: &Node, status: &mut WorkflowStatus) -> Result<
             let subtasks_verified =
                 !goal.subtasks.is_empty() && goal.subtasks.iter().all(|s| s.state == "verified");
             if goal.state == "completed"
-                && (boost_is_concluded || subtasks_verified)
+                && (boost_is_finished || subtasks_verified)
                 && status.state != "completed"
             {
                 status.state = "completed".to_owned();
+                dirty = true;
+            } else if goal.state == "failed" && status.state != "failed" {
+                status.state = "failed".to_owned();
+                dirty = true;
+            } else if goal.state == "cancelled" && status.state != "cancelled" {
+                status.state = "cancelled".to_owned();
                 dirty = true;
             } else if goal.state == "blocked" && status.state != "blocked" {
                 status.state = "blocked".to_owned();
@@ -2810,13 +3705,21 @@ async fn reconcile_workflow(node: &Node, status: &mut WorkflowStatus) -> Result<
         }
     }
 
-    if status.mode == "swarm" {
-        let (done, stall) =
-            collect_board_markers(node, &status.project_id, &status.channel, &status.goal_id)
-                .await?;
-        if status.done_markers != done || status.stall_markers != stall {
+    if matches!(status.mode.as_str(), "swarm" | "teamwork") {
+        let (done, stall, checkpoints) = collect_board_markers_with_checkpoints(
+            node,
+            &status.project_id,
+            &status.channel,
+            &status.goal_id,
+        )
+        .await?;
+        if status.done_markers != done
+            || status.stall_markers != stall
+            || status.checkpoint_markers != checkpoints
+        {
             status.done_markers = done;
             status.stall_markers = stall;
+            status.checkpoint_markers = checkpoints;
             dirty = true;
         }
     }
@@ -2827,9 +3730,107 @@ async fn reconcile_workflow(node: &Node, status: &mut WorkflowStatus) -> Result<
         dirty = true;
     }
 
-    if dirty {
+    let verify_gate = load_workflow_verify_gate(node, &status.workflow_id).await;
+    let boost_risks = load_boost_risks(node, &status.boost).await;
+    let overview = build_workflow_overview(node, status, verify_gate, &boost_risks).await;
+    if status.residual_risks != overview.residual_risks
+        || status.overview.as_ref() != Some(&overview)
+    {
+        status.residual_risks = overview.residual_risks.clone();
+        status.overview = Some(overview);
+        dirty = true;
+    }
+
+    if persist && dirty {
         status.updated_at = now;
         save_workflow(node, status).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn reconcile_boost_state_change(
+    node: &Node,
+    boost_id: &str,
+) -> Result<(), WorkflowError> {
+    let wf_rows = sqlx::query("SELECT v FROM local_device WHERE k LIKE 'workflow.%' ORDER BY k")
+        .fetch_all(node.store.pool())
+        .await
+        .map_err(StoreError::Sqlx)?;
+    let now = peerpact_store::now_ms();
+
+    let boost_row = sqlx::query(
+        "SELECT rounds_used, max_rounds, turn_budget, state, question, conclusion
+         FROM boost_sessions WHERE boost_id = ?",
+    )
+    .bind(boost_id)
+    .fetch_optional(node.store.pool())
+    .await
+    .map_err(StoreError::Sqlx)?;
+    let Some(brow) = boost_row else {
+        return Ok(());
+    };
+    let b_rounds: i64 = brow.try_get("rounds_used").map_err(StoreError::Sqlx)?;
+    let b_max: i64 = brow.try_get("max_rounds").map_err(StoreError::Sqlx)?;
+    let b_budget: i64 = brow.try_get("turn_budget").map_err(StoreError::Sqlx)?;
+    let b_state: String = brow.try_get("state").map_err(StoreError::Sqlx)?;
+    let b_question: Option<String> = brow.try_get("question").ok();
+    let b_conclusion: Option<String> = brow.try_get("conclusion").map_err(StoreError::Sqlx)?;
+    let b_turns = node.read_boost_turns(boost_id).await;
+    let concluded_or_finished =
+        b_state == "concluded" || (b_state == "budget_exhausted" && b_conclusion.is_some());
+
+    for row in wf_rows {
+        let raw: String = row.try_get("v").map_err(StoreError::Sqlx)?;
+        let Ok(mut wf) = serde_json::from_str::<WorkflowStatus>(&raw) else {
+            continue;
+        };
+        if wf.boost.as_ref().map(|b| b.boost_id.as_str()) != Some(boost_id) {
+            continue;
+        }
+        if let Some(ref mut boost) = wf.boost {
+            boost.rounds_used = b_rounds;
+            boost.max_rounds = b_max;
+            boost.turn_budget = b_budget;
+            boost.turns_used = b_turns;
+            boost.state = b_state.clone();
+            boost.question = b_question.clone();
+            boost.conclusion = b_conclusion.clone();
+        }
+        let target_state = if concluded_or_finished {
+            "completed".to_owned()
+        } else if b_state == "budget_exhausted" {
+            "budget_exhausted".to_owned()
+        } else if b_state == "declined" {
+            "cancelled".to_owned()
+        } else {
+            wf.state.clone()
+        };
+        wf.state = target_state.clone();
+
+        if let Some(raw_goal) = node
+            .store
+            .get_local(&goal_key(&wf.project_id, &wf.goal_id))
+            .await?
+        {
+            if let Some(mut goal) = parse_goal_json(&raw_goal) {
+                goal.state = match target_state.as_str() {
+                    "completed" => "completed".to_owned(),
+                    "budget_exhausted" => "blocked".to_owned(),
+                    "cancelled" => "cancelled".to_owned(),
+                    _ => goal.state,
+                };
+                goal.updated_at = now;
+                save_goal(node, &goal).await?;
+            }
+        }
+
+        let verify_gate = load_workflow_verify_gate(node, &wf.workflow_id).await;
+        let boost_risks = load_boost_risks(node, &wf.boost).await;
+        let overview = build_workflow_overview(node, &wf, verify_gate, &boost_risks).await;
+        wf.residual_risks = overview.residual_risks.clone();
+        wf.overview = Some(overview);
+        wf.updated_at = now;
+        save_workflow(node, &wf).await?;
     }
     Ok(())
 }
@@ -2927,12 +3928,12 @@ fn text_has_non_negated_marker(text: &str, marker: &str) -> bool {
         .any(|line| line_starts_with_marker(line, marker))
 }
 
-async fn collect_board_markers(
+async fn collect_board_markers_with_checkpoints(
     node: &Node,
     project_id: &str,
     channel: &str,
     goal_id: &str,
-) -> Result<(Vec<String>, Vec<String>), WorkflowError> {
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), WorkflowError> {
     let channel_id = format!("{project_id}:{channel}");
     let messages = node
         .store
@@ -2941,6 +3942,7 @@ async fn collect_board_markers(
     let concurrent_goals = has_concurrent_swarm_goals(node, project_id, channel, goal_id).await?;
     let mut done = Vec::new();
     let mut stall = Vec::new();
+    let mut checkpoints = Vec::new();
     for msg in messages {
         let parsed = serde_json::from_str::<Value>(&msg.body_json).ok();
         if parsed.as_ref().and_then(|v| v.get("workflow_id")).is_some() {
@@ -2975,9 +3977,10 @@ async fn collect_board_markers(
             let mut had_structured_signal = false;
             let mut matched_done = false;
             let mut matched_stall = false;
+            let mut matched_checkpoint = false;
             for m in ms {
                 let kind = m.get("kind").and_then(Value::as_str).unwrap_or("");
-                if !matches!(kind, "done" | "stall") {
+                if !matches!(kind, "done" | "stall" | "checkpoint") {
                     continue;
                 }
                 had_structured_signal = true;
@@ -2996,6 +3999,8 @@ async fn collect_board_markers(
                         matched_done = true;
                     } else if kind == "stall" {
                         matched_stall = true;
+                    } else if kind == "checkpoint" {
+                        matched_checkpoint = true;
                     }
                 }
             }
@@ -3005,6 +4010,9 @@ async fn collect_board_markers(
                 }
                 if matched_stall {
                     stall.push(format!("{}: {text}", msg.author_fp));
+                }
+                if matched_checkpoint {
+                    checkpoints.push(format!("{}: {text}", msg.author_fp));
                 }
                 continue;
             }
@@ -3028,8 +4036,11 @@ async fn collect_board_markers(
         if text_has_non_negated_marker(&text, "[stall]") {
             stall.push(format!("{}: {text}", msg.author_fp));
         }
+        if text_has_non_negated_marker(&text, "[checkpoint]") {
+            checkpoints.push(format!("{}: {text}", msg.author_fp));
+        }
     }
-    Ok((done, stall))
+    Ok((done, stall, checkpoints))
 }
 
 #[cfg(test)]
@@ -3038,6 +4049,62 @@ mod tests {
     use super::*;
     use crate::tools::Ports;
     use peerpact_store::Store;
+
+    #[tokio::test]
+    async fn concurrent_stall_alerts_remain_capped_for_unchanged_task_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("replica.db")).await.unwrap();
+        let node = std::sync::Arc::new(
+            Node::new(
+                store,
+                Ports::default(),
+                "aabbccdd",
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        node.store.upsert_project("p1", "p1", None).await.unwrap();
+        let stamp = peerpact_store::now_ms() - STALL_IDLE_MS - 1;
+        sqlx::query(
+            "INSERT INTO tasks
+               (task_id, project_id, title, contract_json, state, author_fp,
+                assignee_fp, verifier_fp, created_at, updated_at)
+             VALUES ('stale-task', 'p1', 'Stale submission', '{}', 'submitted', ?, 'worker', ?, ?, ?)",
+        )
+        .bind(&node.device_fp)
+        .bind(&node.device_fp)
+        .bind(stamp)
+        .bind(stamp)
+        .execute(node.store.pool())
+        .await
+        .unwrap();
+
+        let mut ticks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let node = node.clone();
+            ticks.spawn(async move { maintenance_tick(&node).await });
+        }
+        while let Some(result) = ticks.join_next().await {
+            result.unwrap().unwrap();
+        }
+        let alerts = node
+            .events
+            .pending(0)
+            .into_iter()
+            .filter(|event| event.kind == "task.stalled")
+            .count();
+        assert!((1..=3).contains(&alerts), "emitted {alerts} stall alerts");
+
+        let new_stamp = stamp - 1;
+        sqlx::query("UPDATE tasks SET updated_at = ? WHERE task_id = 'stale-task'")
+            .bind(new_stamp)
+            .execute(node.store.pool())
+            .await
+            .unwrap();
+        let report = maintenance_tick(&node).await.unwrap();
+        assert_eq!(report.stall_diagnostics[0].alert_count, 1);
+    }
 
     #[tokio::test]
     async fn goal_create_validates_parent_goal_id_within_project() {

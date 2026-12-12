@@ -342,6 +342,7 @@ async fn p1_1_structured_mentions_tags_markers_and_thread_ref_seq_roundtrip() {
             }],
             ref_seq: Some(root_seq),
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .await
@@ -412,6 +413,7 @@ async fn p1_1_structured_mentions_tags_markers_and_thread_ref_seq_roundtrip() {
             markers: vec![],
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .await
@@ -792,6 +794,7 @@ async fn p1_2_board_read_by_seqs_thread_and_scoped_board_search() {
             markers: vec![],
             ref_seq: Some(90),
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .await
@@ -886,6 +889,7 @@ async fn p1_3_wait_mentions_only_ignores_chatter_and_wakes_on_direct_or_role_or_
                     markers: vec![],
                     ref_seq: None,
                     thread_id: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -1430,6 +1434,7 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         markers: vec![],
         ref_seq: None,
         thread_id: None,
+        attachments: Vec::new(),
     };
     let mismatch_seal = node_a
         .seal_for("proj-b", &fp_a1, &probe_frame)
@@ -1451,6 +1456,7 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         markers: vec![],
         ref_seq: None,
         thread_id: None,
+        attachments: Vec::new(),
     };
     let queued = node_a
         .send_frame("proj-a", &broadcast_frame)
@@ -3974,6 +3980,7 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
         markers: Vec::new(),
         ref_seq: None,
         thread_id: None,
+        attachments: Vec::new(),
     }
     .encode()
     .expect("encode board");
@@ -4019,6 +4026,7 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
         markers: Vec::new(),
         ref_seq: None,
         thread_id: None,
+        attachments: Vec::new(),
     };
     let valid_frame = seal_frame(
         &mut sess_a_valid,
@@ -4087,6 +4095,7 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
         markers: Vec::new(),
         ref_seq: None,
         thread_id: None,
+        attachments: Vec::new(),
     };
     let valid_frame2 = seal_frame(
         &mut sess_a2_retry,
@@ -4144,6 +4153,7 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
         markers: Vec::new(),
         ref_seq: None,
         thread_id: None,
+        attachments: Vec::new(),
     };
     let recovered_frame = seal_frame(
         &mut node_sess_a_retry,

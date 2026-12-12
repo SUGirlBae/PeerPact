@@ -126,7 +126,7 @@
           "thread_id": { "type": "string", "description": "Optional root thread identifier" },
           "to": { "type": "string", "description": "Optional target peer fingerprint for project-scoped unicast" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "attachments": {"type": "array", "description": "Optional content-addressed blob attachments (<=64 KiB total inline)"}, "auto_redact": {"type": "boolean", "description": "Automatically redact detected secrets and PII as [REDACTED:<KIND>] instead of failing closed"}},
         "required": ["text"],
         "additionalProperties": true
       }
@@ -275,7 +275,7 @@
           "depends_on": { "type": "array", "description": "Optional dependency task IDs that must be verified first" },
           "unicast": { "type": "boolean", "description": "When true, deliver only to assigned_to within project_id" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "role": {"type": "string", "description": "Optional worker role (author, verifier, reviewer, researcher, coordinator)"}, "group": {"type": "string", "description": "Optional sharded pool/group prefix (e.g. worker for worker-1..k)"}},
         "required": ["title"],
         "additionalProperties": true
       }
@@ -310,7 +310,7 @@
           "reason": { "type": "string", "description": "reason (required)" },
           "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "findings": {"type": "array", "description": "Optional structured defect or rejection findings"}},
         "required": ["task_id", "reason"],
         "additionalProperties": true
       }
@@ -363,7 +363,7 @@
           "task_id": { "type": "string", "description": "task_id (required)" },
           "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "verdict": {"type": "string", "description": "Gate verdict: \"approve\" (default -> verified) or \"request_changes\" (-> rejected)"}, "evidence": {"type": "string", "description": "Optional verification evidence summary or #seq reference"}, "findings": {"type": "array", "description": "Optional structured verification or review findings"}},
         "required": ["task_id"],
         "additionalProperties": true
       }
@@ -420,7 +420,7 @@
           "boost_id": { "type": "string", "description": "boost_id (required)" },
           "conclusion": { "type": "string", "description": "Final conclusion summary" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "residual_risks": {"type": "array", "description": "Optional residual risk summaries on early or budgeted conclusion"}},
         "required": ["boost_id"],
         "additionalProperties": true
       }
@@ -762,7 +762,7 @@
           "turn_budget": { "type": "integer", "description": "Maximum boost turns (<= 30)" },
           "channel": { "type": "string", "description": "Board channel for coordination" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "roles": {"type": "array", "description": "Optional positional subtask roles (nested role takes precedence)"}, "groups": {"type": "array", "description": "Optional positional subtask groups (nested group takes precedence)"}, "verify_gate": {"type": "boolean", "description": "Advisory workflow-level verification gate policy in overview/brief (default true)"}, "coordinator_role": {"type": "string", "description": "Optional coordinator/lead role label recorded in workflow metadata"}, "sharded_prefix": {"type": "string", "description": "Optional group prefix for sharded worker pools (<prefix>-1..k)"}},
         "required": ["mode", "goal"],
         "additionalProperties": true
       }

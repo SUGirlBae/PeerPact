@@ -679,7 +679,10 @@ pub async fn load_deck_and_graph(
                         .as_deref()
                         .is_none_or(|pid| wf.project_id == pid)
                     {
-                        workflows.push(wf);
+                        let snapshot = crate::workflow::reconcile_workflow_snapshot(node, &wf)
+                            .await
+                            .unwrap_or(wf);
+                        workflows.push(snapshot);
                     }
                 }
             } else if k.starts_with("channel_sub.") || k.starts_with("channel_sub_v2.") {
@@ -742,7 +745,7 @@ pub async fn load_deck_and_graph(
         filter_trimmed.as_deref(),
     );
 
-    let goals = crate::workflow::goal_list(node, filter_trimmed.as_deref(), None)
+    let goals = crate::workflow::goal_list_snapshot(node, filter_trimmed.as_deref(), None)
         .await
         .unwrap_or_default();
 

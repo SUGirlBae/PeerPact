@@ -33,6 +33,7 @@ use peerpact_transport::{TransportKind, TransportState};
 use serde_json::{json, Value};
 
 use crate::blob::BlobStore;
+use crate::egress_guard::{self, EgressMode};
 use crate::events::{Event, EventQueue};
 use crate::git_collab::{
     self, GitBranchAction, GitBranchOpts, GitCommitOpts, GitDiffOpts, GitSyncMode, GitSyncOpts,
@@ -44,7 +45,7 @@ use crate::mcp::{self, TOOLS};
 use crate::peer::exchange;
 use crate::peer::exchange::{GithubCheckWire, PairingProof, PairingRequest, PairingResponse};
 use crate::peer::frame::{
-    open_frame, seal_frame, BoardMarker, PeerFrame, SealedFrame, SessionState,
+    open_frame, seal_frame, BoardAttachment, BoardMarker, PeerFrame, SealedFrame, SessionState,
 };
 use crate::peer::github::{GithubContext, GithubEndpoints};
 use crate::peer::pairing::{PairingSession, PairingSessions, PendingPairing};
@@ -2304,6 +2305,45 @@ impl Node {
             );
         }
 
+        let auto_redact = bool_arg(args, "auto_redact").unwrap_or(false);
+        let egress_mode = if auto_redact {
+            EgressMode::AutoRedact
+        } else {
+            EgressMode::FailClosed
+        };
+        let egress = match egress_guard::inspect_and_redact(&text, egress_mode) {
+            Ok(outcome) => outcome,
+            Err(violation) => {
+                let detail = json!({
+                    "project_id": project_id,
+                    "channel": channel,
+                    "kinds": violation.kinds,
+                })
+                .to_string();
+                let _audit_outcome = self
+                    .store
+                    .audit(
+                        "user",
+                        "board.post.secret_denied",
+                        Some(&channel_id),
+                        AuditResult::Denied,
+                        Some(&detail),
+                    )
+                    .await;
+                return mcp::err_with_hint(
+                    ErrorCode::ConsentRequired,
+                    format!(
+                        "live secret detected ({}); remove it or retry with auto_redact=true",
+                        violation.kinds.join(", ")
+                    ),
+                    "retry with auto_redact=true to scrub secrets automatically",
+                );
+            }
+        };
+        let text = egress.text;
+        let mut total_redacted_count = egress.redacted_count;
+        let mut all_redacted_kinds = egress.redacted_kinds;
+
         let tags = string_vec_arg(args, "tags").unwrap_or_default();
         if let Err(err) = validate_tags(&tags) {
             return mcp::err(err.code, err.detail);
@@ -2331,13 +2371,251 @@ impl Node {
             }
         }
 
+        // Two-phase attachment validation: verify paths, secrets, hashes, and
+        // the 64 KiB total inline budget before persisting any blob or message.
+        struct PreparedAttachment {
+            bytes: Vec<u8>,
+            mime: Option<String>,
+            rel_path: Option<String>,
+        }
+        let mut prepared_attachments: Vec<PreparedAttachment> = Vec::new();
+        if let Some(raw_att_val) = value_arg(args, "attachments").filter(|v| !v.is_null()) {
+            let Some(att_arr) = raw_att_val.as_array() else {
+                return mcp::err(ErrorCode::ConsentRequired, "attachments must be an array");
+            };
+            let mut total_inline_bytes = 0usize;
+            let mut total_redacted_inline_bytes = 0usize;
+            for item in att_arr {
+                let Some(obj) = item.as_object() else {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        "each attachment must be a JSON object",
+                    );
+                };
+                let mime = obj
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let rel_path = match obj
+                    .get("rel_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(rp) => match peerpact_proto::canonical_lease_key(rp) {
+                        Ok(canon) => Some(canon),
+                        Err(err) => return mcp::err(err.code, err.detail),
+                    },
+                    None => None,
+                };
+                let explicit_hash = obj
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let remaining = INLINE_BLOB_LIMIT.saturating_sub(total_inline_bytes);
+                let oversized = || {
+                    mcp::err_with_hint(
+                        ErrorCode::VersionUnsupported,
+                        format!(
+                            "inline attachments exceed the {INLINE_BLOB_LIMIT}-byte (64 KiB) source limit"
+                        ),
+                        "reduce attachment size to <= 64 KiB total",
+                    )
+                };
+                let mut bytes = if let Some(utf8) = obj.get("content_utf8").and_then(Value::as_str)
+                {
+                    if utf8.len() > remaining {
+                        return oversized();
+                    }
+                    utf8.as_bytes().to_vec()
+                } else if let Some(hex_str) = obj.get("bytes_hex").and_then(Value::as_str) {
+                    if hex_str.len() > remaining.saturating_mul(2) {
+                        return oversized();
+                    }
+                    match hex::decode(hex_str) {
+                        Ok(decoded) => decoded,
+                        Err(err) => {
+                            return mcp::err(
+                                ErrorCode::HashMismatch,
+                                format!("invalid attachment bytes_hex: {err}"),
+                            );
+                        }
+                    }
+                } else if let Some(hash_str) = explicit_hash {
+                    if !is_valid_blake3_hex(hash_str) {
+                        return mcp::err(
+                            ErrorCode::HashMismatch,
+                            "attachment hash must be a 64-character BLAKE3 hex digest",
+                        );
+                    }
+                    // Bound the read itself, not just a metadata check: a blob
+                    // may grow concurrently after its metadata was observed.
+                    use std::io::Read as _;
+                    let hash_lower = hash_str.to_ascii_lowercase();
+                    let file = match std::fs::File::open(self.blobs.path_for(&hash_lower)) {
+                        Ok(file) => file,
+                        Err(err) => {
+                            return mcp::err(
+                                ErrorCode::HashMismatch,
+                                format!("cannot read attachment blob {hash_lower}: {err}"),
+                            );
+                        }
+                    };
+                    let bound = u64::try_from(remaining)
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1);
+                    let mut blob_bytes = Vec::new();
+                    if let Err(err) = file.take(bound).read_to_end(&mut blob_bytes) {
+                        return mcp::err(
+                            ErrorCode::HashMismatch,
+                            format!("cannot read attachment blob {hash_lower}: {err}"),
+                        );
+                    }
+                    if blob_bytes.len() > remaining {
+                        return oversized();
+                    }
+                    blob_bytes
+                } else {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        "attachment requires content_utf8, bytes_hex, or hash",
+                    );
+                };
+                total_inline_bytes = total_inline_bytes.saturating_add(bytes.len());
+
+                // Caller hashes bind the original bytes. Redaction may change
+                // the digest; the final digest is computed when storing below.
+                let actual_hash = blake3::hash(&bytes).to_hex().to_string();
+                if let Some(expected_hash) = explicit_hash {
+                    if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+                        return mcp::err(
+                            ErrorCode::HashMismatch,
+                            format!(
+                                "attachment hash {expected_hash} does not match content digest {actual_hash}"
+                            ),
+                        );
+                    }
+                }
+
+                // Every encoding passes the scanner. Lossy decoding exposes
+                // ASCII secrets inside binary blobs, but binary bytes are never
+                // rewritten: a secret in non-UTF-8 data fails closed instead.
+                let valid_utf8 = std::str::from_utf8(&bytes).is_ok();
+                let mode = if valid_utf8 {
+                    egress_mode
+                } else {
+                    EgressMode::FailClosed
+                };
+                let att_egress = match egress_guard::inspect_and_redact(
+                    &String::from_utf8_lossy(&bytes),
+                    mode,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(violation) => {
+                        let detail = json!({
+                            "project_id": project_id,
+                            "channel": channel,
+                            "attachment": rel_path,
+                            "kinds": violation.kinds,
+                        })
+                        .to_string();
+                        let _audit_outcome = self
+                            .store
+                            .audit(
+                                "user",
+                                "board.post.secret_denied",
+                                Some(&channel_id),
+                                AuditResult::Denied,
+                                Some(&detail),
+                            )
+                            .await;
+                        return mcp::err_with_hint(
+                            ErrorCode::ConsentRequired,
+                            format!(
+                                "live secret detected ({}); remove it from the attachment before retrying",
+                                violation.kinds.join(", ")
+                            ),
+                            "use auto_redact=true for UTF-8 text, or scrub binary attachment secrets locally",
+                        );
+                    }
+                };
+                if valid_utf8 && att_egress.redacted_count > 0 {
+                    bytes = att_egress.text.into_bytes();
+                }
+                total_redacted_inline_bytes =
+                    total_redacted_inline_bytes.saturating_add(bytes.len());
+                if total_redacted_inline_bytes > INLINE_BLOB_LIMIT {
+                    return oversized();
+                }
+                total_redacted_count =
+                    total_redacted_count.saturating_add(att_egress.redacted_count);
+                for kind in att_egress.redacted_kinds {
+                    if !all_redacted_kinds.contains(&kind) {
+                        all_redacted_kinds.push(kind);
+                    }
+                }
+                prepared_attachments.push(PreparedAttachment {
+                    bytes,
+                    mime,
+                    rel_path,
+                });
+            }
+        }
+
+        let mut frame_attachments: Vec<BoardAttachment> =
+            Vec::with_capacity(prepared_attachments.len());
+        let mut attachment_metas: Vec<Value> = Vec::with_capacity(prepared_attachments.len());
+        for att in prepared_attachments {
+            let stored_hash = match self.blobs.put(&att.bytes) {
+                Ok(h) => h,
+                Err(err) => return mcp::err(err.code, err.detail),
+            };
+            let size_bytes = u64::try_from(att.bytes.len()).unwrap_or(u64::MAX);
+            if let Err(err) = self
+                .record_artifact_blob(
+                    &stored_hash,
+                    size_bytes,
+                    att.mime.as_deref(),
+                    att.rel_path.as_deref(),
+                    true,
+                )
+                .await
+            {
+                return store_error(err);
+            }
+            attachment_metas.push(attachment_meta_json(
+                &stored_hash,
+                size_bytes,
+                att.mime.as_deref(),
+                att.rel_path.as_deref(),
+            ));
+            frame_attachments.push(BoardAttachment {
+                hash: stored_hash,
+                size_bytes,
+                mime: att.mime,
+                rel_path: att.rel_path,
+                bytes_hex: Some(hex::encode(&att.bytes)),
+            });
+        }
+
         if let Err(err) = self.ensure_project_and_channel(&project_id, &channel).await {
             return store_error(err);
         }
 
-        let mentions = self
+        let mut mentions = self
             .extract_and_resolve_mentions(&project_id, &text, &explicit_mentions)
             .await;
+        let is_handoff = is_auto_handoff_capsule(&markers, &tags);
+        let hop_count = if is_handoff {
+            mentions.retain(|m| !m.eq_ignore_ascii_case("@all"));
+            Some(i64_arg(args, "hop_count").unwrap_or(1).clamp(0, 1))
+        } else {
+            None
+        };
         let thread_id = if let Some(parent_seq) = ref_seq {
             self.resolve_thread_id_for_ref_seq(&project_id, &channel_id, parent_seq)
                 .await
@@ -2367,6 +2645,18 @@ impl Node {
         if let Some(ref target_fp) = to {
             body_obj.insert("to_fp".to_owned(), json!(target_fp));
         }
+        if !attachment_metas.is_empty() {
+            body_obj.insert("attachments".to_owned(), json!(attachment_metas));
+        }
+        if let Some(hc) = hop_count {
+            body_obj.insert("hop_count".to_owned(), json!(hc));
+            body_obj.insert("max_hops".to_owned(), json!(1));
+        }
+        if total_redacted_count > 0 {
+            body_obj.insert("redacted".to_owned(), json!(true));
+            body_obj.insert("redacted_count".to_owned(), json!(total_redacted_count));
+            body_obj.insert("redacted_kinds".to_owned(), json!(all_redacted_kinds));
+        }
         let body = Value::Object(body_obj).to_string();
         let msg_id = format!("{}-{}-{seq}", self.device_fp, peerpact_store::now_ms());
 
@@ -2387,9 +2677,26 @@ impl Node {
         {
             return store_error(err);
         }
+        let audit_detail = if total_redacted_count > 0 {
+            Some(
+                json!({
+                    "redacted_count": total_redacted_count,
+                    "redacted_kinds": all_redacted_kinds,
+                })
+                .to_string(),
+            )
+        } else {
+            None
+        };
         if let Err(err) = self
             .store
-            .audit("user", "board.post", Some(&msg_id), AuditResult::Ok, None)
+            .audit(
+                "user",
+                "board.post",
+                Some(&msg_id),
+                AuditResult::Ok,
+                audit_detail.as_deref(),
+            )
             .await
         {
             return store_error(err);
@@ -2411,6 +2718,7 @@ impl Node {
             markers,
             ref_seq,
             thread_id: thread_id.clone(),
+            attachments: frame_attachments,
         };
         if let Some(ref target_fp) = to {
             if let Err(code) = self.send_frame_to(&project_id, target_fp, &frame).await {
@@ -2420,14 +2728,24 @@ impl Node {
             tracing::debug!(code = code.as_str(), "board frame stayed in the outbox");
         }
 
-        mcp::ok(json!({
-            "msg_id": msg_id,
-            "seq": seq_i64,
-            "channel": channel,
-            "project_id": project_id,
-            "mentions": mentions,
-            "thread_id": thread_id,
-        }))
+        let mut resp = serde_json::Map::new();
+        resp.insert("msg_id".to_owned(), json!(msg_id));
+        resp.insert("seq".to_owned(), json!(seq_i64));
+        resp.insert("channel".to_owned(), json!(channel));
+        resp.insert("project_id".to_owned(), json!(project_id));
+        resp.insert("mentions".to_owned(), json!(mentions));
+        resp.insert("thread_id".to_owned(), json!(thread_id));
+        resp.insert("redacted".to_owned(), json!(total_redacted_count > 0));
+        resp.insert("redacted_count".to_owned(), json!(total_redacted_count));
+        resp.insert("redacted_kinds".to_owned(), json!(all_redacted_kinds));
+        if !attachment_metas.is_empty() {
+            resp.insert("attachments".to_owned(), json!(attachment_metas));
+        }
+        if let Some(hc) = hop_count {
+            resp.insert("hop_count".to_owned(), json!(hc));
+            resp.insert("max_hops".to_owned(), json!(1));
+        }
+        mcp::ok(Value::Object(resp))
     }
 
     async fn board_read(&self, args: &Value) -> Value {
@@ -2463,15 +2781,22 @@ impl Node {
                     let items: Vec<Value> = messages
                         .into_iter()
                         .map(|message| {
-                            json!({
-                                "msg_id": message.msg_id,
-                                "seq": message.seq,
-                                "author_fp": message.author_fp,
-                                "kind": message.kind,
-                                "body": message.body_json,
-                                "ref_seq": message.ref_seq,
-                                "created_at": message.created_at,
-                            })
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("msg_id".to_owned(), json!(message.msg_id));
+                            obj.insert("seq".to_owned(), json!(message.seq));
+                            obj.insert("author_fp".to_owned(), json!(message.author_fp));
+                            obj.insert("kind".to_owned(), json!(message.kind));
+                            obj.insert("body".to_owned(), json!(message.body_json));
+                            if message.author_fp != self.device_fp {
+                                let text = extract_board_text(&message.body_json);
+                                obj.insert(
+                                    "framed_body".to_owned(),
+                                    json!(wrap_peer_content(&message.author_fp, &text)),
+                                );
+                            }
+                            obj.insert("ref_seq".to_owned(), json!(message.ref_seq));
+                            obj.insert("created_at".to_owned(), json!(message.created_at));
+                            Value::Object(obj)
                         })
                         .collect();
                     mcp::ok(json!({"messages": items, "channel": channel}))
@@ -2576,15 +2901,39 @@ impl Node {
                 use sqlx::Row;
                 let mut items = Vec::with_capacity(rows.len());
                 for row in rows {
-                    items.push(json!({
-                        "msg_id": row.try_get::<String, _>("msg_id").unwrap_or_default(),
-                        "seq": row.try_get::<Option<i64>, _>("seq").ok().flatten(),
-                        "author_fp": row.try_get::<String, _>("author_fp").unwrap_or_default(),
-                        "kind": row.try_get::<String, _>("kind").unwrap_or_default(),
-                        "body": row.try_get::<String, _>("body_json").unwrap_or_default(),
-                        "ref_seq": row.try_get::<Option<i64>, _>("ref_seq").ok().flatten(),
-                        "created_at": row.try_get::<i64, _>("created_at").unwrap_or(0),
-                    }));
+                    let author_fp = row.try_get::<String, _>("author_fp").unwrap_or_default();
+                    let body_json = row.try_get::<String, _>("body_json").unwrap_or_default();
+                    let mut obj = serde_json::Map::new();
+                    obj.insert(
+                        "msg_id".to_owned(),
+                        json!(row.try_get::<String, _>("msg_id").unwrap_or_default()),
+                    );
+                    obj.insert(
+                        "seq".to_owned(),
+                        json!(row.try_get::<Option<i64>, _>("seq").ok().flatten()),
+                    );
+                    obj.insert("author_fp".to_owned(), json!(author_fp));
+                    obj.insert(
+                        "kind".to_owned(),
+                        json!(row.try_get::<String, _>("kind").unwrap_or_default()),
+                    );
+                    obj.insert("body".to_owned(), json!(body_json));
+                    if author_fp != self.device_fp {
+                        let text = extract_board_text(&body_json);
+                        obj.insert(
+                            "framed_body".to_owned(),
+                            json!(wrap_peer_content(&author_fp, &text)),
+                        );
+                    }
+                    obj.insert(
+                        "ref_seq".to_owned(),
+                        json!(row.try_get::<Option<i64>, _>("ref_seq").ok().flatten()),
+                    );
+                    obj.insert(
+                        "created_at".to_owned(),
+                        json!(row.try_get::<i64, _>("created_at").unwrap_or(0)),
+                    );
+                    items.push(Value::Object(obj));
                 }
                 mcp::ok(json!({"messages": items, "channel": channel}))
             }
@@ -2710,12 +3059,27 @@ impl Node {
                 use sqlx::Row;
                 let mut hits = Vec::with_capacity(rows.len());
                 for row in rows {
-                    hits.push(json!({
-                        "msg_id": row.try_get::<String, _>("msg_id").unwrap_or_default(),
-                        "seq": row.try_get::<Option<i64>, _>("seq").ok().flatten(),
-                        "author_fp": row.try_get::<String, _>("author_fp").unwrap_or_default(),
-                        "body": row.try_get::<String, _>("body_json").unwrap_or_default(),
-                    }));
+                    let author_fp = row.try_get::<String, _>("author_fp").unwrap_or_default();
+                    let body_json = row.try_get::<String, _>("body_json").unwrap_or_default();
+                    let mut obj = serde_json::Map::new();
+                    obj.insert(
+                        "msg_id".to_owned(),
+                        json!(row.try_get::<String, _>("msg_id").unwrap_or_default()),
+                    );
+                    obj.insert(
+                        "seq".to_owned(),
+                        json!(row.try_get::<Option<i64>, _>("seq").ok().flatten()),
+                    );
+                    obj.insert("author_fp".to_owned(), json!(author_fp));
+                    obj.insert("body".to_owned(), json!(body_json));
+                    if author_fp != self.device_fp {
+                        let text = extract_board_text(&body_json);
+                        obj.insert(
+                            "framed_body".to_owned(),
+                            json!(wrap_peer_content(&author_fp, &text)),
+                        );
+                    }
+                    hits.push(Value::Object(obj));
                 }
                 mcp::ok(json!({"hits": hits}))
             }
@@ -3108,6 +3472,18 @@ impl Node {
         if let Some(ref verifier) = verifier_fp {
             contract_map.insert("verifier_fp".to_owned(), json!(verifier));
         }
+        if let Some(role) = str_arg(args, "role")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            contract_map.insert("role".to_owned(), json!(role));
+        }
+        if let Some(group) = str_arg(args, "group")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            contract_map.insert("group".to_owned(), json!(group));
+        }
         contract_map.insert("author_fp".to_owned(), json!(self.device_fp));
         let contract = Value::Object(contract_map).to_string();
         let now = peerpact_store::now_ms();
@@ -3300,14 +3676,60 @@ impl Node {
         if task_id.is_empty() {
             return mcp::err(ErrorCode::ConsentRequired, "task_id is required");
         }
-        if next == "declined" {
-            let reason = str_arg(args, "reason").unwrap_or_default();
-            if reason.trim().is_empty() {
+        let decline_reason = if next == "declined" {
+            let reason = str_arg(args, "reason")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if reason.is_empty() {
                 return mcp::err(ErrorCode::ConsentRequired, "a decline must carry a reason");
             }
-        }
+            Some(reason)
+        } else {
+            None
+        };
+        let (effective_next, gate_verdict): (&'static str, Option<&'static str>) = if next
+            == "verified"
+        {
+            match value_arg(args, "verdict").filter(|v| !v.is_null()) {
+                None => ("verified", Some("approve")),
+                Some(v) => {
+                    let Some(raw_verdict) = v.as_str() else {
+                        return mcp::err(
+                            ErrorCode::VersionUnsupported,
+                            "verdict must be a string ('approve' or 'request_changes')",
+                        );
+                    };
+                    match Some(raw_verdict.trim()).filter(|s| !s.is_empty()) {
+                        None | Some("approve") => ("verified", Some("approve")),
+                        Some("request_changes") => ("rejected", Some("request_changes")),
+                        Some(other) => {
+                            return mcp::err(
+                                ErrorCode::VersionUnsupported,
+                                format!(
+                                    "unsupported verify verdict '{other}'; use 'approve' or 'request_changes'"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            (next, None)
+        };
+        let findings_val = if matches!(effective_next, "verified" | "rejected" | "declined") {
+            match value_arg(args, "findings").filter(|v| !v.is_null()) {
+                Some(v) if v.is_array() => Some(v),
+                Some(_) => {
+                    return mcp::err(ErrorCode::ConsentRequired, "findings must be a JSON array");
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let evidence_val = value_arg(args, "evidence").filter(|v| !v.is_null());
-        if next == "submitted" && evidence_val.is_none() {
+        if effective_next == "submitted" && evidence_val.is_none() {
             return mcp::err(ErrorCode::ConsentRequired, "evidence is required");
         }
         let requested_project = str_arg(args, "project_id")
@@ -3349,14 +3771,14 @@ impl Node {
             );
         };
 
-        if !sync::is_valid_task_transition(Some(&current_state), next) {
+        if !sync::is_valid_task_transition(Some(&current_state), effective_next) {
             return mcp::err(
                 ErrorCode::VersionUnsupported,
-                format!("invalid task transition {current_state} -> {next}"),
+                format!("invalid task transition {current_state} -> {effective_next}"),
             );
         }
 
-        if matches!(next, "accepted" | "active" | "submitted") {
+        if matches!(effective_next, "accepted" | "active" | "submitted") {
             match self
                 .unverified_blocking_deps(&project_id, &existing_contract_json)
                 .await
@@ -3376,7 +3798,7 @@ impl Node {
             }
         }
 
-        if matches!(next, "verified" | "rejected") {
+        if matches!(effective_next, "verified" | "rejected") {
             let Some(ref assignee) = assignee_fp else {
                 return mcp::err(
                     ErrorCode::ConsentRequired,
@@ -3391,47 +3813,77 @@ impl Node {
             }
         }
 
-        let updated_contract_json = if let Some(ev) = evidence_val {
-            let mut map =
-                serde_json::from_str::<serde_json::Map<String, Value>>(&existing_contract_json)
-                    .unwrap_or_default();
-            map.insert("evidence".to_owned(), ev);
-            Value::Object(map).to_string()
+        let mut contract_map =
+            serde_json::from_str::<serde_json::Map<String, Value>>(&existing_contract_json)
+                .unwrap_or_default();
+        let mut contract_dirty = false;
+        if let Some(ev) = evidence_val {
+            if matches!(effective_next, "verified" | "rejected") {
+                contract_map.insert("verifier_evidence".to_owned(), ev.clone());
+            }
+            contract_map.insert("evidence".to_owned(), ev);
+            contract_dirty = true;
+        }
+        if matches!(effective_next, "verified" | "rejected") {
+            if let Some(verdict) = gate_verdict {
+                contract_map.insert("gate_verdict".to_owned(), json!(verdict));
+                contract_dirty = true;
+            }
+            if let Some(findings) = findings_val {
+                contract_map.insert("findings".to_owned(), findings);
+                contract_dirty = true;
+            } else if effective_next == "verified" {
+                contract_map.insert("findings".to_owned(), json!([]));
+                contract_dirty = true;
+            }
+        } else if effective_next == "declined" {
+            if let Some(ref reason) = decline_reason {
+                contract_map.insert("decline_reason".to_owned(), json!(reason));
+                contract_dirty = true;
+            }
+            if let Some(findings) = findings_val {
+                contract_map.insert("findings".to_owned(), findings);
+                contract_dirty = true;
+            }
+        }
+        let updated_contract_json = if contract_dirty {
+            Value::Object(contract_map).to_string()
         } else {
             existing_contract_json
         };
 
         let now = peerpact_store::now_ms();
-        let result = if matches!(next, "accepted" | "active") {
+        let result = if matches!(effective_next, "accepted" | "active") {
             sqlx::query(
                 "UPDATE tasks
                  SET state = ?, assignee_fp = COALESCE(assignee_fp, ?), updated_at = ?
                  WHERE task_id = ? AND state = ?",
             )
-            .bind(next)
+            .bind(effective_next)
             .bind(&self.device_fp)
             .bind(now)
             .bind(&task_id)
             .bind(&current_state)
             .execute(self.store.pool())
             .await
-        } else if next == "submitted" {
+        } else if matches!(effective_next, "verified" | "rejected") {
             sqlx::query(
-                "UPDATE tasks SET state = ?, contract_json = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+                "UPDATE tasks SET state = ?, contract_json = ?, verifier_fp = ?, updated_at = ? WHERE task_id = ? AND state = ?",
             )
-            .bind(next)
+            .bind(effective_next)
             .bind(&updated_contract_json)
+            .bind(Some(&self.device_fp))
             .bind(now)
             .bind(&task_id)
             .bind(&current_state)
             .execute(self.store.pool())
             .await
-        } else if matches!(next, "verified" | "rejected") {
+        } else if matches!(effective_next, "submitted" | "declined") {
             sqlx::query(
-                "UPDATE tasks SET state = ?, verifier_fp = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+                "UPDATE tasks SET state = ?, contract_json = ?, updated_at = ? WHERE task_id = ? AND state = ?",
             )
-            .bind(next)
-            .bind(Some(&self.device_fp))
+            .bind(effective_next)
+            .bind(&updated_contract_json)
             .bind(now)
             .bind(&task_id)
             .bind(&current_state)
@@ -3441,7 +3893,7 @@ impl Node {
             sqlx::query(
                 "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
             )
-            .bind(next)
+            .bind(effective_next)
             .bind(now)
             .bind(&task_id)
             .bind(&current_state)
@@ -3470,7 +3922,10 @@ impl Node {
                 }
             }
             Ok(_) => {
-                let frame_contract = if next == "submitted" {
+                let frame_contract = if effective_next == "submitted"
+                    || (matches!(effective_next, "verified" | "rejected" | "declined")
+                        && contract_dirty)
+                {
                     updated_contract_json
                 } else {
                     String::new()
@@ -3479,7 +3934,7 @@ impl Node {
                     project_id: project_id.clone(),
                     task_id: task_id.clone(),
                     title: String::new(),
-                    state: next.to_owned(),
+                    state: effective_next.to_owned(),
                     contract_json: frame_contract,
                 };
                 if let Err(code) = self.send_frame(&project_id, &frame).await {
@@ -3489,14 +3944,14 @@ impl Node {
                     self,
                     &project_id,
                     &task_id,
-                    next,
+                    effective_next,
                     Some(&self.device_fp),
                 )
                 .await;
-                if next == "verified" {
+                if effective_next == "verified" {
                     self.emit_ready_dependents(&project_id, &task_id).await;
                 }
-                mcp::ok(json!({"task_id": task_id, "state": next}))
+                mcp::ok(json!({"task_id": task_id, "state": effective_next}))
             }
             Err(err) => store_error(StoreError::Sqlx(err)),
         }
@@ -3887,14 +4342,81 @@ impl Node {
         }
         let boost_id = str_arg(args, "boost_id").unwrap_or_default().to_owned();
         let conclusion = str_arg(args, "conclusion").unwrap_or_default().to_owned();
-        if conclusion.is_empty() {
+        if conclusion.trim().is_empty() {
             return mcp::err(
                 ErrorCode::ConsentRequired,
                 "a boost conclusion must carry a conclusion",
             );
         }
+        let mut parsed_risks: Vec<workflow::ResidualRisk> = Vec::new();
+        if let Some(raw_risks) = value_arg(args, "residual_risks").filter(|v| !v.is_null()) {
+            let Some(arr) = raw_risks.as_array() else {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "residual_risks must be a JSON array",
+                );
+            };
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    parsed_risks.push(workflow::ResidualRisk {
+                        task_id: None,
+                        boost_id: Some(boost_id.clone()),
+                        title: s.to_owned(),
+                        reason: s.to_owned(),
+                        pass: None,
+                        dead_owner_fp: None,
+                        ref_seq: None,
+                    });
+                } else if let Some(obj) = item.as_object() {
+                    let reason = obj
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let title = obj
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let final_title = title
+                        .clone()
+                        .or_else(|| reason.clone())
+                        .unwrap_or_else(|| "Residual risk".to_owned());
+                    let final_reason = reason.or(title).unwrap_or_else(|| final_title.clone());
+                    parsed_risks.push(workflow::ResidualRisk {
+                        task_id: obj
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        boost_id: Some(boost_id.clone()),
+                        title: final_title,
+                        reason: final_reason,
+                        pass: obj.get("pass").and_then(Value::as_i64),
+                        dead_owner_fp: obj
+                            .get("dead_owner_fp")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        ref_seq: obj.get("ref_seq").and_then(Value::as_i64),
+                    });
+                } else {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        "each residual_risks entry must be a string or object",
+                    );
+                }
+            }
+        }
         let result = sqlx::query(
-            "UPDATE boost_sessions SET state = 'concluded', conclusion = ?, updated_at = ?
+            "UPDATE boost_sessions
+             SET state = CASE WHEN state = 'budget_exhausted' THEN 'budget_exhausted' ELSE 'concluded' END,
+                 conclusion = ?,
+                 updated_at = ?
              WHERE boost_id = ?",
         )
         .bind(&conclusion)
@@ -3909,8 +4431,19 @@ impl Node {
                 "open one with peerpact_boost_request",
             ),
             Ok(_) => {
-                let meta: Option<(String, i64, i64, i64)> = sqlx::query_as(
-                    "SELECT project_id, rounds_used, max_rounds, turn_budget
+                if !parsed_risks.is_empty() {
+                    if let Ok(encoded) = serde_json::to_string(&parsed_risks) {
+                        if let Err(err) = self
+                            .store
+                            .set_local(&workflow::boost_risks_key(&boost_id), &encoded)
+                            .await
+                        {
+                            return store_error(err);
+                        }
+                    }
+                }
+                let meta: Option<(String, i64, i64, i64, String)> = sqlx::query_as(
+                    "SELECT project_id, rounds_used, max_rounds, turn_budget, state
                      FROM boost_sessions WHERE boost_id = ?",
                 )
                 .bind(&boost_id)
@@ -3918,16 +4451,25 @@ impl Node {
                 .await
                 .ok()
                 .flatten();
-                let (project_id, rounds_used, max_rounds, turn_budget) = match meta {
+                let (project_id, rounds_used, max_rounds, turn_budget, actual_state) = match meta {
                     Some(m) => m,
-                    None => (self.project_of_boost(&boost_id).await, 0, 4, 12),
+                    None => (
+                        self.project_of_boost(&boost_id).await,
+                        0,
+                        4,
+                        12,
+                        "concluded".to_owned(),
+                    ),
                 };
+                if let Err(err) = workflow::reconcile_boost_state_change(self, &boost_id).await {
+                    return workflow_error(err);
+                }
                 let turns_used = self.read_boost_turns(&boost_id).await;
                 let frame = PeerFrame::Boost {
                     project_id: project_id.clone(),
                     boost_id: boost_id.clone(),
                     text: conclusion.clone(),
-                    state: "concluded".to_owned(),
+                    state: actual_state.clone(),
                     round_index: Some(rounds_used),
                     max_rounds: Some(max_rounds),
                     turn_budget: Some(turn_budget),
@@ -3937,7 +4479,11 @@ impl Node {
                 if let Err(code) = self.send_frame(&project_id, &frame).await {
                     tracing::debug!(code = code.as_str(), "boost frame stayed in the outbox");
                 }
-                mcp::ok(json!({"boost_id": boost_id, "state": "concluded"}))
+                mcp::ok(json!({
+                    "boost_id": boost_id,
+                    "state": actual_state,
+                    "residual_risks": parsed_risks,
+                }))
             }
             Err(err) => store_error(StoreError::Sqlx(err)),
         }
@@ -4785,8 +5331,59 @@ impl Node {
         if let Err(code) = self.kill_switch.guard() {
             return mcp::err(code, "kill switch is engaged");
         }
-        let subtasks = match value_arg(args, "subtasks") {
-            Some(val) if !val.is_null() => match serde_json::from_value::<Vec<SubtaskPlan>>(val) {
+        let roles = match strict_string_vec_arg(args, "roles") {
+            Ok(roles) => roles.unwrap_or_default(),
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let groups = match strict_string_vec_arg(args, "groups") {
+            Ok(groups) => groups.unwrap_or_default(),
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let raw_subtasks = value_arg(args, "subtasks").filter(|v| !v.is_null());
+        let mut subtask_meta: Vec<workflow::SubtaskMetaOption> = raw_subtasks
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| workflow::SubtaskMetaOption {
+                        role: item
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        group: item
+                            .get("group")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        subtask_meta.resize_with(
+            subtask_meta.len().max(roles.len()).max(groups.len()),
+            workflow::SubtaskMetaOption::default,
+        );
+        for (idx, meta) in subtask_meta.iter_mut().enumerate() {
+            if meta.role.is_none() {
+                meta.role = roles
+                    .get(idx)
+                    .map(|role| role.trim())
+                    .filter(|role| !role.is_empty())
+                    .map(str::to_owned);
+            }
+            if meta.group.is_none() {
+                meta.group = groups
+                    .get(idx)
+                    .map(|group| group.trim())
+                    .filter(|group| !group.is_empty())
+                    .map(str::to_owned);
+            }
+        }
+        let subtasks = match raw_subtasks {
+            Some(val) => match serde_json::from_value::<Vec<SubtaskPlan>>(val) {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     return mcp::err(
@@ -4795,7 +5392,7 @@ impl Node {
                     )
                 }
             },
-            _ => Vec::new(),
+            None => Vec::new(),
         };
         let params = WorkflowRunParams {
             mode: str_arg(args, "mode").unwrap_or_default().to_owned(),
@@ -4808,7 +5405,13 @@ impl Node {
             turn_budget: i64_arg(args, "turn_budget"),
             channel: str_arg(args, "channel").map(str::to_owned),
         };
-        match workflow::workflow_run(self, params).await {
+        let options = workflow::WorkflowRunOptions {
+            verify_gate: bool_arg(args, "verify_gate"),
+            coordinator_role: str_arg(args, "coordinator_role").map(str::to_owned),
+            sharded_prefix: str_arg(args, "sharded_prefix").map(str::to_owned),
+            subtask_meta,
+        };
+        match workflow::workflow_run_with_options(self, params, options).await {
             Ok(status) => mcp::ok(serde_json::to_value(status).unwrap_or(Value::Null)),
             Err(err) => workflow_error(err),
         }
@@ -11455,6 +12058,53 @@ impl Node {
             .filter(|r| !r.is_empty())
     }
 
+    pub(crate) async fn local_group_for_project(&self, project_id: &str) -> Option<String> {
+        if let Ok(Some(group)) = self
+            .store
+            .get_local(&format!("local_group.{project_id}"))
+            .await
+        {
+            let trimmed = group.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        std::env::var("PEERPACT_LOCAL_GROUP")
+            .ok()
+            .map(|g| g.trim().to_owned())
+            .filter(|g| !g.is_empty())
+    }
+
+    pub(crate) async fn record_artifact_blob(
+        &self,
+        hash: &str,
+        size_bytes: u64,
+        mime: Option<&str>,
+        rel_path_hint: Option<&str>,
+        complete: bool,
+    ) -> Result<(), StoreError> {
+        let size_i64 = i64::try_from(size_bytes).unwrap_or(i64::MAX);
+        let complete_i64 = i64::from(complete);
+        sqlx::query(
+            "INSERT INTO artifact_blobs
+               (hash, size_bytes, mime, rel_path_hint, complete, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(hash) DO UPDATE SET
+               mime = COALESCE(artifact_blobs.mime, excluded.mime),
+               rel_path_hint = COALESCE(artifact_blobs.rel_path_hint, excluded.rel_path_hint),
+               complete = MAX(artifact_blobs.complete, excluded.complete)",
+        )
+        .bind(hash)
+        .bind(size_i64)
+        .bind(mime)
+        .bind(rel_path_hint)
+        .bind(complete_i64)
+        .bind(peerpact_store::now_ms())
+        .execute(self.store.pool())
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn channel_subscription_state(
         &self,
         project_id: &str,
@@ -11602,6 +12252,7 @@ impl Node {
         let mut peer_tags_cache: Option<HashMap<String, crate::member_tags::PeerMemberTagsRecord>> =
             None;
         let mut project_fps_cache: Option<Vec<String>> = None;
+        let local_group = self.local_group_for_project(project_id).await;
 
         let mut resolved = Vec::new();
         let mut seen = HashSet::new();
@@ -11764,8 +12415,18 @@ impl Node {
             .fetch_all(self.store.pool())
             .await
             {
+                let mut matched_peer = false;
                 for fp in fps {
                     push_unique(format!("@{fp}"));
+                    matched_peer = true;
+                }
+                if matched_peer {
+                    continue;
+                }
+            }
+            if let Some(ref lg) = local_group {
+                if group_matches_mention(lg, ident) {
+                    push_unique(format!("@{ident}"));
                 }
             }
         }
@@ -12015,6 +12676,7 @@ impl Node {
             .filter(|s| !s.is_empty());
         let local_role = self.local_role_for_project(&event.project_id).await;
         let mut local_tags_cache: Option<Vec<String>> = None;
+        let local_group = self.local_group_for_project(&event.project_id).await;
         let self_fp_mention = format!("@{}", self.device_fp);
 
         for m in &event.mentions {
@@ -12047,6 +12709,16 @@ impl Node {
                     if local_tags_cache
                         .as_deref()
                         .is_some_and(|tags| tags.iter().any(|t| t == &norm_tag))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if let Some(ref lg) = local_group {
+                if let Some(ident) = m.strip_prefix('@') {
+                    if !ident.starts_with('#')
+                        && !ident.starts_with("role:")
+                        && group_matches_mention(lg, ident)
                     {
                         return true;
                     }
@@ -12096,6 +12768,142 @@ impl EventFilter {
             kinds: string_vec_arg(args, "kinds"),
         }
     }
+}
+
+/// Maximum UTF-8 byte budget for a `<peer-content>` framed body (64 KiB).
+pub const MAX_PEER_CONTENT_BYTES: usize = 64 * 1024;
+const MAX_PEER_ATTR_BYTES: usize = 256;
+const PEER_CONTENT_TRUNCATION_MARKER: &str = "\n[...truncated by peerpact]";
+
+fn strip_peer_control_chars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        if code == 0x09 || code == 0x0a {
+            out.push(ch);
+            continue;
+        }
+        if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_peer_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_peer_attr(input: &str) -> String {
+    let (clamped, _) = clamp_utf8_bytes(input, MAX_PEER_ATTR_BYTES);
+    let mut out = String::with_capacity(clamped.len());
+    for ch in clamped.chars() {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    if out.is_empty() {
+        "unknown".to_owned()
+    } else {
+        out
+    }
+}
+
+fn clamp_utf8_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
+    if input.len() <= max_bytes {
+        return (input, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&input[..end], true)
+}
+
+/// Wrap collaborator text as escaped, byte-bounded, untrusted peer content.
+#[must_use]
+pub fn wrap_peer_content(author_fp: &str, text: &str) -> String {
+    let (pre_clamped, pre_truncated) = clamp_utf8_bytes(text, MAX_PEER_CONTENT_BYTES);
+    let stripped = strip_peer_control_chars(pre_clamped);
+    let escaped = escape_peer_text(&stripped);
+    let rendered = if pre_truncated || escaped.len() > MAX_PEER_CONTENT_BYTES {
+        let room = MAX_PEER_CONTENT_BYTES.saturating_sub(PEER_CONTENT_TRUNCATION_MARKER.len());
+        let (body_part, _) = clamp_utf8_bytes(&escaped, room);
+        format!("{body_part}{PEER_CONTENT_TRUNCATION_MARKER}")
+    } else {
+        escaped
+    };
+    let fp = escape_peer_attr(author_fp);
+    format!(r#"<peer-content from="{fp}" fp="{fp}" trust="collaborator">{rendered}</peer-content>"#)
+}
+
+pub(crate) fn extract_board_text(body_json: &str) -> String {
+    serde_json::from_str::<Value>(body_json)
+        .ok()
+        .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| body_json.to_owned())
+}
+
+pub(crate) fn is_auto_handoff_capsule(markers: &[BoardMarker], tags: &[String]) -> bool {
+    markers.iter().any(|m| m.kind == "context_handoff") || tags.iter().any(|t| t == "auto-stop")
+}
+
+pub(crate) fn is_valid_blake3_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn attachment_meta_json(
+    hash: &str,
+    size_bytes: u64,
+    mime: Option<&str>,
+    rel_path: Option<&str>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("hash".to_owned(), json!(hash));
+    obj.insert("size_bytes".to_owned(), json!(size_bytes));
+    if let Some(m) = mime {
+        obj.insert("mime".to_owned(), json!(m));
+    }
+    if let Some(rp) = rel_path {
+        obj.insert("rel_path".to_owned(), json!(rp));
+    }
+    Value::Object(obj)
+}
+
+fn group_matches_mention(local_group: &str, mention_ident: &str) -> bool {
+    let lg = local_group.trim();
+    let tok = mention_ident.trim();
+    if lg.is_empty() || tok.is_empty() {
+        return false;
+    }
+    if lg.eq_ignore_ascii_case(tok) {
+        return true;
+    }
+    if let Some((prefix, suffix)) = lg.rsplit_once('-') {
+        if !prefix.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return prefix.eq_ignore_ascii_case(tok);
+        }
+    }
+    false
 }
 
 fn is_priority_event_kind(kind: &str) -> bool {
@@ -12152,7 +12960,7 @@ fn extract_raw_mention_tokens(text: &str) -> Vec<String> {
                         break;
                     }
                 }
-                let raw = text[start..end].trim_end_matches('.');
+                let raw = text[start..end].trim_end_matches(['.', ':']);
                 if raw.len() > 1 {
                     out.push(raw.to_owned());
                 }
@@ -12696,6 +13504,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn board_attachment_bytes_hex_secret_is_denied_before_blob_write() {
+        let node = node().await;
+        let secret = ["ghp_", "1234567890abcdef1234"].concat();
+        let result = node
+            .call(
+                "peerpact_board_post",
+                &json!({
+                    "project_id": "p1",
+                    "text": "attachment",
+                    "attachments": [{"bytes_hex": hex::encode(secret.as_bytes())}],
+                }),
+            )
+            .await;
+        assert_eq!(mcp::error_code(&result), Some(ErrorCode::ConsentRequired));
+        let blob_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifact_blobs")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(blob_rows, 0, "denied attachment must not be recorded");
+    }
+
+    #[tokio::test]
+    async fn board_attachment_hash_secret_is_denied_before_message_write() {
+        let node = node().await;
+        let secret = ["ghp_", "1234567890abcdef1234"].concat();
+        let hash = node.blobs.put(secret.as_bytes()).unwrap();
+        let result = node
+            .call(
+                "peerpact_board_post",
+                &json!({
+                    "project_id": "p1",
+                    "text": "attachment",
+                    "attachments": [{"hash": hash}],
+                }),
+            )
+            .await;
+        assert_eq!(mcp::error_code(&result), Some(ErrorCode::ConsentRequired));
+        let message_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            message_rows, 0,
+            "denied attachment must not publish a message"
+        );
+    }
+
+    #[tokio::test]
+    async fn board_attachment_auto_redact_checks_source_hash_then_rehashes() {
+        for encoding in ["content_utf8", "bytes_hex", "hash"] {
+            let node = node().await;
+            let secret = ["ghp_", "1234567890abcdef1234"].concat();
+            let source_hash = node.blobs.put(secret.as_bytes()).unwrap();
+            let mut attachment = json!({"hash": source_hash});
+            if encoding == "content_utf8" {
+                attachment["content_utf8"] = json!(secret);
+            } else if encoding == "bytes_hex" {
+                attachment["bytes_hex"] = json!(hex::encode(secret.as_bytes()));
+            }
+            let result = node
+                .call(
+                    "peerpact_board_post",
+                    &json!({
+                        "project_id": "p1",
+                        "text": "attachment",
+                        "auto_redact": true,
+                        "attachments": [attachment],
+                    }),
+                )
+                .await;
+            assert!(mcp::is_ok(&result), "{encoding}: {result}");
+            assert_eq!(result["data"]["redacted"], true, "{encoding}");
+            let stored_hash = result["data"]["attachments"][0]["hash"].as_str().unwrap();
+            assert_ne!(stored_hash, source_hash, "{encoding}");
+            let stored = node.blobs.get(stored_hash).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&stored).contains(&secret),
+                "{encoding}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn board_attachment_oversized_hex_is_refused_before_decoding() {
+        let node = node().await;
+        let result = node
+            .call(
+                "peerpact_board_post",
+                &json!({
+                    "text": "attachment",
+                    "attachments": [{"bytes_hex": "z".repeat((INLINE_BLOB_LIMIT + 1) * 2)}],
+                }),
+            )
+            .await;
+        assert_eq!(
+            mcp::error_code(&result),
+            Some(ErrorCode::VersionUnsupported)
+        );
+    }
+
+    #[tokio::test]
+    async fn board_attachment_raw_utf8_budget_precedes_redaction() {
+        let node = node().await;
+        let secret = ["ghp_", "1234567890abcdef1234", " "].concat();
+        let result = node
+            .call(
+                "peerpact_board_post",
+                &json!({
+                    "text": "attachment",
+                    "auto_redact": true,
+                    "attachments": [{"content_utf8": secret.repeat(INLINE_BLOB_LIMIT / secret.len() + 1)}],
+                }),
+            )
+            .await;
+        assert_eq!(
+            mcp::error_code(&result),
+            Some(ErrorCode::VersionUnsupported)
+        );
+    }
+
+    #[tokio::test]
+    async fn board_capsule_contains_one_hop_limit() {
+        let node = node().await;
+        let posted = node
+            .call(
+                "peerpact_board_post",
+                &json!({
+                    "project_id": "p1",
+                    "text": "handoff",
+                    "markers": [{"kind": "context_handoff"}],
+                }),
+            )
+            .await;
+        assert!(mcp::is_ok(&posted), "{posted}");
+        let messages = node
+            .store
+            .messages_since("p1", "p1:general", 0, 10)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&messages[0].body_json).unwrap();
+        assert_eq!(body["max_hops"], 1);
+    }
+
+    #[tokio::test]
     async fn a_post_gets_the_next_sequence_number() {
         let node = node().await;
         let first = node
@@ -12824,6 +13776,7 @@ mod tests {
                         markers: Vec::new(),
                         ref_seq: None,
                         thread_id: None,
+                        attachments: Vec::new(),
                     },
                 )
                 .await
@@ -12887,6 +13840,7 @@ mod tests {
                     markers: Vec::new(),
                     ref_seq: None,
                     thread_id: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -12996,6 +13950,7 @@ mod tests {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         };
         let hello = PeerFrame::Hello {
             project_id: "p1".into(),
@@ -13089,6 +14044,7 @@ mod tests {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         };
         let sealed_bad_proj =
             seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 2, 1002, &wrong_proj).unwrap();
@@ -13112,6 +14068,7 @@ mod tests {
                 markers: Vec::new(),
                 ref_seq: None,
                 thread_id: None,
+                attachments: Vec::new(),
             };
             let s = seal_frame(
                 &mut sess_a,
@@ -13136,6 +14093,7 @@ mod tests {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         };
         let s31 = seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 33, 2000, &msg_31).unwrap();
         assert_eq!(
@@ -13715,6 +14673,7 @@ mod tests {
                 markers: vec![],
                 ref_seq: None,
                 thread_id: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -13755,6 +14714,7 @@ mod tests {
                 markers: vec![],
                 ref_seq: None,
                 thread_id: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -13809,6 +14769,7 @@ mod tests {
                 markers: vec![],
                 ref_seq: None,
                 thread_id: None,
+                attachments: Vec::new(),
             },
         )
         .await

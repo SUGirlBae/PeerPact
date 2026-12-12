@@ -30,7 +30,7 @@ pub mod sync;
 pub use exchange::{
     EstablishedPair, GithubCheckWire, PairingProof, PairingRequest, PairingResponse,
 };
-pub use frame::{BoardMarker, PeerFrame, SealedFrame, SessionState};
+pub use frame::{BoardAttachment, BoardMarker, PeerFrame, SealedFrame, SessionState};
 pub use pairing::{PairingSession, PairingSessions, PendingPairing, Spake2Side};
 pub use server::{
     normalise_relay_url, spawn as spawn_peer_surfaces, DirectTcpSink, FrameSink,

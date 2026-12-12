@@ -2406,6 +2406,7 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
                 markers: Vec::new(),
                 ref_seq: None,
                 thread_id: None,
+                attachments: Vec::new(),
             },
         )
         .unwrap()
@@ -3755,6 +3756,7 @@ async fn single_sided_channel_join_and_legacy_collision_isolate_deck_graph_and_p
             markers: vec![],
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .await
@@ -3823,6 +3825,7 @@ async fn single_sided_channel_join_and_legacy_collision_isolate_deck_graph_and_p
             markers: vec![],
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         },
     )
     .await

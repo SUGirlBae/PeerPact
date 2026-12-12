@@ -25,6 +25,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sqlx::Row;
 
 use crate::mcp;
 use crate::tools::{Node, SharedNode};
@@ -115,6 +116,10 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/tools", get(tools_list_handler))
         .route("/v1/tools/:name", post(tool_call_handler))
         .route("/v1/deck", get(deck_handler))
+        .route(
+            "/v1/sync-settings",
+            get(get_sync_settings_handler).post(set_sync_settings_handler),
+        )
         .route("/v1/graph", get(graph_handler))
         .route("/v1/members/tags", post(members_tags_handler))
         .layer(middleware::from_fn_with_state(
@@ -451,6 +456,174 @@ async fn tools_list_handler() -> impl IntoResponse {
     (StatusCode::OK, Json(mcp::tool_list()))
 }
 
+const SYNC_AUTO_HANDOFF_KEY: &str = "sync.auto_handoff_on_stop";
+
+fn parse_bool_setting(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Some(true),
+        "off" | "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+async fn read_auto_handoff_on_stop(
+    store: &peerpact_store::Store,
+    project_id: Option<&str>,
+) -> bool {
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let scoped_key = format!("{SYNC_AUTO_HANDOFF_KEY}.{pid}");
+        match store.get_local(&scoped_key).await {
+            Ok(Some(val)) => return parse_bool_setting(&val).unwrap_or(false),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    match store.get_local(SYNC_AUTO_HANDOFF_KEY).await {
+        Ok(Some(val)) => parse_bool_setting(&val).unwrap_or(false),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncSettingsQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncSettingsBody {
+    auto_handoff_on_stop: bool,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn get_sync_settings_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<SyncSettingsQuery>,
+) -> impl IntoResponse {
+    let project_id = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let auto_handoff_on_stop =
+        read_auto_handoff_on_stop(&state.node.store, project_id.as_deref()).await;
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({
+            "auto_handoff_on_stop": auto_handoff_on_stop,
+            "project_id": project_id,
+        }))),
+    )
+}
+
+async fn set_sync_settings_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<SyncSettingsBody>,
+) -> impl IntoResponse {
+    let project_id = body
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let stored_val = if body.auto_handoff_on_stop {
+        "on"
+    } else {
+        "off"
+    };
+
+    // The global switch and its legacy default-project alias change together.
+    // A single transaction prevents an error response from leaving a partial opt-in.
+    let write_res: Result<(), peerpact_store::StoreError> = async {
+        let mut tx = state.node.store.pool().begin().await?;
+        let default_key = format!("{SYNC_AUTO_HANDOFF_KEY}.default");
+        let mut keys = Vec::new();
+        match project_id.as_deref() {
+            Some(pid) if pid != "default" => {
+                keys.push(format!("{SYNC_AUTO_HANDOFF_KEY}.{pid}"));
+            }
+            Some("default") => {
+                keys.push(SYNC_AUTO_HANDOFF_KEY.to_owned());
+                keys.push(default_key);
+            }
+            _ => {
+                keys.push(SYNC_AUTO_HANDOFF_KEY.to_owned());
+                // Keep a pre-existing legacy alias coherent without creating one
+                // merely because a global setting was changed.
+                let exists: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM local_device WHERE k = ?")
+                        .bind(&default_key)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if exists > 0 {
+                    keys.push(default_key);
+                }
+            }
+        }
+        for key in keys {
+            sqlx::query(
+                "INSERT INTO local_device (k, v) VALUES (?, ?)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            )
+            .bind(key)
+            .bind(stored_val)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = write_res {
+        if err.is_busy() {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(mcp::err_with_hint(
+                    peerpact_proto::ErrorCode::RateLimited,
+                    err.to_string(),
+                    "database is busy; retry shortly",
+                )),
+            );
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::HashMismatch,
+                err.to_string(),
+            )),
+        );
+    }
+
+    let detail = json!({
+        "auto_handoff_on_stop": body.auto_handoff_on_stop,
+        "project_id": project_id,
+    })
+    .to_string();
+    let _audit_outcome = state
+        .node
+        .store
+        .audit(
+            "user",
+            "sync.settings.update",
+            project_id.as_deref(),
+            peerpact_store::AuditResult::Ok,
+            Some(&detail),
+        )
+        .await;
+
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({
+            "auto_handoff_on_stop": body.auto_handoff_on_stop,
+            "project_id": project_id,
+        }))),
+    )
+}
+
 #[derive(Debug, Deserialize)]
 struct DeckQuery {
     #[serde(default)]
@@ -473,12 +646,128 @@ async fn deck_handler(
         crate::graph::DEFAULT_FLOW_LIMIT,
     )
     .await;
-    (
-        StatusCode::OK,
-        Json(mcp::ok(
-            serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})),
-        )),
+    let project_id = snapshot.project_id.clone();
+    let head_event_seq = state.node.events.head_seq();
+    let coldstart_cursor = cursor_from_store(&state.node.store, None).await;
+
+    let hook_cursors =
+        match sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'hook.cursor.%' ORDER BY k")
+            .fetch_all(state.node.store.pool())
+            .await
+        {
+            Ok(rows) => {
+                let mut map = serde_json::Map::new();
+                for row in rows {
+                    let Ok(k) = row.try_get::<String, _>("k") else {
+                        continue;
+                    };
+                    let Ok(v) = row.try_get::<String, _>("v") else {
+                        continue;
+                    };
+                    if let Some(consumer) = k.strip_prefix("hook.cursor.") {
+                        if !consumer.is_empty() {
+                            let parsed = v.trim().parse::<i64>().unwrap_or(0).max(0);
+                            map.insert(consumer.to_owned(), json!(parsed));
+                        }
+                    }
+                }
+                Value::Object(map)
+            }
+            Err(_) => json!({}),
+        };
+
+    let handoff_channel_id = format!("{project_id}:handoff");
+    let capsules = match sqlx::query(
+        "SELECT msg_id, project_id, channel_id, seq, author_fp, kind, body_json, ref_seq,
+                created_at, received_at
+         FROM messages
+         WHERE project_id = ?
+           AND (channel_id = ? OR body_json LIKE '%context_handoff%')
+         ORDER BY created_at DESC, rowid DESC LIMIT 50",
     )
+    .bind(&project_id)
+    .bind(&handoff_channel_id)
+    .fetch_all(state.node.store.pool())
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|row| {
+                let author_fp = row.try_get::<String, _>("author_fp").unwrap_or_default();
+                let body_json = row.try_get::<String, _>("body_json").unwrap_or_default();
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "msg_id".to_owned(),
+                    json!(row.try_get::<String, _>("msg_id").unwrap_or_default()),
+                );
+                obj.insert(
+                    "project_id".to_owned(),
+                    json!(row.try_get::<String, _>("project_id").unwrap_or_default()),
+                );
+                obj.insert(
+                    "channel_id".to_owned(),
+                    json!(row.try_get::<String, _>("channel_id").unwrap_or_default()),
+                );
+                obj.insert(
+                    "seq".to_owned(),
+                    json!(row.try_get::<Option<i64>, _>("seq").ok().flatten()),
+                );
+                obj.insert("author_fp".to_owned(), json!(author_fp));
+                obj.insert(
+                    "kind".to_owned(),
+                    json!(row.try_get::<String, _>("kind").unwrap_or_default()),
+                );
+                obj.insert("body".to_owned(), json!(body_json));
+                if author_fp != state.node.device_fp {
+                    let text = crate::tools::extract_board_text(&body_json);
+                    obj.insert(
+                        "framed_body".to_owned(),
+                        json!(crate::tools::wrap_peer_content(&author_fp, &text)),
+                    );
+                }
+                obj.insert(
+                    "ref_seq".to_owned(),
+                    json!(row.try_get::<Option<i64>, _>("ref_seq").ok().flatten()),
+                );
+                obj.insert(
+                    "created_at".to_owned(),
+                    json!(row.try_get::<i64, _>("created_at").unwrap_or(0)),
+                );
+                obj.insert(
+                    "received_at".to_owned(),
+                    json!(row.try_get::<i64, _>("received_at").unwrap_or(0)),
+                );
+                Value::Object(obj)
+            })
+            .collect::<Vec<Value>>(),
+        Err(_) => Vec::new(),
+    };
+
+    let auto_handoff_on_stop =
+        read_auto_handoff_on_stop(&state.node.store, Some(&project_id)).await;
+
+    let overview = build_deck_overview(
+        &state.node,
+        &project_id,
+        &snapshot.workflows,
+        &snapshot.tasks,
+        &snapshot.board_messages,
+    )
+    .await;
+
+    let mut data = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
+    if let Some(object) = data.as_object_mut() {
+        object.insert("head_event_seq".to_owned(), json!(head_event_seq));
+        object.insert("hook_cursors".to_owned(), hook_cursors);
+        object.insert("coldstart_cursor".to_owned(), json!(coldstart_cursor));
+        object.insert("capsules".to_owned(), json!(capsules));
+        object.insert("overview".to_owned(), overview);
+        object.insert(
+            "sync_settings".to_owned(),
+            json!({"auto_handoff_on_stop": auto_handoff_on_stop}),
+        );
+    }
+    (StatusCode::OK, Json(mcp::ok(data)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -549,6 +838,245 @@ async fn members_tags_handler(State(state): State<ApiState>, body: Bytes) -> imp
             (StatusCode::OK, Json(mcp::err(err.code, err.detail)))
         }
     }
+}
+
+fn extract_seq_citations_from_text(text: &str) -> Vec<i64> {
+    let mut seqs = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let valid_prev = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if valid_prev {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    if let Ok(num) = text[i + 1..j].parse::<i64>() {
+                        if !seqs.contains(&num) {
+                            seqs.push(num);
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    seqs
+}
+
+async fn build_deck_overview(
+    node: &Node,
+    project_id: &str,
+    reconciled_workflows: &[crate::workflow::WorkflowStatus],
+    tasks: &[Value],
+    board_messages: &[Value],
+) -> Value {
+    use sqlx::Row;
+
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for state_name in [
+        "proposed",
+        "accepted",
+        "active",
+        "blocked",
+        "submitted",
+        "verified",
+        "rejected",
+        "declined",
+        "cancelled",
+    ] {
+        counts.insert(state_name.to_owned(), 0);
+    }
+
+    let mut attention: Vec<crate::workflow::WorkflowAttentionItem> = Vec::new();
+    let mut residual_risks: Vec<crate::workflow::ResidualRisk> = Vec::new();
+    let mut seen_task_risks = std::collections::HashSet::<String>::new();
+    let mut seen_boost_risks = std::collections::HashSet::<(String, String)>::new();
+
+    for wf in reconciled_workflows {
+        if let Some(ref ov) = wf.overview {
+            attention.extend(ov.attention.clone());
+        }
+        for risk in &wf.residual_risks {
+            if let Some(ref tid) = risk.task_id {
+                seen_task_risks.insert(tid.clone());
+            }
+            if let Some(ref bid) = risk.boost_id {
+                seen_boost_risks.insert((bid.clone(), risk.title.clone()));
+            }
+            residual_risks.push(risk.clone());
+        }
+    }
+
+    for task in tasks {
+        let task_id = task
+            .get("task_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let title = task.get("title").and_then(Value::as_str).unwrap_or(task_id);
+        let state = task
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("proposed");
+        *counts.entry(state.to_owned()).or_insert(0) += 1;
+
+        let contract_val = task
+            .get("contract_json")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or(Value::Null);
+        let reclaim_pass = contract_val
+            .get("reclaim")
+            .and_then(|r| r.get("pass"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if state == "cancelled" && reclaim_pass >= 3 && !task_id.is_empty() {
+            if seen_task_risks.insert(task_id.to_owned()) {
+                residual_risks.push(crate::workflow::ResidualRisk {
+                    task_id: Some(task_id.to_owned()),
+                    boost_id: None,
+                    title: title.to_owned(),
+                    reason: contract_val
+                        .get("reclaim")
+                        .and_then(|r| r.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("circuit_breaker")
+                        .to_owned(),
+                    pass: Some(reclaim_pass),
+                    dead_owner_fp: contract_val
+                        .get("reclaim")
+                        .and_then(|r| r.get("dead_owner_fp"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    ref_seq: None,
+                });
+            }
+            attention.push(crate::workflow::WorkflowAttentionItem {
+                id: format!("cb:{task_id}"),
+                kind: "failure".to_owned(),
+                severity: "high".to_owned(),
+                title: format!("Circuit breaker tripped: {title}"),
+                detail: format!("Task {task_id} cancelled after reclaim pass {reclaim_pass}"),
+                task_id: Some(task_id.to_owned()),
+                refs: Vec::new(),
+            });
+        } else if matches!(state, "blocked" | "rejected" | "declined") && !task_id.is_empty() {
+            attention.push(crate::workflow::WorkflowAttentionItem {
+                id: format!("fail:{task_id}"),
+                kind: "failure".to_owned(),
+                severity: "high".to_owned(),
+                title: format!("Task {state}: {title}"),
+                detail: format!("Task {task_id} requires attention ({state})"),
+                task_id: Some(task_id.to_owned()),
+                refs: Vec::new(),
+            });
+        } else if state == "submitted"
+            && !task_id.is_empty()
+            && contract_val.get("verify_gate").and_then(Value::as_bool) != Some(false)
+        {
+            attention.push(crate::workflow::WorkflowAttentionItem {
+                id: format!("review:{task_id}"),
+                kind: "review".to_owned(),
+                severity: "high".to_owned(),
+                title: format!("Awaiting verification: {title}"),
+                detail: format!("Task {task_id} submitted for verification"),
+                task_id: Some(task_id.to_owned()),
+                refs: Vec::new(),
+            });
+        }
+    }
+
+    if let Ok(risk_rows) =
+        sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'boost_risks.%' ORDER BY k")
+            .fetch_all(node.store.pool())
+            .await
+    {
+        for row in risk_rows {
+            let Ok(k) = row.try_get::<String, _>("k") else {
+                continue;
+            };
+            let Some(boost_id) = k.strip_prefix("boost_risks.") else {
+                continue;
+            };
+            let matches_project = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM boost_sessions WHERE boost_id = ? AND project_id = ? LIMIT 1",
+            )
+            .bind(boost_id)
+            .bind(project_id)
+            .fetch_optional(node.store.pool())
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+            if !matches_project {
+                continue;
+            }
+            let Ok(v) = row.try_get::<String, _>("v") else {
+                continue;
+            };
+            if let Ok(items) = serde_json::from_str::<Vec<crate::workflow::ResidualRisk>>(&v) {
+                for risk in items {
+                    if seen_boost_risks.insert((boost_id.to_owned(), risk.title.clone())) {
+                        residual_risks.push(risk);
+                    }
+                }
+            }
+        }
+    }
+
+    crate::workflow::sort_and_cap_attention(&mut attention, 32);
+
+    let mut mention_edges: Vec<Value> = Vec::new();
+    for msg in board_messages {
+        let author_fp = msg
+            .get("author_fp")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let seq = msg.get("seq").and_then(Value::as_i64);
+        let channel_id = msg
+            .get("channel_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let ref_seq = msg.get("ref_seq").and_then(Value::as_i64);
+        let body_val = msg
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or(Value::Null);
+        if let Some(mentions) = body_val.get("mentions").and_then(Value::as_array) {
+            for m in mentions.iter().filter_map(Value::as_str) {
+                mention_edges.push(json!({
+                    "from": author_fp,
+                    "to": m,
+                    "seq": seq,
+                    "channel_id": channel_id,
+                    "ref_seq": ref_seq,
+                }));
+            }
+        }
+        if let Some(text) = body_val.get("text").and_then(Value::as_str) {
+            for cited_seq in extract_seq_citations_from_text(text) {
+                mention_edges.push(json!({
+                    "from": author_fp,
+                    "to": format!("#{cited_seq}"),
+                    "seq": seq,
+                    "channel_id": channel_id,
+                    "ref_seq": cited_seq,
+                }));
+            }
+        }
+    }
+
+    json!({
+        "attention": attention,
+        "residual_risks": residual_risks,
+        "counts": counts,
+        "mention_edges": mention_edges,
+    })
 }
 
 async fn tool_call_handler(
@@ -722,6 +1250,77 @@ pub fn state_for(node: Node) -> ApiState {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sync_settings_safety_fails_closed_on_invalid_or_unreadable_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = peerpact_store::Store::open(&dir.path().join("replica.db"))
+            .await
+            .unwrap();
+        assert!(read_auto_handoff_on_stop(&store, Some("project")).await);
+        store.set_local(SYNC_AUTO_HANDOFF_KEY, "on").await.unwrap();
+        store
+            .set_local(&format!("{SYNC_AUTO_HANDOFF_KEY}.project"), "invalid")
+            .await
+            .unwrap();
+        assert!(!read_auto_handoff_on_stop(&store, Some("project")).await);
+        store
+            .set_local(SYNC_AUTO_HANDOFF_KEY, "invalid")
+            .await
+            .unwrap();
+        assert!(!read_auto_handoff_on_stop(&store, None).await);
+        store.pool().close().await;
+        assert!(!read_auto_handoff_on_stop(&store, Some("project")).await);
+    }
+
+    #[tokio::test]
+    async fn sync_settings_safety_rolls_back_global_when_default_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = peerpact_store::Store::open(&dir.path().join("replica.db"))
+            .await
+            .unwrap();
+        store.set_local(SYNC_AUTO_HANDOFF_KEY, "off").await.unwrap();
+        let default_key = format!("{SYNC_AUTO_HANDOFF_KEY}.default");
+        store.set_local(&default_key, "off").await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_default_sync_update BEFORE UPDATE ON local_device
+             WHEN NEW.k = 'sync.auto_handoff_on_stop.default'
+             BEGIN SELECT RAISE(ABORT, 'injected setting write failure'); END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let node = Node::new(
+            store.clone(),
+            crate::tools::Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+        let response = set_sync_settings_handler(
+            State(state_for(node)),
+            Json(SyncSettingsBody {
+                auto_handoff_on_stop: true,
+                project_id: Some("default".to_owned()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            store
+                .get_local(SYNC_AUTO_HANDOFF_KEY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            store.get_local(&default_key).await.unwrap().as_deref(),
+            Some("off")
+        );
+    }
 
     #[test]
     fn metrics_render_prometheus_text() {

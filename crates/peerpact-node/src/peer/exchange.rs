@@ -536,6 +536,7 @@ mod tests {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         };
         let frame = seal_frame(
             &mut joiner_session,

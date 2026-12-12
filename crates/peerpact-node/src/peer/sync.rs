@@ -18,7 +18,7 @@ use peerpact_proto::ErrorCode;
 use peerpact_store::{AuditResult, NewMessage};
 
 use crate::events::Event;
-use crate::peer::frame::{BoardMarker, PeerFrame};
+use crate::peer::frame::{BoardAttachment, BoardMarker, PeerFrame};
 use crate::tools::Node;
 
 /// What applying an inbound frame did.
@@ -122,6 +122,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
             markers,
             ref_seq,
             thread_id,
+            attachments,
         } => {
             apply_board(
                 node,
@@ -136,6 +137,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 markers,
                 *ref_seq,
                 thread_id.as_deref(),
+                attachments,
             )
             .await
         }
@@ -287,6 +289,7 @@ async fn apply_board(
     markers: &[BoardMarker],
     ref_seq: Option<i64>,
     thread_id: Option<&str>,
+    attachments: &[BoardAttachment],
 ) -> Result<InboundOutcome, ErrorCode> {
     if text.is_empty() {
         return Ok(InboundOutcome::ignored("empty board body"));
@@ -296,14 +299,139 @@ async fn apply_board(
         return Err(ErrorCode::ConsentRequired);
     }
 
+    // Two-phase attachment verification: validate every hash, size cap, and
+    // relative path before mutating the blob store or SQLite.
+    let limit_u64 = u64::try_from(crate::tools::INLINE_BLOB_LIMIT).unwrap_or(65_536);
+    let mut total_inline_bytes: u64 = 0;
+    struct ValidatedInboundAttachment {
+        hash: String,
+        size_bytes: u64,
+        mime: Option<String>,
+        rel_path: Option<String>,
+        bytes: Option<Vec<u8>>,
+    }
+    let mut validated_attachments = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        if att.size_bytes > limit_u64 {
+            return Err(ErrorCode::VersionUnsupported);
+        }
+        total_inline_bytes = total_inline_bytes.saturating_add(att.size_bytes);
+        if total_inline_bytes > limit_u64 {
+            return Err(ErrorCode::VersionUnsupported);
+        }
+        if !crate::tools::is_valid_blake3_hex(&att.hash) {
+            return Err(ErrorCode::HashMismatch);
+        }
+        let hash_lower = att.hash.to_ascii_lowercase();
+        let canon_rel = match att
+            .rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rp) => Some(peerpact_proto::canonical_lease_key(rp).map_err(|err| err.code)?),
+            None => None,
+        };
+        let clean_mime = att
+            .mime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let decoded_bytes = match att.bytes_hex.as_deref().filter(|s| !s.is_empty()) {
+            Some(hex_str) => {
+                // Reject oversized encodings before hex decoding allocates a buffer.
+                if hex_str.len() > crate::tools::INLINE_BLOB_LIMIT.saturating_mul(2) {
+                    return Err(ErrorCode::VersionUnsupported);
+                }
+                let bytes = hex::decode(hex_str).map_err(|_| ErrorCode::HashMismatch)?;
+                if bytes.len() > crate::tools::INLINE_BLOB_LIMIT {
+                    return Err(ErrorCode::VersionUnsupported);
+                }
+                if u64::try_from(bytes.len()).ok() != Some(att.size_bytes) {
+                    return Err(ErrorCode::HashMismatch);
+                }
+                let actual = blake3::hash(&bytes).to_hex().to_string();
+                if !actual.eq_ignore_ascii_case(&hash_lower) {
+                    return Err(ErrorCode::HashMismatch);
+                }
+                Some(bytes)
+            }
+            None => {
+                // A local hash reference is complete only after its bytes satisfy
+                // the same bounded digest/size contract as an inline attachment.
+                use std::io::Read;
+                match std::fs::File::open(node.blobs.path_for(&hash_lower)) {
+                    Ok(file) => {
+                        let mut bytes = Vec::new();
+                        file.take(limit_u64.saturating_add(1))
+                            .read_to_end(&mut bytes)
+                            .map_err(|_| ErrorCode::HashMismatch)?;
+                        if bytes.len() > crate::tools::INLINE_BLOB_LIMIT {
+                            return Err(ErrorCode::VersionUnsupported);
+                        }
+                        if u64::try_from(bytes.len()).ok() != Some(att.size_bytes)
+                            || !blake3::hash(&bytes)
+                                .to_hex()
+                                .as_str()
+                                .eq_ignore_ascii_case(&hash_lower)
+                        {
+                            return Err(ErrorCode::HashMismatch);
+                        }
+                        Some(bytes)
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => return Err(ErrorCode::HashMismatch),
+                }
+            }
+        };
+        validated_attachments.push(ValidatedInboundAttachment {
+            hash: hash_lower,
+            size_bytes: att.size_bytes,
+            mime: clean_mime,
+            rel_path: canon_rel,
+            bytes: decoded_bytes,
+        });
+    }
+
+    let mut attachment_metas = Vec::with_capacity(validated_attachments.len());
+    for att in validated_attachments {
+        let complete = if let Some(ref bytes) = att.bytes {
+            node.blobs.put(bytes).map_err(|err| err.code)?;
+            true
+        } else {
+            // Missing during validation remains incomplete even if a file appears now.
+            false
+        };
+        node.record_artifact_blob(
+            &att.hash,
+            att.size_bytes,
+            att.mime.as_deref(),
+            att.rel_path.as_deref(),
+            complete,
+        )
+        .await
+        .map_err(store_code)?;
+        attachment_metas.push(crate::tools::attachment_meta_json(
+            &att.hash,
+            att.size_bytes,
+            att.mime.as_deref(),
+            att.rel_path.as_deref(),
+        ));
+    }
+
     node.ensure_project_and_channel(project_id, channel)
         .await
         .map_err(store_code)?;
     let channel_id = format!("{project_id}:{channel}");
 
-    let resolved_mentions = node
+    let mut resolved_mentions = node
         .extract_and_resolve_mentions(project_id, text, mentions)
         .await;
+    let is_handoff = crate::tools::is_auto_handoff_capsule(markers, tags);
+    if is_handoff {
+        resolved_mentions.retain(|m| !m.eq_ignore_ascii_case("@all"));
+    }
     let resolved_ref_seq =
         resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await;
     let resolved_thread_id = if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -341,6 +469,16 @@ async fn apply_board(
     }
     if let Some(ref tid) = resolved_thread_id {
         body_obj.insert("thread_id".to_owned(), serde_json::json!(tid));
+    }
+    if !attachment_metas.is_empty() {
+        body_obj.insert(
+            "attachments".to_owned(),
+            serde_json::json!(attachment_metas),
+        );
+    }
+    if is_handoff {
+        body_obj.insert("hop_count".to_owned(), serde_json::json!(1));
+        body_obj.insert("max_hops".to_owned(), serde_json::json!(1));
     }
     let body_json = serde_json::Value::Object(body_obj).to_string();
 
@@ -1061,6 +1199,12 @@ async fn apply_boost(
                 })
                 .await
                 .map_err(store_code)?;
+        }
+    }
+
+    if matches!(state, "concluded" | "budget_exhausted") {
+        if let Err(err) = crate::workflow::reconcile_boost_state_change(node, boost_id).await {
+            tracing::debug!(error = %err, boost_id, "failed to reconcile workflow on inbound boost");
         }
     }
 
@@ -1905,6 +2049,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn board_attachment_rejects_oversized_encoding_before_any_write() {
+        let (node, _dir) = test_node().await;
+        let outcome = apply(
+            &node,
+            "aabbccdd",
+            &PeerFrame::Board {
+                project_id: "p1".into(),
+                channel: "general".into(),
+                msg_id: "oversized".into(),
+                text: "bounded".into(),
+                seq: Some(1),
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                markers: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
+                attachments: vec![BoardAttachment {
+                    hash: "0".repeat(64),
+                    size_bytes: 0,
+                    mime: None,
+                    rel_path: None,
+                    bytes_hex: Some("00".repeat(crate::tools::INLINE_BLOB_LIMIT + 1)),
+                }],
+            },
+        )
+        .await;
+        assert_eq!(outcome.unwrap_err(), ErrorCode::VersionUnsupported);
+        assert!(node.blobs.list().unwrap().is_empty());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn board_attachment_hash_only_verifies_existing_blob_before_metadata_write() {
+        let (node, _dir) = test_node().await;
+        let oversized_hash = node
+            .blobs
+            .put(&vec![b'x'; crate::tools::INLINE_BLOB_LIMIT + 1])
+            .unwrap();
+        let corrupt_hash = node.blobs.put(b"clean").unwrap();
+        std::fs::write(node.blobs.path_for(&corrupt_hash), b"corrupt").unwrap();
+        let wrong_size_hash = node.blobs.put(b"short").unwrap();
+        for (hash, expected) in [
+            (oversized_hash, ErrorCode::VersionUnsupported),
+            (corrupt_hash, ErrorCode::HashMismatch),
+            (wrong_size_hash, ErrorCode::HashMismatch),
+        ] {
+            let outcome = apply(
+                &node,
+                "aabbccdd",
+                &PeerFrame::Board {
+                    project_id: "p1".into(),
+                    channel: "general".into(),
+                    msg_id: hash.clone(),
+                    text: "bounded reference".into(),
+                    seq: Some(1),
+                    mentions: Vec::new(),
+                    tags: Vec::new(),
+                    markers: Vec::new(),
+                    ref_seq: None,
+                    thread_id: None,
+                    attachments: vec![BoardAttachment {
+                        hash,
+                        size_bytes: 1,
+                        mime: None,
+                        rel_path: None,
+                        bytes_hex: None,
+                    }],
+                },
+            )
+            .await;
+            assert_eq!(outcome.unwrap_err(), expected);
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifact_blobs")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
     async fn board_task_and_boost_emit_events_with_monotonic_seq() {
         let (node, _dir) = test_node().await;
 
@@ -1922,6 +2155,7 @@ mod tests {
                 markers: Vec::new(),
                 ref_seq: None,
                 thread_id: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2757,6 +2991,7 @@ mod tests {
                 markers: Vec::new(),
                 ref_seq: None,
                 thread_id: None,
+                attachments: Vec::new(),
             },
         )
         .await

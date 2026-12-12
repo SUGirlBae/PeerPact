@@ -64,6 +64,24 @@ pub struct BoardMarker {
     pub task_id: Option<String>,
 }
 
+/// Content-addressed blob attachment carried on a board post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardAttachment {
+    /// BLAKE3 hex digest of the attachment bytes.
+    pub hash: String,
+    /// Size of the raw attachment bytes.
+    pub size_bytes: u64,
+    /// Optional MIME media type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// Optional validated workspace-relative path hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    /// Optional lowercase hex bytes for inline delivery (`<= 64 KiB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_hex: Option<String>,
+}
+
 /// The application body carried inside a sealed frame.
 ///
 /// Kept as a tagged enum so a receiver can dispatch on `type` without guessing
@@ -99,6 +117,9 @@ pub enum PeerFrame {
         /// Root thread identifier.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_id: Option<String>,
+        /// Optional content-addressed blob attachments (`<= 64 KiB` total inline).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<BoardAttachment>,
     },
     /// A task state change or proposal.
     Task {
@@ -610,6 +631,7 @@ mod tests {
             markers: Vec::new(),
             ref_seq: None,
             thread_id: None,
+            attachments: Vec::new(),
         }
     }
 
