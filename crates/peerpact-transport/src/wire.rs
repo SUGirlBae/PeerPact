@@ -86,6 +86,7 @@ struct RetryState {
     backoff: BackoffPolicy,
     breaker: CircuitBreaker,
     consecutive_failures: u32,
+    reset_epoch: u64,
 }
 
 impl Default for RetryState {
@@ -94,6 +95,7 @@ impl Default for RetryState {
             backoff: BackoffPolicy::new(),
             breaker: CircuitBreaker::new(),
             consecutive_failures: 0,
+            reset_epoch: 0,
         }
     }
 }
@@ -114,6 +116,12 @@ impl RetryState {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.backoff
             .next_delay_with(self.consecutive_failures.saturating_sub(1), &OsJitter)
+    }
+
+    /// Close the circuit breaker, clear consecutive failure backoff, and advance `reset_epoch`.
+    fn reset(&mut self, now_ms: u64) {
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
+        let _wait = self.record(true, now_ms);
     }
 
     /// How many failures in a row have been recorded.
@@ -319,6 +327,31 @@ impl RelayHttpWsTransport {
         &self.base_url
     }
 
+    /// Number of consecutive relay failures observed without blocking.
+    #[must_use]
+    pub fn try_consecutive_failures(&self) -> Option<u32> {
+        self.retry.try_lock().ok().map(|guard| guard.failures())
+    }
+
+    /// Whether the relay circuit breaker is currently open (non-blocking).
+    #[must_use]
+    pub fn is_circuit_open(&self) -> Option<bool> {
+        self.retry
+            .try_lock()
+            .ok()
+            .map(|guard| guard.breaker.state(now_ms()) == crate::BreakerState::Open)
+    }
+
+    /// Approximate epoch-millisecond timestamp of the last observed heartbeat (non-blocking).
+    #[must_use]
+    pub fn last_heartbeat_ms(&self) -> Option<u64> {
+        let now = now_ms();
+        self.heartbeat
+            .try_lock()
+            .ok()
+            .map(|guard| now.saturating_sub(guard.silence_ms(now)))
+    }
+
     fn apply_bearer(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.bearer_token {
             Some(token) => req.bearer_auth(token),
@@ -515,6 +548,12 @@ impl RelayHttpWsTransport {
         self.retry.lock().await.failures()
     }
 
+    /// Clear any open circuit breaker and failure backoff state on this transport.
+    pub async fn reset_retry(&self) {
+        let mut retry = self.retry.lock().await;
+        retry.reset(now_ms());
+    }
+
     /// The pause a caller should observe before retrying.
     pub async fn retry_after(&self) -> Duration {
         let state = self.retry.lock().await;
@@ -566,12 +605,13 @@ impl RelayHttpWsTransport {
     /// breaker is open and no attempt is permitted yet.
     pub async fn submit(&self, ciphertext: &[u8]) -> Result<u64, ErrorCode> {
         let at = now_ms();
-        {
+        let epoch_before = {
             let mut retry = self.retry.lock().await;
             if !retry.allow(at) {
                 return Err(ErrorCode::VersionUnsupported);
             }
-        }
+            retry.reset_epoch
+        };
         let mut watermark = self.watermark.next();
         let mut outcome = self.submit_once(ciphertext, watermark).await;
         if let Ok(response) = outcome {
@@ -611,8 +651,12 @@ impl RelayHttpWsTransport {
             },
             Err(err) => Err(ErrorCode::from(err)),
         };
-        let mut retry = self.retry.lock().await;
-        let _wait = retry.record(result.is_ok(), at);
+        {
+            let mut retry = self.retry.lock().await;
+            if result.is_ok() || retry.reset_epoch == epoch_before {
+                let _wait = retry.record(result.is_ok(), at);
+            }
+        }
         result.map(|()| watermark)
     }
 
@@ -807,6 +851,81 @@ impl DirectTcpTransport {
     pub async fn is_connected(&self) -> bool {
         self.stream.lock().await.is_some()
     }
+
+    /// Number of consecutive direct-TCP failures observed without blocking.
+    #[must_use]
+    pub fn try_consecutive_failures(&self) -> Option<u32> {
+        self.retry.try_lock().ok().map(|guard| guard.failures())
+    }
+
+    /// Clear any open circuit breaker and failure backoff state on this transport.
+    pub async fn reset_retry(&self) {
+        let mut retry = self.retry.lock().await;
+        retry.reset(now_ms());
+    }
+
+    /// Whether the direct-TCP circuit breaker is currently open (non-blocking).
+    #[must_use]
+    pub fn is_circuit_open(&self) -> Option<bool> {
+        self.retry
+            .try_lock()
+            .ok()
+            .map(|guard| guard.breaker.state(now_ms()) == crate::BreakerState::Open)
+    }
+
+    /// Approximate epoch-millisecond timestamp of the last observed heartbeat (non-blocking).
+    #[must_use]
+    pub fn last_heartbeat_ms(&self) -> Option<u64> {
+        let now = now_ms();
+        self.heartbeat
+            .try_lock()
+            .ok()
+            .map(|guard| now.saturating_sub(guard.silence_ms(now)))
+    }
+
+    /// Read one length-prefixed frame from the active TCP stream within `read_timeout`,
+    /// disconnecting the socket if the read fails or times out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::NotPaired`] on connect/read/timeout failure and
+    /// [`ErrorCode::VersionUnsupported`] if the declared length exceeds the wire bound.
+    pub async fn recv_with_timeout(&self, read_timeout: Duration) -> Result<Vec<u8>, ErrorCode> {
+        self.connect().await.map_err(ErrorCode::from)?;
+        let outcome: Result<Vec<u8>, ErrorCode> = async {
+            let mut guard = self.stream.lock().await;
+            let Some(stream) = guard.as_mut() else {
+                return Err(ErrorCode::NotPaired);
+            };
+            tokio::time::timeout(read_timeout, async {
+                let mut len_bytes = [0u8; 4];
+                stream
+                    .read_exact(&mut len_bytes)
+                    .await
+                    .map_err(|_| ErrorCode::NotPaired)?;
+                let declared = u32::from_be_bytes(len_bytes) as usize;
+                if declared > crate::DATAGRAM_MAX_BYTES * 1024 {
+                    return Err(ErrorCode::VersionUnsupported);
+                }
+                let mut body = vec![0u8; declared];
+                stream
+                    .read_exact(&mut body)
+                    .await
+                    .map_err(|_| ErrorCode::NotPaired)?;
+                Ok(body)
+            })
+            .await
+            .map_err(|_| ErrorCode::NotPaired)?
+        }
+        .await;
+        if outcome.is_ok() {
+            let mut heartbeat = self.heartbeat.lock().await;
+            heartbeat.on_datagram(now_ms());
+        } else {
+            self.disconnect().await;
+        }
+        outcome
+    }
 }
 
 #[async_trait::async_trait]
@@ -816,9 +935,13 @@ impl Transport for DirectTcpTransport {
             return Err(ErrorCode::VersionUnsupported);
         }
         let at = now_ms();
-        if !self.retry.lock().await.allow(at) {
-            return Err(ErrorCode::VersionUnsupported);
-        }
+        let epoch_before = {
+            let mut retry = self.retry.lock().await;
+            if !retry.allow(at) {
+                return Err(ErrorCode::VersionUnsupported);
+            }
+            retry.reset_epoch
+        };
         let outcome = async {
             self.connect().await?;
             let mut guard = self.stream.lock().await;
@@ -827,61 +950,40 @@ impl Transport for DirectTcpTransport {
             };
             let len = u32::try_from(frame.len())
                 .map_err(|_| WireError::BadEndpoint("frame does not fit in u32".to_owned()))?;
-            stream
-                .write_all(&len.to_be_bytes())
-                .await
-                .map_err(|err| WireError::Io(err.to_string()))?;
-            stream
-                .write_all(frame)
-                .await
-                .map_err(|err| WireError::Io(err.to_string()))?;
-            stream
-                .flush()
-                .await
-                .map_err(|err| WireError::Io(err.to_string()))?;
-            Ok(())
+            tokio::time::timeout(CONTROL_TIMEOUT, async {
+                stream
+                    .write_all(&len.to_be_bytes())
+                    .await
+                    .map_err(|err| WireError::Io(err.to_string()))?;
+                stream
+                    .write_all(frame)
+                    .await
+                    .map_err(|err| WireError::Io(err.to_string()))?;
+                stream
+                    .flush()
+                    .await
+                    .map_err(|err| WireError::Io(err.to_string()))?;
+                Ok(())
+            })
+            .await
+            .map_err(|_| WireError::Io("direct tcp write timed out".to_owned()))?
         }
         .await;
         let ok = outcome.is_ok();
         if !ok {
             self.disconnect().await;
         }
-        let mut retry = self.retry.lock().await;
-        let _wait = retry.record(ok, at);
+        {
+            let mut retry = self.retry.lock().await;
+            if ok || retry.reset_epoch == epoch_before {
+                let _wait = retry.record(ok, at);
+            }
+        }
         outcome.map_err(ErrorCode::from)
     }
 
     async fn recv(&self) -> Result<Vec<u8>, ErrorCode> {
-        self.connect().await.map_err(ErrorCode::from)?;
-        let outcome: Result<Vec<u8>, ErrorCode> = async {
-            let mut guard = self.stream.lock().await;
-            let Some(stream) = guard.as_mut() else {
-                return Err(ErrorCode::NotPaired);
-            };
-            let mut len_bytes = [0u8; 4];
-            stream
-                .read_exact(&mut len_bytes)
-                .await
-                .map_err(|_| ErrorCode::NotPaired)?;
-            let declared = u32::from_be_bytes(len_bytes) as usize;
-            if declared > crate::DATAGRAM_MAX_BYTES * 1024 {
-                return Err(ErrorCode::VersionUnsupported);
-            }
-            let mut body = vec![0u8; declared];
-            stream
-                .read_exact(&mut body)
-                .await
-                .map_err(|_| ErrorCode::NotPaired)?;
-            let mut heartbeat = self.heartbeat.lock().await;
-            heartbeat.on_datagram(now_ms());
-            drop(heartbeat);
-            Ok(body)
-        }
-        .await;
-        if outcome.is_err() {
-            self.disconnect().await;
-        }
-        outcome
+        self.recv_with_timeout(CONTROL_TIMEOUT).await
     }
 
     fn kind(&self) -> TransportKind {
@@ -1313,6 +1415,36 @@ mod tests {
         assert_eq!(peer.await.unwrap(), b"second");
     }
 
+    #[tokio::test]
+    async fn direct_tcp_recv_times_out_and_disconnects_on_silent_peer() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _silent_peer = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut len = [0u8; 4];
+            if s.read_exact(&mut len).await.is_ok() {
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                let _read = s.read_exact(&mut body).await;
+            }
+            // Keep socket open without replying to simulate a half-open / stalled peer.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let transport = DirectTcpTransport::new(addr.to_string()).unwrap();
+        transport.send(b"hello").await.expect("send succeeds");
+        let err = transport
+            .recv_with_timeout(Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err, ErrorCode::NotPaired);
+        assert!(
+            !transport.is_connected().await,
+            "timed-out socket must be dropped cleanly"
+        );
+    }
+
     #[test]
     fn builders_set_auth_and_redact_debug() {
         let transport =
@@ -1510,5 +1642,80 @@ mod tests {
         assert_eq!(err, ErrorCode::NotPaired);
         assert_eq!(transport.consecutive_failures().await, 1);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_tcp_reset_retry_clears_open_breaker_and_ignores_stale_inflight_failure() {
+        // Reserve and immediately drop an unused loopback port so connects fail fast.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let transport = Arc::new(DirectTcpTransport::new(dead_addr.to_string()).unwrap());
+        for _ in 0..5 {
+            assert_eq!(
+                transport.send(b"probe").await.unwrap_err(),
+                ErrorCode::NotPaired
+            );
+        }
+        assert_eq!(transport.try_consecutive_failures(), Some(5));
+        assert_eq!(transport.is_circuit_open(), Some(true));
+        assert_eq!(
+            transport.send(b"blocked").await.unwrap_err(),
+            ErrorCode::VersionUnsupported
+        );
+
+        // Reset clears the 60s breaker immediately and bumps reset_epoch.
+        transport.reset_retry().await;
+        assert_eq!(transport.try_consecutive_failures(), Some(0));
+        assert_eq!(transport.is_circuit_open(), Some(false));
+        assert_eq!(transport.retry.lock().await.reset_epoch, 1);
+
+        // Drive 4 failures, then start a 5th concurrent `send` that pauses on `stream` lock
+        // while `reset_retry()` runs mid-flight. The stale 5th failure must NOT re-open the breaker!
+        for _ in 0..4 {
+            assert_eq!(
+                transport.send(b"pre").await.unwrap_err(),
+                ErrorCode::NotPaired
+            );
+        }
+        assert_eq!(transport.try_consecutive_failures(), Some(4));
+
+        let stream_guard = transport.stream.lock().await;
+        let t_inflight = Arc::clone(&transport);
+        let inflight_task = tokio::spawn(async move { t_inflight.send(b"stale-5th").await });
+
+        // Wait deterministically until `inflight_task` has released `retry` and parked on `stream`.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        transport.reset_retry().await;
+        assert_eq!(transport.try_consecutive_failures(), Some(0));
+        assert_eq!(transport.is_circuit_open(), Some(false));
+
+        drop(stream_guard);
+        assert_eq!(
+            inflight_task.await.unwrap().unwrap_err(),
+            ErrorCode::NotPaired
+        );
+        assert_eq!(
+            transport.try_consecutive_failures(),
+            Some(0),
+            "stale pre-reset send failure must not re-open freshly reset breaker"
+        );
+        assert_eq!(transport.is_circuit_open(), Some(false));
+
+        // Now bind a real listener on that address and verify immediate delivery without 60s wait.
+        let listener = tokio::net::TcpListener::bind(dead_addr).await.unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            s.read_exact(&mut body).await.unwrap();
+            body
+        });
+        transport.send(b"recovered-frame").await.unwrap();
+        assert_eq!(peer.await.unwrap(), b"recovered-frame");
     }
 }

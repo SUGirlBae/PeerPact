@@ -17,7 +17,10 @@ use peerpact_sync::env::host_os_arch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::tools::Node;
+use crate::tools::{
+    CandidateSession, Node, PersistedCandidateSpec, PersistedPreviousSnapshot,
+    PersistedProbeRollback, PromotedCandidateMeta,
+};
 
 /// Current schema version for [`ManualPeerAuthCard`].
 pub const AUTH_SCHEMA: u32 = 1;
@@ -913,85 +916,273 @@ pub async fn import_peer_auth(
             .map_err(|err| AuthError::Store(err.to_string()))?;
     }
 
+    let live_status = node.live_peer_session_status(&peer_fp_hex);
+    let existing_session = load_persisted_session_raw(node, &peer_fp_hex).await;
+    let keep_existing = match &live_status {
+        Some(st) => {
+            !st.revoked
+                && st.has_session
+                && st.project_id == card.project_id
+                && st.identity == peer_pub
+        }
+        None => existing_session.as_ref().is_some_and(|s| {
+            !s.revoked
+                && s.snapshot.is_some()
+                && s.project_id == card.project_id
+                && s.identity.as_ref() == Some(&peer_pub)
+        }),
+    };
+
     let prev_peer_salt = node
         .store
         .get_local(&format!("auth_peer_salt.{}.{peer_fp_hex}", card.project_id))
         .await
         .map_err(|err| AuthError::Store(err.to_string()))?;
-    let peer_salt_changed = prev_peer_salt.as_deref() != Some(card.auth_epoch_salt.as_str());
+    let peer_pub_json =
+        serde_json::to_string(&peer_pub).map_err(|err| AuthError::Store(err.to_string()))?;
 
-    let own_export_salt =
-        select_and_bind_own_export_salt(node, &card.project_id, &peer_fp_hex, peer_salt_changed)
-            .await?;
-    let effective_salt = match own_export_salt {
-        Some(ref own_salt) => {
-            combine_pair_salts(&own_fp, own_salt, &peer_pub.fingerprint, &peer_salt_bytes)
+    if keep_existing {
+        if live_status.is_some() {
+            let _updated =
+                node.update_established_peer_metadata(&peer_pub, &card.project_id, &role);
+        } else if let Some(persisted) = existing_session {
+            if let Some(snap) = persisted.snapshot {
+                let restored = Session::from_snapshot(&snap);
+                node.install_persisted_session_full(
+                    &peer_pub,
+                    &card.project_id,
+                    &role,
+                    restored,
+                    &persisted.previous_snapshots,
+                    persisted.session_epoch,
+                    &persisted.candidate_specs,
+                    persisted.unconfirmed_candidate_spec.clone(),
+                    persisted.probe_rollback.clone(),
+                    persisted.rotated_by_reply,
+                    &persisted.pending_reseal_snapshots,
+                );
+            }
         }
-        None => peer_salt_bytes.to_vec(),
-    };
-    let effective_salt_hex = hex::encode(&effective_salt);
 
-    let salt_key = format!("auth_effective_salt.{}.{peer_fp_hex}", card.project_id);
-    let prev_effective_salt = node
-        .store
-        .get_local(&salt_key)
-        .await
-        .map_err(|err| AuthError::Store(err.to_string()))?;
-    let existing_session = load_persisted_session_raw(node, &peer_fp_hex).await;
+        let seen_salts = load_peer_salt_list(
+            node,
+            &format!("auth_seen_peer_salts.{}.{peer_fp_hex}", card.project_id),
+        )
+        .await;
+        let already_seen = prev_peer_salt.as_deref() == Some(card.auth_epoch_salt.as_str())
+            || seen_salts.iter().any(|s| s == &card.auth_epoch_salt);
 
-    // Preserve active counters if re-importing the exact same card/salt with an
-    // existing persisted session; rotate cleanly whenever the salt changes.
-    let keep_existing = existing_session
-        .as_ref()
-        .is_some_and(|s| !s.revoked && s.snapshot.is_some())
-        && prev_effective_salt.as_deref() == Some(effective_salt_hex.as_str());
+        if !already_seen {
+            let entries = load_export_salts(node, &card.project_id).await;
+            let bound_own_kv = node
+                .store
+                .get_local(&format!(
+                    "auth_peer_own_salt.{}.{peer_fp_hex}",
+                    card.project_id
+                ))
+                .await
+                .ok()
+                .flatten()
+                .filter(|s| decode_hex_16(s, "auth_peer_own_salt").is_ok());
 
-    if !keep_existing {
-        let session = Session::establish_salted_static(identity, &peer_pub, &effective_salt)
-            .map_err(|err| AuthError::Crypto(err.to_string()))?;
-        node.install_persisted_session(&peer_pub, &card.project_id, &role, session);
+            let mut own_salt_hexes: Vec<Option<String>> = Vec::new();
+            let mut push_unique_own = |opt: Option<String>| {
+                if !own_salt_hexes.contains(&opt) {
+                    own_salt_hexes.push(opt);
+                }
+            };
+            for entry in entries.iter().rev() {
+                if !entry.retired_by_revoke
+                    && entry.bound_to.is_none()
+                    && decode_hex_16(&entry.salt, "auth_export_salt").is_ok()
+                {
+                    push_unique_own(Some(entry.salt.clone()));
+                }
+            }
+            for entry in entries.iter().rev() {
+                if !entry.retired_by_revoke
+                    && entry.bound_to.as_deref() == Some(peer_fp_hex.as_str())
+                    && decode_hex_16(&entry.salt, "auth_export_salt").is_ok()
+                {
+                    push_unique_own(Some(entry.salt.clone()));
+                }
+            }
+            if let Some(ref kv_own) = bound_own_kv {
+                push_unique_own(Some(kv_own.clone()));
+            }
+            if entries.is_empty() && bound_own_kv.is_none() {
+                push_unique_own(None);
+            }
+
+            let mut candidates = Vec::with_capacity(own_salt_hexes.len());
+            for own_hex_opt in own_salt_hexes {
+                if let Some(eff) = derive_effective_salt_from_hex(
+                    &own_fp,
+                    &peer_pub.fingerprint,
+                    &card.auth_epoch_salt,
+                    own_hex_opt.as_deref(),
+                ) {
+                    if let Ok(sess) = Session::establish_salted_static(identity, &peer_pub, &eff) {
+                        candidates.push(CandidateSession {
+                            session: sess,
+                            spec: PersistedCandidateSpec {
+                                project_id: card.project_id.clone(),
+                                peer_salt_hex: card.auth_epoch_salt.clone(),
+                                own_salt_hex: own_hex_opt,
+                                role: role.clone(),
+                                unconfirm_prior_own_salt: None,
+                                retain_primary_on_promote: true,
+                                send_counter: 0,
+                            },
+                        });
+                    }
+                }
+            }
+            node.prepend_peer_candidates(&peer_fp_hex, candidates);
+            record_peer_salt_list(
+                node,
+                &format!("auth_seen_peer_salts.{}.{peer_fp_hex}", card.project_id),
+                &card.auth_epoch_salt,
+            )
+            .await?;
+            record_peer_salt_list(
+                node,
+                &format!(
+                    "auth_unconfirmed_peer_salts.{}.{peer_fp_hex}",
+                    card.project_id
+                ),
+                &card.auth_epoch_salt,
+            )
+            .await?;
+        }
+
         node.save_peer_session(&peer_fp_hex)
             .await
             .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
-    } else if let Some(persisted) = existing_session {
-        if let Some(snap) = persisted.snapshot {
-            let restored = Session::from_snapshot(&snap);
-            node.install_persisted_session(&peer_pub, &card.project_id, &role, restored);
-            node.save_peer_session(&peer_fp_hex)
-                .await
-                .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
-        }
-    }
-
-    node.store
-        .set_local(&salt_key, &effective_salt_hex)
-        .await
-        .map_err(|err| AuthError::Store(err.to_string()))?;
-    if let Some(ref own_salt) = own_export_salt {
         node.store
             .set_local(
-                &format!("auth_peer_own_salt.{}.{peer_fp_hex}", card.project_id),
-                &hex::encode(own_salt),
+                &format!("auth_peer_pub.{}.{peer_fp_hex}", card.project_id),
+                &peer_pub_json,
             )
             .await
             .map_err(|err| AuthError::Store(err.to_string()))?;
-    }
-    node.store
-        .set_local(
-            &format!("auth_peer_salt.{}.{peer_fp_hex}", card.project_id),
+    } else {
+        clear_unconfirmed_peer_salts(node, &card.project_id, &peer_fp_hex).await;
+        let peer_salt_changed = prev_peer_salt.as_deref() != Some(card.auth_epoch_salt.as_str());
+        let selected = select_and_bind_own_export_salt(
+            node,
+            &card.project_id,
+            &peer_fp_hex,
+            peer_salt_changed,
+        )
+        .await?;
+        let effective_salt = match selected.chosen {
+            Some(ref own_salt) => {
+                combine_pair_salts(&own_fp, own_salt, &peer_pub.fingerprint, &peer_salt_bytes)
+            }
+            None => peer_salt_bytes.to_vec(),
+        };
+        let effective_salt_hex = hex::encode(&effective_salt);
+
+        let mut persisted_extra_snaps = Vec::new();
+        let mut persisted_was_revoked = false;
+        if let Some(ref persisted) = existing_session {
+            persisted_was_revoked = persisted.revoked;
+            if !persisted.revoked && persisted.project_id == card.project_id {
+                if let Some(ref snap) = persisted.snapshot {
+                    persisted_extra_snaps.push(snap.clone());
+                }
+                if let Some(ref rb) = persisted.probe_rollback {
+                    persisted_extra_snaps.push(rb.snapshot.clone());
+                }
+                for prev in &persisted.previous_snapshots {
+                    persisted_extra_snaps.push(prev.snapshot.clone());
+                }
+                for rsnap in &persisted.pending_reseal_snapshots {
+                    persisted_extra_snaps.push(rsnap.clone());
+                }
+            }
+        }
+
+        let session = Session::establish_salted_static(identity, &peer_pub, &effective_salt)
+            .map_err(|err| AuthError::Crypto(err.to_string()))?;
+        node.install_persisted_session(&peer_pub, &card.project_id, &role, session);
+
+        let mut candidates = Vec::with_capacity(selected.fallback_own_salts.len());
+        for fallback_own in selected.fallback_own_salts {
+            let eff = combine_pair_salts(
+                &own_fp,
+                &fallback_own,
+                &peer_pub.fingerprint,
+                &peer_salt_bytes,
+            );
+            if let Ok(cand_sess) = Session::establish_salted_static(identity, &peer_pub, &eff) {
+                candidates.push(CandidateSession {
+                    session: cand_sess,
+                    spec: PersistedCandidateSpec {
+                        project_id: card.project_id.clone(),
+                        peer_salt_hex: card.auth_epoch_salt.clone(),
+                        own_salt_hex: Some(hex::encode(fallback_own)),
+                        role: role.clone(),
+                        unconfirm_prior_own_salt: selected.chosen_unbound_salt_hex.clone(),
+                        retain_primary_on_promote: false,
+                        send_counter: 0,
+                    },
+                });
+            }
+        }
+        node.set_peer_candidates(&peer_fp_hex, candidates);
+        node.save_peer_session(&peer_fp_hex)
+            .await
+            .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
+        node.reconcile_replaced_session_outbox_with_extra(
+            &card.project_id,
+            &peer_fp_hex,
+            &persisted_extra_snaps,
+            persisted_was_revoked,
+        )
+        .await;
+
+        let salt_key = format!("auth_effective_salt.{}.{peer_fp_hex}", card.project_id);
+        node.store
+            .set_local(&salt_key, &effective_salt_hex)
+            .await
+            .map_err(|err| AuthError::Store(err.to_string()))?;
+        let own_salt_key = format!("auth_peer_own_salt.{}.{peer_fp_hex}", card.project_id);
+        if let Some(ref own_salt) = selected.chosen {
+            node.store
+                .set_local(&own_salt_key, &hex::encode(own_salt))
+                .await
+                .map_err(|err| AuthError::Store(err.to_string()))?;
+        } else {
+            let _del = sqlx::query("DELETE FROM local_device WHERE k = ?")
+                .bind(&own_salt_key)
+                .execute(node.store.pool())
+                .await;
+        }
+        node.store
+            .set_local(
+                &format!("auth_peer_salt.{}.{peer_fp_hex}", card.project_id),
+                &card.auth_epoch_salt,
+            )
+            .await
+            .map_err(|err| AuthError::Store(err.to_string()))?;
+        node.store
+            .set_local(
+                &format!("auth_peer_pub.{}.{peer_fp_hex}", card.project_id),
+                &peer_pub_json,
+            )
+            .await
+            .map_err(|err| AuthError::Store(err.to_string()))?;
+        record_peer_salt_list(
+            node,
+            &format!("auth_seen_peer_salts.{}.{peer_fp_hex}", card.project_id),
             &card.auth_epoch_salt,
         )
-        .await
-        .map_err(|err| AuthError::Store(err.to_string()))?;
-    let peer_pub_json =
-        serde_json::to_string(&peer_pub).map_err(|err| AuthError::Store(err.to_string()))?;
-    node.store
-        .set_local(
-            &format!("auth_peer_pub.{}.{peer_fp_hex}", card.project_id),
-            &peer_pub_json,
-        )
-        .await
-        .map_err(|err| AuthError::Store(err.to_string()))?;
+        .await?;
+    }
+
+    node.clear_peer_backoff(&peer_fp_hex).await;
 
     let pair_hello_queued = if opts.accept_pair {
         node.initiate_hello_rekey(&card.project_id, &peer_fp_hex)
@@ -1051,10 +1242,28 @@ pub async fn load_peer_relay(node: &Node, peer_fp: &str) -> Result<Option<String
 #[derive(Deserialize)]
 struct StoredPeerSession {
     #[serde(default)]
+    identity: Option<PublicIdentity>,
+    #[serde(default)]
     role: String,
+    #[serde(default)]
+    project_id: String,
     #[serde(default)]
     revoked: bool,
     snapshot: Option<SessionSnapshot>,
+    #[serde(default)]
+    previous_snapshots: Vec<PersistedPreviousSnapshot>,
+    #[serde(default)]
+    session_epoch: u64,
+    #[serde(default)]
+    candidate_specs: Vec<PersistedCandidateSpec>,
+    #[serde(default)]
+    unconfirmed_candidate_spec: Option<PersistedCandidateSpec>,
+    #[serde(default)]
+    probe_rollback: Option<PersistedProbeRollback>,
+    #[serde(default)]
+    rotated_by_reply: bool,
+    #[serde(default)]
+    pending_reseal_snapshots: Vec<SessionSnapshot>,
 }
 
 async fn load_persisted_session_raw(node: &Node, peer_fp: &str) -> Option<StoredPeerSession> {
@@ -1067,13 +1276,197 @@ async fn load_persisted_session_raw(node: &Node, peer_fp: &str) -> Option<Stored
     serde_json::from_str(&raw).ok()
 }
 
-const MAX_EXPORT_SALTS: usize = 32;
+pub(crate) const MAX_EXPORT_SALTS: usize = 32;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ExportSaltEntry {
     salt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bound_to: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    retired_by_revoke: bool,
+}
+
+pub(crate) fn derive_effective_salt_from_hex(
+    own_fp: &Fingerprint,
+    peer_fp: &Fingerprint,
+    peer_salt_hex: &str,
+    own_salt_hex: Option<&str>,
+) -> Option<Vec<u8>> {
+    let peer_salt = decode_hex_16(peer_salt_hex, "peer_salt").ok()?;
+    match own_salt_hex {
+        Some(own_hex) => {
+            let own_salt = decode_hex_16(own_hex, "own_salt").ok()?;
+            Some(combine_pair_salts(own_fp, &own_salt, peer_fp, &peer_salt))
+        }
+        None => Some(peer_salt.to_vec()),
+    }
+}
+
+async fn load_peer_salt_list(node: &Node, key: &str) -> Vec<String> {
+    let Ok(Some(raw)) = node.store.get_local(key).await else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+}
+
+async fn record_peer_salt_list(node: &Node, key: &str, salt_hex: &str) -> Result<(), AuthError> {
+    let mut list = load_peer_salt_list(node, key).await;
+    list.retain(|s| s != salt_hex);
+    list.push(salt_hex.to_owned());
+    if list.len() > MAX_EXPORT_SALTS {
+        let excess = list.len() - MAX_EXPORT_SALTS;
+        list.drain(..excess);
+    }
+    let encoded = serde_json::to_string(&list).map_err(|err| AuthError::Store(err.to_string()))?;
+    node.store
+        .set_local(key, &encoded)
+        .await
+        .map_err(|err| AuthError::Store(err.to_string()))
+}
+
+pub(crate) async fn clear_unconfirmed_peer_salts(node: &Node, project_id: &str, peer_fp: &str) {
+    let norm = Fingerprint::parse(peer_fp.trim())
+        .map_or_else(|_| peer_fp.trim().to_ascii_lowercase(), |fp| fp.to_hex());
+    let key = format!("auth_unconfirmed_peer_salts.{project_id}.{norm}");
+    let _del = sqlx::query("DELETE FROM local_device WHERE k = ?")
+        .bind(&key)
+        .execute(node.store.pool())
+        .await;
+}
+
+pub(crate) async fn commit_promoted_candidate_metadata(
+    node: &Node,
+    meta: &PromotedCandidateMeta,
+) -> Result<(), AuthError> {
+    let peer_fp_hex = Fingerprint::parse(meta.peer_fp.trim()).map_or_else(
+        |_| meta.peer_fp.trim().to_ascii_lowercase(),
+        |fp| fp.to_hex(),
+    );
+    let project_id = &meta.spec.project_id;
+    let own_fp = node.fingerprint();
+    let peer_fp = Fingerprint::parse(&peer_fp_hex)
+        .map_err(|err| AuthError::InvalidFormat(err.to_string()))?;
+    let effective_salt = derive_effective_salt_from_hex(
+        &own_fp,
+        &peer_fp,
+        &meta.spec.peer_salt_hex,
+        meta.spec.own_salt_hex.as_deref(),
+    )
+    .ok_or_else(|| AuthError::InvalidFormat("invalid promoted candidate salt".to_owned()))?;
+    let effective_salt_hex = hex::encode(&effective_salt);
+
+    node.store
+        .set_local(
+            &format!("auth_effective_salt.{project_id}.{peer_fp_hex}"),
+            &effective_salt_hex,
+        )
+        .await
+        .map_err(|err| AuthError::Store(err.to_string()))?;
+    node.store
+        .set_local(
+            &format!("auth_peer_salt.{project_id}.{peer_fp_hex}"),
+            &meta.spec.peer_salt_hex,
+        )
+        .await
+        .map_err(|err| AuthError::Store(err.to_string()))?;
+    if let Some(ref own_hex) = meta.spec.own_salt_hex {
+        node.store
+            .set_local(
+                &format!("auth_peer_own_salt.{project_id}.{peer_fp_hex}"),
+                own_hex,
+            )
+            .await
+            .map_err(|err| AuthError::Store(err.to_string()))?;
+    }
+
+    let mut entries = load_export_salts(node, project_id).await;
+    let mut changed = false;
+    if let Some(ref old_own) = meta.spec.unconfirm_prior_own_salt {
+        if meta.spec.own_salt_hex.as_deref() != Some(old_own.as_str()) {
+            for e in &mut entries {
+                if e.salt == *old_own && e.bound_to.as_deref() == Some(peer_fp_hex.as_str()) {
+                    e.bound_to = None;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(ref new_own) = meta.spec.own_salt_hex {
+        if let Some(e) = entries
+            .iter_mut()
+            .rev()
+            .find(|e| !e.retired_by_revoke && e.salt == *new_own && e.bound_to.is_none())
+        {
+            e.bound_to = Some(peer_fp_hex.clone());
+            changed = true;
+        } else if !entries.iter().any(|e| {
+            !e.retired_by_revoke
+                && e.salt == *new_own
+                && e.bound_to.as_deref() == Some(peer_fp_hex.as_str())
+        }) {
+            let tentative_peers = node
+                .peers_with_tentative_own_salt(project_id, new_own)
+                .await;
+            if let Some(e) = entries.iter_mut().rev().find(|e| {
+                !e.retired_by_revoke
+                    && e.salt == *new_own
+                    && e.bound_to
+                        .as_deref()
+                        .is_some_and(|b| tentative_peers.iter().any(|p| p.eq_ignore_ascii_case(b)))
+            }) {
+                e.bound_to = Some(peer_fp_hex.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        save_export_salts(node, project_id, &entries).await?;
+    }
+    clear_unconfirmed_peer_salts(node, project_id, &peer_fp_hex).await;
+    Ok(())
+}
+
+pub(crate) async fn retire_export_salts_for_peer(node: &Node, peer_fp_canon: &str) {
+    use sqlx::Row;
+    let Ok(rows) = sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'auth_export_salts.%'")
+        .fetch_all(node.store.pool())
+        .await
+    else {
+        return;
+    };
+    for row in rows {
+        let Ok(k) = row.try_get::<String, _>("k") else {
+            continue;
+        };
+        let Ok(v) = row.try_get::<String, _>("v") else {
+            continue;
+        };
+        let Ok(mut entries) = serde_json::from_str::<Vec<ExportSaltEntry>>(&v) else {
+            continue;
+        };
+        let mut changed = false;
+        for entry in &mut entries {
+            if entry
+                .bound_to
+                .as_deref()
+                .is_some_and(|fp| fp.eq_ignore_ascii_case(peer_fp_canon))
+                && !entry.retired_by_revoke
+            {
+                entry.retired_by_revoke = true;
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(encoded) = serde_json::to_string(&entries) {
+                let _saved = node.store.set_local(&k, &encoded).await;
+            }
+        }
+    }
 }
 
 async fn load_export_salts(node: &Node, project_id: &str) -> Vec<ExportSaltEntry> {
@@ -1095,6 +1488,7 @@ async fn load_export_salts(node: &Node, project_id: &str) -> Vec<ExportSaltEntry
             return vec![ExportSaltEntry {
                 salt: legacy,
                 bound_to: None,
+                retired_by_revoke: false,
             }];
         }
     }
@@ -1123,6 +1517,7 @@ async fn record_export_salt(
     entries.push(ExportSaltEntry {
         salt: salt_hex.to_owned(),
         bound_to: None,
+        retired_by_revoke: false,
     });
     if entries.len() > MAX_EXPORT_SALTS {
         let excess = entries.len() - MAX_EXPORT_SALTS;
@@ -1136,48 +1531,110 @@ async fn record_export_salt(
     Ok(())
 }
 
+struct SelectedOwnSalts {
+    chosen: Option<[u8; 16]>,
+    chosen_unbound_salt_hex: Option<String>,
+    fallback_own_salts: Vec<[u8; 16]>,
+}
+
 async fn select_and_bind_own_export_salt(
     node: &Node,
     project_id: &str,
     peer_fp: &str,
     peer_salt_changed: bool,
-) -> Result<Option<[u8; 16]>, AuthError> {
+) -> Result<SelectedOwnSalts, AuthError> {
     let mut entries = load_export_salts(node, project_id).await;
     if entries.is_empty() {
-        return Ok(None);
+        return Ok(SelectedOwnSalts {
+            chosen: None,
+            chosen_unbound_salt_hex: None,
+            fallback_own_salts: Vec::new(),
+        });
     }
 
-    // Check if an unbound export salt exists first (FIFO order matches sequential exports).
-    let unbound_idx = entries.iter().position(|e| e.bound_to.is_none());
+    // Check if an unbound non-retired export salt exists first (FIFO order matches sequential exports).
+    let unbound_idx = entries
+        .iter()
+        .position(|e| !e.retired_by_revoke && e.bound_to.is_none());
     let bound_idx = entries
         .iter()
-        .rposition(|e| e.bound_to.as_deref() == Some(peer_fp));
+        .rposition(|e| !e.retired_by_revoke && e.bound_to.as_deref() == Some(peer_fp))
+        .or_else(|| {
+            entries
+                .iter()
+                .rposition(|e| e.bound_to.as_deref() == Some(peer_fp))
+        });
 
-    let chosen_hex = if !peer_salt_changed {
+    let (chosen_idx, chosen_unbound_salt_hex) = if !peer_salt_changed {
         if let Some(idx) = bound_idx {
             // Re-importing the exact same card from this peer keeps its original bound salt
             // unless there is no change, preserving counters cleanly.
-            entries[idx].salt.clone()
+            (idx, None)
         } else if let Some(idx) = unbound_idx {
             entries[idx].bound_to = Some(peer_fp.to_owned());
             let salt = entries[idx].salt.clone();
             save_export_salts(node, project_id, &entries).await?;
-            salt
+            (idx, Some(salt))
         } else {
-            entries.last().map(|e| e.salt.clone()).unwrap_or_default()
+            (entries.len() - 1, None)
         }
     } else if let Some(idx) = unbound_idx {
         entries[idx].bound_to = Some(peer_fp.to_owned());
         let salt = entries[idx].salt.clone();
         save_export_salts(node, project_id, &entries).await?;
-        salt
+        (idx, Some(salt))
     } else if let Some(idx) = bound_idx {
-        entries[idx].salt.clone()
+        (idx, None)
     } else {
-        entries.last().map(|e| e.salt.clone()).unwrap_or_default()
+        (entries.len() - 1, None)
     };
 
-    Ok(decode_hex_16(&chosen_hex, "auth_export_salt").ok())
+    let chosen_hex = entries[chosen_idx].salt.clone();
+    let chosen = decode_hex_16(&chosen_hex, "auth_export_salt").ok();
+    let tentative_salts = node
+        .tentative_unconfirmed_own_salts_for_project(project_id, peer_fp)
+        .await;
+
+    let mut seen_fallback_hex = vec![chosen_hex];
+    let mut fallback_own_salts = Vec::new();
+    for (idx, entry) in entries.iter().enumerate().rev() {
+        if idx == chosen_idx || entry.retired_by_revoke {
+            continue;
+        }
+        let is_tentative_for_other = entry
+            .bound_to
+            .as_deref()
+            .is_some_and(|b| !b.eq_ignore_ascii_case(peer_fp))
+            && tentative_salts.contains(&entry.salt);
+        if entry.bound_to.is_some() && !is_tentative_for_other {
+            continue;
+        }
+        if !seen_fallback_hex.contains(&entry.salt) {
+            if let Ok(bytes) = decode_hex_16(&entry.salt, "auth_export_salt") {
+                seen_fallback_hex.push(entry.salt.clone());
+                fallback_own_salts.push(bytes);
+            }
+        }
+    }
+    if chosen_unbound_salt_hex.is_some() {
+        if let Some(b_idx) = bound_idx {
+            if b_idx != chosen_idx && !entries[b_idx].retired_by_revoke {
+                let bound_hex = &entries[b_idx].salt;
+                if !seen_fallback_hex.contains(bound_hex) {
+                    if let Ok(bytes) = decode_hex_16(bound_hex, "auth_export_salt") {
+                        seen_fallback_hex.push(bound_hex.clone());
+                        fallback_own_salts.push(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(SelectedOwnSalts {
+        chosen,
+        chosen_unbound_salt_hex,
+        fallback_own_salts,
+    })
 }
 
 async fn upgrade_unstarted_imported_sessions(
@@ -1187,9 +1644,7 @@ async fn upgrade_unstarted_imported_sessions(
     own_salt: &[u8; 16],
 ) -> Result<(), AuthError> {
     use sqlx::Row;
-    let prefix = format!("auth_peer_salt.{project_id}.");
-    let rows = sqlx::query("SELECT k, v FROM local_device WHERE k LIKE ?")
-        .bind(format!("{prefix}%"))
+    let rows = sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'auth_peer_salt.%'")
         .fetch_all(node.store.pool())
         .await
         .map_err(|err| AuthError::Store(err.to_string()))?;
@@ -1203,18 +1658,13 @@ async fn upgrade_unstarted_imported_sessions(
         let Ok(peer_salt_hex) = row.try_get::<String, _>("v") else {
             continue;
         };
-        let Some(peer_fp_hex) = key.strip_prefix(&prefix) else {
+        let Some((row_project_id, peer_fp_hex)) = key
+            .strip_prefix("auth_peer_salt.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
             continue;
         };
-        // Skip peers that already have an explicit own export salt bound.
-        if node
-            .store
-            .get_local(&format!("auth_peer_own_salt.{project_id}.{peer_fp_hex}"))
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
+        if row_project_id != project_id || peer_fp_hex.is_empty() {
             continue;
         }
         let Ok(peer_salt) = decode_hex_16(&peer_salt_hex, "auth_peer_salt") else {
@@ -1226,55 +1676,242 @@ async fn upgrade_unstarted_imported_sessions(
         let Some(snap) = stored_session.snapshot else {
             continue;
         };
-        if stored_session.revoked || snap.send_counter != 0 || snap.recv_counter != 0 {
+        if stored_session.revoked || stored_session.project_id != project_id {
             continue;
         }
-        let Ok(Some(pub_json)) = node
+        let live_status = node.live_peer_session_status(peer_fp_hex);
+        let is_unstarted = stored_session.previous_snapshots.is_empty()
+            && snap.send_counter == 0
+            && snap.recv_counter == 0
+            && live_status.as_ref().is_none_or(|st| {
+                !st.revoked
+                    && st.has_session
+                    && st.project_id == project_id
+                    && st.send_counter == 0
+                    && st.recv_counter == 0
+                    && !st.has_previous
+            });
+        if !is_unstarted {
+            continue;
+        }
+        let peer_pub = if let Ok(Some(pub_json)) = node
             .store
             .get_local(&format!("auth_peer_pub.{project_id}.{peer_fp_hex}"))
             .await
-        else {
+        {
+            let Ok(p) = serde_json::from_str::<PublicIdentity>(&pub_json) else {
+                continue;
+            };
+            p
+        } else if let Some(id) = stored_session.identity.clone() {
+            id
+        } else {
             continue;
         };
-        let Ok(peer_pub) = serde_json::from_str::<PublicIdentity>(&pub_json) else {
-            continue;
-        };
-        let effective_salt =
-            combine_pair_salts(&own_fp, own_salt, &peer_pub.fingerprint, &peer_salt);
-        let effective_salt_hex = hex::encode(&effective_salt);
-        let session = Session::establish_salted_static(identity, &peer_pub, &effective_salt)
-            .map_err(|err| AuthError::Crypto(err.to_string()))?;
+
         let role = if stored_session.role.is_empty() {
             "observer"
         } else {
             stored_session.role.as_str()
         };
-        node.install_persisted_session(&peer_pub, project_id, role, session);
-        node.save_peer_session(peer_fp_hex)
-            .await
-            .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
-        node.store
-            .set_local(
-                &format!("auth_effective_salt.{project_id}.{peer_fp_hex}"),
-                &effective_salt_hex,
-            )
-            .await
-            .map_err(|err| AuthError::Store(err.to_string()))?;
-        node.store
-            .set_local(
-                &format!("auth_peer_own_salt.{project_id}.{peer_fp_hex}"),
-                &own_salt_hex,
-            )
-            .await
-            .map_err(|err| AuthError::Store(err.to_string()))?;
 
-        let mut entries = load_export_salts(node, project_id).await;
-        if let Some(entry) = entries
-            .iter_mut()
-            .find(|e| e.salt == own_salt_hex && e.bound_to.is_none())
+        let existing_own_salt = node
+            .store
+            .get_local(&format!("auth_peer_own_salt.{project_id}.{peer_fp_hex}"))
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| decode_hex_16(s, "auth_peer_own_salt").is_ok());
+
+        if let Some(existing_own) = existing_own_salt {
+            if existing_own == own_salt_hex {
+                continue;
+            }
+            if live_status.is_none() {
+                node.install_persisted_session_full(
+                    &peer_pub,
+                    project_id,
+                    role,
+                    Session::from_snapshot(&snap),
+                    &stored_session.previous_snapshots,
+                    stored_session.session_epoch,
+                    &stored_session.candidate_specs,
+                    stored_session.unconfirmed_candidate_spec.clone(),
+                    stored_session.probe_rollback.clone(),
+                    stored_session.rotated_by_reply,
+                    &stored_session.pending_reseal_snapshots,
+                );
+            }
+            let effective_salt =
+                combine_pair_salts(&own_fp, own_salt, &peer_pub.fingerprint, &peer_salt);
+            let cand_sess = Session::establish_salted_static(identity, &peer_pub, &effective_salt)
+                .map_err(|err| AuthError::Crypto(err.to_string()))?;
+            node.append_peer_candidates(
+                peer_fp_hex,
+                vec![CandidateSession {
+                    session: cand_sess,
+                    spec: PersistedCandidateSpec {
+                        project_id: project_id.to_owned(),
+                        peer_salt_hex: peer_salt_hex.clone(),
+                        own_salt_hex: Some(own_salt_hex.clone()),
+                        role: role.to_owned(),
+                        unconfirm_prior_own_salt: Some(existing_own),
+                        retain_primary_on_promote: false,
+                        send_counter: 0,
+                    },
+                }],
+            );
+            node.save_peer_session(peer_fp_hex)
+                .await
+                .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
+        } else {
+            let effective_salt =
+                combine_pair_salts(&own_fp, own_salt, &peer_pub.fingerprint, &peer_salt);
+            let effective_salt_hex = hex::encode(&effective_salt);
+            let session = Session::establish_salted_static(identity, &peer_pub, &effective_salt)
+                .map_err(|err| AuthError::Crypto(err.to_string()))?;
+            node.install_persisted_session(&peer_pub, project_id, role, session);
+            node.save_peer_session(peer_fp_hex)
+                .await
+                .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
+            node.reconcile_replaced_session_outbox_with_extra(project_id, peer_fp_hex, &[], false)
+                .await;
+            node.store
+                .set_local(
+                    &format!("auth_effective_salt.{project_id}.{peer_fp_hex}"),
+                    &effective_salt_hex,
+                )
+                .await
+                .map_err(|err| AuthError::Store(err.to_string()))?;
+            node.store
+                .set_local(
+                    &format!("auth_peer_own_salt.{project_id}.{peer_fp_hex}"),
+                    &own_salt_hex,
+                )
+                .await
+                .map_err(|err| AuthError::Store(err.to_string()))?;
+
+            let mut entries = load_export_salts(node, project_id).await;
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|e| !e.retired_by_revoke && e.salt == own_salt_hex && e.bound_to.is_none())
+            {
+                entry.bound_to = Some(peer_fp_hex.to_owned());
+                save_export_salts(node, project_id, &entries).await?;
+            }
+        }
+    }
+
+    // DB-wipe recovery where `import_peer_auth` preceded `export_peer_auth` on an
+    // already-started (or SPAKE2-paired) peer in `project_id`: attach `(unconfirmed_salt, own_salt)`
+    // as `CandidateSession`s with `retain_primary_on_promote: true`.
+    let unconf_rows =
+        sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'auth_unconfirmed_peer_salts.%'")
+            .fetch_all(node.store.pool())
+            .await
+            .map_err(|err| AuthError::Store(err.to_string()))?;
+    for row in unconf_rows {
+        let Ok(key) = row.try_get::<String, _>("k") else {
+            continue;
+        };
+        let Ok(raw_list) = row.try_get::<String, _>("v") else {
+            continue;
+        };
+        let Some((row_project_id, peer_fp_hex)) = key
+            .strip_prefix("auth_unconfirmed_peer_salts.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if row_project_id != project_id || peer_fp_hex.is_empty() {
+            continue;
+        }
+        let Ok(salts) = serde_json::from_str::<Vec<String>>(&raw_list) else {
+            continue;
+        };
+        if salts.is_empty() {
+            continue;
+        }
+        let Some(stored_session) = load_persisted_session_raw(node, peer_fp_hex).await else {
+            continue;
+        };
+        let Some(snap) = stored_session.snapshot else {
+            continue;
+        };
+        if stored_session.revoked || stored_session.project_id != project_id {
+            continue;
+        }
+        let live_status = node.live_peer_session_status(peer_fp_hex);
+        if live_status
+            .as_ref()
+            .is_some_and(|st| st.revoked || !st.has_session || st.project_id != project_id)
         {
-            entry.bound_to = Some(peer_fp_hex.to_owned());
-            save_export_salts(node, project_id, &entries).await?;
+            continue;
+        }
+        let peer_pub = if let Ok(Some(pub_json)) = node
+            .store
+            .get_local(&format!("auth_peer_pub.{project_id}.{peer_fp_hex}"))
+            .await
+        {
+            let Ok(p) = serde_json::from_str::<PublicIdentity>(&pub_json) else {
+                continue;
+            };
+            p
+        } else if let Some(id) = stored_session.identity.clone() {
+            id
+        } else {
+            continue;
+        };
+        let role = if stored_session.role.is_empty() {
+            "observer"
+        } else {
+            stored_session.role.as_str()
+        };
+        if live_status.is_none() {
+            node.install_persisted_session_full(
+                &peer_pub,
+                project_id,
+                role,
+                Session::from_snapshot(&snap),
+                &stored_session.previous_snapshots,
+                stored_session.session_epoch,
+                &stored_session.candidate_specs,
+                stored_session.unconfirmed_candidate_spec.clone(),
+                stored_session.probe_rollback.clone(),
+                stored_session.rotated_by_reply,
+                &stored_session.pending_reseal_snapshots,
+            );
+        }
+        let mut candidates = Vec::new();
+        for unconfirmed_hex in salts {
+            let Ok(unconfirmed_salt) = decode_hex_16(&unconfirmed_hex, "unconfirmed_peer_salt")
+            else {
+                continue;
+            };
+            let effective_salt =
+                combine_pair_salts(&own_fp, own_salt, &peer_pub.fingerprint, &unconfirmed_salt);
+            if let Ok(cand_sess) =
+                Session::establish_salted_static(identity, &peer_pub, &effective_salt)
+            {
+                candidates.push(CandidateSession {
+                    session: cand_sess,
+                    spec: PersistedCandidateSpec {
+                        project_id: project_id.to_owned(),
+                        peer_salt_hex: unconfirmed_hex,
+                        own_salt_hex: Some(own_salt_hex.clone()),
+                        role: role.to_owned(),
+                        unconfirm_prior_own_salt: None,
+                        retain_primary_on_promote: true,
+                        send_counter: 0,
+                    },
+                });
+            }
+        }
+        if !candidates.is_empty() {
+            node.append_peer_candidates(peer_fp_hex, candidates);
+            node.save_peer_session(peer_fp_hex)
+                .await
+                .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
         }
     }
     Ok(())

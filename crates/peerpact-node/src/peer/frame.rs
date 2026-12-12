@@ -20,7 +20,7 @@
 //! sender's fingerprint, its monotonic sequence number, the nonce counter and the
 //! ciphertext — and nothing an operator could read a message out of.
 
-use peerpact_crypto::session::{nonce_for, Direction, Session};
+use peerpact_crypto::session::{nonce_for, open, Direction, Session, SessionSnapshot};
 use peerpact_crypto::{Fingerprint, Identity, PublicIdentity};
 use peerpact_proto::{ErrorCode, FrameKind};
 use serde::{Deserialize, Serialize};
@@ -224,6 +224,18 @@ pub enum PeerFrame {
         #[serde(default)]
         inline_patch: Option<String>,
     },
+    /// Self-declared member tags for a peer within a project.
+    MemberTags {
+        /// Project the tags are scoped to.
+        project_id: String,
+        /// Author's fingerprint (must match authenticated frame sender).
+        fingerprint: String,
+        /// Validated lowercase tags (max 16).
+        #[serde(default)]
+        tags: Vec<String>,
+        /// Sender-monotonic update timestamp, milliseconds since Unix epoch.
+        updated_at_ms: i64,
+    },
 }
 
 impl PeerFrame {
@@ -234,7 +246,7 @@ impl PeerFrame {
             Self::Board { .. } => FrameKind::Board,
             Self::Task { .. } | Self::Goal { .. } => FrameKind::Task,
             Self::Boost { .. } => FrameKind::Boost,
-            Self::Telemetry { .. } => FrameKind::Telemetry,
+            Self::Telemetry { .. } | Self::MemberTags { .. } => FrameKind::Telemetry,
             Self::Blob { .. } | Self::GitSync { .. } => FrameKind::Chunk,
             Self::Hello { .. } => FrameKind::Hello,
         }
@@ -251,7 +263,8 @@ impl PeerFrame {
             | Self::Blob { project_id, .. }
             | Self::Hello { project_id, .. }
             | Self::Goal { project_id, .. }
-            | Self::GitSync { project_id, .. } => project_id,
+            | Self::GitSync { project_id, .. }
+            | Self::MemberTags { project_id, .. } => project_id,
         }
     }
 
@@ -469,6 +482,74 @@ pub fn open_frame(
             Err(code)
         }
     }
+}
+
+/// Open an inbound frame, additionally allowing a bounded forward counter jump (`<= 8`)
+/// strictly for authentic `PeerFrame::Hello` frames when an earlier pre-pair `Hello`
+/// from the peer failed before this node pinned the peer.
+///
+/// # Errors
+///
+/// Returns the same [`ErrorCode`] contract as [`open_frame`].
+pub fn open_frame_allow_hello_forward_gap(
+    session: &mut Session,
+    state: SessionState,
+    peer: &PublicIdentity,
+    own: &Fingerprint,
+    frame: &SealedFrame,
+) -> Result<OpenedFrame, ErrorCode> {
+    match open_frame(session, state, peer, own, frame) {
+        Err(ErrorCode::HashMismatch)
+            if frame.header.kind == FrameKind::Hello
+                && state == SessionState::Established
+                && frame.counter > session.received()
+                && frame.counter - session.received() <= 8 =>
+        {
+            let mut probe_snap = session.snapshot();
+            probe_snap.recv_counter = frame.counter;
+            let mut probe = Session::from_snapshot(&probe_snap);
+            let opened = open_frame(&mut probe, state, peer, own, frame)?;
+            if !matches!(opened.body, PeerFrame::Hello { .. }) {
+                return Err(ErrorCode::HashMismatch);
+            }
+            *session = probe;
+            Ok(opened)
+        }
+        other => other,
+    }
+}
+
+/// Recover a [`PeerFrame`] previously sealed by this node under `snap` without
+/// mutating any session counter, verifying both the AEAD tag and own Ed25519 signature.
+#[must_use]
+pub fn recover_own_sealed_frame(
+    snap: &SessionSnapshot,
+    own_pub: &PublicIdentity,
+    frame: &SealedFrame,
+) -> Option<PeerFrame> {
+    if !frame
+        .header
+        .sender
+        .eq_ignore_ascii_case(&own_pub.fingerprint.to_hex())
+    {
+        return None;
+    }
+    if frame.direction_tag != snap.send.tag() {
+        return None;
+    }
+    let key = match snap.send {
+        Direction::InitiatorToResponder => &snap.initiator_to_responder,
+        Direction::ResponderToInitiator => &snap.responder_to_initiator,
+    };
+    let nonce = nonce_for(snap.send, frame.counter);
+    let aad = frame.header.aad().ok()?;
+    let plaintext = open(key, &nonce, &aad, &frame.ciphertext).ok()?;
+    let sig_bytes = hex::decode(&frame.signature).ok()?;
+    let mut signed = Vec::with_capacity(aad.len() + plaintext.len());
+    signed.extend_from_slice(&aad);
+    signed.extend_from_slice(&plaintext);
+    own_pub.verify(&signed, &sig_bytes).ok()?;
+    PeerFrame::decode(&plaintext).ok()
 }
 
 /// The nonce a frame with `counter` used, exposed for diagnostics and tests.
@@ -953,6 +1034,17 @@ mod tests {
             .kind(),
             FrameKind::Chunk
         );
+        let member_tags = PeerFrame::MemberTags {
+            project_id: "p-tags".into(),
+            fingerprint: "aabbccdd".into(),
+            tags: vec!["rust".into(), "team:core".into()],
+            updated_at_ms: 42,
+        };
+        assert_eq!(member_tags.kind(), FrameKind::Telemetry);
+        assert_eq!(member_tags.project_id(), "p-tags");
+        let encoded = member_tags.encode().unwrap();
+        let decoded = PeerFrame::decode(&encoded).unwrap();
+        assert_eq!(decoded, member_tags);
     }
 
     #[test]
@@ -1006,5 +1098,196 @@ mod tests {
             &from_alice,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn recover_own_sealed_frame_recovers_in_any_order_and_rejects_tamper_or_wrong_sender() {
+        let (mut alice, alice_id, _bob, bob_id) = established();
+        let initial_snap = alice.snapshot();
+        let f0 = seal_frame(
+            &mut alice,
+            &alice_id,
+            &bob_id.fingerprint(),
+            "p1",
+            1,
+            NOW,
+            &board("first"),
+        )
+        .unwrap();
+        let f1 = seal_frame(
+            &mut alice,
+            &alice_id,
+            &bob_id.fingerprint(),
+            "p1",
+            2,
+            NOW + 1,
+            &board("second"),
+        )
+        .unwrap();
+
+        // Out-of-order recovery using the snapshot before sealing succeeds without mutating anything.
+        assert_eq!(
+            recover_own_sealed_frame(&initial_snap, &alice_id.public(), &f1),
+            Some(board("second"))
+        );
+        assert_eq!(
+            recover_own_sealed_frame(&initial_snap, &alice_id.public(), &f0),
+            Some(board("first"))
+        );
+
+        // Wrong identity or tampered signature/ciphertext is rejected.
+        assert_eq!(
+            recover_own_sealed_frame(&initial_snap, &bob_id.public(), &f0),
+            None
+        );
+        let mut bad_sig = f0.clone();
+        bad_sig.signature = "00".repeat(SIGNATURE_BYTES);
+        assert_eq!(
+            recover_own_sealed_frame(&initial_snap, &alice_id.public(), &bad_sig),
+            None
+        );
+    }
+
+    #[test]
+    fn open_frame_allow_hello_forward_gap_accepts_forward_hello_and_rejects_replay_and_board() {
+        let (mut alice, alice_id, mut bob, bob_id) = established();
+        let hello = |n: &str| PeerFrame::Hello {
+            project_id: "p1".to_owned(),
+            ephemeral_key: "11".repeat(32),
+            signature: format!("v2:reply:{n}:{}", "22".repeat(64)),
+        };
+
+        // Alice seals counter=0 (missed), counter=1 (missed), counter=2 (arrives at Bob).
+        let _missed0 = seal_frame(
+            &mut alice,
+            &alice_id,
+            &bob_id.fingerprint(),
+            "p1",
+            1,
+            NOW,
+            &hello("n0"),
+        )
+        .unwrap();
+        let missed1 = seal_frame(
+            &mut alice,
+            &alice_id,
+            &bob_id.fingerprint(),
+            "p1",
+            2,
+            NOW + 1,
+            &hello("n1"),
+        )
+        .unwrap();
+        let arrived2 = seal_frame(
+            &mut alice,
+            &alice_id,
+            &bob_id.fingerprint(),
+            "p1",
+            3,
+            NOW + 2,
+            &hello("n2"),
+        )
+        .unwrap();
+
+        // Bob opens counter=2 via forward gap and advances recv_counter to 3.
+        let opened = open_frame_allow_hello_forward_gap(
+            &mut bob,
+            SessionState::Established,
+            &alice_id.public(),
+            &bob_id.fingerprint(),
+            &arrived2,
+        )
+        .unwrap();
+        assert!(matches!(opened.body, PeerFrame::Hello { .. }));
+        assert_eq!(bob.received(), 3);
+
+        // Earlier counter=1 or replayed counter=2 MUST still fail HashMismatch.
+        assert_eq!(
+            open_frame_allow_hello_forward_gap(
+                &mut bob,
+                SessionState::Established,
+                &alice_id.public(),
+                &bob_id.fingerprint(),
+                &missed1,
+            ),
+            Err(ErrorCode::HashMismatch)
+        );
+        assert_eq!(
+            open_frame_allow_hello_forward_gap(
+                &mut bob,
+                SessionState::Established,
+                &alice_id.public(),
+                &bob_id.fingerprint(),
+                &arrived2,
+            ),
+            Err(ErrorCode::HashMismatch)
+        );
+
+        // Non-Hello (Board) at forward gap MUST fail HashMismatch without advancing recv_counter.
+        let _skipped_board = seal_frame(
+            &mut alice,
+            &alice_id,
+            &bob_id.fingerprint(),
+            "p1",
+            4,
+            NOW + 3,
+            &board("skipped"),
+        )
+        .unwrap();
+        let gap_board = seal_frame(
+            &mut alice,
+            &alice_id,
+            &bob_id.fingerprint(),
+            "p1",
+            5,
+            NOW + 4,
+            &board("gap"),
+        )
+        .unwrap();
+        assert_eq!(
+            open_frame_allow_hello_forward_gap(
+                &mut bob,
+                SessionState::Established,
+                &alice_id.public(),
+                &bob_id.fingerprint(),
+                &gap_board,
+            ),
+            Err(ErrorCode::HashMismatch)
+        );
+        assert_eq!(bob.received(), 3);
+
+        // Hello beyond bounded gap (> 8) is rejected.
+        for seq in 6..=14 {
+            let _ = seal_frame(
+                &mut alice,
+                &alice_id,
+                &bob_id.fingerprint(),
+                "p1",
+                seq,
+                NOW + i64::try_from(seq).unwrap(),
+                &hello("skip"),
+            )
+            .unwrap();
+        }
+        let too_far = seal_frame(
+            &mut alice,
+            &alice_id,
+            &bob_id.fingerprint(),
+            "p1",
+            15,
+            NOW + 20,
+            &hello("far"),
+        )
+        .unwrap();
+        assert_eq!(
+            open_frame_allow_hello_forward_gap(
+                &mut bob,
+                SessionState::Established,
+                &alice_id.public(),
+                &bob_id.fingerprint(),
+                &too_far,
+            ),
+            Err(ErrorCode::HashMismatch)
+        );
     }
 }

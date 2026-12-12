@@ -115,6 +115,8 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/tools", get(tools_list_handler))
         .route("/v1/tools/:name", post(tool_call_handler))
         .route("/v1/deck", get(deck_handler))
+        .route("/v1/graph", get(graph_handler))
+        .route("/v1/members/tags", post(members_tags_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_control_request,
@@ -459,191 +461,94 @@ async fn deck_handler(
     State(state): State<ApiState>,
     Query(query): Query<DeckQuery>,
 ) -> impl IntoResponse {
-    use sqlx::Row;
-
-    let project_id = query
+    let project_filter = query
         .project_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default")
-        .to_owned();
-
-    let (transport, _) = state.node.transport_state();
-    let transport_state = crate::tools::transport_name(transport);
-    let peer_res = state
-        .node
-        .call("peerpact_peer_list", &json!({"project_id": project_id}))
-        .await;
-    let peers = peer_res
-        .get("data")
-        .and_then(|d| d.get("peers"))
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-
-    let goals = crate::workflow::goal_list(&state.node, Some(&project_id), None)
-        .await
-        .ok()
-        .and_then(|list| serde_json::to_value(list).ok())
-        .unwrap_or_else(|| json!([]));
-
-    let workflows =
-        match sqlx::query("SELECT v FROM local_device WHERE k LIKE 'workflow.%' ORDER BY k")
-            .fetch_all(state.node.store.pool())
-            .await
-        {
-            Ok(rows) => {
-                let mut items = Vec::new();
-                for row in rows {
-                    let Ok(raw) = row.try_get::<String, _>("v") else {
-                        continue;
-                    };
-                    if let Ok(wf) = serde_json::from_str::<crate::workflow::WorkflowStatus>(&raw) {
-                        if wf.project_id == project_id {
-                            items.push(wf);
-                        }
-                    }
-                }
-                serde_json::to_value(items).unwrap_or_else(|_| json!([]))
-            }
-            Err(_) => json!([]),
-        };
-
-    let tasks = match sqlx::query(
-        "SELECT task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
-                verifier_fp, created_at, updated_at
-         FROM tasks WHERE project_id = ? ORDER BY updated_at DESC LIMIT 200",
+        .filter(|s| !s.is_empty());
+    let snapshot = crate::graph::load_deck_and_graph(
+        &state.node,
+        project_filter,
+        None,
+        crate::graph::DEFAULT_FLOW_LIMIT,
     )
-    .bind(&project_id)
-    .fetch_all(state.node.store.pool())
-    .await
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| {
-                json!({
-                    "task_id": row.try_get::<String, _>("task_id").unwrap_or_default(),
-                    "project_id": row.try_get::<String, _>("project_id").unwrap_or_default(),
-                    "title": row.try_get::<String, _>("title").unwrap_or_default(),
-                    "contract_json": row.try_get::<String, _>("contract_json").unwrap_or_default(),
-                    "state": row.try_get::<String, _>("state").unwrap_or_default(),
-                    "author_fp": row.try_get::<String, _>("author_fp").unwrap_or_default(),
-                    "assignee_fp": row.try_get::<Option<String>, _>("assignee_fp").ok().flatten(),
-                    "verifier_fp": row.try_get::<Option<String>, _>("verifier_fp").ok().flatten(),
-                    "created_at": row.try_get::<i64, _>("created_at").unwrap_or(0),
-                    "updated_at": row.try_get::<i64, _>("updated_at").unwrap_or(0),
-                })
-            })
-            .collect::<Vec<Value>>(),
-        Err(_) => Vec::new(),
-    };
-
-    let now = peerpact_store::now_ms();
-    let leases = match sqlx::query(
-        "SELECT project_id, rel_path, holder_fp, acquired_at, expires_at, reason
-         FROM file_leases WHERE project_id = ? AND expires_at > ? ORDER BY rel_path",
-    )
-    .bind(&project_id)
-    .bind(now)
-    .fetch_all(state.node.store.pool())
-    .await
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| {
-                json!({
-                    "project_id": row.try_get::<String, _>("project_id").unwrap_or_default(),
-                    "rel_path": row.try_get::<String, _>("rel_path").unwrap_or_default(),
-                    "holder_fp": row.try_get::<String, _>("holder_fp").unwrap_or_default(),
-                    "acquired_at": row.try_get::<i64, _>("acquired_at").unwrap_or(0),
-                    "expires_at": row.try_get::<i64, _>("expires_at").unwrap_or(0),
-                    "reason": row.try_get::<Option<String>, _>("reason").ok().flatten(),
-                })
-            })
-            .collect::<Vec<Value>>(),
-        Err(_) => Vec::new(),
-    };
-
-    let board_messages = match sqlx::query(
-        "SELECT msg_id, project_id, channel_id, seq, author_fp, kind, body_json, ref_seq,
-                created_at, received_at
-         FROM messages WHERE project_id = ? ORDER BY created_at DESC LIMIT 100",
-    )
-    .bind(&project_id)
-    .fetch_all(state.node.store.pool())
-    .await
-    {
-        Ok(rows) => {
-            let mut items: Vec<Value> = rows
-                .into_iter()
-                .map(|row| {
-                    json!({
-                        "msg_id": row.try_get::<String, _>("msg_id").unwrap_or_default(),
-                        "project_id": row.try_get::<String, _>("project_id").unwrap_or_default(),
-                        "channel_id": row.try_get::<String, _>("channel_id").unwrap_or_default(),
-                        "seq": row.try_get::<Option<i64>, _>("seq").ok().flatten(),
-                        "author_fp": row.try_get::<String, _>("author_fp").unwrap_or_default(),
-                        "kind": row.try_get::<String, _>("kind").unwrap_or_default(),
-                        "body": row.try_get::<String, _>("body_json").unwrap_or_default(),
-                        "ref_seq": row.try_get::<Option<i64>, _>("ref_seq").ok().flatten(),
-                        "created_at": row.try_get::<i64, _>("created_at").unwrap_or(0),
-                        "received_at": row.try_get::<i64, _>("received_at").unwrap_or(0),
-                    })
-                })
-                .collect();
-            items.reverse();
-            items
-        }
-        Err(_) => Vec::new(),
-    };
-
-    let pending_events: Vec<crate::events::Event> = state
-        .node
-        .events
-        .pending(0)
-        .into_iter()
-        .filter(|ev| ev.project_id == project_id)
-        .collect();
-    let dropped_events = state.node.events.dropped_events();
-
-    let audit_tail = state
-        .node
-        .store
-        .audit_tail(50)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|entry| {
-            json!({
-                "entry_id": entry.entry_id,
-                "actor": entry.actor,
-                "action": entry.action,
-                "target": entry.target,
-                "result": entry.result,
-                "detail": entry.detail_json,
-                "created_at": entry.created_at,
-            })
-        })
-        .collect::<Vec<Value>>();
-
+    .await;
     (
         StatusCode::OK,
-        Json(mcp::ok(json!({
-            "project_id": project_id,
-            "device_fp": state.node.device_fp,
-            "killed": state.node.kill_switch.is_engaged(),
-            "transport_state": transport_state,
-            "peers": peers,
-            "goals": goals,
-            "workflows": workflows,
-            "tasks": tasks,
-            "leases": leases,
-            "board_messages": board_messages,
-            "pending_events": pending_events,
-            "dropped_events": dropped_events,
-            "audit_tail": audit_tail,
-        }))),
+        Json(mcp::ok(
+            serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})),
+        )),
     )
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    window_ms: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn graph_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<GraphQuery>,
+) -> impl IntoResponse {
+    let project_filter = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = query
+        .limit
+        .unwrap_or(crate::graph::DEFAULT_FLOW_LIMIT)
+        .clamp(1, crate::graph::MAX_FLOW_LIMIT);
+    let snapshot =
+        crate::graph::build_graph_snapshot(&state.node, project_filter, query.window_ms, limit)
+            .await;
+    (
+        StatusCode::OK,
+        Json(mcp::ok(
+            serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})),
+        )),
+    )
+}
+
+async fn members_tags_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let params = if body.is_empty() {
+        crate::member_tags::MemberTagsUpdateParams::default()
+    } else {
+        match serde_json::from_slice::<crate::member_tags::MemberTagsUpdateParams>(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        format!("invalid member tags payload: {err}"),
+                    )),
+                );
+            }
+        }
+    };
+    match state.node.update_member_tags(params).await {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(mcp::ok(
+                serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
+            )),
+        ),
+        Err(err) => {
+            if err.code == peerpact_proto::ErrorCode::Killed {
+                state
+                    .metrics
+                    .killed_refusals
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            (StatusCode::OK, Json(mcp::err(err.code, err.detail)))
+        }
+    }
 }
 
 async fn tool_call_handler(
@@ -1104,6 +1009,102 @@ mod tests {
         assert!(body["data"]["board_messages"].is_array());
         assert!(body["data"]["pending_events"].is_array());
         assert!(body["data"]["audit_tail"].is_array());
+        assert!(body["data"]["local_node"].is_object());
+        assert!(body["data"]["projects"].is_array());
+        assert!(body["data"]["channels"].is_array());
+        assert!(body["data"]["boost_sessions"].is_array());
+        assert!(body["data"]["telemetry_events"].is_array());
+        assert!(body["data"]["outbox_pending"].is_u64());
+        assert!(body["data"]["graph"].is_object());
+
+        // Guard order on new routes: /v1/graph & /v1/members/tags.
+        let unauth_graph = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri("/v1/graph")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_graph.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_tags_no_ct = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/members/tags")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::from(r#"{"tags":["rust"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_tags_no_ct.status(), StatusCode::UNAUTHORIZED);
+
+        let bad_ct_tags = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/members/tags")
+                    .header("host", "127.0.0.1:8787")
+                    .header("authorization", "Bearer secret-token-123")
+                    .header("content-type", "text/plain")
+                    .body(Body::from(r#"{"tags":["rust"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ct_tags.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let ok_tags = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/members/tags")
+                    .header("host", "127.0.0.1:8787")
+                    .header("authorization", "Bearer secret-token-123")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"tags":["Rust","role:lead"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_tags.status(), StatusCode::OK);
+        let tags_body: Value =
+            serde_json::from_slice(&ok_tags.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(tags_body["ok"], true);
+        assert_eq!(tags_body["data"]["tags"], json!(["role:lead", "rust"]));
+
+        let ok_graph = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri("/v1/graph?limit=50")
+                    .header("host", "127.0.0.1:8787")
+                    .header("authorization", "Bearer secret-token-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_graph.status(), StatusCode::OK);
+        let graph_body: Value =
+            serde_json::from_slice(&ok_graph.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(graph_body["ok"], true);
+        assert_eq!(
+            graph_body["data"]["nodes"][0]["tags"],
+            json!(["role:lead", "rust"])
+        );
 
         // Health on metrics_router stays unauthenticated.
         let metrics_app = metrics_router(state);

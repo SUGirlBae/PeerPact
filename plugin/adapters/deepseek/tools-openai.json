@@ -3,10 +3,11 @@
     "type": "function",
     "function": {
       "name": "peerpact_status",
-      "description": "Node state, active transport, online peers, kill switch",
+      "description": "Node state, active transport, online peers, kill switch, and local member tags",
       "parameters": {
         "type": "object",
         "properties": {
+          "project_id": { "type": "string", "description": "Optional project id for local_tags (defaults to \"default\")" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -89,11 +90,17 @@
     "type": "function",
     "function": {
       "name": "peerpact_peer_list",
-      "description": "List peers with role, online status, and activity_state",
+      "description": "List peers with role, online status, activity_state, member tags, and metrics",
       "parameters": {
         "type": "object",
         "properties": {
           "project_id": { "type": "string", "description": "Optional project id filter" },
+          "tag": { "type": "string", "description": "Optional normalized lowercase member tag filter" },
+          "include_self": { "type": "boolean", "description": "Include top-level self_node metadata when true" },
+          "set_tags": { "type": "array", "description": "Replace member tags for self or target_fp (max 16)" },
+          "target_fp": { "type": "string", "description": "Optional peer fingerprint to annotate locally (defaults to self)" },
+          "add_tags": { "type": "array", "description": "Add member tags for self or target_fp" },
+          "remove_tags": { "type": "array", "description": "Remove member tags for self or target_fp" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -112,7 +119,7 @@
           "text": { "type": "string", "description": "text (required)" },
           "project_id": { "type": "string", "description": "Project identifier (defaults to \"default\")" },
           "channel": { "type": "string", "description": "Board channel name (defaults to \"general\")" },
-          "mentions": { "type": "array", "description": "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @#<ch>)" },
+          "mentions": { "type": "array", "description": "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @tag:<tag>, @#<ch>)" },
           "tags": { "type": "array", "description": "Optional lowercase tags (<=16, [a-z0-9_-]{1,32})" },
           "markers": { "type": "array", "description": "Optional structured machine-readable markers" },
           "ref_seq": { "type": "integer", "description": "Optional parent message sequence number for reply threading" },
@@ -709,7 +716,7 @@
           "project_id": { "type": "string", "description": "Project identifier" },
           "description": { "type": "string", "description": "Goal description" },
           "workflow_mode": { "type": "string", "description": "teamwork, swarm, or boost" },
-          "assigned_to": { "type": "string", "description": "Optional target peer fingerprint or alias" },
+          "assigned_to": { "type": "string", "description": "Optional target peer fingerprint, alias, or @tag:<tag>" },
           "parent_goal_id": { "type": "string", "description": "Optional parent goal ID" },
           "subtasks": { "type": "array", "description": "Optional subtask definitions" },
           "dispatch": { "type": "boolean", "description": "Dispatch goal and subtasks to paired peers" },
@@ -748,7 +755,7 @@
           "mode": { "type": "string", "description": "mode (required): teamwork, swarm, or boost" },
           "goal": { "type": "string", "description": "goal (required)" },
           "project_id": { "type": "string", "description": "Project identifier" },
-          "peers": { "type": "array", "description": "Target peer fingerprints or aliases" },
+          "peers": { "type": "array", "description": "Target peer fingerprints, aliases, or @tag:<tag>" },
           "owned_paths": { "type": "array", "description": "Paths partitioned across subtasks" },
           "subtasks": { "type": "array", "description": "Optional explicit subtask definitions" },
           "max_rounds": { "type": "integer", "description": "Maximum boost rounds (<= 8)" },

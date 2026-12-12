@@ -16,6 +16,8 @@
 //! * [`identity`] — the persisted Ed25519 + X25519 keypair under
 //!   `$PEERPACT_DATA_DIR/identity.key`, so a node keeps one fingerprint across
 //!   restarts instead of minting a new one every boot.
+//! * [`graph`] — swarm-like network, comms, and workflow graph snapshots.
+//! * [`member_tags`] — validated member tags persisted in `local_device` KV.
 //! * [`peer`] — the wire: framing and sealing ([`peer::frame`]), real SPAKE2
 //!   pairing ([`peer::pairing`]), the three-layer GitHub check
 //!   ([`peer::github`]), outbound/inbound sync into SQLite and the
@@ -27,10 +29,12 @@
 pub mod blob;
 pub mod events;
 pub mod git_collab;
+pub mod graph;
 pub mod identity;
 pub mod killswitch;
 pub mod manual_auth;
 pub mod mcp;
+pub mod member_tags;
 pub mod peer;
 pub mod rate_limit;
 pub mod server;
@@ -45,6 +49,12 @@ pub use git_collab::{
     GitDiffOpts, GitStatus, GitSyncApplyResult, GitSyncMode, GitSyncOpts, GitSyncResult,
     InboundGitSync,
 };
+pub use graph::{
+    build_graph_snapshot, load_deck_and_graph, DeckSnapshot, FlowEvent, GraphChannelGroup,
+    GraphEdge, GraphFlowItem, GraphGoalGroup, GraphGroups, GraphNode, GraphRoleGroup,
+    GraphSnapshot, GraphStats, GraphTagGroup, LocalNodeInfo, DEFAULT_FLOW_LIMIT,
+    FLOW_RING_CAPACITY, MAX_FLOW_LIMIT,
+};
 pub use identity::{
     identity_path, load_or_create as load_or_create_identity, DEVICE_FP_KEY, IDENTITY_FILE,
 };
@@ -54,10 +64,16 @@ pub use manual_auth::{
     AuthFormat, AuthImportOptions, AuthImportOutcome, ManualPeerAuthCard,
 };
 pub use mcp::{ToolArgSpec, ToolGroup, ToolSpec, TOOLS};
+pub use member_tags::{
+    load_local_member_tags, load_peer_member_tags, merge_member_tags, normalize_member_tag,
+    normalize_member_tags, LocalMemberTagsRecord, MemberTagsOutcome, MemberTagsUpdateParams,
+    PeerMemberTagsRecord, MAX_MEMBER_TAGS,
+};
 pub use peer::{
     normalise_relay_url, BoardMarker, DirectTcpSink, FrameSink, GithubCheckWire,
     InProcessRelaySink, InboundOutcome, PairingProof, PairingRequest, PairingResponse, PeerFrame,
-    PendingPairing, RelayHttpSink, SealedFrame, SessionState, Spake2Side, SyncPayload,
+    PendingPairing, RelayHttpSink, SealedFrame, SessionState, Spake2Side, SubmitReceipt,
+    SyncPayload,
 };
 pub use rate_limit::{LimitKind, RateLimited, RateLimiter};
 pub use server::{ApiState, Metrics};

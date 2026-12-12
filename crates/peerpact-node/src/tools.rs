@@ -10,7 +10,7 @@
 //! number, and time is third because a tool that needs the clock should not read
 //! it before it knows it is allowed to act.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,6 +37,7 @@ use crate::events::{Event, EventQueue};
 use crate::git_collab::{
     self, GitBranchAction, GitBranchOpts, GitCommitOpts, GitDiffOpts, GitSyncMode, GitSyncOpts,
 };
+use crate::graph::{FlowEvent, FLOW_RING_CAPACITY};
 use crate::killswitch::KillSwitch;
 use crate::manual_auth::{self, AuthExportOptions, AuthFormat, AuthImportOptions};
 use crate::mcp::{self, TOOLS};
@@ -58,6 +59,8 @@ pub const INLINE_BLOB_LIMIT: usize = 64 * 1024;
 const KEY_PAIR_HOST_SESSIONS: &str = "pair.host_sessions.v1";
 const KEY_PAIR_HOST_REQUEST: &str = "pair.host_request.v1";
 const KEY_PAIR_JOINER_RESPONSE: &str = "pair.joiner_response.v1";
+const KEY_OUTBOX_REVOKED_PREFIX: &str = "outbox_revoked.";
+const HELLO_RELAY_BACKOFF_MS: [i64; 4] = [5_000, 10_000, 20_000, 30_000];
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PersistedHostSession {
@@ -127,12 +130,250 @@ impl Ports {
     }
 }
 
+/// Maximum number of rotated previous sessions retained for in-flight fallback decryption.
+const MAX_PREVIOUS_SESSIONS: usize = 3;
+
+/// Maximum number of transient outbox recovery snapshots retained across session transitions.
+const MAX_PENDING_RESEAL_SNAPSHOTS: usize = 16;
+
+/// Grace window (ms) for older previous sessions once the primary session opens a frame.
+const PREVIOUS_SESSION_GRACE_MS: i64 = 15_000;
+
+fn same_session_keys(a: &SessionSnapshot, b: &SessionSnapshot) -> bool {
+    a.send == b.send
+        && a.initiator_to_responder == b.initiator_to_responder
+        && a.responder_to_initiator == b.responder_to_initiator
+}
+
+pub(crate) fn push_unique_reseal_snapshot(dst: &mut Vec<SessionSnapshot>, snap: SessionSnapshot) {
+    if !dst
+        .iter()
+        .any(|existing| same_session_keys(existing, &snap))
+    {
+        if dst.len() >= MAX_PENDING_RESEAL_SNAPSHOTS {
+            let excess = dst.len() + 1 - MAX_PENDING_RESEAL_SNAPSHOTS;
+            dst.drain(..excess);
+        }
+        dst.push(snap);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ResealOutcome {
+    changed: bool,
+    skipped_in_flight: bool,
+    reordered_tail: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicResealOutcome {
+    ResealedSameEpoch,
+    ResealedEpochShifted,
+    EpochShiftedBeforeSeal,
+    TransientError,
+    Unchanged,
+}
+
+async fn preserve_channel_less_project_legacy_subs_tx(
+    conn: &mut sqlx::SqliteConnection,
+    project_id: &str,
+    skip_channel: Option<&str>,
+    raw_channel_pairs: &[(String, String)],
+    db_known_projects: &[String],
+    v2_keys: &[String],
+) -> Result<(), StoreError> {
+    use sqlx::Row;
+
+    let pid_in_db = db_known_projects.iter().any(|p| p.trim() == project_id);
+    let pid_has_channels = raw_channel_pairs
+        .iter()
+        .any(|(p, _)| p.trim() == project_id);
+    if !pid_in_db || pid_has_channels {
+        return Ok(());
+    }
+
+    let claimed_tails: HashSet<String> = v2_keys
+        .iter()
+        .filter_map(|k| crate::graph::parse_channel_sub_v2_key(k))
+        .map(|(o, c)| format!("{o}.{c}"))
+        .collect();
+
+    let legacy_rows = sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'channel_sub.%'")
+        .fetch_all(&mut *conn)
+        .await?;
+    for row in legacy_rows {
+        let Ok(k) = row.try_get::<String, _>("k") else {
+            continue;
+        };
+        let Ok(v) = row.try_get::<String, _>("v") else {
+            continue;
+        };
+        let Some(tail) = k.strip_prefix("channel_sub.") else {
+            continue;
+        };
+        if claimed_tails.contains(tail) {
+            continue;
+        }
+        let aug_pairs = crate::graph::augment_channel_pairs_from_known_projects(
+            raw_channel_pairs,
+            db_known_projects,
+            &[tail],
+        );
+        let Some((owner, ch)) = crate::graph::resolve_legacy_channel_sub_owner(
+            tail,
+            &aug_pairs,
+            db_known_projects,
+            false,
+        ) else {
+            continue;
+        };
+        if owner != project_id || skip_channel.is_some_and(|sc| sc == ch) {
+            continue;
+        }
+        let has_other_candidate = aug_pairs.iter().any(|(p, c)| {
+            let pt = p.trim();
+            let ct = c.trim();
+            !pt.is_empty()
+                && !ct.is_empty()
+                && format!("{pt}.{ct}") == tail
+                && (pt != owner || ct != ch)
+        }) || db_known_projects.iter().any(|p| {
+            let pt = p.trim();
+            !pt.is_empty()
+                && pt != owner
+                && tail
+                    .strip_prefix(pt)
+                    .and_then(|s| s.strip_prefix('.'))
+                    .is_some_and(|rem| !rem.trim().is_empty())
+        });
+        if owner.contains('.') || has_other_candidate {
+            let owner_v2 = crate::graph::format_channel_sub_v2_key(&owner, &ch);
+            sqlx::query(
+                "INSERT INTO local_device (k, v) VALUES (?, ?)
+                 ON CONFLICT(k) DO NOTHING",
+            )
+            .bind(owner_v2)
+            .bind(v)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Serializable snapshot of a rotated previous session for restart recovery.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PersistedPreviousSnapshot {
+    pub(crate) snapshot: SessionSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) grace_until_ms: Option<i64>,
+}
+
+/// Serializable candidate fallback specification persisted for manual-auth
+/// multi-export convergence and DB-wipe recovery.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PersistedCandidateSpec {
+    pub(crate) project_id: String,
+    pub(crate) peer_salt_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) own_salt_hex: Option<String>,
+    pub(crate) role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unconfirm_prior_own_salt: Option<String>,
+    #[serde(default)]
+    pub(crate) retain_primary_on_promote: bool,
+    #[serde(default)]
+    pub(crate) send_counter: u64,
+}
+
+/// Snapshot of the pre-probe primary session persisted while probing speculative
+/// manual-auth candidates so all-candidates-exhausted can roll back cleanly.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PersistedProbeRollback {
+    pub(crate) snapshot: SessionSnapshot,
+    pub(crate) role: String,
+    pub(crate) project_id: String,
+}
+
+/// Bounded candidate `salted_static` session kept apart from `previous_sessions`
+/// until either inbound verification or outbound `Hello v2` probing promotes it.
+#[derive(Debug)]
+pub(crate) struct CandidateSession {
+    pub(crate) session: Session,
+    pub(crate) spec: PersistedCandidateSpec,
+}
+
+/// Metadata committed to `local_device` once a [`CandidateSession`] is confirmed.
+#[derive(Debug, Clone)]
+pub(crate) struct PromotedCandidateMeta {
+    pub(crate) peer_fp: String,
+    pub(crate) spec: PersistedCandidateSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CandidatePromoteOutcome {
+    Promoted,
+    AlreadyResolved,
+    Exhausted { msg_id: String, epoch: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelloMismatchAction {
+    Superseded,
+    EpochShifted,
+    PromoteCandidate,
+    RollbackSpeculative,
+    RecordFailure,
+}
+
+#[derive(Debug)]
+struct FlushOnceReport {
+    sent: usize,
+    retry_candidates: Vec<(String, String, String, u64)>,
+    orphaned_hello_inits: Vec<(String, String, String)>,
+    epoch_shifted: bool,
+}
+
+/// Non-blocking snapshot of a peer's live in-memory session status.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveSessionStatus {
+    pub(crate) identity: PublicIdentity,
+    pub(crate) project_id: String,
+    pub(crate) revoked: bool,
+    pub(crate) has_session: bool,
+    pub(crate) send_counter: u64,
+    pub(crate) recv_counter: u64,
+    pub(crate) has_previous: bool,
+}
+
+/// Rotated outgoing session kept briefly for authentic frames sealed before key switch.
+#[derive(Debug)]
+struct PreviousSession {
+    session: Session,
+    grace_until_ms: Option<i64>,
+    prev_id: u64,
+    prev_hello_ignored: bool,
+}
+
+/// In-flight `Hello v2` initiator state linked to a shared completion waiter.
+#[derive(Debug)]
+struct PendingHelloEntry {
+    handshake: InitiatorHandshake,
+    session_epoch: u64,
+    msg_id: String,
+    waiter_id: u64,
+    probe_key: Option<(String, Option<String>)>,
+    cached_probe_bytes: Option<Vec<u8>>,
+}
+
 /// What one peer session holds: the cipher, the pin, and the role.
 ///
-/// A node keeps at most one session per peer. [`Session`] is not `Clone` and its
-/// counters are strictly increasing per direction, so it lives behind the same
-/// lock as the pin and is borrowed for the duration of one seal or one open — never
-/// across an await, which is why the sealing helpers are synchronous.
+/// A node keeps at most one primary session per peer plus a bounded fallback
+/// history for in-flight frames sealed prior to a key rotation. [`Session`] is
+/// not `Clone` and its counters are strictly increasing per direction, so it
+/// lives behind the same lock as the pin and is borrowed for the duration of one
+/// seal or one open — never across an await, which is why the sealing helpers are
+/// synchronous.
 #[derive(Debug)]
 struct PeerSession {
     /// The pinned identity of the peer.
@@ -143,8 +384,30 @@ struct PeerSession {
     project_id: String,
     /// The cipher, or `None` while the peer is revoked.
     session: Option<Session>,
+    /// Bounded rotated previous sessions for fallback decryption before transition converges.
+    previous_sessions: Vec<PreviousSession>,
+    /// Bounded unconfirmed manual-auth candidate sessions for fallback probing.
+    candidate_sessions: Vec<CandidateSession>,
+    /// Monotonic epoch incremented on each rotation, install, revoke, or promotion.
+    session_epoch: u64,
+    /// Spec of the speculative candidate currently in `session`, awaiting peer confirmation.
+    unconfirmed_candidate_spec: Option<PersistedCandidateSpec>,
+    /// Pre-probe primary session snapshot for rollback if all speculative candidates fail.
+    probe_rollback: Option<PersistedProbeRollback>,
+    /// Whether the current primary session was established as initiator via `handle_hello_v2_reply`.
+    rotated_by_reply: bool,
+    /// Transient old-session snapshots queued on confirmed transition for non-`Hello` re-sealing.
+    pending_outbox_reseal_snapshots: Vec<SessionSnapshot>,
+    /// Whether a revoked session was replaced and `outbox_revoked` rows must be purged.
+    pending_outbox_purge_revoked: bool,
     /// Where the session is in its lifecycle.
     state: SessionState,
+}
+
+impl PeerSession {
+    fn is_unconfirmed_candidate(&self) -> bool {
+        self.unconfirmed_candidate_spec.is_some()
+    }
 }
 
 /// The mutable half of a node's peer state, behind one lock.
@@ -169,8 +432,10 @@ struct PeerState {
     /// `peerpact_pair_join` drop the second call's `response` argument and still
     /// complete: the client loop deposits the answer, the tool picks it up.
     pairing_response: Option<PairingResponse>,
-    /// In-flight ephemeral `Hello` handshakes keyed by `(peer_fp, nonce)`.
-    pending_hello: HashMap<(String, String), InitiatorHandshake>,
+    /// In-flight ephemeral `Hello` handshakes keyed by `(canonical_peer_fp, nonce)`.
+    pending_hello: HashMap<(String, String), PendingHelloEntry>,
+    /// Completion waiters for `initiate_hello_rekey`, keyed by `waiter_id`.
+    hello_waiters: HashMap<u64, tokio::sync::oneshot::Sender<()>>,
     /// Recently observed `Hello` nonces to prevent replay or reply loops.
     seen_hello_nonces: HashSet<String>,
 }
@@ -188,9 +453,46 @@ impl Default for PeerState {
             next_role: "observer".to_owned(),
             pairing_response: None,
             pending_hello: HashMap::new(),
+            hello_waiters: HashMap::new(),
             seen_hello_nonces: HashSet::new(),
         }
     }
+}
+
+impl PeerState {
+    fn find_session_entry(&self, fp: &str) -> Option<(&str, &PeerSession)> {
+        let trimmed = fp.trim();
+        if let Some((k, s)) = self.sessions.get_key_value(trimmed) {
+            return Some((k.as_str(), s));
+        }
+        self.sessions
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+            .map(|(k, s)| (k.as_str(), s))
+    }
+
+    fn find_session(&self, fp: &str) -> Option<&PeerSession> {
+        self.find_session_entry(fp).map(|(_, s)| s)
+    }
+
+    fn find_session_mut(&mut self, fp: &str) -> Option<&mut PeerSession> {
+        let trimmed = fp.trim();
+        if self.sessions.contains_key(trimmed) {
+            return self.sessions.get_mut(trimmed);
+        }
+        self.sessions
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+            .map(|(_, s)| s)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OutboxMeta {
+    kind: String,
+    channel: Option<String>,
+    ref_id: Option<String>,
+    is_hello_init: bool,
 }
 
 /// The node's live peer state, kept private so no caller can reach into a session.
@@ -210,12 +512,49 @@ struct PeerCell {
     frame_seq: AtomicU64,
     /// Wakeup signal when active pairing/project scopes change for the relay client.
     relay_projects_notify: Arc<tokio::sync::Notify>,
-    /// Per-peer 1 Hz outbox retry cooldown deadlines (epoch ms).
+    /// Per-peer 1 Hz outbox retry cooldown deadlines (epoch ms), keyed by lowercase fp.
     outbox_retry_until_ms: Mutex<HashMap<String, i64>>,
     /// Reset SQLite `next_attempt_at` backoff on the next flush after `set_sink`.
     outbox_reset_backoff: AtomicBool,
     /// Serializes `flush_outbox` passes so two callers never race on outbox rows or watermarks.
     outbox_flush_lock: tokio::sync::Mutex<()>,
+    /// Serializes seal -> outbox enqueue -> metadata -> session save ordering.
+    outbox_enqueue_lock: tokio::sync::Mutex<()>,
+    /// Serializes reading session snapshot + writing `session.<fp>` to SQLite.
+    session_save_lock: tokio::sync::Mutex<()>,
+    /// Bounded in-memory ring buffer of structural flow metadata.
+    flow_events: Mutex<VecDeque<FlowEvent>>,
+    /// Strictly monotonic sequence counter for `flow_events`.
+    flow_seq: AtomicU64,
+    /// Structural metadata for pending outbox frames.
+    outbox_meta: Mutex<HashMap<String, OutboxMeta>>,
+    /// In-memory latest inbound frame timestamps keyed by `(project_id, fp_lower)`.
+    last_seen_ms: Mutex<HashMap<(String, String), i64>>,
+    /// Last SQLite `peers.last_seen_at` write timestamps keyed by `(project_id, fp_lower)`.
+    last_seen_db_ms: Mutex<HashMap<(String, String), i64>>,
+    /// Peers (lowercase fp) whose latest outbound delivery attempt failed and
+    /// have not yet recovered via successful outbox flush or inbound frame.
+    delivery_failed_peers: Mutex<HashSet<String>>,
+    /// Latest sink error code per unacked outbox `msg_id` (bounded).
+    outbox_last_error: Mutex<HashMap<String, ErrorCode>>,
+    /// Outbox `msg_id`s synchronously marked superseded upon inbound candidate promotion.
+    superseded_outbox_msgs: Mutex<HashSet<String>>,
+    /// Currently in-flight outbox row `(msg_id, project_id, peer_lower, epoch_before)` inside `sink.submit_with_outcome`.
+    in_flight_outbox_msg: Mutex<Option<(String, String, String, u64)>>,
+    /// Retry attempt counters for unacked `v2:init` relay holds, keyed by `msg_id`.
+    hello_relay_attempts: Mutex<HashMap<String, u32>>,
+    /// Monotonic waiter identifier for `PendingHelloEntry` resolution across candidate retries.
+    next_hello_waiter_id: AtomicU64,
+    /// Monotonic identifier assigned to each `PreviousSession` entry.
+    next_prev_session_id: AtomicU64,
+    /// Deterministic test barrier parked right after Phase 2 `UPDATE outbox` in `promote_next_candidate_for_hello`.
+    #[cfg(test)]
+    test_promote_phase2_barrier: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 impl Default for PeerCell {
@@ -231,6 +570,22 @@ impl Default for PeerCell {
             outbox_retry_until_ms: Mutex::new(HashMap::new()),
             outbox_reset_backoff: AtomicBool::new(false),
             outbox_flush_lock: tokio::sync::Mutex::new(()),
+            outbox_enqueue_lock: tokio::sync::Mutex::new(()),
+            session_save_lock: tokio::sync::Mutex::new(()),
+            flow_events: Mutex::new(VecDeque::with_capacity(FLOW_RING_CAPACITY)),
+            flow_seq: AtomicU64::new(0),
+            outbox_meta: Mutex::new(HashMap::new()),
+            last_seen_ms: Mutex::new(HashMap::new()),
+            last_seen_db_ms: Mutex::new(HashMap::new()),
+            delivery_failed_peers: Mutex::new(HashSet::new()),
+            outbox_last_error: Mutex::new(HashMap::new()),
+            superseded_outbox_msgs: Mutex::new(HashSet::new()),
+            in_flight_outbox_msg: Mutex::new(None),
+            hello_relay_attempts: Mutex::new(HashMap::new()),
+            next_hello_waiter_id: AtomicU64::new(0),
+            next_prev_session_id: AtomicU64::new(0),
+            #[cfg(test)]
+            test_promote_phase2_barrier: Mutex::new(None),
         }
     }
 }
@@ -407,7 +762,7 @@ impl Node {
         projects
     }
 
-    async fn local_display_name(&self) -> Option<String> {
+    pub(crate) async fn local_display_name(&self) -> Option<String> {
         self.store
             .get_local("alias")
             .await
@@ -415,6 +770,56 @@ impl Node {
             .flatten()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) async fn local_github_username(&self) -> Option<String> {
+        self.store
+            .get_local("local_github_username")
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Resolve a human-readable display name for `fp` in `project_id`, falling back to `fp`.
+    pub async fn resolve_display_name(&self, project_id: &str, fp: &str) -> String {
+        if fp.eq_ignore_ascii_case(&self.device_fp) {
+            return self
+                .local_display_name()
+                .await
+                .unwrap_or_else(|| self.device_fp.clone());
+        }
+        if let Ok(Some(name)) = sqlx::query_scalar::<_, String>(
+            "SELECT display_name FROM peers
+             WHERE project_id = ? AND LOWER(fingerprint) = LOWER(?) AND trust_state != 'revoked'
+             LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(fp)
+        .fetch_optional(self.store.pool())
+        .await
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        if let Ok(Some(name)) = sqlx::query_scalar::<_, String>(
+            "SELECT display_name FROM peers
+             WHERE LOWER(fingerprint) = LOWER(?) AND trust_state != 'revoked'
+             ORDER BY last_seen_at DESC LIMIT 1",
+        )
+        .bind(fp)
+        .fetch_optional(self.store.pool())
+        .await
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        fp.to_owned()
     }
 
     /// The workspace root, read fresh from the lock.
@@ -526,6 +931,12 @@ impl Node {
         self.peer.listening.store(listening, Ordering::SeqCst);
     }
 
+    /// Whether the peer TCP listener is currently bound and listening.
+    #[must_use]
+    pub fn is_listening(&self) -> bool {
+        self.peer.listening.load(Ordering::SeqCst)
+    }
+
     /// The transport state and the path behind it.
     #[must_use]
     pub fn transport_state(&self) -> (TransportState, Option<TransportKind>) {
@@ -536,20 +947,173 @@ impl Node {
             .unwrap_or((TransportState::OfflineOutbox, None))
     }
 
-    /// The peers with an established session.
+    /// Whether `peer_fp` is currently unreachable due to a failed outbound
+    /// delivery attempt or an open transport circuit breaker.
     #[must_use]
-    pub fn peers_online(&self) -> usize {
-        self.peer
+    pub(crate) fn is_peer_delivery_offline(&self, peer_fp: &str) -> bool {
+        let key = peer_fp.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        let failed = self
+            .peer
+            .delivery_failed_peers
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&key));
+        if failed {
+            return true;
+        }
+        self.sink()
+            .is_some_and(|sink| sink.is_peer_circuit_open(&key))
+    }
+
+    /// Resolve the non-blocking active transport path label for `(project_id, peer_fp)`.
+    #[must_use]
+    pub fn peer_transport_path(&self, project_id: &str, peer_fp: &str) -> &'static str {
+        if self.kill_switch.is_engaged() {
+            return "offline_outbox";
+        }
+        let established_for_project = self
+            .peer
             .state
             .lock()
-            .map(|guard| {
-                guard
+            .ok()
+            .and_then(|state| {
+                state
                     .sessions
-                    .values()
-                    .filter(|session| session.state == SessionState::Established)
-                    .count()
+                    .get(peer_fp)
+                    .or_else(|| {
+                        state
+                            .sessions
+                            .iter()
+                            .find(|(fp, _)| fp.eq_ignore_ascii_case(peer_fp))
+                            .map(|(_, s)| s)
+                    })
+                    .map(|s| s.state == SessionState::Established && s.project_id == project_id)
             })
-            .unwrap_or(0)
+            .unwrap_or(false);
+        if !established_for_project || self.is_peer_delivery_offline(peer_fp) {
+            return "offline_outbox";
+        }
+        if let Some(sink) = self.sink() {
+            return sink
+                .peer_transport_path(peer_fp)
+                .unwrap_or("offline_outbox");
+        }
+        if self.peer.direct_sink.has_endpoint(peer_fp) {
+            return "direct_tcp";
+        }
+        match self.transport_state().0 {
+            TransportState::TunnelWsHttp => "direct_tcp",
+            TransportState::RelayWsHttp => "relay_ws_http",
+            TransportState::OfflineOutbox => "offline_outbox",
+        }
+    }
+
+    /// Record one structural [`FlowEvent`] into the bounded in-memory ring buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_flow_event(
+        &self,
+        project_id: &str,
+        kind: &str,
+        from_fp: &str,
+        to_fp: Option<&str>,
+        channel: Option<&str>,
+        summary: &str,
+        ref_id: Option<&str>,
+        transport_path: &str,
+        tags: Vec<String>,
+    ) {
+        let seq_u64 = self.peer.flow_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = i64::try_from(seq_u64).unwrap_or(i64::MAX);
+        let ts_ms = peerpact_store::now_ms();
+        let ev = FlowEvent {
+            id: format!("flow:{seq}"),
+            seq,
+            ts_ms,
+            project_id: project_id.to_owned(),
+            kind: kind.to_owned(),
+            from_fp: from_fp.to_owned(),
+            to_fp: to_fp.map(str::to_owned),
+            channel: channel.map(str::to_owned),
+            summary: summary.to_owned(),
+            ref_id: ref_id.map(str::to_owned),
+            transport_path: transport_path.to_owned(),
+            tags,
+        };
+        if let Ok(mut guard) = self.peer.flow_events.lock() {
+            while guard.len() >= FLOW_RING_CAPACITY {
+                guard.pop_front();
+            }
+            guard.push_back(ev);
+        }
+    }
+
+    /// Snapshot structural [`FlowEvent`]s from the ring buffer, optionally scoped by `project_filter`.
+    #[must_use]
+    pub fn recent_flow_events(&self, project_filter: Option<&str>) -> Vec<FlowEvent> {
+        let filter = project_filter.map(str::trim).filter(|s| !s.is_empty());
+        let Ok(guard) = self.peer.flow_events.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .filter(|ev| filter.is_none_or(|pid| ev.project_id == pid))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn mem_last_seen_at(&self, project_id: &str, peer_fp: &str) -> Option<i64> {
+        let key = (project_id.to_owned(), peer_fp.to_ascii_lowercase());
+        self.peer
+            .last_seen_ms
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).copied())
+    }
+
+    pub(crate) async fn touch_peer_last_seen(&self, project_id: &str, peer_fp: &str) {
+        let now = peerpact_store::now_ms();
+        let key = (project_id.to_owned(), peer_fp.to_ascii_lowercase());
+        if let Ok(mut map) = self.peer.last_seen_ms.lock() {
+            if map.len() > 1024 {
+                map.clear();
+            }
+            map.insert(key.clone(), now);
+        }
+        let should_write_db = {
+            let Ok(mut db_map) = self.peer.last_seen_db_ms.lock() else {
+                return;
+            };
+            let prev = db_map.get(&key).copied();
+            if prev.is_none_or(|ts| now.saturating_sub(ts) >= 5_000) {
+                if db_map.len() > 1024 {
+                    db_map.clear();
+                }
+                db_map.insert(key, now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_write_db {
+            let _updated = sqlx::query(
+                "UPDATE peers SET last_seen_at = ?
+                 WHERE project_id = ? AND LOWER(fingerprint) = LOWER(?)",
+            )
+            .bind(now)
+            .bind(project_id)
+            .bind(peer_fp)
+            .execute(self.store.pool())
+            .await;
+        }
+    }
+
+    /// The peers with an established session that are not delivery-offline.
+    #[must_use]
+    pub fn peers_online(&self) -> usize {
+        self.online_sessions().len()
     }
 
     /// The project each live session belongs to, keyed by peer fingerprint.
@@ -559,7 +1123,11 @@ impl Node {
     /// `peers_online` count would not tell an operator which of them is live.
     #[must_use]
     pub fn online_sessions(&self) -> Vec<(String, String)> {
-        self.peer
+        if self.kill_switch.is_engaged() {
+            return Vec::new();
+        }
+        let candidates: Vec<(String, String)> = self
+            .peer
             .state
             .lock()
             .map(|state| {
@@ -570,7 +1138,11 @@ impl Node {
                     .map(|(fingerprint, session)| (fingerprint.clone(), session.project_id.clone()))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        candidates
+            .into_iter()
+            .filter(|(fp, _)| !self.is_peer_delivery_offline(fp))
+            .collect()
     }
 
     /// The project a boost session belongs to, or `default` when it is unknown.
@@ -647,7 +1219,7 @@ impl Node {
         }
 
         match name {
-            "peerpact_status" => self.status(),
+            "peerpact_status" => self.status(args).await,
             "peerpact_pair_create" => self.pair_create(args).await,
             "peerpact_pair_join" => self.pair_join(args).await,
             "peerpact_pair_approve" => self.pair_approve(args).await,
@@ -704,11 +1276,21 @@ impl Node {
         }
     }
 
-    fn status(&self) -> Value {
+    async fn status(&self, args: &Value) -> Value {
+        let project_id = str_arg(args, "project_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let local_tags = crate::member_tags::load_local_member_tags(&self.store, project_id)
+            .await
+            .map(|r| r.tags)
+            .unwrap_or_default();
         let engaged = self.kill_switch.is_engaged();
         let (state, kind) = self.transport_state();
         mcp::ok(json!({
             "device_fp": self.device_fp,
+            "project_id": project_id,
+            "local_tags": local_tags,
             "killed": engaged,
             "transport": kind.map(TransportKind::as_str),
             "transport_state": transport_name(state),
@@ -928,6 +1510,9 @@ impl Node {
                     tracing::warn!(error = %err, "failed to clear persisted joiner response");
                 }
                 let peer_fp = peer.fingerprint.to_hex();
+                let (persisted_extra_snaps, persisted_was_revoked) = self
+                    .load_persisted_session_snapshots_for_reconcile(&peer_fp, &response.project_id)
+                    .await;
                 self.install_session(&peer, &response.project_id, &response.role, session);
                 if let Err(code) = self.save_peer_session(&peer_fp).await {
                     tracing::warn!(
@@ -936,6 +1521,13 @@ impl Node {
                         "failed to persist joiner peer session"
                     );
                 }
+                self.reconcile_replaced_session_outbox_with_extra(
+                    &response.project_id,
+                    &peer_fp,
+                    &persisted_extra_snaps,
+                    persisted_was_revoked,
+                )
+                .await;
                 self.record_peer(
                     &response.project_id,
                     &peer,
@@ -954,6 +1546,11 @@ impl Node {
                             .submit(&response.project_id, &peer.fingerprint.to_hex(), &body)
                             .await;
                     }
+                }
+                if self.kill_switch.guard().is_ok() {
+                    let _synced = self
+                        .sync_local_member_tags_to(&response.project_id, &peer_fp)
+                        .await;
                 }
                 let _audit = self
                     .store
@@ -1045,7 +1642,7 @@ impl Node {
             );
         }
         if let Ok(mut state) = self.peer.state.lock() {
-            if let Some(session) = state.sessions.get_mut(&fingerprint) {
+            if let Some(session) = state.find_session_mut(&fingerprint) {
                 session.role = role.clone();
             }
         }
@@ -1106,19 +1703,122 @@ impl Node {
         if let Err(code) = self.kill_switch.guard() {
             return mcp::err(code, "kill switch is engaged");
         }
-        let fingerprint = str_arg(args, "fingerprint").unwrap_or_default().to_owned();
-        let update = sqlx::query("UPDATE peers SET trust_state = 'revoked' WHERE fingerprint = ?")
-            .bind(&fingerprint)
+        let raw_fp = str_arg(args, "fingerprint").unwrap_or_default();
+        let fp_trimmed = raw_fp.trim();
+        let fp_canonical = fp_trimmed.to_ascii_lowercase();
+        let update = if fp_canonical.is_empty() {
+            sqlx::query("UPDATE peers SET trust_state = 'revoked' WHERE fingerprint = ?")
+                .bind("")
+                .execute(self.store.pool())
+                .await
+        } else {
+            sqlx::query(
+                "UPDATE peers SET trust_state = 'revoked' WHERE LOWER(fingerprint) = LOWER(?)",
+            )
+            .bind(fp_trimmed)
             .execute(self.store.pool())
-            .await;
+            .await
+        };
         match update {
             Ok(result) => {
                 // Dropping the session is what makes the revocation real: a peer whose
                 // cipher was kept could still send a frame that opens.
-                if let Ok(mut state) = self.peer.state.lock() {
-                    if let Some(session) = state.sessions.get_mut(&fingerprint) {
-                        session.state = SessionState::Revoked;
-                        session.session = None;
+                let matched_keys: Vec<String> = if fp_canonical.is_empty() {
+                    Vec::new()
+                } else if let Ok(mut state) = self.peer.state.lock() {
+                    let mut keys = Vec::new();
+                    for (k, session) in &mut state.sessions {
+                        if k.eq_ignore_ascii_case(fp_trimmed) {
+                            session.state = SessionState::Revoked;
+                            session.session = None;
+                            session.previous_sessions.clear();
+                            session.candidate_sessions.clear();
+                            session.unconfirmed_candidate_spec = None;
+                            session.probe_rollback = None;
+                            session.rotated_by_reply = false;
+                            session.pending_outbox_reseal_snapshots.clear();
+                            session.pending_outbox_purge_revoked = false;
+                            session.session_epoch = session.session_epoch.saturating_add(1);
+                            keys.push(k.clone());
+                        }
+                    }
+                    let pending_keys: Vec<(String, String)> = state
+                        .pending_hello
+                        .keys()
+                        .filter(|(fp, _)| fp.eq_ignore_ascii_case(fp_trimmed))
+                        .cloned()
+                        .collect();
+                    let mut removed_waiters = Vec::new();
+                    for pk in pending_keys {
+                        if let Some(removed) = state.pending_hello.remove(&pk) {
+                            removed_waiters.push(removed.waiter_id);
+                        }
+                    }
+                    for wid in removed_waiters {
+                        state.hello_waiters.remove(&wid);
+                    }
+                    keys
+                } else {
+                    Vec::new()
+                };
+                if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+                    cooldowns.retain(|k, _| !k.trim().eq_ignore_ascii_case(fp_trimmed));
+                }
+                if let Ok(mut failed) = self.peer.delivery_failed_peers.lock() {
+                    failed.retain(|k| !k.trim().eq_ignore_ascii_case(fp_trimmed));
+                }
+                if !fp_canonical.is_empty() {
+                    crate::manual_auth::retire_export_salts_for_peer(self, &fp_canonical).await;
+                    if let Ok(keys) = sqlx::query_scalar::<_, String>(
+                        "SELECT k FROM local_device WHERE k LIKE 'auth_unconfirmed_peer_salts.%'",
+                    )
+                    .fetch_all(self.store.pool())
+                    .await
+                    {
+                        for k in keys {
+                            if k.rsplit_once('.')
+                                .is_some_and(|(_, fp)| fp.eq_ignore_ascii_case(&fp_canonical))
+                            {
+                                let _del = sqlx::query("DELETE FROM local_device WHERE k = ?")
+                                    .bind(&k)
+                                    .execute(self.store.pool())
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                for key in &matched_keys {
+                    if let Err(code) = self.save_peer_session(key).await {
+                        tracing::warn!(
+                            code = code.as_str(),
+                            peer = %key,
+                            "failed to persist revoked peer session"
+                        );
+                    }
+                }
+                if !fp_canonical.is_empty() && !matched_keys.iter().any(|k| k == &fp_canonical) {
+                    if let Some(first_key) = matched_keys.first() {
+                        if let Ok(Some(raw)) =
+                            self.store.get_local(&format!("session.{first_key}")).await
+                        {
+                            if let Err(err) = self
+                                .store
+                                .set_local(&format!("session.{fp_canonical}"), &raw)
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    peer = %fp_canonical,
+                                    "failed to persist canonical revoked peer session"
+                                );
+                            }
+                        }
+                    } else if let Err(code) = self.save_peer_session(&fp_canonical).await {
+                        tracing::warn!(
+                            code = code.as_str(),
+                            peer = %fp_canonical,
+                            "failed to persist revoked peer session"
+                        );
                     }
                 }
                 // Rotate the content key by re-wrapping it under fresh bytes, which
@@ -1134,14 +1834,14 @@ impl Node {
                     .audit(
                         "user",
                         "pair.revoke",
-                        Some(&fingerprint),
+                        Some(&fp_canonical),
                         AuditResult::Ok,
                         None,
                     )
                     .await;
                 match rotated {
                     Ok(rotated) => mcp::ok(json!({
-                        "fingerprint": fingerprint,
+                        "fingerprint": fp_canonical,
                         "revoked_rows": result.rows_affected(),
                         "content_key_rotated": rotated.rows_affected() > 0,
                     })),
@@ -1153,13 +1853,55 @@ impl Node {
     }
 
     async fn peer_list(&self, args: &Value) -> Value {
+        use sqlx::Row;
+
         let filter_project = str_arg(args, "project_id")
             .map(str::trim)
             .filter(|s| !s.is_empty());
+
+        let set_tags = match strict_string_vec_arg(args, "set_tags") {
+            Ok(v) => v,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let add_tags = match strict_string_vec_arg(args, "add_tags") {
+            Ok(v) => v,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let remove_tags = match strict_string_vec_arg(args, "remove_tags") {
+            Ok(v) => v,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let target_fp = str_arg(args, "target_fp")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let updated_outcome = if set_tags.is_some() || add_tags.is_some() || remove_tags.is_some() {
+            let params = crate::member_tags::MemberTagsUpdateParams {
+                project_id: filter_project.map(str::to_owned),
+                fingerprint: target_fp,
+                tags: set_tags,
+                add: add_tags,
+                remove: remove_tags,
+                sync: None,
+            };
+            match self.update_member_tags(params).await {
+                Ok(outcome) => Some(outcome),
+                Err(err) => return mcp::err(err.code, err.detail),
+            }
+        } else {
+            None
+        };
+
+        let tag_filter = str_arg(args, "tag")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let include_self = bool_arg(args, "include_self").unwrap_or(false);
+
         let rows = if let Some(pid) = filter_project {
             sqlx::query(
                 "SELECT fingerprint, display_name, role, trust_state, os_arch, github_username,
-                        project_id
+                        project_id, paired_at, last_seen_at
                  FROM peers WHERE project_id = ? ORDER BY fingerprint",
             )
             .bind(pid)
@@ -1168,87 +1910,344 @@ impl Node {
         } else {
             sqlx::query(
                 "SELECT fingerprint, display_name, role, trust_state, os_arch, github_username,
-                        project_id
+                        project_id, paired_at, last_seen_at
                  FROM peers ORDER BY fingerprint",
             )
             .fetch_all(self.store.pool())
             .await
         };
-        match rows {
-            Ok(rows) => {
-                use sqlx::Row;
-                let online = self.peers_online();
-                let online_sessions: HashSet<(String, String)> =
-                    self.online_sessions().into_iter().collect();
-                let now = peerpact_store::now_ms();
-                let mut peers = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let fingerprint: String = match row.try_get("fingerprint") {
-                        Ok(value) => value,
-                        Err(err) => return store_error(StoreError::Sqlx(err)),
-                    };
-                    let display_name: String = row.try_get("display_name").unwrap_or_default();
-                    let role: String = row.try_get("role").unwrap_or_default();
-                    let trust_state: String = row.try_get("trust_state").unwrap_or_default();
-                    let os_arch: String = row.try_get("os_arch").unwrap_or_default();
-                    let github_username: Option<String> = row.try_get("github_username").ok();
-                    let project_id: String = row.try_get("project_id").unwrap_or_default();
-                    // A row can exist while the peer is offline: the pin outlives the
-                    // session, so `online` is a property of the process, not the table.
-                    let is_online =
-                        online_sessions.contains(&(fingerprint.clone(), project_id.clone()));
-                    let activity_state = if !is_online {
-                        "offline"
-                    } else {
-                        let has_active_task: Option<i64> = sqlx::query_scalar(
-                            "SELECT 1 FROM tasks
-                             WHERE project_id = ? AND assignee_fp = ? AND state = 'active'
-                             LIMIT 1",
-                        )
-                        .bind(&project_id)
-                        .bind(&fingerprint)
-                        .fetch_optional(self.store.pool())
-                        .await
-                        .ok()
-                        .flatten();
-                        let has_live_lease: Option<i64> = if has_active_task.is_some() {
-                            None
-                        } else {
-                            sqlx::query_scalar(
-                                "SELECT 1 FROM file_leases
-                                 WHERE project_id = ? AND holder_fp = ? AND expires_at > ?
-                                 LIMIT 1",
-                            )
-                            .bind(&project_id)
-                            .bind(&fingerprint)
-                            .bind(now)
-                            .fetch_optional(self.store.pool())
-                            .await
-                            .ok()
-                            .flatten()
-                        };
-                        if has_active_task.is_some() || has_live_lease.is_some() {
-                            "working"
-                        } else {
-                            "waiting"
-                        }
-                    };
-                    peers.push(json!({
-                        "fingerprint": fingerprint,
-                        "display_name": display_name,
-                        "role": role,
-                        "trust_state": trust_state,
-                        "os_arch": os_arch,
-                        "github_username": github_username,
-                        "project_id": project_id,
-                        "online": is_online,
-                        "activity_state": activity_state,
-                    }));
+
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => return store_error(StoreError::Sqlx(err)),
+        };
+
+        let online = self.peers_online();
+        let online_sessions: HashSet<(String, String)> = self
+            .online_sessions()
+            .into_iter()
+            .map(|(fp, pid)| (fp.to_ascii_lowercase(), pid))
+            .collect();
+        let now = peerpact_store::now_ms();
+        let stall_cutoff = now.saturating_sub(crate::workflow::STALL_IDLE_MS);
+
+        let all_peer_tags = crate::member_tags::load_all_peer_member_tags(&self.store)
+            .await
+            .unwrap_or_default();
+        let endpoint_map: HashMap<String, String> = self
+            .list_peer_endpoints()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(fp, ep)| (fp.to_ascii_lowercase(), ep))
+            .collect();
+
+        let mut active_tasks_by_key: HashMap<(String, String), usize> = HashMap::new();
+        let mut stalled_by_key: HashMap<(String, String), bool> = HashMap::new();
+        if let Ok(task_rows) = if let Some(pid) = filter_project {
+            sqlx::query(
+                "SELECT project_id, assignee_fp, state, updated_at FROM tasks WHERE project_id = ?",
+            )
+            .bind(pid)
+            .fetch_all(self.store.pool())
+            .await
+        } else {
+            sqlx::query("SELECT project_id, assignee_fp, state, updated_at FROM tasks")
+                .fetch_all(self.store.pool())
+                .await
+        } {
+            for r in task_rows {
+                let pid: String = r.try_get("project_id").unwrap_or_default();
+                let assignee: Option<String> = r.try_get("assignee_fp").ok().flatten();
+                let st: String = r.try_get("state").unwrap_or_default();
+                let updated_at: i64 = r.try_get("updated_at").unwrap_or(0);
+                if let Some(fp) = assignee {
+                    let key = (pid, fp.to_ascii_lowercase());
+                    if st == "active" {
+                        *active_tasks_by_key.entry(key.clone()).or_insert(0) += 1;
+                    }
+                    if matches!(st.as_str(), "proposed" | "accepted" | "active" | "blocked")
+                        && updated_at < stall_cutoff
+                    {
+                        stalled_by_key.insert(key, true);
+                    }
                 }
-                mcp::ok(json!({"peers": peers, "peers_online": online}))
             }
-            Err(err) => store_error(StoreError::Sqlx(err)),
         }
+
+        let mut active_leases_by_key: HashMap<(String, String), usize> = HashMap::new();
+        if let Ok(lease_rows) = if let Some(pid) = filter_project {
+            sqlx::query(
+                "SELECT project_id, holder_fp FROM file_leases WHERE project_id = ? AND expires_at > ?",
+            )
+            .bind(pid)
+            .bind(now)
+            .fetch_all(self.store.pool())
+            .await
+        } else {
+            sqlx::query("SELECT project_id, holder_fp FROM file_leases WHERE expires_at > ?")
+                .bind(now)
+                .fetch_all(self.store.pool())
+                .await
+        } {
+            for r in lease_rows {
+                let pid: String = r.try_get("project_id").unwrap_or_default();
+                let fp: String = r.try_get("holder_fp").unwrap_or_default();
+                *active_leases_by_key
+                    .entry((pid, fp.to_ascii_lowercase()))
+                    .or_insert(0) += 1;
+            }
+        }
+
+        let mut outbox_by_key: HashMap<(String, String), usize> = HashMap::new();
+        if let Ok(outbox_rows) = if let Some(pid) = filter_project {
+            sqlx::query(
+                "SELECT project_id, peer_fp, COUNT(*) AS cnt FROM outbox
+                 WHERE project_id = ? AND acked_at IS NULL AND peer_fp IS NOT NULL
+                 GROUP BY project_id, peer_fp",
+            )
+            .bind(pid)
+            .fetch_all(self.store.pool())
+            .await
+        } else {
+            sqlx::query(
+                "SELECT project_id, peer_fp, COUNT(*) AS cnt FROM outbox
+                 WHERE acked_at IS NULL AND peer_fp IS NOT NULL
+                 GROUP BY project_id, peer_fp",
+            )
+            .fetch_all(self.store.pool())
+            .await
+        } {
+            for r in outbox_rows {
+                let pid: String = r.try_get("project_id").unwrap_or_default();
+                let fp: String = r.try_get("peer_fp").unwrap_or_default();
+                let cnt: i64 = r.try_get("cnt").unwrap_or(0);
+                *outbox_by_key
+                    .entry((pid, fp.to_ascii_lowercase()))
+                    .or_insert(0) += usize::try_from(cnt.max(0)).unwrap_or(0);
+            }
+        }
+
+        let mut channels_by_key: HashMap<(String, String), Vec<String>> = HashMap::new();
+        if let Ok(ch_rows) = if let Some(pid) = filter_project {
+            sqlx::query(
+                "SELECT DISTINCT project_id, author_fp, channel_id FROM messages
+                 WHERE project_id = ? ORDER BY channel_id",
+            )
+            .bind(pid)
+            .fetch_all(self.store.pool())
+            .await
+        } else {
+            sqlx::query(
+                "SELECT DISTINCT project_id, author_fp, channel_id FROM messages ORDER BY channel_id",
+            )
+            .fetch_all(self.store.pool())
+            .await
+        } {
+            for r in ch_rows {
+                let pid: String = r.try_get("project_id").unwrap_or_default();
+                let fp: String = r.try_get("author_fp").unwrap_or_default();
+                let ch_id: String = r.try_get("channel_id").unwrap_or_default();
+                let bare = ch_id
+                    .strip_prefix(&format!("{pid}:"))
+                    .unwrap_or(&ch_id)
+                    .to_owned();
+                if !bare.is_empty() {
+                    let list = channels_by_key
+                        .entry((pid, fp.to_ascii_lowercase()))
+                        .or_default();
+                    if !list.contains(&bare) {
+                        list.push(bare);
+                    }
+                }
+            }
+        }
+
+        let mut peers = Vec::with_capacity(rows.len());
+        for row in rows {
+            let fingerprint: String = match row.try_get("fingerprint") {
+                Ok(value) => value,
+                Err(err) => return store_error(StoreError::Sqlx(err)),
+            };
+            let display_name: String = row.try_get("display_name").unwrap_or_default();
+            let role: String = row.try_get("role").unwrap_or_default();
+            let trust_state: String = row.try_get("trust_state").unwrap_or_default();
+            let os_arch: String = row.try_get("os_arch").unwrap_or_default();
+            let github_username: Option<String> = row.try_get("github_username").ok().flatten();
+            let project_id: String = row.try_get("project_id").unwrap_or_default();
+            let paired_at: i64 = row.try_get("paired_at").unwrap_or(0);
+            let db_last_seen: Option<i64> = row.try_get("last_seen_at").ok().flatten();
+
+            let fp_low = fingerprint.to_ascii_lowercase();
+            let proj_fp = (project_id.clone(), fp_low.clone());
+            let tag_rec = all_peer_tags.get(&proj_fp).cloned().unwrap_or_default();
+            let merged_tags =
+                crate::member_tags::merge_member_tags(&tag_rec.self_tags, &tag_rec.local_tags);
+            if let Some(ref want_tag) = tag_filter {
+                if !merged_tags.iter().any(|t| t == want_tag) {
+                    continue;
+                }
+            }
+
+            let is_online = online_sessions.contains(&(fp_low.clone(), project_id.clone()));
+            let active_tasks_count = active_tasks_by_key.get(&proj_fp).copied().unwrap_or(0);
+            let active_leases_count = active_leases_by_key.get(&proj_fp).copied().unwrap_or(0);
+            let outbox_pending = outbox_by_key.get(&proj_fp).copied().unwrap_or(0);
+            let stalled = stalled_by_key.get(&proj_fp).copied().unwrap_or(false);
+            let activity_state = if !is_online {
+                "offline"
+            } else if active_tasks_count > 0 || active_leases_count > 0 {
+                "working"
+            } else {
+                "waiting"
+            };
+            let endpoint = endpoint_map.get(&fp_low).cloned();
+            let channels = channels_by_key.get(&proj_fp).cloned().unwrap_or_default();
+            let transport_path = self.peer_transport_path(&project_id, &fingerprint);
+            let mem_seen = self.mem_last_seen_at(&project_id, &fingerprint);
+            let last_seen_at = match (db_last_seen, mem_seen) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            peers.push(json!({
+                "fingerprint": fingerprint,
+                "display_name": display_name,
+                "role": role,
+                "trust_state": trust_state,
+                "os_arch": os_arch,
+                "github_username": github_username,
+                "project_id": project_id,
+                "online": is_online,
+                "activity_state": activity_state,
+                "tags": merged_tags,
+                "self_tags": tag_rec.self_tags,
+                "local_tags": tag_rec.local_tags,
+                "paired_at": paired_at,
+                "last_seen_at": last_seen_at,
+                "endpoint": endpoint,
+                "channels": channels,
+                "outbox_pending": outbox_pending,
+                "active_tasks_count": active_tasks_count,
+                "active_leases_count": active_leases_count,
+                "transport_path": transport_path,
+                "stalled": stalled,
+            }));
+        }
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("peers".to_owned(), Value::Array(peers));
+        payload.insert("peers_online".to_owned(), json!(online));
+        if let Some(updated) = updated_outcome {
+            payload.insert(
+                "updated".to_owned(),
+                serde_json::to_value(updated).unwrap_or(Value::Null),
+            );
+        }
+        if include_self {
+            let self_project = filter_project
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.active_project());
+            let self_low = self.device_fp.to_ascii_lowercase();
+            let self_tags = crate::member_tags::load_local_member_tags(&self.store, &self_project)
+                .await
+                .map(|r| r.tags)
+                .unwrap_or_default();
+            let mut self_ch_set: std::collections::BTreeSet<String> = channels_by_key
+                .get(&(self_project.clone(), self_low.clone()))
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            if let Ok(sub_rows_raw) = sqlx::query(
+                "SELECT k, v FROM local_device WHERE k LIKE 'channel_sub.%' OR k LIKE 'channel_sub_v2.%'",
+            )
+            .fetch_all(self.store.pool())
+            .await
+            {
+                let sub_rows: Vec<(String, String)> = sub_rows_raw
+                    .into_iter()
+                    .filter_map(|r| {
+                        let k = r.try_get::<String, _>("k").ok()?;
+                        let v = r.try_get::<String, _>("v").ok()?;
+                        Some((k, v))
+                    })
+                    .collect();
+                let raw_channel_pairs: Vec<(String, String)> =
+                    sqlx::query("SELECT project_id, name FROM channels")
+                        .fetch_all(self.store.pool())
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|r| {
+                            let pid = r.try_get::<String, _>("project_id").ok()?;
+                            let name = r.try_get::<String, _>("name").ok()?;
+                            Some((pid, name))
+                        })
+                        .collect();
+                let db_known_projects: Vec<String> =
+                    sqlx::query_scalar::<_, String>("SELECT project_id FROM projects")
+                        .fetch_all(self.store.pool())
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|pid| !pid.trim().is_empty())
+                        .collect();
+                let legacy_tails: Vec<&str> = sub_rows
+                    .iter()
+                    .filter_map(|(k, _)| k.strip_prefix("channel_sub."))
+                    .collect();
+                let channel_pairs = crate::graph::augment_channel_pairs_from_known_projects(
+                    &raw_channel_pairs,
+                    &db_known_projects,
+                    &legacy_tails,
+                );
+                let mut known_projects = db_known_projects;
+                if !self_project.is_empty() && !known_projects.contains(&self_project) {
+                    known_projects.push(self_project.clone());
+                }
+                self_ch_set.extend(crate::graph::resolve_subscribed_channels(
+                    &sub_rows,
+                    &channel_pairs,
+                    &known_projects,
+                    Some(&self_project),
+                ));
+            }
+            let self_key = (self_project.clone(), self_low);
+            let self_active_tasks = active_tasks_by_key.get(&self_key).copied().unwrap_or(0);
+            let self_active_leases = active_leases_by_key.get(&self_key).copied().unwrap_or(0);
+            let self_stalled = stalled_by_key.get(&self_key).copied().unwrap_or(false);
+            let self_activity = if self_active_tasks > 0 || self_active_leases > 0 {
+                "working"
+            } else {
+                "waiting"
+            };
+            let (ts_state, _) = self.transport_state();
+            payload.insert(
+                "self_node".to_owned(),
+                json!({
+                    "fingerprint": self.device_fp,
+                    "display_name": self.local_display_name().await.unwrap_or_else(|| self.device_fp.clone()),
+                    "role": self.local_role_for_project(&self_project).await,
+                    "os_arch": host_os_arch(),
+                    "github_username": self.local_github_username().await,
+                    "project_id": self_project,
+                    "tags": self_tags,
+                    "channels": self_ch_set.into_iter().collect::<Vec<_>>(),
+                    "transport_state": transport_name(ts_state),
+                    "listening": self.is_listening(),
+                    "workspace_root": self.workspace_root().map(|p| p.display().to_string()),
+                    "activity_state": self_activity,
+                    "outbox_pending": 0,
+                    "active_tasks_count": self_active_tasks,
+                    "active_leases_count": self_active_leases,
+                    "stalled": self_stalled,
+                }),
+            );
+        }
+        mcp::ok(Value::Object(payload))
     }
 
     async fn board_post(&self, args: &Value) -> Value {
@@ -1332,18 +2331,7 @@ impl Node {
             }
         }
 
-        if let Err(err) = self
-            .store
-            .upsert_project(&project_id, &project_id, None)
-            .await
-        {
-            return store_error(err);
-        }
-        if let Err(err) = self
-            .store
-            .ensure_channel(&channel_id, &project_id, &channel)
-            .await
-        {
+        if let Err(err) = self.ensure_project_and_channel(&project_id, &channel).await {
             return store_error(err);
         }
 
@@ -1375,6 +2363,9 @@ impl Node {
         }
         if let Some(ref tid) = thread_id {
             body_obj.insert("thread_id".to_owned(), json!(tid));
+        }
+        if let Some(ref target_fp) = to {
+            body_obj.insert("to_fp".to_owned(), json!(target_fp));
         }
         let body = Value::Object(body_obj).to_string();
         let msg_id = format!("{}-{}-{seq}", self.device_fp, peerpact_store::now_ms());
@@ -1755,8 +2746,15 @@ impl Node {
         if let Err(code) = self.kill_switch.guard() {
             return mcp::err(code, "kill switch is engaged");
         }
-        let project_id = str_arg(args, "project_id").unwrap_or("default").to_owned();
-        let channel = str_arg(args, "channel").unwrap_or_default().to_owned();
+        let project_id = str_arg(args, "project_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let channel = str_arg(args, "channel")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
         if channel.is_empty() {
             return mcp::err(ErrorCode::ConsentRequired, "channel is required");
         }
@@ -1772,25 +2770,198 @@ impl Node {
                 );
             }
         };
+
+        let raw_tail = format!("{project_id}.{channel}");
+        let sub_key = format!("channel_sub.{raw_tail}");
+        let sub_key_v2 = crate::graph::format_channel_sub_v2_key(&project_id, &channel);
         let channel_id = format!("{project_id}:{channel}");
-        if let Err(err) = self
-            .store
-            .upsert_project(&project_id, &project_id, None)
-            .await
-        {
-            return store_error(err);
+
+        let mut conn = match self.store.pool().acquire().await {
+            Ok(c) => c,
+            Err(err) => return store_error(StoreError::from(err)),
+        };
+        if let Err(err) = sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await {
+            return store_error(StoreError::from(err));
         }
-        if let Err(err) = self
-            .store
-            .ensure_channel(&channel_id, &project_id, &channel)
-            .await
-        {
-            return store_error(err);
+
+        let tx_res: Result<(), StoreError> = async {
+            use sqlx::Row;
+
+            let existing_legacy: Option<String> =
+                sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                    .bind(&sub_key)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+
+            let v2_keys: Vec<String> =
+                sqlx::query_scalar("SELECT k FROM local_device WHERE k LIKE 'channel_sub_v2.%'")
+                    .fetch_all(&mut *conn)
+                    .await?;
+            let mut self_v2_existed = false;
+            let mut has_v2_collision = false;
+            for k in &v2_keys {
+                if let Some((owner, ch)) = crate::graph::parse_channel_sub_v2_key(k) {
+                    if owner == project_id && ch == channel {
+                        self_v2_existed = true;
+                    } else if format!("{owner}.{ch}") == raw_tail {
+                        has_v2_collision = true;
+                    }
+                }
+            }
+            let any_v2_claims_raw_tail = self_v2_existed || has_v2_collision;
+
+            let ch_rows = sqlx::query("SELECT project_id, name FROM channels")
+                .fetch_all(&mut *conn)
+                .await?;
+            let raw_channel_pairs: Vec<(String, String)> = ch_rows
+                .into_iter()
+                .filter_map(|r| {
+                    let pid = r.try_get::<String, _>("project_id").ok()?;
+                    let name = r.try_get::<String, _>("name").ok()?;
+                    Some((pid, name))
+                })
+                .collect();
+            let db_known_projects: Vec<String> =
+                sqlx::query_scalar::<_, String>("SELECT project_id FROM projects")
+                    .fetch_all(&mut *conn)
+                    .await?
+                    .into_iter()
+                    .filter(|pid| !pid.trim().is_empty())
+                    .collect();
+            let channel_pairs = crate::graph::augment_channel_pairs_from_known_projects(
+                &raw_channel_pairs,
+                &db_known_projects,
+                &[raw_tail.as_str()],
+            );
+            let mut known_projects = db_known_projects.clone();
+            if !known_projects.iter().any(|p| p.trim() == project_id) {
+                known_projects.push(project_id.clone());
+            }
+
+            let has_schema_collision = channel_pairs.iter().any(|(pid, ch)| {
+                let pid_t = pid.trim();
+                let ch_t = ch.trim();
+                !pid_t.is_empty()
+                    && !ch_t.is_empty()
+                    && format!("{pid_t}.{ch_t}") == raw_tail
+                    && (pid_t != project_id || ch_t != channel)
+            }) || db_known_projects.iter().any(|pid| {
+                let pid_t = pid.trim();
+                !pid_t.is_empty()
+                    && pid_t != project_id
+                    && raw_tail
+                        .strip_prefix(pid_t)
+                        .and_then(|s| s.strip_prefix('.'))
+                        .is_some_and(|ch| !ch.trim().is_empty())
+            });
+
+            if let Some(ref legacy_val) = existing_legacy {
+                if !any_v2_claims_raw_tail {
+                    if let Some((legacy_owner, legacy_ch)) =
+                        crate::graph::resolve_legacy_channel_sub_owner(
+                            &raw_tail,
+                            &channel_pairs,
+                            &known_projects,
+                            false,
+                        )
+                    {
+                        if legacy_owner != project_id || legacy_ch != channel {
+                            let owner_v2 =
+                                crate::graph::format_channel_sub_v2_key(&legacy_owner, &legacy_ch);
+                            sqlx::query(
+                                "INSERT INTO local_device (k, v) VALUES (?, ?)
+                                 ON CONFLICT(k) DO NOTHING",
+                            )
+                            .bind(owner_v2)
+                            .bind(legacy_val.as_str())
+                            .execute(&mut *conn)
+                            .await?;
+                        }
+                    }
+                }
+            }
+
+            preserve_channel_less_project_legacy_subs_tx(
+                &mut conn,
+                &project_id,
+                Some(&channel),
+                &raw_channel_pairs,
+                &db_known_projects,
+                &v2_keys,
+            )
+            .await?;
+
+            let now = peerpact_store::now_ms();
+            sqlx::query(
+                "INSERT INTO projects (project_id, name, repo_url, last_seq, created_at, updated_at)
+                 VALUES (?, ?, NULL, 0, ?, ?)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                   name = excluded.name,
+                   repo_url = excluded.repo_url,
+                   updated_at = excluded.updated_at",
+            )
+            .bind(&project_id)
+            .bind(&project_id)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "INSERT INTO channels (channel_id, project_id, name, created_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(project_id, name) DO NOTHING",
+            )
+            .bind(&channel_id)
+            .bind(&project_id)
+            .bind(&channel)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO local_device (k, v) VALUES (?, ?)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            )
+            .bind(&sub_key_v2)
+            .bind(sub_state)
+            .execute(&mut *conn)
+            .await?;
+
+            if !has_v2_collision && !has_schema_collision {
+                sqlx::query(
+                    "INSERT INTO local_device (k, v) VALUES (?, ?)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                )
+                .bind(&sub_key)
+                .bind(sub_state)
+                .execute(&mut *conn)
+                .await?;
+            } else if existing_legacy.is_some()
+                && self_v2_existed
+                && !has_v2_collision
+                && has_schema_collision
+            {
+                sqlx::query("DELETE FROM local_device WHERE k = ?")
+                    .bind(&sub_key)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            Ok(())
         }
-        let sub_key = format!("channel_sub.{project_id}.{channel}");
-        if let Err(err) = self.store.set_local(&sub_key, sub_state).await {
-            return store_error(err);
+        .await;
+
+        match tx_res {
+            Ok(()) => {
+                if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                    return store_error(StoreError::from(err));
+                }
+            }
+            Err(err) => {
+                sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
+                return store_error(err);
+            }
         }
+
         mcp::ok(json!({
             "channel": channel,
             "project_id": project_id,
@@ -2098,13 +3269,17 @@ impl Node {
             let mentions = target_fp
                 .map(|fp| vec![format!("@{fp}")])
                 .unwrap_or_default();
+            let author_name = self
+                .local_display_name()
+                .await
+                .unwrap_or_else(|| self.device_fp.clone());
             let ev = Event {
                 seq: self.events.allocate_seq(),
                 project_id: project_id.to_owned(),
                 channel_id: format!("{project_id}:tasks"),
                 kind: "task.ready".to_owned(),
                 author_fp: self.device_fp.clone(),
-                author_name: self.device_fp.clone(),
+                author_name,
                 body: format!("task {dep_task_id} ({title}) is ready (dependencies verified)"),
                 received_at: peerpact_store::now_ms(),
                 mentions,
@@ -3889,6 +5064,277 @@ impl Node {
         Ok(p.to_path_buf())
     }
 
+    pub(crate) async fn ensure_project_and_channel(
+        &self,
+        project_id: &str,
+        channel: &str,
+    ) -> Result<(), StoreError> {
+        let legacy_key = format!("channel_sub.{project_id}.{channel}");
+        let has_legacy = self.store.get_local(&legacy_key).await?.is_some();
+        let prefix_dot = format!("channel_sub.{project_id}.");
+        let prefix_slash = format!("channel_sub.{project_id}/");
+        let needs_zero_to_one_migration = if has_legacy {
+            false
+        } else {
+            let has_prefix_legacy: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM local_device WHERE k > ? AND k < ? LIMIT 1")
+                    .bind(&prefix_dot)
+                    .bind(&prefix_slash)
+                    .fetch_optional(self.store.pool())
+                    .await?;
+            if has_prefix_legacy.is_some() {
+                let existing_ch: Option<i64> =
+                    sqlx::query_scalar("SELECT 1 FROM channels WHERE project_id = ? LIMIT 1")
+                        .bind(project_id)
+                        .fetch_optional(self.store.pool())
+                        .await?;
+                existing_ch.is_none()
+            } else {
+                false
+            }
+        };
+        let channel_id = format!("{project_id}:{channel}");
+        if !has_legacy && !needs_zero_to_one_migration {
+            self.store
+                .upsert_project(project_id, project_id, None)
+                .await?;
+            self.store
+                .ensure_channel(&channel_id, project_id, channel)
+                .await?;
+            return Ok(());
+        }
+
+        let raw_tail = format!("{project_id}.{channel}");
+        let mut conn = self.store.pool().acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let tx_res: Result<(), StoreError> = async {
+            use sqlx::Row;
+
+            let v2_keys = sqlx::query_scalar::<_, String>(
+                "SELECT k FROM local_device WHERE k LIKE 'channel_sub_v2.%'",
+            )
+            .fetch_all(&mut *conn)
+            .await?;
+            let ch_rows = sqlx::query("SELECT project_id, name FROM channels")
+                .fetch_all(&mut *conn)
+                .await?;
+            let raw_channel_pairs: Vec<(String, String)> = ch_rows
+                .into_iter()
+                .filter_map(|r| {
+                    let pid = r.try_get::<String, _>("project_id").ok()?;
+                    let name = r.try_get::<String, _>("name").ok()?;
+                    Some((pid, name))
+                })
+                .collect();
+            let db_known_projects: Vec<String> =
+                sqlx::query_scalar::<_, String>("SELECT project_id FROM projects")
+                    .fetch_all(&mut *conn)
+                    .await?
+                    .into_iter()
+                    .filter(|pid| !pid.trim().is_empty())
+                    .collect();
+
+            let legacy_val: Option<String> =
+                sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                    .bind(&legacy_key)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if let Some(val) = legacy_val {
+                let has_v2 = v2_keys.iter().any(|k| {
+                    crate::graph::parse_channel_sub_v2_key(k)
+                        .is_some_and(|(owner, ch)| format!("{owner}.{ch}") == raw_tail)
+                });
+                if !has_v2 {
+                    let channel_pairs = crate::graph::augment_channel_pairs_from_known_projects(
+                        &raw_channel_pairs,
+                        &db_known_projects,
+                        &[raw_tail.as_str()],
+                    );
+                    let mut known_projects = db_known_projects.clone();
+                    if !known_projects.iter().any(|pid| pid.trim() == project_id) {
+                        known_projects.push(project_id.to_owned());
+                    }
+                    if let Some((owner, ch)) = crate::graph::resolve_legacy_channel_sub_owner(
+                        &raw_tail,
+                        &channel_pairs,
+                        &known_projects,
+                        false,
+                    ) {
+                        if owner != project_id || ch != channel {
+                            let owner_v2 = crate::graph::format_channel_sub_v2_key(&owner, &ch);
+                            sqlx::query(
+                                "INSERT INTO local_device (k, v) VALUES (?, ?)
+                                 ON CONFLICT(k) DO NOTHING",
+                            )
+                            .bind(owner_v2)
+                            .bind(val)
+                            .execute(&mut *conn)
+                            .await?;
+                        }
+                    }
+                }
+            }
+
+            preserve_channel_less_project_legacy_subs_tx(
+                &mut conn,
+                project_id,
+                None,
+                &raw_channel_pairs,
+                &db_known_projects,
+                &v2_keys,
+            )
+            .await?;
+
+            let now = peerpact_store::now_ms();
+            sqlx::query(
+                "INSERT INTO projects (project_id, name, repo_url, last_seq, created_at, updated_at)
+                 VALUES (?, ?, NULL, 0, ?, ?)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                   name = excluded.name,
+                   repo_url = excluded.repo_url,
+                   updated_at = excluded.updated_at",
+            )
+            .bind(project_id)
+            .bind(project_id)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "INSERT INTO channels (channel_id, project_id, name, created_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(project_id, name) DO NOTHING",
+            )
+            .bind(&channel_id)
+            .bind(project_id)
+            .bind(channel)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+            Ok(())
+        }
+        .await;
+        match tx_res {
+            Ok(()) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(())
+            }
+            Err(err) => {
+                sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn live_peer_session_status(&self, peer_fp: &str) -> Option<LiveSessionStatus> {
+        let state = self.peer.state.lock().ok()?;
+        let s = state.find_session(peer_fp)?;
+        let (send_counter, recv_counter) = s.session.as_ref().map_or((0, 0), |sess| {
+            let snap = sess.snapshot();
+            (snap.send_counter, snap.recv_counter)
+        });
+        Some(LiveSessionStatus {
+            identity: s.identity.clone(),
+            project_id: s.project_id.clone(),
+            revoked: s.state == SessionState::Revoked,
+            has_session: s.session.is_some(),
+            send_counter,
+            recv_counter,
+            has_previous: !s.previous_sessions.is_empty(),
+        })
+    }
+
+    fn build_candidate_sessions_from_specs(
+        &self,
+        peer: &PublicIdentity,
+        specs: &[PersistedCandidateSpec],
+    ) -> Vec<CandidateSession> {
+        let own_fp = self.identity.fingerprint();
+        let peer_fp = peer.fingerprint;
+        let mut out = Vec::new();
+        for spec in specs.iter().take(crate::manual_auth::MAX_EXPORT_SALTS) {
+            let Some(effective_salt) = crate::manual_auth::derive_effective_salt_from_hex(
+                &own_fp,
+                &peer_fp,
+                &spec.peer_salt_hex,
+                spec.own_salt_hex.as_deref(),
+            ) else {
+                continue;
+            };
+            let Ok(sess) = Session::establish_salted_static(&self.identity, peer, &effective_salt)
+            else {
+                continue;
+            };
+            let sess = if spec.send_counter > 0 {
+                let mut snap = sess.snapshot();
+                snap.send_counter = spec.send_counter;
+                Session::from_snapshot(&snap)
+            } else {
+                sess
+            };
+            out.push(CandidateSession {
+                session: sess,
+                spec: spec.clone(),
+            });
+        }
+        out
+    }
+
+    fn alloc_prev_session_id(&self) -> u64 {
+        self.peer
+            .next_prev_session_id
+            .fetch_add(1, Ordering::SeqCst)
+            + 1
+    }
+
+    pub(crate) fn set_peer_candidates(&self, peer_fp: &str, candidates: Vec<CandidateSession>) {
+        let Ok(mut state) = self.peer.state.lock() else {
+            return;
+        };
+        let Some(session) = state.find_session_mut(peer_fp) else {
+            return;
+        };
+        session.candidate_sessions = dedup_candidates(candidates, true);
+    }
+
+    pub(crate) fn prepend_peer_candidates(
+        &self,
+        peer_fp: &str,
+        mut new_candidates: Vec<CandidateSession>,
+    ) {
+        if new_candidates.is_empty() {
+            return;
+        }
+        let Ok(mut state) = self.peer.state.lock() else {
+            return;
+        };
+        let Some(session) = state.find_session_mut(peer_fp) else {
+            return;
+        };
+        let existing = std::mem::take(&mut session.candidate_sessions);
+        new_candidates.extend(existing);
+        session.candidate_sessions = dedup_candidates(new_candidates, true);
+    }
+
+    pub(crate) fn append_peer_candidates(
+        &self,
+        peer_fp: &str,
+        new_candidates: Vec<CandidateSession>,
+    ) {
+        if new_candidates.is_empty() {
+            return;
+        }
+        let Ok(mut state) = self.peer.state.lock() else {
+            return;
+        };
+        let Some(session) = state.find_session_mut(peer_fp) else {
+            return;
+        };
+        let mut combined = std::mem::take(&mut session.candidate_sessions);
+        combined.extend(new_candidates);
+        session.candidate_sessions = dedup_candidates(combined, false);
+    }
+
     /// Install a session for `peer`, replacing any previous one.
     ///
     /// Replacing rather than refusing is deliberate: a re-pair after a revoke must
@@ -3903,7 +5349,8 @@ impl Node {
         self.install_persisted_session(peer, project_id, role, session);
     }
 
-    /// Install an established session for `peer` in memory.
+    /// Install an established session for `peer` in memory, clearing any
+    /// rotated previous-session history.
     ///
     /// Call [`Self::save_peer_session`] afterward when durable counter
     /// persistence across restarts is required.
@@ -3914,19 +5361,250 @@ impl Node {
         role: &str,
         session: Session,
     ) {
-        let Ok(mut state) = self.peer.state.lock() else {
-            return;
-        };
-        state.sessions.insert(
-            peer.fingerprint.to_hex(),
-            PeerSession {
-                identity: peer.clone(),
-                role: role.to_owned(),
-                project_id: project_id.to_owned(),
-                session: Some(session),
-                state: SessionState::Established,
-            },
+        self.install_persisted_session_with_previous(peer, project_id, role, session, &[]);
+    }
+
+    pub(crate) fn install_persisted_session_with_previous(
+        &self,
+        peer: &PublicIdentity,
+        project_id: &str,
+        role: &str,
+        session: Session,
+        previous_snapshots: &[PersistedPreviousSnapshot],
+    ) {
+        self.install_persisted_session_full(
+            peer,
+            project_id,
+            role,
+            session,
+            previous_snapshots,
+            0,
+            &[],
+            None,
+            None,
+            false,
+            &[],
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_persisted_session_full(
+        &self,
+        peer: &PublicIdentity,
+        project_id: &str,
+        role: &str,
+        session: Session,
+        previous_snapshots: &[PersistedPreviousSnapshot],
+        session_epoch: u64,
+        candidate_specs: &[PersistedCandidateSpec],
+        unconfirmed_candidate_spec: Option<PersistedCandidateSpec>,
+        probe_rollback: Option<PersistedProbeRollback>,
+        rotated_by_reply: bool,
+        persisted_pending_reseal: &[SessionSnapshot],
+    ) {
+        let now = peerpact_store::now_ms();
+        let mut previous_sessions: Vec<PreviousSession> = previous_snapshots
+            .iter()
+            .filter(|p| p.grace_until_ms.is_none_or(|until| until > now))
+            .map(|p| PreviousSession {
+                session: Session::from_snapshot(&p.snapshot),
+                grace_until_ms: p.grace_until_ms,
+                prev_id: self.alloc_prev_session_id(),
+                prev_hello_ignored: false,
+            })
+            .collect();
+        if previous_sessions.len() > MAX_PREVIOUS_SESSIONS {
+            let excess = previous_sessions.len() - MAX_PREVIOUS_SESSIONS;
+            previous_sessions.drain(..excess);
+        }
+        let candidate_sessions = self.build_candidate_sessions_from_specs(peer, candidate_specs);
+        let peer_hex = peer.fingerprint.to_hex();
+        {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return;
+            };
+            let existing_keys: Vec<String> = state
+                .sessions
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(&peer_hex))
+                .cloned()
+                .collect();
+            let mut next_epoch = session_epoch;
+            let mut pending_reseal = Vec::new();
+            for snap in persisted_pending_reseal {
+                push_unique_reseal_snapshot(&mut pending_reseal, snap.clone());
+            }
+            let mut purge_revoked = false;
+            for old_key in existing_keys {
+                if let Some(old) = state.sessions.remove(&old_key) {
+                    next_epoch = next_epoch.max(old.session_epoch.saturating_add(1));
+                    if old.state == SessionState::Revoked {
+                        purge_revoked = true;
+                    } else if old.state == SessionState::Established && old.project_id == project_id
+                    {
+                        for snap in old.pending_outbox_reseal_snapshots {
+                            push_unique_reseal_snapshot(&mut pending_reseal, snap);
+                        }
+                        if let Some(ref s) = old.session {
+                            push_unique_reseal_snapshot(&mut pending_reseal, s.snapshot());
+                        }
+                        if let Some(ref rb) = old.probe_rollback {
+                            push_unique_reseal_snapshot(&mut pending_reseal, rb.snapshot.clone());
+                        }
+                        for prev in &old.previous_sessions {
+                            push_unique_reseal_snapshot(
+                                &mut pending_reseal,
+                                prev.session.snapshot(),
+                            );
+                        }
+                    }
+                    if old.pending_outbox_purge_revoked {
+                        purge_revoked = true;
+                    }
+                }
+            }
+            state.sessions.insert(
+                peer_hex,
+                PeerSession {
+                    identity: peer.clone(),
+                    role: role.to_owned(),
+                    project_id: project_id.to_owned(),
+                    session: Some(session),
+                    previous_sessions,
+                    candidate_sessions,
+                    session_epoch: next_epoch,
+                    unconfirmed_candidate_spec,
+                    probe_rollback,
+                    rotated_by_reply,
+                    pending_outbox_reseal_snapshots: pending_reseal,
+                    pending_outbox_purge_revoked: purge_revoked,
+                    state: SessionState::Established,
+                },
+            );
+        }
+        self.notify_relay_projects();
+    }
+
+    pub(crate) fn update_established_peer_metadata(
+        &self,
+        peer: &PublicIdentity,
+        project_id: &str,
+        role: &str,
+    ) -> bool {
+        let peer_hex = peer.fingerprint.to_hex();
+        let updated = {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return false;
+            };
+            if let Some(existing) = state.find_session_mut(&peer_hex) {
+                if existing.state == SessionState::Established
+                    && existing.project_id == project_id
+                    && existing.session.is_some()
+                {
+                    existing.identity = peer.clone();
+                    existing.role = role.to_owned();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.notify_relay_projects();
+        }
+        updated
+    }
+
+    /// Rotate an established session to `new_session`, retaining the outgoing
+    /// session inside `previous_sessions` (capped to `MAX_PREVIOUS_SESSIONS`)
+    /// for in-flight fallback decryption during key transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::PeerRevoked`] if the peer was revoked before rotation,
+    /// or [`ErrorCode::NotPaired`] if the peer state lock is poisoned.
+    pub fn rotate_session_with_fallback(
+        &self,
+        peer: &PublicIdentity,
+        project_id: &str,
+        role: &str,
+        new_session: Session,
+        now_ms: i64,
+    ) -> Result<(), ErrorCode> {
+        let peer_hex = peer.fingerprint.to_hex();
+        {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return Err(ErrorCode::NotPaired);
+            };
+            let existing_keys: Vec<String> = state
+                .sessions
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(&peer_hex))
+                .cloned()
+                .collect();
+            let mut previous_sessions = Vec::new();
+            let mut next_epoch = 1u64;
+            let mut pending_reseal = Vec::new();
+            let mut purge_revoked = false;
+            for old_key in existing_keys {
+                if let Some(mut old) = state.sessions.remove(&old_key) {
+                    if old.state == SessionState::Revoked {
+                        state.sessions.insert(old_key, old);
+                        return Err(ErrorCode::PeerRevoked);
+                    }
+                    next_epoch = next_epoch.max(old.session_epoch.saturating_add(1));
+                    for snap in std::mem::take(&mut old.pending_outbox_reseal_snapshots) {
+                        push_unique_reseal_snapshot(&mut pending_reseal, snap);
+                    }
+                    purge_revoked |= old.pending_outbox_purge_revoked;
+                    if old.state == SessionState::Established && old.project_id == project_id {
+                        let was_unconfirmed = old.is_unconfirmed_candidate();
+                        let mut retained: Vec<PreviousSession> = old
+                            .previous_sessions
+                            .into_iter()
+                            .filter(|prev| prev.grace_until_ms.is_none_or(|until| until > now_ms))
+                            .collect();
+                        if !was_unconfirmed {
+                            if let Some(outgoing) = old.session.take() {
+                                retained.push(PreviousSession {
+                                    session: outgoing,
+                                    grace_until_ms: None,
+                                    prev_id: self.alloc_prev_session_id(),
+                                    prev_hello_ignored: false,
+                                });
+                            }
+                        }
+                        if retained.len() > MAX_PREVIOUS_SESSIONS {
+                            let excess = retained.len() - MAX_PREVIOUS_SESSIONS;
+                            retained.drain(..excess);
+                        }
+                        previous_sessions = retained;
+                    }
+                }
+            }
+            state.sessions.insert(
+                peer_hex,
+                PeerSession {
+                    identity: peer.clone(),
+                    role: role.to_owned(),
+                    project_id: project_id.to_owned(),
+                    session: Some(new_session),
+                    previous_sessions,
+                    candidate_sessions: Vec::new(),
+                    session_epoch: next_epoch,
+                    unconfirmed_candidate_spec: None,
+                    probe_rollback: None,
+                    rotated_by_reply: false,
+                    pending_outbox_reseal_snapshots: pending_reseal,
+                    pending_outbox_purge_revoked: purge_revoked,
+                    state: SessionState::Established,
+                },
+            );
+        }
+        self.notify_relay_projects();
+        Ok(())
     }
 
     /// Persist a peer's [`SessionSnapshot`] and pinned metadata into `local_device`.
@@ -3935,6 +5613,9 @@ impl Node {
     ///
     /// Returns [`ErrorCode::HashMismatch`] if serialization or SQLite write fails.
     pub async fn save_peer_session(&self, peer_fp: &str) -> Result<(), ErrorCode> {
+        fn is_false_flag(v: &bool) -> bool {
+            !*v
+        }
         #[derive(serde::Serialize)]
         struct Persisted<'a> {
             identity: &'a PublicIdentity,
@@ -3942,25 +5623,93 @@ impl Node {
             project_id: &'a str,
             revoked: bool,
             snapshot: Option<SessionSnapshot>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            previous_snapshots: Vec<PersistedPreviousSnapshot>,
+            #[serde(default)]
+            session_epoch: u64,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            candidate_specs: Vec<PersistedCandidateSpec>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            unconfirmed_candidate_spec: Option<&'a PersistedCandidateSpec>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            probe_rollback: Option<&'a PersistedProbeRollback>,
+            #[serde(default, skip_serializing_if = "is_false_flag")]
+            rotated_by_reply: bool,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pending_reseal_snapshots: Vec<SessionSnapshot>,
         }
-        let payload = {
+        let _save_guard = self.peer.session_save_lock.lock().await;
+        let now = peerpact_store::now_ms();
+        let (save_key, payload) = {
             let Ok(state) = self.peer.state.lock() else {
                 return Err(ErrorCode::NotPaired);
             };
-            let Some(peer_session) = state.sessions.get(peer_fp) else {
+            let Some((matched_key, peer_session)) = state.find_session_entry(peer_fp) else {
                 return Ok(());
+            };
+            let is_revoked = peer_session.state == SessionState::Revoked;
+            let previous_snapshots = if is_revoked {
+                Vec::new()
+            } else {
+                peer_session
+                    .previous_sessions
+                    .iter()
+                    .filter(|prev| prev.grace_until_ms.is_none_or(|until| until > now))
+                    .map(|prev| PersistedPreviousSnapshot {
+                        snapshot: prev.session.snapshot(),
+                        grace_until_ms: prev.grace_until_ms,
+                    })
+                    .collect()
+            };
+            let candidate_specs = if is_revoked {
+                Vec::new()
+            } else {
+                peer_session
+                    .candidate_sessions
+                    .iter()
+                    .take(crate::manual_auth::MAX_EXPORT_SALTS)
+                    .map(|c| {
+                        let mut spec = c.spec.clone();
+                        spec.send_counter = c.session.sent();
+                        spec
+                    })
+                    .collect()
             };
             let entry = Persisted {
                 identity: &peer_session.identity,
                 role: &peer_session.role,
                 project_id: &peer_session.project_id,
-                revoked: peer_session.state == SessionState::Revoked,
+                revoked: is_revoked,
                 snapshot: peer_session.session.as_ref().map(Session::snapshot),
+                previous_snapshots,
+                session_epoch: peer_session.session_epoch,
+                candidate_specs,
+                unconfirmed_candidate_spec: if is_revoked {
+                    None
+                } else {
+                    peer_session.unconfirmed_candidate_spec.as_ref()
+                },
+                probe_rollback: if is_revoked {
+                    None
+                } else {
+                    peer_session.probe_rollback.as_ref()
+                },
+                rotated_by_reply: if is_revoked {
+                    false
+                } else {
+                    peer_session.rotated_by_reply
+                },
+                pending_reseal_snapshots: if is_revoked {
+                    Vec::new()
+                } else {
+                    peer_session.pending_outbox_reseal_snapshots.clone()
+                },
             };
-            serde_json::to_string(&entry).map_err(|_| ErrorCode::HashMismatch)?
+            let encoded = serde_json::to_string(&entry).map_err(|_| ErrorCode::HashMismatch)?;
+            (matched_key.to_owned(), encoded)
         };
         self.store
-            .set_local(&format!("session.{peer_fp}"), &payload)
+            .set_local(&format!("session.{save_key}"), &payload)
             .await
             .map_err(|_| ErrorCode::HashMismatch)
     }
@@ -3980,55 +5729,1012 @@ impl Node {
             #[serde(default)]
             revoked: bool,
             snapshot: Option<SessionSnapshot>,
+            #[serde(default)]
+            previous_snapshots: Vec<PersistedPreviousSnapshot>,
+            #[serde(default)]
+            session_epoch: u64,
+            #[serde(default)]
+            candidate_specs: Vec<PersistedCandidateSpec>,
+            #[serde(default)]
+            unconfirmed_candidate_spec: Option<PersistedCandidateSpec>,
+            #[serde(default)]
+            probe_rollback: Option<PersistedProbeRollback>,
+            #[serde(default)]
+            rotated_by_reply: bool,
+            #[serde(default)]
+            pending_reseal_snapshots: Vec<SessionSnapshot>,
         }
         let rows = sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'session.%'")
             .fetch_all(self.store.pool())
             .await
             .map_err(|_| ErrorCode::HashMismatch)?;
+        let revoked_fps: HashSet<String> = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT LOWER(fingerprint) FROM peers WHERE trust_state = 'revoked'",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+        let active_fps: HashSet<String> = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT LOWER(fingerprint) FROM peers WHERE trust_state != 'revoked'",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+        let now = peerpact_store::now_ms();
         let mut restored = 0usize;
-        let Ok(mut state) = self.peer.state.lock() else {
-            return Err(ErrorCode::NotPaired);
-        };
-        for row in rows {
-            let Ok(key) = row.try_get::<String, _>("k") else {
-                continue;
+        {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return Err(ErrorCode::NotPaired);
             };
-            let Ok(val) = row.try_get::<String, _>("v") else {
-                continue;
-            };
-            let Some(fp) = key.strip_prefix("session.") else {
-                continue;
-            };
-            let Ok(parsed) = serde_json::from_str::<Persisted>(&val) else {
-                continue;
-            };
-            let session_state = if parsed.revoked {
-                SessionState::Revoked
-            } else if parsed.snapshot.is_some() {
-                SessionState::Established
-            } else {
-                SessionState::Unpaired
-            };
-            let session = if parsed.revoked {
-                None
-            } else {
-                parsed.snapshot.as_ref().map(Session::from_snapshot)
-            };
-            state.sessions.insert(
-                fp.to_owned(),
-                PeerSession {
-                    identity: parsed.identity,
-                    role: parsed.role,
-                    project_id: parsed.project_id,
-                    session,
-                    state: session_state,
-                },
-            );
-            if session_state == SessionState::Established {
-                restored = restored.saturating_add(1);
+            for row in rows {
+                let Ok(key) = row.try_get::<String, _>("k") else {
+                    continue;
+                };
+                let Ok(val) = row.try_get::<String, _>("v") else {
+                    continue;
+                };
+                let Some(fp) = key.strip_prefix("session.") else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_str::<Persisted>(&val) else {
+                    continue;
+                };
+                let fp_low = fp.to_ascii_lowercase();
+                let is_revoked = parsed.revoked
+                    || (revoked_fps.contains(&fp_low) && !active_fps.contains(&fp_low));
+                let session_state = if is_revoked {
+                    SessionState::Revoked
+                } else if parsed.snapshot.is_some() {
+                    SessionState::Established
+                } else {
+                    SessionState::Unpaired
+                };
+                let session = if is_revoked {
+                    None
+                } else {
+                    parsed.snapshot.as_ref().map(Session::from_snapshot)
+                };
+                let previous_sessions = if is_revoked {
+                    Vec::new()
+                } else {
+                    let mut prevs: Vec<PreviousSession> = parsed
+                        .previous_snapshots
+                        .into_iter()
+                        .filter(|p| p.grace_until_ms.is_none_or(|until| until > now))
+                        .map(|p| PreviousSession {
+                            session: Session::from_snapshot(&p.snapshot),
+                            grace_until_ms: p.grace_until_ms,
+                            prev_id: self.alloc_prev_session_id(),
+                            prev_hello_ignored: false,
+                        })
+                        .collect();
+                    if prevs.len() > MAX_PREVIOUS_SESSIONS {
+                        let excess = prevs.len() - MAX_PREVIOUS_SESSIONS;
+                        prevs.drain(..excess);
+                    }
+                    prevs
+                };
+                let candidate_sessions = if is_revoked {
+                    Vec::new()
+                } else {
+                    self.build_candidate_sessions_from_specs(
+                        &parsed.identity,
+                        &parsed.candidate_specs,
+                    )
+                };
+                let mut restored_reseal_snaps = Vec::new();
+                if !is_revoked {
+                    for rsnap in parsed.pending_reseal_snapshots {
+                        push_unique_reseal_snapshot(&mut restored_reseal_snaps, rsnap);
+                    }
+                }
+                state.sessions.insert(
+                    fp_low,
+                    PeerSession {
+                        identity: parsed.identity,
+                        role: parsed.role,
+                        project_id: parsed.project_id,
+                        session,
+                        previous_sessions,
+                        candidate_sessions,
+                        session_epoch: parsed.session_epoch,
+                        unconfirmed_candidate_spec: if is_revoked {
+                            None
+                        } else {
+                            parsed.unconfirmed_candidate_spec
+                        },
+                        probe_rollback: if is_revoked {
+                            None
+                        } else {
+                            parsed.probe_rollback
+                        },
+                        rotated_by_reply: if is_revoked {
+                            false
+                        } else {
+                            parsed.rotated_by_reply
+                        },
+                        pending_outbox_reseal_snapshots: restored_reseal_snaps,
+                        pending_outbox_purge_revoked: false,
+                        state: session_state,
+                    },
+                );
+                if session_state == SessionState::Established {
+                    restored = restored.saturating_add(1);
+                }
             }
         }
+        if let Ok(failed_fps) = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT LOWER(peer_fp) FROM outbox
+             WHERE acked_at IS NULL AND attempts > 0 AND peer_fp IS NOT NULL",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        {
+            if let Ok(mut failed) = self.peer.delivery_failed_peers.lock() {
+                for fp in failed_fps {
+                    let trimmed = fp.trim();
+                    if !trimmed.is_empty() {
+                        failed.insert(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        self.notify_relay_projects();
         Ok(restored)
+    }
+
+    pub(crate) async fn load_persisted_session_snapshots_for_reconcile(
+        &self,
+        peer_fp: &str,
+        project_id: &str,
+    ) -> (Vec<SessionSnapshot>, bool) {
+        #[derive(serde::Deserialize)]
+        struct PersistedMin {
+            #[serde(default)]
+            project_id: String,
+            #[serde(default)]
+            revoked: bool,
+            snapshot: Option<SessionSnapshot>,
+            #[serde(default)]
+            previous_snapshots: Vec<PersistedPreviousSnapshot>,
+            #[serde(default)]
+            probe_rollback: Option<PersistedProbeRollback>,
+            #[serde(default)]
+            pending_reseal_snapshots: Vec<SessionSnapshot>,
+        }
+        if self
+            .peer
+            .state
+            .lock()
+            .ok()
+            .is_some_and(|st| st.find_session(peer_fp).is_some())
+        {
+            return (Vec::new(), false);
+        }
+        let canon = Fingerprint::parse(peer_fp.trim())
+            .map_or_else(|_| peer_fp.trim().to_ascii_lowercase(), |f| f.to_hex());
+        let Some(raw) = self
+            .store
+            .get_local(&format!("session.{canon}"))
+            .await
+            .ok()
+            .flatten()
+        else {
+            return (Vec::new(), false);
+        };
+        let Ok(parsed) = serde_json::from_str::<PersistedMin>(&raw) else {
+            return (Vec::new(), false);
+        };
+        if parsed.revoked {
+            return (Vec::new(), true);
+        }
+        if parsed.project_id != project_id {
+            return (Vec::new(), false);
+        }
+        let mut snaps = Vec::new();
+        for rsnap in parsed.pending_reseal_snapshots {
+            push_unique_reseal_snapshot(&mut snaps, rsnap);
+        }
+        if let Some(s) = parsed.snapshot {
+            push_unique_reseal_snapshot(&mut snaps, s);
+        }
+        if let Some(rb) = parsed.probe_rollback {
+            push_unique_reseal_snapshot(&mut snaps, rb.snapshot);
+        }
+        for prev in parsed.previous_snapshots {
+            push_unique_reseal_snapshot(&mut snaps, prev.snapshot);
+        }
+        (snaps, false)
+    }
+
+    pub(crate) async fn tentative_unconfirmed_own_salts_for_project(
+        &self,
+        project_id: &str,
+        excluding_peer_fp: &str,
+    ) -> HashSet<String> {
+        use sqlx::Row;
+        #[derive(serde::Deserialize)]
+        struct PersistedSalts {
+            #[serde(default)]
+            revoked: bool,
+            #[serde(default)]
+            candidate_specs: Vec<PersistedCandidateSpec>,
+            #[serde(default)]
+            unconfirmed_candidate_spec: Option<PersistedCandidateSpec>,
+        }
+        let mut out = HashSet::new();
+        let mut seen_peers = HashSet::new();
+        if let Ok(state) = self.peer.state.lock() {
+            for (fp, s) in &state.sessions {
+                seen_peers.insert(fp.to_ascii_lowercase());
+                if fp.eq_ignore_ascii_case(excluding_peer_fp) || s.state == SessionState::Revoked {
+                    continue;
+                }
+                for cand in &s.candidate_sessions {
+                    if cand.spec.project_id == project_id {
+                        if let Some(ref own) = cand.spec.unconfirm_prior_own_salt {
+                            out.insert(own.clone());
+                        }
+                    }
+                }
+                if let Some(ref unconf) = s.unconfirmed_candidate_spec {
+                    if unconf.project_id == project_id {
+                        if let Some(ref own) = unconf.unconfirm_prior_own_salt {
+                            out.insert(own.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(rows) = sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'session.%'")
+            .fetch_all(self.store.pool())
+            .await
+        {
+            for row in rows {
+                let Ok(k) = row.try_get::<String, _>("k") else {
+                    continue;
+                };
+                let Some(fp) = k.strip_prefix("session.") else {
+                    continue;
+                };
+                if fp.eq_ignore_ascii_case(excluding_peer_fp)
+                    || seen_peers.contains(&fp.to_ascii_lowercase())
+                {
+                    continue;
+                }
+                let Ok(v) = row.try_get::<String, _>("v") else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_str::<PersistedSalts>(&v) else {
+                    continue;
+                };
+                if parsed.revoked {
+                    continue;
+                }
+                for spec in &parsed.candidate_specs {
+                    if spec.project_id == project_id {
+                        if let Some(ref own) = spec.unconfirm_prior_own_salt {
+                            out.insert(own.clone());
+                        }
+                    }
+                }
+                if let Some(ref unconf) = parsed.unconfirmed_candidate_spec {
+                    if unconf.project_id == project_id {
+                        if let Some(ref own) = unconf.unconfirm_prior_own_salt {
+                            out.insert(own.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) async fn peers_with_tentative_own_salt(
+        &self,
+        project_id: &str,
+        own_salt_hex: &str,
+    ) -> Vec<String> {
+        use sqlx::Row;
+        #[derive(serde::Deserialize)]
+        struct PersistedSalts {
+            #[serde(default)]
+            revoked: bool,
+            #[serde(default)]
+            candidate_specs: Vec<PersistedCandidateSpec>,
+            #[serde(default)]
+            unconfirmed_candidate_spec: Option<PersistedCandidateSpec>,
+        }
+        let mut out = Vec::new();
+        let mut seen_peers = HashSet::new();
+        if let Ok(state) = self.peer.state.lock() {
+            for (fp, s) in &state.sessions {
+                let fp_low = fp.to_ascii_lowercase();
+                seen_peers.insert(fp_low.clone());
+                if s.state == SessionState::Revoked {
+                    continue;
+                }
+                let has_tentative = s.candidate_sessions.iter().any(|c| {
+                    c.spec.project_id == project_id
+                        && c.spec.unconfirm_prior_own_salt.as_deref() == Some(own_salt_hex)
+                }) || s.unconfirmed_candidate_spec.as_ref().is_some_and(|u| {
+                    u.project_id == project_id
+                        && u.unconfirm_prior_own_salt.as_deref() == Some(own_salt_hex)
+                });
+                if has_tentative {
+                    out.push(fp_low);
+                }
+            }
+        }
+        if let Ok(rows) = sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'session.%'")
+            .fetch_all(self.store.pool())
+            .await
+        {
+            for row in rows {
+                let Ok(k) = row.try_get::<String, _>("k") else {
+                    continue;
+                };
+                let Some(fp) = k.strip_prefix("session.") else {
+                    continue;
+                };
+                let fp_low = fp.to_ascii_lowercase();
+                if !seen_peers.insert(fp_low.clone()) {
+                    continue;
+                }
+                let Ok(v) = row.try_get::<String, _>("v") else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_str::<PersistedSalts>(&v) else {
+                    continue;
+                };
+                if parsed.revoked {
+                    continue;
+                }
+                let has_tentative =
+                    parsed.candidate_specs.iter().any(|spec| {
+                        spec.project_id == project_id
+                            && spec.unconfirm_prior_own_salt.as_deref() == Some(own_salt_hex)
+                    }) || parsed.unconfirmed_candidate_spec.as_ref().is_some_and(|u| {
+                        u.project_id == project_id
+                            && u.unconfirm_prior_own_salt.as_deref() == Some(own_salt_hex)
+                    });
+                if has_tentative {
+                    out.push(fp_low);
+                }
+            }
+        }
+        out
+    }
+
+    async fn is_outbox_revoked_rejected(&self, msg_id: &str) -> bool {
+        if self
+            .peer
+            .outbox_last_error
+            .lock()
+            .ok()
+            .is_some_and(|errs| errs.get(msg_id) == Some(&ErrorCode::PeerRevoked))
+        {
+            return true;
+        }
+        self.store
+            .get_local(&format!("{KEY_OUTBOX_REVOKED_PREFIX}{msg_id}"))
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    async fn delete_outbox_revoked_marker(&self, msg_id: &str) {
+        let key = format!("{KEY_OUTBOX_REVOKED_PREFIX}{msg_id}");
+        let _del = sqlx::query("DELETE FROM local_device WHERE k = ?")
+            .bind(key)
+            .execute(self.store.pool())
+            .await;
+    }
+
+    async fn purge_revoked_outbox_rows_locked(
+        &self,
+        _enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        peer_canon: &str,
+    ) -> bool {
+        let Ok(rows) = sqlx::query_scalar::<_, String>(
+            "SELECT msg_id FROM outbox
+             WHERE acked_at IS NULL AND project_id = ? AND LOWER(peer_fp) = LOWER(?)",
+        )
+        .bind(project_id)
+        .bind(peer_canon)
+        .fetch_all(self.store.pool())
+        .await
+        else {
+            return false;
+        };
+        let mut purged = false;
+        for msg_id in rows {
+            if !self.is_outbox_revoked_rejected(&msg_id).await {
+                continue;
+            }
+            let deleted = sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                .bind(&msg_id)
+                .execute(self.store.pool())
+                .await
+                .map(|r| r.rows_affected() > 0)
+                .unwrap_or(false);
+            self.delete_outbox_revoked_marker(&msg_id).await;
+            if let Ok(mut meta) = self.peer.outbox_meta.lock() {
+                meta.remove(&msg_id);
+            }
+            if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                errs.remove(&msg_id);
+            }
+            if let Ok(mut sup) = self.peer.superseded_outbox_msgs.lock() {
+                sup.remove(&msg_id);
+            }
+            if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                attempts.remove(&msg_id);
+            }
+            if deleted {
+                purged = true;
+            }
+        }
+        purged
+    }
+
+    fn retain_recovery_snapshots_on_peer(
+        &self,
+        peer_canon: &str,
+        recovery_snapshots: &[SessionSnapshot],
+        exclude_current: Option<&SessionSnapshot>,
+    ) {
+        if recovery_snapshots.is_empty() {
+            return;
+        }
+        if let Ok(mut state) = self.peer.state.lock() {
+            if let Some(s) = state.find_session_mut(peer_canon) {
+                if s.state != SessionState::Revoked {
+                    for snap in recovery_snapshots {
+                        if exclude_current.is_some_and(|cur| same_session_keys(cur, snap)) {
+                            continue;
+                        }
+                        push_unique_reseal_snapshot(
+                            &mut s.pending_outbox_reseal_snapshots,
+                            snap.clone(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    async fn flush_remaining_reseal_snapshots_locked(
+        &self,
+        enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        peer_canon: &str,
+    ) -> ResealOutcome {
+        let (snaps_opt, should_purge) = {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return ResealOutcome::default();
+            };
+            let Some(s) = state.find_session_mut(peer_canon) else {
+                return ResealOutcome::default();
+            };
+            if s.state != SessionState::Established
+                || s.project_id != project_id
+                || s.is_unconfirmed_candidate()
+            {
+                return ResealOutcome::default();
+            }
+            let purge = s.pending_outbox_purge_revoked;
+            s.pending_outbox_purge_revoked = false;
+            if s.pending_outbox_reseal_snapshots.is_empty() {
+                (None, purge)
+            } else {
+                let mut v = std::mem::take(&mut s.pending_outbox_reseal_snapshots);
+                if let Some(ref rb) = s.probe_rollback {
+                    push_unique_reseal_snapshot(&mut v, rb.snapshot.clone());
+                }
+                for prev in &s.previous_sessions {
+                    push_unique_reseal_snapshot(&mut v, prev.session.snapshot());
+                }
+                (Some(v), purge)
+            }
+        };
+        if should_purge {
+            let _purged = self
+                .purge_revoked_outbox_rows_locked(enqueue_guard, project_id, peer_canon)
+                .await;
+        }
+        if let Some(snaps) = snaps_opt {
+            self.reseal_pending_non_hello_outbox_locked(
+                enqueue_guard,
+                project_id,
+                peer_canon,
+                &snaps,
+                None,
+                false,
+            )
+            .await
+        } else {
+            ResealOutcome::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn atomic_reseal_outbox_row_locked(
+        &self,
+        _enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        peer_canon: &str,
+        msg_id: &str,
+        body: &PeerFrame,
+        expected_epoch: u64,
+        reinsert_at_tail: bool,
+    ) -> AtomicResealOutcome {
+        let Ok(recipient) = Fingerprint::parse(peer_canon) else {
+            return AtomicResealOutcome::Unchanged;
+        };
+        // 1. Seal on a snapshot clone without mutating live PeerSession.send_counter before SQLite commits.
+        let before_snap = {
+            let Ok(state) = self.peer.state.lock() else {
+                return AtomicResealOutcome::TransientError;
+            };
+            let Some(session) = state.find_session(peer_canon) else {
+                return AtomicResealOutcome::Unchanged;
+            };
+            if session.session_epoch != expected_epoch {
+                return AtomicResealOutcome::EpochShiftedBeforeSeal;
+            }
+            if session.state != SessionState::Established
+                || session.project_id != project_id
+                || session.is_unconfirmed_candidate()
+            {
+                return AtomicResealOutcome::Unchanged;
+            }
+            let Some(ref cipher) = session.session else {
+                return AtomicResealOutcome::Unchanged;
+            };
+            cipher.snapshot()
+        };
+        let mut probe_cipher = Session::from_snapshot(&before_snap);
+        let seq = self.peer.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let now = peerpact_store::now_ms();
+        let Ok(new_sealed) = seal_frame(
+            &mut probe_cipher,
+            &self.identity,
+            &recipient,
+            project_id,
+            seq,
+            now,
+            body,
+        ) else {
+            return AtomicResealOutcome::TransientError;
+        };
+        let Ok(new_bytes) = serde_json::to_vec(&new_sealed) else {
+            return AtomicResealOutcome::TransientError;
+        };
+        let after_snap = probe_cipher.snapshot();
+
+        // 2. Commit to SQLite atomically (zero sync MutexGuard held across .await;
+        //    tx strictly scoped to &mut *tx so max_connections(1) never deadlocks).
+        enum SqlResealStatus {
+            Committed,
+            MissingOrAcked,
+            SqlError,
+        }
+        let sql_status = if reinsert_at_tail {
+            match self.store.pool().begin().await {
+                Ok(mut tx) => {
+                    let orig_created_at: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+                        "SELECT created_at FROM outbox WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
+                    )
+                    .bind(msg_id)
+                    .fetch_optional(&mut *tx)
+                    .await;
+                    match orig_created_at {
+                        Ok(Some(created_at)) => {
+                            match sqlx::query(
+                                "DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL",
+                            )
+                            .bind(msg_id)
+                            .execute(&mut *tx)
+                            .await
+                            {
+                                Ok(del) if del.rows_affected() > 0 => {
+                                    let ins_res = sqlx::query(
+                                        "INSERT INTO outbox
+                                           (msg_id, project_id, peer_fp, frame_blob, attempts, next_attempt_at, acked_at, created_at)
+                                         VALUES (?, ?, ?, ?, 0, ?, NULL, ?)",
+                                    )
+                                    .bind(msg_id)
+                                    .bind(project_id)
+                                    .bind(peer_canon)
+                                    .bind(&new_bytes)
+                                    .bind(now)
+                                    .bind(created_at)
+                                    .execute(&mut *tx)
+                                    .await;
+                                    if let Err(err) = ins_res {
+                                        tracing::warn!(
+                                            error = %err,
+                                            msg_id = %msg_id,
+                                            "failed to reinsert outbox row; rolling back"
+                                        );
+                                        let _rb = tx.rollback().await;
+                                        SqlResealStatus::SqlError
+                                    } else if let Err(err) = tx.commit().await {
+                                        tracing::warn!(
+                                            error = %err,
+                                            msg_id = %msg_id,
+                                            "failed to commit outbox reinsert tx"
+                                        );
+                                        SqlResealStatus::SqlError
+                                    } else {
+                                        SqlResealStatus::Committed
+                                    }
+                                }
+                                Ok(_) => {
+                                    let _rb = tx.rollback().await;
+                                    SqlResealStatus::MissingOrAcked
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        msg_id = %msg_id,
+                                        "failed to delete outbox row in reinsert tx"
+                                    );
+                                    let _rb = tx.rollback().await;
+                                    SqlResealStatus::SqlError
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            let _rb = tx.rollback().await;
+                            SqlResealStatus::MissingOrAcked
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                msg_id = %msg_id,
+                                "failed to read outbox row in reinsert tx"
+                            );
+                            let _rb = tx.rollback().await;
+                            SqlResealStatus::SqlError
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        msg_id = %msg_id,
+                        "failed to begin outbox reinsert tx"
+                    );
+                    SqlResealStatus::SqlError
+                }
+            }
+        } else {
+            match sqlx::query(
+                "UPDATE outbox
+                 SET frame_blob = ?, attempts = 0, next_attempt_at = ?
+                 WHERE msg_id = ? AND acked_at IS NULL",
+            )
+            .bind(&new_bytes)
+            .bind(now)
+            .bind(msg_id)
+            .execute(self.store.pool())
+            .await
+            {
+                Ok(res) if res.rows_affected() > 0 => SqlResealStatus::Committed,
+                Ok(_) => SqlResealStatus::MissingOrAcked,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        msg_id = %msg_id,
+                        "failed to update resealed outbox row"
+                    );
+                    SqlResealStatus::SqlError
+                }
+            }
+        };
+
+        match sql_status {
+            SqlResealStatus::MissingOrAcked => return AtomicResealOutcome::Unchanged,
+            SqlResealStatus::SqlError => return AtomicResealOutcome::TransientError,
+            SqlResealStatus::Committed => {}
+        }
+
+        // 3. Commit advanced send_counter (preserving concurrent recv_counter advances),
+        //    or stash after_snap in pending_outbox_reseal_snapshots if epoch shifted mid-SQL.
+        let mut same_epoch = false;
+        if let Ok(mut state) = self.peer.state.lock() {
+            if let Some(session) = state.find_session_mut(peer_canon) {
+                let same_cipher = session.session_epoch == expected_epoch
+                    && session.state == SessionState::Established
+                    && session.session.as_ref().is_some_and(|c| {
+                        let cs = c.snapshot();
+                        same_session_keys(&cs, &after_snap)
+                            && cs.send_counter == before_snap.send_counter
+                    });
+                if same_cipher {
+                    if let Some(cipher) = session.session.as_mut() {
+                        let mut updated_snap = cipher.snapshot();
+                        updated_snap.send_counter = after_snap.send_counter;
+                        *cipher = Session::from_snapshot(&updated_snap);
+                        same_epoch = true;
+                    }
+                } else if session.state == SessionState::Established {
+                    push_unique_reseal_snapshot(
+                        &mut session.pending_outbox_reseal_snapshots,
+                        after_snap,
+                    );
+                }
+            }
+        }
+        if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+            errs.remove(msg_id);
+        }
+        if same_epoch {
+            AtomicResealOutcome::ResealedSameEpoch
+        } else {
+            AtomicResealOutcome::ResealedEpochShifted
+        }
+    }
+
+    async fn reseal_pending_non_hello_outbox_locked(
+        &self,
+        _enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        peer_canon: &str,
+        recovery_snapshots: &[SessionSnapshot],
+        keep_if_sealed_under: Option<&SessionSnapshot>,
+        reinsert_at_tail: bool,
+    ) -> ResealOutcome {
+        use sqlx::Row;
+        let in_flight_info = self
+            .peer
+            .in_flight_outbox_msg
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let in_flight_msg_id = in_flight_info.as_ref().map(|(mid, _, _, _)| mid.clone());
+        let in_flight_for_this_peer =
+            in_flight_info
+                .as_ref()
+                .is_some_and(|(_, proj, peer_low, _)| {
+                    proj == project_id && peer_low.eq_ignore_ascii_case(peer_canon)
+                });
+        let initial_state = self.peer.state.lock().ok().and_then(|st| {
+            st.find_session(peer_canon).and_then(|s| {
+                (s.state == SessionState::Established
+                    && s.project_id == project_id
+                    && !s.is_unconfirmed_candidate())
+                .then(|| s.session.as_ref().map(|c| (c.snapshot(), s.session_epoch)))
+                .flatten()
+            })
+        });
+        let Some((initial_current_snap, initial_epoch)) = initial_state else {
+            self.retain_recovery_snapshots_on_peer(peer_canon, recovery_snapshots, None);
+            return ResealOutcome {
+                changed: false,
+                skipped_in_flight: in_flight_for_this_peer,
+                reordered_tail: false,
+            };
+        };
+        let Ok(rows) = sqlx::query(
+            "SELECT msg_id, frame_blob FROM outbox
+             WHERE acked_at IS NULL AND project_id = ? AND LOWER(peer_fp) = LOWER(?)
+             ORDER BY rowid ASC",
+        )
+        .bind(project_id)
+        .bind(peer_canon)
+        .fetch_all(self.store.pool())
+        .await
+        else {
+            self.retain_recovery_snapshots_on_peer(
+                peer_canon,
+                recovery_snapshots,
+                Some(&initial_current_snap),
+            );
+            return ResealOutcome {
+                changed: false,
+                skipped_in_flight: in_flight_for_this_peer,
+                reordered_tail: false,
+            };
+        };
+        let own_pub = self.public_identity();
+        let mut decoded_rows: Vec<(String, Option<SealedFrame>, bool)> =
+            Vec::with_capacity(rows.len());
+        for row in rows {
+            let Ok(msg_id) = row.try_get::<String, _>("msg_id") else {
+                continue;
+            };
+            let sealed_opt = row
+                .try_get::<Vec<u8>, _>("frame_blob")
+                .ok()
+                .and_then(|blob| serde_json::from_slice::<SealedFrame>(&blob).ok());
+            let is_under_current = sealed_opt.as_ref().is_some_and(|sf| {
+                crate::peer::frame::recover_own_sealed_frame(&initial_current_snap, &own_pub, sf)
+                    .is_some()
+            });
+            decoded_rows.push((msg_id, sealed_opt, is_under_current));
+        }
+
+        let mut outcome = ResealOutcome::default();
+        let mut had_transient_err = false;
+        let mut had_epoch_abort = false;
+        for (idx, (msg_id, sealed_opt, is_sealed_under_current)) in decoded_rows.iter().enumerate()
+        {
+            if in_flight_msg_id.as_deref() == Some(msg_id.as_str()) {
+                let is_hello = sealed_opt
+                    .as_ref()
+                    .is_some_and(|sf| sf.header.kind == peerpact_proto::FrameKind::Hello);
+                if !is_hello && !*is_sealed_under_current {
+                    outcome.skipped_in_flight = true;
+                }
+                continue;
+            }
+            let is_sup = self
+                .peer
+                .superseded_outbox_msgs
+                .lock()
+                .ok()
+                .is_some_and(|mut sup| sup.remove(msg_id));
+            if is_sup {
+                let _del = sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                    .bind(msg_id)
+                    .execute(self.store.pool())
+                    .await;
+                self.delete_outbox_revoked_marker(msg_id).await;
+                if let Ok(mut meta) = self.peer.outbox_meta.lock() {
+                    meta.remove(msg_id);
+                }
+                if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                    errs.remove(msg_id);
+                }
+                outcome.changed = true;
+                continue;
+            }
+            if self.is_outbox_revoked_rejected(msg_id).await {
+                let _del = sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                    .bind(msg_id)
+                    .execute(self.store.pool())
+                    .await;
+                self.delete_outbox_revoked_marker(msg_id).await;
+                if let Ok(mut meta) = self.peer.outbox_meta.lock() {
+                    meta.remove(msg_id);
+                }
+                if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                    errs.remove(msg_id);
+                }
+                outcome.changed = true;
+                continue;
+            }
+            let Some(ref sealed) = sealed_opt else {
+                continue;
+            };
+            if sealed.header.kind == peerpact_proto::FrameKind::Hello {
+                continue;
+            }
+            if *is_sealed_under_current
+                || keep_if_sealed_under.is_some_and(|ks| {
+                    crate::peer::frame::recover_own_sealed_frame(ks, &own_pub, sealed).is_some()
+                })
+            {
+                continue;
+            }
+            let Some(body) = recovery_snapshots.iter().find_map(|snap| {
+                crate::peer::frame::recover_own_sealed_frame(snap, &own_pub, sealed)
+            }) else {
+                continue;
+            };
+            let has_later_current_row = decoded_rows[idx + 1..]
+                .iter()
+                .any(|(_, _, under_cur)| *under_cur);
+            let effective_reinsert_at_tail = reinsert_at_tail || has_later_current_row;
+            match self
+                .atomic_reseal_outbox_row_locked(
+                    _enqueue_guard,
+                    project_id,
+                    peer_canon,
+                    msg_id,
+                    &body,
+                    initial_epoch,
+                    effective_reinsert_at_tail,
+                )
+                .await
+            {
+                AtomicResealOutcome::ResealedSameEpoch => {
+                    outcome.changed = true;
+                    if effective_reinsert_at_tail {
+                        outcome.reordered_tail = true;
+                    }
+                }
+                AtomicResealOutcome::ResealedEpochShifted => {
+                    outcome.changed = true;
+                    if effective_reinsert_at_tail {
+                        outcome.reordered_tail = true;
+                    }
+                    had_epoch_abort = true;
+                    break;
+                }
+                AtomicResealOutcome::EpochShiftedBeforeSeal => {
+                    had_epoch_abort = true;
+                    break;
+                }
+                AtomicResealOutcome::TransientError => {
+                    had_transient_err = true;
+                }
+                AtomicResealOutcome::Unchanged => {}
+            }
+        }
+        if outcome.skipped_in_flight || had_transient_err || had_epoch_abort {
+            self.retain_recovery_snapshots_on_peer(
+                peer_canon,
+                recovery_snapshots,
+                Some(&initial_current_snap),
+            );
+        }
+        if outcome.changed || outcome.skipped_in_flight {
+            let _saved = self.save_peer_session(peer_canon).await;
+        }
+        outcome
+    }
+
+    pub(crate) async fn reconcile_replaced_session_outbox_with_extra(
+        &self,
+        project_id: &str,
+        peer_fp: &str,
+        extra_snapshots: &[SessionSnapshot],
+        force_purge_revoked: bool,
+    ) {
+        let peer_canon = Fingerprint::parse(peer_fp.trim())
+            .map_or_else(|_| peer_fp.trim().to_ascii_lowercase(), |f| f.to_hex());
+        let (purged, resealed) = {
+            let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+            let (mut snaps, pending_purge) = {
+                let Ok(mut state) = self.peer.state.lock() else {
+                    return;
+                };
+                let Some(s) = state.find_session_mut(&peer_canon) else {
+                    return;
+                };
+                let prev_purge = s.pending_outbox_purge_revoked;
+                s.pending_outbox_purge_revoked = false;
+                (
+                    std::mem::take(&mut s.pending_outbox_reseal_snapshots),
+                    prev_purge,
+                )
+            };
+            let _ = pending_purge || force_purge_revoked;
+            for snap in extra_snapshots {
+                push_unique_reseal_snapshot(&mut snaps, snap.clone());
+            }
+            let purged = self
+                .purge_revoked_outbox_rows_locked(&enqueue_guard, project_id, &peer_canon)
+                .await;
+            let resealed = if snaps.is_empty() {
+                false
+            } else {
+                self.reseal_pending_non_hello_outbox_locked(
+                    &enqueue_guard,
+                    project_id,
+                    &peer_canon,
+                    &snaps,
+                    None,
+                    false,
+                )
+                .await
+                .changed
+            };
+            (purged, resealed)
+        };
+        if purged || resealed {
+            self.clear_peer_backoff(&peer_canon).await;
+        }
     }
 
     /// The shared direct-TCP sink registered from persisted `peer_endpoint.*` entries.
@@ -4419,7 +7125,7 @@ impl Node {
         let Ok(state) = self.peer.state.lock() else {
             return Err(ErrorCode::NotPaired);
         };
-        let Some(session) = state.sessions.get(to) else {
+        let Some(session) = state.find_session(to) else {
             return Err(ErrorCode::NotPaired);
         };
         match session.state {
@@ -4455,7 +7161,7 @@ impl Node {
         let Ok(mut state) = self.peer.state.lock() else {
             return Err(ErrorCode::NotPaired);
         };
-        let Some(session) = state.sessions.get_mut(to) else {
+        let Some(session) = state.find_session_mut(to) else {
             return Ok(None);
         };
         match session.state {
@@ -4520,6 +7226,116 @@ impl Node {
             .unwrap_or_default()
     }
 
+    async fn enqueue_sealed_to_locked(
+        &self,
+        _enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        peer_fp: &str,
+        body: &PeerFrame,
+        sealed: &SealedFrame,
+    ) -> Result<String, ErrorCode> {
+        let bytes = serde_json::to_vec(sealed).map_err(|_| ErrorCode::HashMismatch)?;
+        let msg_id = format!(
+            "{}-{}-{}",
+            self.device_fp,
+            sealed.header.seq,
+            peerpact_store::now_ms()
+        );
+        self.store
+            .enqueue_to(&msg_id, project_id, Some(peer_fp), &bytes)
+            .await
+            .map_err(|err| err.code().unwrap_or(ErrorCode::HashMismatch))?;
+        let (kind_label, ch_opt, ref_opt, summary_base, tags) = frame_flow_meta(body);
+        let is_hello_init = matches!(
+            body,
+            PeerFrame::Hello { signature, .. } if signature.starts_with("v2:init:")
+        );
+        if let Ok(mut meta) = self.peer.outbox_meta.lock() {
+            if meta.len() > 1024 {
+                meta.clear();
+            }
+            meta.insert(
+                msg_id.clone(),
+                OutboxMeta {
+                    kind: kind_label.to_owned(),
+                    channel: ch_opt.clone(),
+                    ref_id: ref_opt.clone(),
+                    is_hello_init,
+                },
+            );
+        }
+        self.record_flow_event(
+            project_id,
+            "frame_queued",
+            &self.device_fp,
+            Some(peer_fp),
+            ch_opt.as_deref(),
+            &format!("{summary_base} queued"),
+            ref_opt.as_deref(),
+            self.peer_transport_path(project_id, peer_fp),
+            tags,
+        );
+        let _saved = self.save_peer_session(peer_fp).await;
+        Ok(msg_id)
+    }
+
+    pub(crate) async fn enqueue_frame_to_locked(
+        &self,
+        enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        peer_fp: &str,
+        body: &PeerFrame,
+    ) -> Result<Option<String>, ErrorCode> {
+        let Some(sealed) = self.seal_for(project_id, peer_fp, body)? else {
+            return Err(ErrorCode::NotPaired);
+        };
+        let msg_id = self
+            .enqueue_sealed_to_locked(enqueue_guard, project_id, peer_fp, body, &sealed)
+            .await?;
+        Ok(Some(msg_id))
+    }
+
+    pub(crate) async fn enqueue_frame_locked(
+        &self,
+        enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        body: &PeerFrame,
+    ) -> Result<usize, ErrorCode> {
+        let peers = self.established_peers_for(project_id);
+        let mut queued = 0usize;
+        for peer in peers {
+            let sealed = match self.seal_for(project_id, &peer, body) {
+                Ok(Some(sealed)) => sealed,
+                Ok(None) => continue,
+                Err(ErrorCode::PeerRevoked) => continue,
+                Err(code) => return Err(code),
+            };
+            self.enqueue_sealed_to_locked(enqueue_guard, project_id, &peer, body, &sealed)
+                .await?;
+            queued = queued.saturating_add(1);
+        }
+        Ok(queued)
+    }
+
+    /// Seal `body` once per established peer in `project_id` and queue each copy
+    /// in the outbox without calling [`Node::flush_outbox`].
+    ///
+    /// Safe to invoke from inbound handlers without risking an `outbox_flush_lock`
+    /// deadlock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode`] when sealing or enqueuing fails.
+    pub async fn enqueue_frame(
+        &self,
+        project_id: &str,
+        body: &PeerFrame,
+    ) -> Result<usize, ErrorCode> {
+        let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+        self.enqueue_frame_locked(&enqueue_guard, project_id, body)
+            .await
+    }
+
     /// Seal `body` once per established peer in `project_id` and queue each copy in the outbox.
     ///
     /// The outbox is the durability point: a frame that is sealed but not queued is
@@ -4533,42 +7349,34 @@ impl Node {
     ///
     /// Returns [`ErrorCode::PeerRevoked`] when every candidate peer was revoked.
     pub async fn send_frame(&self, project_id: &str, body: &PeerFrame) -> Result<usize, ErrorCode> {
-        let peers = self.established_peers_for(project_id);
-        let mut queued = 0usize;
-        for peer in peers {
-            let sealed = match self.seal_for(project_id, &peer, body) {
-                Ok(Some(sealed)) => sealed,
-                Ok(None) => continue,
-                Err(ErrorCode::PeerRevoked) => continue,
-                Err(code) => return Err(code),
-            };
-            let bytes = match serde_json::to_vec(&sealed) {
-                Ok(bytes) => bytes,
-                Err(_) => return Err(ErrorCode::HashMismatch),
-            };
-            let msg_id = format!(
-                "{}-{}-{}",
-                self.device_fp,
-                sealed.header.seq,
-                peerpact_store::now_ms()
-            );
-            if let Err(err) = self
-                .store
-                .enqueue_to(&msg_id, project_id, Some(&peer), &bytes)
-                .await
-            {
-                return Err(err.code().unwrap_or(ErrorCode::HashMismatch));
-            }
-            let _saved = self.save_peer_session(&peer).await;
-            queued = queued.saturating_add(1);
-        }
+        let queued = self.enqueue_frame(project_id, body).await?;
         if queued > 0 {
             let _flushed = self.flush_outbox().await;
         }
         Ok(queued)
     }
 
-    /// Seal `body` for one specific established peer and queue it in the outbox.
+    /// Seal `body` for one specific established peer and queue it in the outbox
+    /// without calling [`Node::flush_outbox`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::PeerRevoked`] if the peer was revoked or
+    /// [`ErrorCode::NotPaired`] if no established session exists for `peer_fp`.
+    pub async fn enqueue_frame_to(
+        &self,
+        project_id: &str,
+        peer_fp: &str,
+        body: &PeerFrame,
+    ) -> Result<bool, ErrorCode> {
+        let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+        self.enqueue_frame_to_locked(&enqueue_guard, project_id, peer_fp, body)
+            .await
+            .map(|msg_id| msg_id.is_some())
+    }
+
+    /// Seal `body` for one specific established peer, queue it in the outbox,
+    /// and flush immediately.
     ///
     /// # Errors
     ///
@@ -4580,23 +7388,42 @@ impl Node {
         peer_fp: &str,
         body: &PeerFrame,
     ) -> Result<bool, ErrorCode> {
-        let Some(sealed) = self.seal_for(project_id, peer_fp, body)? else {
-            return Err(ErrorCode::NotPaired);
-        };
-        let bytes = serde_json::to_vec(&sealed).map_err(|_| ErrorCode::HashMismatch)?;
-        let msg_id = format!(
-            "{}-{}-{}",
-            self.device_fp,
-            sealed.header.seq,
-            peerpact_store::now_ms()
-        );
-        self.store
-            .enqueue_to(&msg_id, project_id, Some(peer_fp), &bytes)
-            .await
-            .map_err(|err| err.code().unwrap_or(ErrorCode::HashMismatch))?;
-        let _saved = self.save_peer_session(peer_fp).await;
-        let _flushed = self.flush_outbox().await;
-        Ok(true)
+        let queued = self.enqueue_frame_to(project_id, peer_fp, body).await?;
+        if queued {
+            let _flushed = self.flush_outbox().await;
+        }
+        Ok(queued)
+    }
+
+    /// Clear any cached sink cooldown, in-memory retry cooldown, delivery-offline
+    /// flag, and SQLite `outbox.next_attempt_at` backoff for `peer_fp`.
+    pub(crate) async fn clear_peer_backoff(&self, peer_fp: &str) {
+        let norm = peer_fp.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        if let Some(sink) = self.sink() {
+            sink.clear_peer_cooldown(&norm).await;
+        }
+        if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+            cooldowns.retain(|k, _| !k.trim().eq_ignore_ascii_case(&norm));
+        }
+        if let Ok(mut failed) = self.peer.delivery_failed_peers.lock() {
+            failed.remove(&norm);
+        }
+        let now = peerpact_store::now_ms();
+        let _reset = sqlx::query(
+            "UPDATE outbox SET next_attempt_at = ?
+             WHERE acked_at IS NULL
+               AND peer_fp IS NOT NULL
+               AND LOWER(peer_fp) = LOWER(?)
+               AND next_attempt_at > ?",
+        )
+        .bind(now)
+        .bind(&norm)
+        .bind(now)
+        .execute(self.store.pool())
+        .await;
     }
 
     /// Look up a pinned peer's `(PublicIdentity, role, project_id)` if active (not revoked).
@@ -4611,7 +7438,7 @@ impl Node {
         let Ok(state) = self.peer.state.lock() else {
             return Err(ErrorCode::NotPaired);
         };
-        let Some(peer_session) = state.sessions.get(peer_fp) else {
+        let Some(peer_session) = state.find_session(peer_fp) else {
             return Err(ErrorCode::NotPaired);
         };
         if peer_session.state == SessionState::Revoked {
@@ -4644,14 +7471,216 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorCode::NotPaired`] / [`ErrorCode::PeerRevoked`] when no
-    /// active session exists for `peer_fp`.
+    /// Returns [`ErrorCode::Killed`] when the kill switch is engaged, or
+    /// [`ErrorCode::NotPaired`] / [`ErrorCode::PeerRevoked`] when no active
+    /// session exists for `peer_fp`.
     pub async fn initiate_hello_rekey(
         &self,
         project_id: &str,
         peer_fp: &str,
     ) -> Result<bool, ErrorCode> {
-        let peer_fp_parsed = Fingerprint::parse(peer_fp).map_err(|_| ErrorCode::NotPaired)?;
+        let peer_fp_parsed =
+            Fingerprint::parse(peer_fp.trim()).map_err(|_| ErrorCode::NotPaired)?;
+        let peer_canon = peer_fp_parsed.to_hex();
+        let (completed_tx, mut completed_rx) = tokio::sync::oneshot::channel();
+        let waiter_id = self
+            .peer
+            .next_hello_waiter_id
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        {
+            let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+            self.kill_switch.guard()?;
+            self.ensure_unicast_session(project_id, &peer_canon)?;
+
+            let primary_probe_key = {
+                let unconfirmed_key = self.peer.state.lock().ok().and_then(|st| {
+                    st.find_session(&peer_canon).and_then(|s| {
+                        s.unconfirmed_candidate_spec
+                            .as_ref()
+                            .map(|sp| (sp.peer_salt_hex.clone(), sp.own_salt_hex.clone()))
+                    })
+                });
+                if let Some(k) = unconfirmed_key {
+                    Some(k)
+                } else if self.has_candidate_sessions_for_project(&peer_canon, project_id) {
+                    let peer_salt = self
+                        .store
+                        .get_local(&format!("auth_peer_salt.{project_id}.{peer_canon}"))
+                        .await
+                        .ok()
+                        .flatten();
+                    let own_salt = self
+                        .store
+                        .get_local(&format!("auth_peer_own_salt.{project_id}.{peer_canon}"))
+                        .await
+                        .ok()
+                        .flatten();
+                    peer_salt.map(|ps| (ps, own_salt))
+                } else {
+                    None
+                }
+            };
+
+            let handshake = InitiatorHandshake::start(&self.identity, &peer_fp_parsed);
+            let eph_hex = hex::encode(handshake.public_key());
+            let nonce_id = Identity::generate();
+            let nonce = hex::encode(&nonce_id.fingerprint().as_bytes()[..4]);
+            let msg = format!(
+                "peerpact-hello-v2:init:{nonce}:{project_id}:{}:{eph_hex}",
+                self.device_fp
+            );
+            let sig_hex = hex::encode(self.identity.sign(msg.as_bytes()));
+            let frame = PeerFrame::Hello {
+                project_id: project_id.to_owned(),
+                ephemeral_key: eph_hex,
+                signature: format!("v2:init:{nonce}:{sig_hex}"),
+            };
+            let session_epoch = self
+                .peer
+                .state
+                .lock()
+                .ok()
+                .and_then(|st| st.find_session(&peer_canon).map(|s| s.session_epoch))
+                .unwrap_or(0);
+            let Some(sealed) = self.seal_for(project_id, &peer_canon, &frame)? else {
+                return Err(ErrorCode::NotPaired);
+            };
+            let msg_id = self
+                .enqueue_sealed_to_locked(&enqueue_guard, project_id, &peer_canon, &frame, &sealed)
+                .await?;
+            let key = (peer_canon.clone(), nonce);
+            let mut epoch_changed = false;
+            {
+                let Ok(mut state) = self.peer.state.lock() else {
+                    drop(enqueue_guard);
+                    let _del =
+                        sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                            .bind(&msg_id)
+                            .execute(self.store.pool())
+                            .await;
+                    return Err(ErrorCode::NotPaired);
+                };
+                let current_epoch = state
+                    .find_session(&peer_canon)
+                    .map_or(0, |s| s.session_epoch);
+                if current_epoch != session_epoch {
+                    epoch_changed = true;
+                    if let Ok(mut sup) = self.peer.superseded_outbox_msgs.lock() {
+                        sup.insert(msg_id.clone());
+                    }
+                } else {
+                    state.hello_waiters.insert(waiter_id, completed_tx);
+                    state.pending_hello.insert(
+                        key,
+                        PendingHelloEntry {
+                            handshake,
+                            session_epoch,
+                            msg_id: msg_id.clone(),
+                            waiter_id,
+                            probe_key: primary_probe_key,
+                            cached_probe_bytes: None,
+                        },
+                    );
+                }
+            }
+            if epoch_changed {
+                let _del = sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                    .bind(&msg_id)
+                    .execute(self.store.pool())
+                    .await;
+                if let Ok(mut sup) = self.peer.superseded_outbox_msgs.lock() {
+                    sup.remove(&msg_id);
+                }
+                if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                    meta_map.remove(&msg_id);
+                }
+                if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                    errs.remove(&msg_id);
+                }
+                if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                    attempts.remove(&msg_id);
+                }
+                drop(enqueue_guard);
+                if self.kill_switch.guard().is_ok() {
+                    let _flushed = self.flush_outbox().await;
+                }
+                return Ok(true);
+            }
+        }
+
+        if self.kill_switch.guard().is_ok() {
+            let _flushed = self.flush_outbox().await;
+        }
+        if completed_rx.try_recv().is_ok() {
+            if self.kill_switch.guard().is_ok() && self.store.pending_count().await.unwrap_or(0) > 0
+            {
+                let _flushed = self.flush_outbox().await;
+            }
+            return Ok(true);
+        }
+        if self.peer_transport_path(project_id, &peer_canon) == "direct_tcp" {
+            let active_msg_id = self.peer.state.lock().ok().and_then(|state| {
+                state
+                    .pending_hello
+                    .values()
+                    .find(|e| e.waiter_id == waiter_id)
+                    .map(|e| e.msg_id.clone())
+            });
+            if let Some(check_msg_id) = active_msg_id {
+                let acked: Option<i64> = sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM outbox WHERE msg_id = ? AND acked_at IS NOT NULL LIMIT 1",
+                )
+                .bind(&check_msg_id)
+                .fetch_optional(self.store.pool())
+                .await
+                .ok()
+                .flatten();
+                if acked.is_some() {
+                    let _wait_res =
+                        tokio::time::timeout(std::time::Duration::from_millis(300), completed_rx)
+                            .await;
+                    if self.kill_switch.guard().is_ok()
+                        && self.store.pending_count().await.unwrap_or(0) > 0
+                    {
+                        let _flushed = self.flush_outbox().await;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    async fn enqueue_stale_reply_rekey(&self, project_id: &str, peer_fp: &str) -> bool {
+        let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+        self.enqueue_stale_reply_rekey_locked(&enqueue_guard, project_id, peer_fp)
+            .await
+    }
+
+    async fn enqueue_stale_reply_rekey_locked(
+        &self,
+        enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        peer_fp: &str,
+    ) -> bool {
+        let Ok(peer_fp_parsed) = Fingerprint::parse(peer_fp.trim()) else {
+            return false;
+        };
+        let peer_canon = peer_fp_parsed.to_hex();
+        if self.kill_switch.guard().is_err()
+            || self
+                .ensure_unicast_session(project_id, &peer_canon)
+                .is_err()
+        {
+            return false;
+        }
+        let session_epoch = self.peer.state.lock().ok().and_then(|st| {
+            st.find_session(&peer_canon)
+                .and_then(|s| (!s.rotated_by_reply).then_some(s.session_epoch))
+        });
+        let Some(session_epoch) = session_epoch else {
+            return false;
+        };
         let handshake = InitiatorHandshake::start(&self.identity, &peer_fp_parsed);
         let eph_hex = hex::encode(handshake.public_key());
         let nonce_id = Identity::generate();
@@ -4661,25 +7690,40 @@ impl Node {
             self.device_fp
         );
         let sig_hex = hex::encode(self.identity.sign(msg.as_bytes()));
-        {
-            let Ok(mut state) = self.peer.state.lock() else {
-                return Err(ErrorCode::NotPaired);
-            };
-            state
-                .pending_hello
-                .insert((peer_fp.to_owned(), nonce.clone()), handshake);
-        }
         let frame = PeerFrame::Hello {
             project_id: project_id.to_owned(),
             ephemeral_key: eph_hex,
             signature: format!("v2:init:{nonce}:{sig_hex}"),
         };
-        self.send_frame_to(project_id, peer_fp, &frame).await
+        let Ok(Some(sealed)) = self.seal_for(project_id, &peer_canon, &frame) else {
+            return false;
+        };
+        let Ok(msg_id) = self
+            .enqueue_sealed_to_locked(enqueue_guard, project_id, &peer_canon, &frame, &sealed)
+            .await
+        else {
+            return false;
+        };
+        if let Ok(mut state) = self.peer.state.lock() {
+            state.pending_hello.insert(
+                (peer_canon, nonce),
+                PendingHelloEntry {
+                    handshake,
+                    session_epoch,
+                    msg_id,
+                    waiter_id: 0,
+                    probe_key: None,
+                    cached_probe_bytes: None,
+                },
+            );
+        }
+        true
     }
 
-    /// Answer an inbound `v2:init` `PeerFrame::Hello`, returning the signed
-    /// `v2:reply` frame and installing + persisting the derived ephemeral session
-    /// (with `direction_for_pair(own_fp, sender_fp)`) after sending the reply.
+    /// Answer an inbound `v2:init` `PeerFrame::Hello`, resolving simultaneous
+    /// initiation ties deterministically by fingerprint order, enqueuing `v2:reply`
+    /// when yielding/responding, rotating with fallback, and enqueuing any
+    /// pre-configured member tags without blocking on [`Node::flush_outbox`].
     ///
     /// # Errors
     ///
@@ -4692,7 +7736,89 @@ impl Node {
         nonce: &str,
         peer_eph_bytes: &[u8; 32],
     ) -> Result<(), ErrorCode> {
-        let (peer_pub, role, stored_project) = self.pinned_peer_identity(sender_fp)?;
+        self.handle_hello_v2_init_with_prev(sender_fp, project_id, nonce, peer_eph_bytes, None)
+            .await
+    }
+
+    pub(crate) async fn handle_hello_v2_init_with_prev(
+        &self,
+        sender_fp: &str,
+        project_id: &str,
+        nonce: &str,
+        peer_eph_bytes: &[u8; 32],
+        opened_via_prev_id: Option<u64>,
+    ) -> Result<(), ErrorCode> {
+        let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+        self.handle_hello_v2_init_with_prev_locked(
+            &enqueue_guard,
+            sender_fp,
+            project_id,
+            nonce,
+            peer_eph_bytes,
+            opened_via_prev_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn handle_hello_v2_init_with_prev_locked(
+        &self,
+        enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        sender_fp: &str,
+        project_id: &str,
+        nonce: &str,
+        peer_eph_bytes: &[u8; 32],
+        opened_via_prev_id: Option<u64>,
+    ) -> Result<(), ErrorCode> {
+        let sender_canon = Fingerprint::parse(sender_fp.trim())
+            .map_err(|_| ErrorCode::NotPaired)?
+            .to_hex();
+        let (peer_pub, role, stored_project) = self.pinned_peer_identity(&sender_canon)?;
+
+        let has_pending_with_peer = {
+            let Ok(state) = self.peer.state.lock() else {
+                return Err(ErrorCode::NotPaired);
+            };
+            let current_epoch = state
+                .find_session(&sender_canon)
+                .map_or(0, |s| s.session_epoch);
+            state.pending_hello.iter().any(|((fp, _), e)| {
+                fp.eq_ignore_ascii_case(&sender_canon) && e.session_epoch == current_epoch
+            })
+        };
+        if has_pending_with_peer && self.fingerprint() < peer_pub.fingerprint {
+            self.clear_peer_backoff(&sender_canon).await;
+            return Ok(());
+        }
+
+        let (superseded_waiters, superseded_msg_ids) = {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return Err(ErrorCode::NotPaired);
+            };
+            let keys: Vec<(String, String)> = state
+                .pending_hello
+                .keys()
+                .filter(|(fp, _)| fp.eq_ignore_ascii_case(&sender_canon))
+                .cloned()
+                .collect();
+            let mut msg_ids = Vec::new();
+            let mut wids = HashSet::new();
+            for k in keys {
+                if let Some(e) = state.pending_hello.remove(&k) {
+                    if !e.msg_id.is_empty() && !msg_ids.contains(&e.msg_id) {
+                        msg_ids.push(e.msg_id);
+                    }
+                    if e.waiter_id != 0 {
+                        wids.insert(e.waiter_id);
+                    }
+                }
+            }
+            let waiters: Vec<tokio::sync::oneshot::Sender<()>> = wids
+                .into_iter()
+                .filter_map(|wid| state.hello_waiters.remove(&wid))
+                .collect();
+            (waiters, msg_ids)
+        };
+
         let responder =
             ResponderHandshake::answer(&self.identity, &peer_pub.fingerprint, peer_eph_bytes)
                 .map_err(|_| ErrorCode::HashMismatch)?;
@@ -4702,37 +7828,178 @@ impl Node {
         snap.send = direction_for_pair(&self.fingerprint(), &peer_pub.fingerprint);
         let aligned_session = Session::from_snapshot(&snap);
 
-        let reply_msg = format!(
-            "peerpact-hello-v2:reply:{nonce}:{project_id}:{}:{reply_eph_hex}",
-            self.device_fp
-        );
-        let reply_sig = hex::encode(self.identity.sign(reply_msg.as_bytes()));
-        let reply_frame = PeerFrame::Hello {
-            project_id: project_id.to_owned(),
-            ephemeral_key: reply_eph_hex,
-            signature: format!("v2:reply:{nonce}:{reply_sig}"),
-        };
-        // Send reply under the current active session before switching keys so the
-        // initiator can open the reply with its current session.
-        if let Err(code) = self
-            .send_frame_to(project_id, sender_fp, &reply_frame)
-            .await
-        {
-            tracing::debug!(code = code.as_str(), "hello reply frame stayed in outbox");
-        }
-
         let target_project = if project_id.is_empty() {
             stored_project.as_str()
         } else {
             project_id
         };
-        self.install_persisted_session(&peer_pub, target_project, &role, aligned_session);
-        self.save_peer_session(sender_fp).await?;
+        let reply_msg = format!(
+            "peerpact-hello-v2:reply:{nonce}:{target_project}:{}:{reply_eph_hex}",
+            self.device_fp
+        );
+        let reply_sig = hex::encode(self.identity.sign(reply_msg.as_bytes()));
+        let reply_frame = PeerFrame::Hello {
+            project_id: target_project.to_owned(),
+            ephemeral_key: reply_eph_hex,
+            signature: format!("v2:reply:{nonce}:{reply_sig}"),
+        };
+
+        let outgoing_keep_snap = if let Some(prev_id) = opened_via_prev_id {
+            let sealed_prev = {
+                let Ok(mut state) = self.peer.state.lock() else {
+                    return Err(ErrorCode::NotPaired);
+                };
+                let Some(sess) = state.find_session_mut(&sender_canon) else {
+                    return Err(ErrorCode::NotPaired);
+                };
+                if sess.state == SessionState::Revoked {
+                    return Err(ErrorCode::PeerRevoked);
+                }
+                if let Some(prev) = sess
+                    .previous_sessions
+                    .iter_mut()
+                    .find(|p| p.prev_id == prev_id)
+                {
+                    let recipient =
+                        Fingerprint::parse(&sender_canon).map_err(|_| ErrorCode::NotPaired)?;
+                    let seq = self.peer.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    Some(seal_frame(
+                        &mut prev.session,
+                        &self.identity,
+                        &recipient,
+                        target_project,
+                        seq,
+                        peerpact_store::now_ms(),
+                        &reply_frame,
+                    )?)
+                } else {
+                    None
+                }
+            };
+            if let Some(sealed) = sealed_prev {
+                let _queued = self
+                    .enqueue_sealed_to_locked(
+                        enqueue_guard,
+                        target_project,
+                        &sender_canon,
+                        &reply_frame,
+                        &sealed,
+                    )
+                    .await?;
+            } else if let Err(code) = self
+                .enqueue_frame_to_locked(enqueue_guard, target_project, &sender_canon, &reply_frame)
+                .await
+            {
+                tracing::debug!(code = code.as_str(), "hello reply frame not queued");
+                if matches!(code, ErrorCode::PeerRevoked | ErrorCode::NotPaired) {
+                    return Err(code);
+                }
+            }
+            None
+        } else {
+            let keep_snap = self.peer.state.lock().ok().and_then(|st| {
+                st.find_session(&sender_canon)
+                    .and_then(|s| s.session.as_ref().map(Session::snapshot))
+            });
+            // Enqueue reply under the current active session before switching keys so the
+            // initiator can open the reply with its current session.
+            if let Err(code) = self
+                .enqueue_frame_to_locked(enqueue_guard, target_project, &sender_canon, &reply_frame)
+                .await
+            {
+                tracing::debug!(code = code.as_str(), "hello reply frame not queued");
+                if matches!(code, ErrorCode::PeerRevoked | ErrorCode::NotPaired) {
+                    return Err(code);
+                }
+            }
+            keep_snap
+        };
+
+        let recovery_snaps = {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return Err(ErrorCode::NotPaired);
+            };
+            let mut snaps = Vec::new();
+            if let Some(s) = state.find_session_mut(&sender_canon) {
+                for rsnap in std::mem::take(&mut s.pending_outbox_reseal_snapshots) {
+                    push_unique_reseal_snapshot(&mut snaps, rsnap);
+                }
+                if let Some(rb) = s.probe_rollback.take() {
+                    push_unique_reseal_snapshot(&mut snaps, rb.snapshot);
+                }
+                if opened_via_prev_id.is_some() || !superseded_msg_ids.is_empty() {
+                    if let Some(ref primary) = s.session {
+                        push_unique_reseal_snapshot(&mut snaps, primary.snapshot());
+                    }
+                }
+                for prev in &s.previous_sessions {
+                    push_unique_reseal_snapshot(&mut snaps, prev.session.snapshot());
+                }
+            }
+            snaps
+        };
+
+        self.rotate_session_with_fallback(
+            &peer_pub,
+            target_project,
+            &role,
+            aligned_session,
+            peerpact_store::now_ms(),
+        )?;
+        for stale_mid in &superseded_msg_ids {
+            let _del = sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                .bind(stale_mid)
+                .execute(self.store.pool())
+                .await;
+            self.delete_outbox_revoked_marker(stale_mid).await;
+            if let Ok(mut sup) = self.peer.superseded_outbox_msgs.lock() {
+                sup.remove(stale_mid);
+            }
+            if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                meta_map.remove(stale_mid);
+            }
+            if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                errs.remove(stale_mid);
+            }
+            if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                attempts.remove(stale_mid);
+            }
+        }
+        let _synced = self
+            .enqueue_local_member_tags_to_locked(enqueue_guard, target_project, &sender_canon)
+            .await;
+        let _purged = self
+            .purge_revoked_outbox_rows_locked(enqueue_guard, target_project, &sender_canon)
+            .await;
+        let effective_keep_snap = if superseded_msg_ids.is_empty() {
+            outgoing_keep_snap.as_ref()
+        } else {
+            None
+        };
+        if !recovery_snaps.is_empty() {
+            let _resealed = self
+                .reseal_pending_non_hello_outbox_locked(
+                    enqueue_guard,
+                    target_project,
+                    &sender_canon,
+                    &recovery_snaps,
+                    effective_keep_snap,
+                    true,
+                )
+                .await;
+        }
+        self.save_peer_session(&sender_canon).await?;
+        crate::manual_auth::clear_unconfirmed_peer_salts(self, target_project, &sender_canon).await;
+        self.clear_peer_backoff(&sender_canon).await;
+        for tx in superseded_waiters {
+            let _sent = tx.send(());
+        }
         Ok(())
     }
 
     /// Complete an inbound `v2:reply` `PeerFrame::Hello` for a pending handshake,
-    /// installing and persisting the derived ephemeral session without replying.
+    /// rotating with fallback and persisting the derived ephemeral session and
+    /// enqueuing any pre-configured member tags without blocking on [`Node::flush_outbox`].
     ///
     /// # Errors
     ///
@@ -4745,18 +8012,101 @@ impl Node {
         nonce: &str,
         peer_eph_bytes: &[u8; 32],
     ) -> Result<(), ErrorCode> {
-        let (peer_pub, role, stored_project) = self.pinned_peer_identity(sender_fp)?;
-        let handshake = {
+        let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+        self.handle_hello_v2_reply_locked(
+            &enqueue_guard,
+            sender_fp,
+            project_id,
+            nonce,
+            peer_eph_bytes,
+        )
+        .await
+    }
+
+    pub(crate) async fn handle_hello_v2_reply_locked(
+        &self,
+        enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        sender_fp: &str,
+        project_id: &str,
+        nonce: &str,
+        peer_eph_bytes: &[u8; 32],
+    ) -> Result<(), ErrorCode> {
+        let sender_canon = Fingerprint::parse(sender_fp.trim())
+            .map_err(|_| ErrorCode::NotPaired)?
+            .to_hex();
+        let (peer_pub, role, stored_project) = self.pinned_peer_identity(&sender_canon)?;
+        let (entry, waiters, removed_msg_ids, recovery_snaps) = {
             let Ok(mut state) = self.peer.state.lock() else {
                 return Err(ErrorCode::NotPaired);
             };
-            state
+            let exact_key = state
                 .pending_hello
-                .remove(&(sender_fp.to_owned(), nonce.to_owned()))
-        }
-        .ok_or(ErrorCode::NotPaired)?;
+                .keys()
+                .find(|(fp, n)| fp.eq_ignore_ascii_case(&sender_canon) && n == nonce)
+                .cloned();
+            let Some(key) = exact_key else {
+                return Err(ErrorCode::NotPaired);
+            };
+            let entry = state
+                .pending_hello
+                .remove(&key)
+                .ok_or(ErrorCode::NotPaired)?;
+            let older_keys: Vec<(String, String)> = state
+                .pending_hello
+                .iter()
+                .filter(|((fp, _), e)| {
+                    fp.eq_ignore_ascii_case(&sender_canon)
+                        && (e.session_epoch <= entry.session_epoch
+                            || (!entry.msg_id.is_empty() && e.msg_id == entry.msg_id)
+                            || (entry.waiter_id != 0 && e.waiter_id == entry.waiter_id))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut msg_ids = Vec::new();
+            if !entry.msg_id.is_empty() {
+                msg_ids.push(entry.msg_id.clone());
+            }
+            let mut wids = HashSet::new();
+            if entry.waiter_id != 0 {
+                wids.insert(entry.waiter_id);
+            }
+            for k in older_keys {
+                if let Some(e) = state.pending_hello.remove(&k) {
+                    if !e.msg_id.is_empty() && !msg_ids.contains(&e.msg_id) {
+                        msg_ids.push(e.msg_id);
+                    }
+                    if e.waiter_id != 0 {
+                        wids.insert(e.waiter_id);
+                    }
+                }
+            }
+            let still_active_wids: HashSet<u64> =
+                state.pending_hello.values().map(|e| e.waiter_id).collect();
+            let waiters: Vec<tokio::sync::oneshot::Sender<()>> = wids
+                .into_iter()
+                .filter(|wid| !still_active_wids.contains(wid))
+                .filter_map(|wid| state.hello_waiters.remove(&wid))
+                .collect();
+            let mut snaps = Vec::new();
+            if let Some(s) = state.find_session_mut(&sender_canon) {
+                for rsnap in std::mem::take(&mut s.pending_outbox_reseal_snapshots) {
+                    push_unique_reseal_snapshot(&mut snaps, rsnap);
+                }
+                if let Some(rb) = s.probe_rollback.take() {
+                    push_unique_reseal_snapshot(&mut snaps, rb.snapshot);
+                }
+                if let Some(ref outgoing) = s.session {
+                    push_unique_reseal_snapshot(&mut snaps, outgoing.snapshot());
+                }
+                for prev in &s.previous_sessions {
+                    push_unique_reseal_snapshot(&mut snaps, prev.session.snapshot());
+                }
+            }
+            (entry, waiters, msg_ids, snaps)
+        };
 
-        let session = handshake
+        let session = entry
+            .handshake
             .finish(peer_eph_bytes)
             .map_err(|_| ErrorCode::HashMismatch)?;
         let mut snap = session.snapshot();
@@ -4768,8 +8118,61 @@ impl Node {
         } else {
             project_id
         };
-        self.install_persisted_session(&peer_pub, target_project, &role, aligned_session);
-        self.save_peer_session(sender_fp).await?;
+        self.rotate_session_with_fallback(
+            &peer_pub,
+            target_project,
+            &role,
+            aligned_session,
+            peerpact_store::now_ms(),
+        )?;
+        if let Ok(mut state) = self.peer.state.lock() {
+            if let Some(s) = state.find_session_mut(&sender_canon) {
+                s.rotated_by_reply = true;
+            }
+        }
+        for mid in &removed_msg_ids {
+            let _del = sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                .bind(mid)
+                .execute(self.store.pool())
+                .await;
+            self.delete_outbox_revoked_marker(mid).await;
+            if let Ok(mut sup) = self.peer.superseded_outbox_msgs.lock() {
+                sup.remove(mid);
+            }
+            if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                meta_map.remove(mid);
+            }
+            if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                errs.remove(mid);
+            }
+            if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                attempts.remove(mid);
+            }
+        }
+        let _purged = self
+            .purge_revoked_outbox_rows_locked(enqueue_guard, target_project, &sender_canon)
+            .await;
+        if !recovery_snaps.is_empty() {
+            let _resealed = self
+                .reseal_pending_non_hello_outbox_locked(
+                    enqueue_guard,
+                    target_project,
+                    &sender_canon,
+                    &recovery_snaps,
+                    None,
+                    false,
+                )
+                .await;
+        }
+        self.save_peer_session(&sender_canon).await?;
+        crate::manual_auth::clear_unconfirmed_peer_salts(self, target_project, &sender_canon).await;
+        let _synced = self
+            .enqueue_local_member_tags_to_locked(enqueue_guard, target_project, &sender_canon)
+            .await;
+        self.clear_peer_backoff(&sender_canon).await;
+        for tx in waiters {
+            let _sent = tx.send(());
+        }
         Ok(())
     }
 
@@ -4807,99 +8210,1783 @@ impl Node {
         }
         let sender = frame.header.sender.clone();
         let own = self.fingerprint();
+        let now_ms = peerpact_store::now_ms();
+        let needs_initial_enqueue_lock = frame.header.kind == peerpact_proto::FrameKind::Hello
+            || self.peer.state.lock().ok().is_some_and(|st| {
+                st.find_session(&sender).is_some_and(|s| {
+                    !s.candidate_sessions.is_empty()
+                        || s.unconfirmed_candidate_spec.is_some()
+                        || s.probe_rollback.is_some()
+                        || !s.pending_outbox_reseal_snapshots.is_empty()
+                })
+            });
+        let mut enqueue_guard_opt = if needs_initial_enqueue_lock {
+            Some(self.peer.outbox_enqueue_lock.lock().await)
+        } else {
+            None
+        };
         // The cipher and the pin are read under the lock, then the lock is dropped
         // before any await. `Session` is not `Clone`, so the opened result is what
         // leaves the critical section — never the guard.
-        let (opened, role_str, session_project) = {
+        let (
+            opened,
+            opened_prev_hello_id,
+            ignore_prev_hello,
+            role_str,
+            session_project,
+            promoted_meta,
+            confirmed_meta,
+            new_epoch_opt,
+            stale_hello_msg_ids,
+            stale_hello_waiters,
+            update_hello_outbox_blobs,
+            cleared_candidates_on_primary,
+        ) = loop {
+            let step = {
+                let Ok(mut state) = self.peer.state.lock() else {
+                    return Err(ErrorCode::NotPaired);
+                };
+                let Some(session) = state.find_session_mut(&sender) else {
+                    return Err(ErrorCode::NotPaired);
+                };
+                let has_transition_state = !session.candidate_sessions.is_empty()
+                    || session.unconfirmed_candidate_spec.is_some()
+                    || session.probe_rollback.is_some()
+                    || !session.pending_outbox_reseal_snapshots.is_empty();
+                if enqueue_guard_opt.is_none() && has_transition_state {
+                    None
+                } else {
+                    let peer_identity = session.identity.clone();
+                    let session_state = session.state;
+                    let role_str = session.role.clone();
+                    let session_project = session.project_id.clone();
+
+                    session
+                        .previous_sessions
+                        .retain(|prev| prev.grace_until_ms.is_none_or(|until| until > now_ms));
+
+                    let Some(cipher) = session.session.as_mut() else {
+                        return Err(match session_state {
+                            SessionState::Revoked => ErrorCode::PeerRevoked,
+                            _ => ErrorCode::NotPaired,
+                        });
+                    };
+                    let opened_tuple = match crate::peer::frame::open_frame_allow_hello_forward_gap(
+                        cipher,
+                        session_state,
+                        &peer_identity,
+                        &own,
+                        frame,
+                    ) {
+                        Ok(opened) => {
+                            for prev in &mut session.previous_sessions {
+                                if prev.grace_until_ms.is_none() {
+                                    prev.grace_until_ms =
+                                        Some(now_ms.saturating_add(PREVIOUS_SESSION_GRACE_MS));
+                                }
+                            }
+                            if opened.header.project_id == session_project {
+                                let confirmed_spec = session.unconfirmed_candidate_spec.take();
+                                let confirmed_rb = session.probe_rollback.take();
+                                let had_candidates = !session.candidate_sessions.is_empty()
+                                    || confirmed_spec.is_some()
+                                    || confirmed_rb.is_some();
+                                session.candidate_sessions.clear();
+                                let primary_epochs = if had_candidates {
+                                    let old_epoch = session.session_epoch;
+                                    session.session_epoch = old_epoch.saturating_add(1);
+                                    let new_epoch = session.session_epoch;
+                                    if let Some(rb) = confirmed_rb {
+                                        push_unique_reseal_snapshot(
+                                            &mut session.pending_outbox_reseal_snapshots,
+                                            rb.snapshot,
+                                        );
+                                    }
+                                    for prev in &session.previous_sessions {
+                                        push_unique_reseal_snapshot(
+                                            &mut session.pending_outbox_reseal_snapshots,
+                                            prev.session.snapshot(),
+                                        );
+                                    }
+                                    Some((old_epoch, new_epoch))
+                                } else {
+                                    None
+                                };
+                                let confirmed_meta =
+                                    confirmed_spec.map(|spec| PromotedCandidateMeta {
+                                        peer_fp: sender.clone(),
+                                        spec,
+                                    });
+                                let cleared_only = had_candidates && confirmed_meta.is_none();
+                                let new_epoch = primary_epochs.map(|(_, ne)| ne);
+                                if let Some((old_epoch, new_epoch)) = primary_epochs {
+                                    for ((fp, _), e) in &mut state.pending_hello {
+                                        if fp.eq_ignore_ascii_case(&sender)
+                                            && e.session_epoch == old_epoch
+                                        {
+                                            e.session_epoch = new_epoch;
+                                        }
+                                    }
+                                }
+                                (
+                                    opened,
+                                    None,
+                                    false,
+                                    role_str,
+                                    session_project,
+                                    None,
+                                    confirmed_meta,
+                                    new_epoch,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    cleared_only,
+                                )
+                            } else {
+                                (
+                                    opened,
+                                    None,
+                                    false,
+                                    role_str,
+                                    session_project,
+                                    None,
+                                    None,
+                                    None,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    false,
+                                )
+                            }
+                        }
+                        Err(ErrorCode::HashMismatch) => {
+                            let mut fallback_opened = None;
+                            for (rev_idx, prev) in
+                                session.previous_sessions.iter_mut().rev().enumerate()
+                            {
+                                match open_frame(
+                                    &mut prev.session,
+                                    session_state,
+                                    &peer_identity,
+                                    &own,
+                                    frame,
+                                ) {
+                                    Ok(opened) => {
+                                        fallback_opened = Some((opened, prev.prev_id, rev_idx));
+                                        break;
+                                    }
+                                    Err(ErrorCode::HashMismatch) => continue,
+                                    Err(other) => return Err(other),
+                                }
+                            }
+                            if let Some((opened, prev_id, rev_idx)) = fallback_opened {
+                                let (prev_hello_id, ignore_hello) = match &opened.body {
+                                    PeerFrame::Hello { signature, .. } => {
+                                        if signature.starts_with("v2:init:") {
+                                            let is_unconfirmed = session.is_unconfirmed_candidate();
+                                            let primary_unconfirmed = session
+                                                .session
+                                                .as_ref()
+                                                .is_some_and(|s| s.received() == 0);
+                                            let cur_epoch = session.session_epoch;
+                                            let rot_reply = session.rotated_by_reply;
+                                            let idx = session.previous_sessions.len() - 1 - rev_idx;
+                                            let prev_ignored =
+                                                session.previous_sessions[idx].prev_hello_ignored;
+                                            let has_cur_pending =
+                                                state.pending_hello.iter().any(|((fp, _), e)| {
+                                                    fp.eq_ignore_ascii_case(&sender)
+                                                        && e.session_epoch == cur_epoch
+                                                });
+                                            if (is_unconfirmed
+                                                || (prev_ignored && primary_unconfirmed))
+                                                && !rot_reply
+                                                && !has_cur_pending
+                                            {
+                                                (Some(prev_id), false)
+                                            } else {
+                                                if let Some(sess_mut) =
+                                                    state.find_session_mut(&sender)
+                                                {
+                                                    if let Some(prev_mut) =
+                                                        sess_mut.previous_sessions.get_mut(idx)
+                                                    {
+                                                        prev_mut.prev_hello_ignored = true;
+                                                    }
+                                                }
+                                                (None, true)
+                                            }
+                                        } else if let Some(nonce) = signature
+                                            .strip_prefix("v2:reply:")
+                                            .and_then(|r| r.split(':').next())
+                                        {
+                                            let has_matching_pending =
+                                                state.pending_hello.iter().any(|((fp, n), _)| {
+                                                    fp.eq_ignore_ascii_case(&sender) && n == nonce
+                                                });
+                                            (None, !has_matching_pending)
+                                        } else {
+                                            (None, true)
+                                        }
+                                    }
+                                    _ => (None, false),
+                                };
+                                (
+                                    opened,
+                                    prev_hello_id,
+                                    ignore_hello,
+                                    role_str,
+                                    session_project,
+                                    None,
+                                    None,
+                                    None,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    false,
+                                )
+                            } else {
+                                let mut cand_match = None;
+                                for (idx, cand) in session.candidate_sessions.iter_mut().enumerate()
+                                {
+                                    let before_snap = cand.session.snapshot();
+                                    let cand_project = cand.spec.project_id.clone();
+                                    match crate::peer::frame::open_frame_allow_hello_forward_gap(
+                                        &mut cand.session,
+                                        session_state,
+                                        &peer_identity,
+                                        &own,
+                                        frame,
+                                    ) {
+                                        Ok(opened) => {
+                                            if opened.header.project_id == cand_project {
+                                                cand_match = Some((idx, opened));
+                                                break;
+                                            }
+                                            cand.session = Session::from_snapshot(&before_snap);
+                                        }
+                                        Err(ErrorCode::HashMismatch) => continue,
+                                        Err(other) => {
+                                            cand.session = Session::from_snapshot(&before_snap);
+                                            return Err(other);
+                                        }
+                                    }
+                                }
+                                let Some((idx, opened)) = cand_match else {
+                                    return Err(ErrorCode::HashMismatch);
+                                };
+                                let cand = session.candidate_sessions.remove(idx);
+                                session.candidate_sessions.clear();
+                                let was_unconfirmed =
+                                    session.unconfirmed_candidate_spec.take().is_some();
+                                let taken_rb = session.probe_rollback.take();
+                                let outgoing = session.session.take();
+                                session.rotated_by_reply = false;
+                                if let Some(rb) = taken_rb {
+                                    push_unique_reseal_snapshot(
+                                        &mut session.pending_outbox_reseal_snapshots,
+                                        rb.snapshot,
+                                    );
+                                }
+                                if let Some(ref out_s) = outgoing {
+                                    push_unique_reseal_snapshot(
+                                        &mut session.pending_outbox_reseal_snapshots,
+                                        out_s.snapshot(),
+                                    );
+                                }
+                                for prev in &session.previous_sessions {
+                                    push_unique_reseal_snapshot(
+                                        &mut session.pending_outbox_reseal_snapshots,
+                                        prev.session.snapshot(),
+                                    );
+                                }
+                                if cand.spec.retain_primary_on_promote && !was_unconfirmed {
+                                    if let Some(prev_sess) = outgoing {
+                                        let prev_id = self.alloc_prev_session_id();
+                                        session.previous_sessions.push(PreviousSession {
+                                            session: prev_sess,
+                                            grace_until_ms: None,
+                                            prev_id,
+                                            prev_hello_ignored: false,
+                                        });
+                                        if session.previous_sessions.len() > MAX_PREVIOUS_SESSIONS {
+                                            let excess = session.previous_sessions.len()
+                                                - MAX_PREVIOUS_SESSIONS;
+                                            session.previous_sessions.drain(..excess);
+                                        }
+                                    }
+                                }
+                                session.session = Some(cand.session);
+                                session.project_id = cand.spec.project_id.clone();
+                                session.role = cand.spec.role.clone();
+                                session.session_epoch = session.session_epoch.saturating_add(1);
+                                let new_epoch = session.session_epoch;
+                                let promoted_role = session.role.clone();
+                                let promoted_project = session.project_id.clone();
+                                let meta = PromotedCandidateMeta {
+                                    peer_fp: sender.clone(),
+                                    spec: cand.spec,
+                                };
+                                let stale_keys: Vec<(String, String)> = state
+                                    .pending_hello
+                                    .iter()
+                                    .filter(|((fp, _), e)| {
+                                        fp.eq_ignore_ascii_case(&sender)
+                                            && e.session_epoch < new_epoch
+                                    })
+                                    .map(|(k, _)| k.clone())
+                                    .collect();
+                                let mut stale_msg_ids = Vec::with_capacity(stale_keys.len());
+                                let mut stale_wids = HashSet::new();
+                                let mut update_blobs = Vec::new();
+                                if matches!(opened.body, PeerFrame::Hello { .. }) {
+                                    let promoted_key = (
+                                        meta.spec.peer_salt_hex.clone(),
+                                        meta.spec.own_salt_hex.clone(),
+                                    );
+                                    let mut kept_msg_ids = HashSet::new();
+                                    let mut kept_wids = HashSet::new();
+                                    for k in &stale_keys {
+                                        if let Some(e) = state.pending_hello.get_mut(k) {
+                                            if e.probe_key.as_ref() == Some(&promoted_key) {
+                                                e.session_epoch = new_epoch;
+                                                kept_msg_ids.insert(e.msg_id.clone());
+                                                if e.waiter_id != 0 {
+                                                    kept_wids.insert(e.waiter_id);
+                                                }
+                                                if let Some(ref bytes) = e.cached_probe_bytes {
+                                                    update_blobs
+                                                        .push((e.msg_id.clone(), bytes.clone()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for k in stale_keys {
+                                        let should_remove = state
+                                            .pending_hello
+                                            .get(&k)
+                                            .is_some_and(|e| e.session_epoch < new_epoch);
+                                        if should_remove {
+                                            if let Some(e) = state.pending_hello.remove(&k) {
+                                                if !e.msg_id.is_empty()
+                                                    && !kept_msg_ids.contains(&e.msg_id)
+                                                    && !stale_msg_ids.contains(&e.msg_id)
+                                                {
+                                                    stale_msg_ids.push(e.msg_id);
+                                                }
+                                                if e.waiter_id != 0
+                                                    && !kept_wids.contains(&e.waiter_id)
+                                                {
+                                                    stale_wids.insert(e.waiter_id);
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for k in stale_keys {
+                                        if let Some(e) = state.pending_hello.remove(&k) {
+                                            if !e.msg_id.is_empty()
+                                                && !stale_msg_ids.contains(&e.msg_id)
+                                            {
+                                                stale_msg_ids.push(e.msg_id);
+                                            }
+                                            if e.waiter_id != 0 {
+                                                stale_wids.insert(e.waiter_id);
+                                            }
+                                        }
+                                    }
+                                }
+                                let still_active_wids: HashSet<u64> =
+                                    state.pending_hello.values().map(|e| e.waiter_id).collect();
+                                let stale_waiters: Vec<tokio::sync::oneshot::Sender<()>> =
+                                    stale_wids
+                                        .into_iter()
+                                        .filter(|wid| !still_active_wids.contains(wid))
+                                        .filter_map(|wid| state.hello_waiters.remove(&wid))
+                                        .collect();
+                                if !stale_msg_ids.is_empty() {
+                                    if let Ok(mut sup) = self.peer.superseded_outbox_msgs.lock() {
+                                        if sup.len() > 1024 {
+                                            sup.clear();
+                                        }
+                                        for mid in &stale_msg_ids {
+                                            sup.insert(mid.clone());
+                                        }
+                                    }
+                                }
+                                (
+                                    opened,
+                                    None,
+                                    false,
+                                    promoted_role,
+                                    promoted_project,
+                                    Some(meta),
+                                    None,
+                                    Some(new_epoch),
+                                    stale_msg_ids,
+                                    stale_waiters,
+                                    update_blobs,
+                                    false,
+                                )
+                            }
+                        }
+                        Err(other) => return Err(other),
+                    };
+                    Some(opened_tuple)
+                }
+            };
+            if let Some(res) = step {
+                break res;
+            }
+            enqueue_guard_opt = Some(self.peer.outbox_enqueue_lock.lock().await);
+        };
+
+        let is_hello_body = matches!(opened.body, PeerFrame::Hello { .. });
+        if enqueue_guard_opt.is_none()
+            && (promoted_meta.is_some() || confirmed_meta.is_some() || is_hello_body)
+        {
+            enqueue_guard_opt = Some(self.peer.outbox_enqueue_lock.lock().await);
+        }
+
+        if promoted_meta.is_some() || confirmed_meta.is_some() {
+            if let Some(ref eg) = enqueue_guard_opt {
+                if let Err(code) = self.save_peer_session(&sender).await {
+                    tracing::debug!(
+                        code = code.as_str(),
+                        sender = %sender,
+                        "failed to persist peer session after candidate transition"
+                    );
+                }
+                if let Some(meta) = promoted_meta.as_ref().or(confirmed_meta.as_ref()) {
+                    if let Err(err) =
+                        crate::manual_auth::commit_promoted_candidate_metadata(self, meta).await
+                    {
+                        tracing::debug!(
+                            sender = %sender,
+                            error = %err,
+                            "failed to commit promoted candidate salt metadata"
+                        );
+                    }
+                }
+                for stale_mid in &stale_hello_msg_ids {
+                    let _del =
+                        sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                            .bind(stale_mid)
+                            .execute(self.store.pool())
+                            .await;
+                    self.delete_outbox_revoked_marker(stale_mid).await;
+                    if let Ok(mut sup) = self.peer.superseded_outbox_msgs.lock() {
+                        sup.remove(stale_mid);
+                    }
+                    if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                        meta_map.remove(stale_mid);
+                    }
+                    if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                        errs.remove(stale_mid);
+                    }
+                    if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                        attempts.remove(stale_mid);
+                    }
+                }
+                for (kept_mid, probe_bytes) in &update_hello_outbox_blobs {
+                    let _upd = sqlx::query(
+                        "UPDATE outbox SET frame_blob = ?, attempts = 0
+                         WHERE msg_id = ? AND acked_at IS NULL",
+                    )
+                    .bind(probe_bytes)
+                    .bind(kept_mid)
+                    .execute(self.store.pool())
+                    .await;
+                }
+                if let Some(new_epoch) = new_epoch_opt.filter(|_| promoted_meta.is_some()) {
+                    use sqlx::Row;
+                    let active_hello_msg_ids: HashSet<String> = self
+                        .peer
+                        .state
+                        .lock()
+                        .ok()
+                        .map(|st| {
+                            st.pending_hello
+                                .iter()
+                                .filter(|((fp, _), e)| {
+                                    fp.eq_ignore_ascii_case(&sender) && e.session_epoch >= new_epoch
+                                })
+                                .map(|(_, e)| e.msg_id.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Ok(rows) = sqlx::query(
+                        "SELECT msg_id, frame_blob FROM outbox
+                         WHERE acked_at IS NULL AND LOWER(peer_fp) = LOWER(?)",
+                    )
+                    .bind(&sender)
+                    .fetch_all(self.store.pool())
+                    .await
+                    {
+                        for row in rows {
+                            let Ok(mid) = row.try_get::<String, _>("msg_id") else {
+                                continue;
+                            };
+                            if active_hello_msg_ids.contains(&mid) {
+                                continue;
+                            }
+                            let Ok(blob) = row.try_get::<Vec<u8>, _>("frame_blob") else {
+                                continue;
+                            };
+                            if serde_json::from_slice::<SealedFrame>(&blob)
+                                .is_ok_and(|s| s.header.kind == peerpact_proto::FrameKind::Hello)
+                            {
+                                let _del = sqlx::query(
+                                    "DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL",
+                                )
+                                .bind(&mid)
+                                .execute(self.store.pool())
+                                .await;
+                                self.delete_outbox_revoked_marker(&mid).await;
+                                if let Ok(mut sup) = self.peer.superseded_outbox_msgs.lock() {
+                                    sup.remove(&mid);
+                                }
+                                if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                                    meta_map.remove(&mid);
+                                }
+                                if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                                    errs.remove(&mid);
+                                }
+                                if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                                    attempts.remove(&mid);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _purged = self
+                    .purge_revoked_outbox_rows_locked(eg, &session_project, &sender)
+                    .await;
+                if !is_hello_body {
+                    let _resealed = self
+                        .flush_remaining_reseal_snapshots_locked(eg, &session_project, &sender)
+                        .await;
+                }
+            }
+            if !is_hello_body {
+                enqueue_guard_opt = None;
+            }
+            for tx in stale_hello_waiters {
+                let _sent = tx.send(());
+            }
+        } else {
+            if let Err(code) = self.save_peer_session(&sender).await {
+                tracing::debug!(
+                    code = code.as_str(),
+                    sender = %sender,
+                    "failed to persist peer session after opening frame"
+                );
+            }
+            if cleared_candidates_on_primary {
+                crate::manual_auth::clear_unconfirmed_peer_salts(self, &session_project, &sender)
+                    .await;
+            }
+            if !is_hello_body {
+                if let Some(ref eg) = enqueue_guard_opt {
+                    let _resealed = self
+                        .flush_remaining_reseal_snapshots_locked(eg, &session_project, &sender)
+                        .await;
+                }
+                enqueue_guard_opt = None;
+            }
+        }
+
+        let apply_res: Result<InboundOutcome, ErrorCode> = async {
+            let auth_res = PeerRole::parse(&role_str).and_then(|role| {
+                authorize(
+                    role,
+                    &opened.body,
+                    &opened.header.project_id,
+                    &session_project,
+                    &self.kill_switch,
+                )
+            });
+            let (kind_label, ch_opt, ref_opt, summary_base, tags) = frame_flow_meta(&opened.body);
+            if let Err(code) = auth_res {
+                let detail = json!({
+                    "sender": sender,
+                    "role": role_str,
+                    "session_project": session_project,
+                    "header_project": opened.header.project_id,
+                    "frame_project": opened.body.project_id(),
+                    "code": code.as_str(),
+                })
+                .to_string();
+                if let Err(err) = self
+                    .store
+                    .audit(
+                        "peer",
+                        "frame.authorize",
+                        Some(&sender),
+                        AuditResult::Denied,
+                        Some(&detail),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        sender = %sender,
+                        "failed to record denied frame audit"
+                    );
+                }
+                self.record_flow_event(
+                    &session_project,
+                    "frame_denied",
+                    &sender,
+                    Some(&self.device_fp),
+                    ch_opt.as_deref(),
+                    &format!("{kind_label} denied ({})", code.as_str()),
+                    ref_opt.as_deref(),
+                    self.peer_transport_path(&session_project, &sender),
+                    Vec::new(),
+                );
+                return Err(code);
+            }
+            self.touch_peer_last_seen(&session_project, &sender).await;
+            let has_retry_backoff =
+                self.peer
+                    .outbox_retry_until_ms
+                    .lock()
+                    .ok()
+                    .is_some_and(|cooldowns| {
+                        cooldowns
+                            .keys()
+                            .any(|k| k.trim().eq_ignore_ascii_case(&sender))
+                    });
+            if is_hello_body
+                || self.is_peer_delivery_offline(&sender)
+                || self.peer_transport_path(&session_project, &sender) == "offline_outbox"
+                || has_retry_backoff
+            {
+                self.clear_peer_backoff(&sender).await;
+            }
+            if ignore_prev_hello {
+                return Ok(InboundOutcome::ignored(
+                    "superseded hello frame on previous session ignored",
+                ));
+            }
+            if !is_hello_body {
+                self.rate_limiter
+                    .admit(&sender, &session_project, peerpact_store::now_ms())
+                    .map_err(|_| ErrorCode::RateLimited)?;
+            }
+            let outcome = match sync::apply_with_prev_hello_locked(
+                self,
+                &sender,
+                &opened.body,
+                opened_prev_hello_id,
+                enqueue_guard_opt.as_ref(),
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(ErrorCode::NotPaired)
+                    if matches!(
+                        &opened.body,
+                        PeerFrame::Hello { signature, .. } if signature.starts_with("v2:reply:")
+                    ) && self.kill_switch.guard().is_ok() =>
+                {
+                    let _queued = if let Some(ref eg) = enqueue_guard_opt {
+                        self.enqueue_stale_reply_rekey_locked(eg, &session_project, &sender)
+                            .await
+                    } else {
+                        self.enqueue_stale_reply_rekey(&session_project, &sender)
+                            .await
+                    };
+                    return Ok(InboundOutcome::ignored(
+                        "stale hello v2 reply triggered fresh rekey",
+                    ));
+                }
+                Err(code) => return Err(code),
+            };
+            if !matches!(opened.body, PeerFrame::MemberTags { .. }) {
+                self.record_flow_event(
+                    &session_project,
+                    "frame_received",
+                    &sender,
+                    Some(&self.device_fp),
+                    ch_opt.as_deref(),
+                    &format!("{summary_base} received"),
+                    ref_opt.as_deref(),
+                    self.peer_transport_path(&session_project, &sender),
+                    tags,
+                );
+            }
+            Ok(outcome)
+        }
+        .await;
+
+        if let Some(ref eg) = enqueue_guard_opt {
+            let _resealed = self
+                .flush_remaining_reseal_snapshots_locked(eg, &session_project, &sender)
+                .await;
+        }
+        drop(enqueue_guard_opt);
+        apply_res
+    }
+
+    fn peer_session_epoch(&self, peer_fp: &str) -> u64 {
+        self.peer
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.find_session(peer_fp).map(|s| s.session_epoch))
+            .unwrap_or(0)
+    }
+
+    fn has_candidate_sessions_for_project(&self, peer_fp: &str, project_id: &str) -> bool {
+        let Ok(state) = self.peer.state.lock() else {
+            return false;
+        };
+        state.find_session(peer_fp).is_some_and(|s| {
+            s.state == SessionState::Established
+                && s.candidate_sessions
+                    .iter()
+                    .any(|c| c.spec.project_id == project_id)
+        })
+    }
+
+    fn has_unconfirmed_candidate(&self, peer_fp: &str) -> bool {
+        let Ok(state) = self.peer.state.lock() else {
+            return false;
+        };
+        state.find_session(peer_fp).is_some_and(|s| {
+            s.state == SessionState::Established && s.unconfirmed_candidate_spec.is_some()
+        })
+    }
+
+    fn is_msg_superseded_or_epoch_shifted(
+        &self,
+        peer_fp: &str,
+        msg_id: &str,
+        expected_epoch: Option<u64>,
+    ) -> bool {
+        let Ok(state) = self.peer.state.lock() else {
+            return false;
+        };
+        if let Some(exp) = expected_epoch {
+            if state.find_session(peer_fp).map_or(0, |s| s.session_epoch) != exp {
+                return true;
+            }
+        }
+        self.peer
+            .superseded_outbox_msgs
+            .lock()
+            .ok()
+            .is_some_and(|sup| sup.contains(msg_id))
+    }
+
+    fn classify_hello_mismatch_action(
+        &self,
+        peer_fp: &str,
+        project_id: &str,
+        msg_id: &str,
+        expected_epoch: u64,
+        code: ErrorCode,
+        is_hello: bool,
+    ) -> HelloMismatchAction {
+        let Ok(state) = self.peer.state.lock() else {
+            return HelloMismatchAction::RecordFailure;
+        };
+        if self
+            .peer
+            .superseded_outbox_msgs
+            .lock()
+            .ok()
+            .is_some_and(|sup| sup.contains(msg_id))
+        {
+            return HelloMismatchAction::Superseded;
+        }
+        let Some(session) = state.find_session(peer_fp) else {
+            return HelloMismatchAction::EpochShifted;
+        };
+        if session.session_epoch != expected_epoch {
+            return HelloMismatchAction::EpochShifted;
+        }
+        if code == ErrorCode::HashMismatch && is_hello && session.state == SessionState::Established
+        {
+            if session
+                .candidate_sessions
+                .iter()
+                .any(|c| c.spec.project_id == project_id)
+            {
+                return HelloMismatchAction::PromoteCandidate;
+            }
+            if session.probe_rollback.is_some() || session.unconfirmed_candidate_spec.is_some() {
+                return HelloMismatchAction::RollbackSpeculative;
+            }
+        }
+        HelloMismatchAction::RecordFailure
+    }
+
+    fn should_defer_non_hello_while_hello_unconfirmed(
+        &self,
+        project_id: &str,
+        peer_fp: &str,
+    ) -> bool {
+        let Ok(state) = self.peer.state.lock() else {
+            return false;
+        };
+        let Some(session) = state.find_session(peer_fp) else {
+            return false;
+        };
+        if session.state != SessionState::Established || session.project_id != project_id {
+            return false;
+        }
+        let has_pending_hello = state.pending_hello.iter().any(|((fp, _), e)| {
+            fp.eq_ignore_ascii_case(peer_fp) && e.session_epoch == session.session_epoch
+        });
+        if !has_pending_hello {
+            return false;
+        }
+        session.unconfirmed_candidate_spec.is_some()
+            || !session.pending_outbox_reseal_snapshots.is_empty()
+            || session
+                .candidate_sessions
+                .iter()
+                .any(|c| c.spec.project_id == project_id)
+    }
+
+    fn pending_reconcile_peers(&self) -> Vec<(String, String)> {
+        let Ok(state) = self.peer.state.lock() else {
+            return Vec::new();
+        };
+        state
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                s.state == SessionState::Established
+                    && (!s.pending_outbox_reseal_snapshots.is_empty()
+                        || s.pending_outbox_purge_revoked)
+            })
+            .map(|(fp, s)| (s.project_id.clone(), fp.clone()))
+            .collect()
+    }
+
+    async fn record_outbox_failure_for_row(
+        &self,
+        project_id: &str,
+        to: &str,
+        to_norm: &str,
+        msg_id: &str,
+        code: ErrorCode,
+        expected_epoch: Option<u64>,
+    ) {
+        if self.is_msg_superseded_or_epoch_shifted(to_norm, msg_id, expected_epoch) {
+            return;
+        }
+        tracing::debug!(code = code.as_str(), peer = %to, "outbox row will be retried");
+        let fail_now = peerpact_store::now_ms();
+        let next = fail_now.saturating_add(1_000);
+        if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+            if errs.len() > 1024 {
+                errs.clear();
+            }
+            errs.insert(msg_id.to_owned(), code);
+        }
+        if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+            if cooldowns.len() > 256 {
+                cooldowns.retain(|_, &mut until| until > fail_now);
+            }
+            cooldowns.insert(to_norm.to_owned(), next);
+        }
+        if let Ok(mut failed) = self.peer.delivery_failed_peers.lock() {
+            if failed.len() > 1024 {
+                failed.clear();
+            }
+            failed.insert(to_norm.to_owned());
+        }
+        if self.is_msg_superseded_or_epoch_shifted(to_norm, msg_id, expected_epoch) {
+            if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                errs.remove(msg_id);
+            }
+            if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+                cooldowns.remove(to_norm);
+            }
+            if let Ok(mut failed) = self.peer.delivery_failed_peers.lock() {
+                failed.remove(to_norm);
+            }
+            return;
+        }
+        if code == ErrorCode::PeerRevoked {
+            let _saved = self
+                .store
+                .set_local(&format!("{KEY_OUTBOX_REVOKED_PREFIX}{msg_id}"), "1")
+                .await;
+        }
+        let meta = self
+            .peer
+            .outbox_meta
+            .lock()
+            .ok()
+            .and_then(|m| m.get(msg_id).cloned())
+            .unwrap_or_else(|| OutboxMeta {
+                kind: "frame".to_owned(),
+                channel: None,
+                ref_id: None,
+                is_hello_init: false,
+            });
+        self.record_flow_event(
+            project_id,
+            "frame_deferred",
+            &self.device_fp,
+            Some(to),
+            meta.channel.as_deref(),
+            &format!("{} deferred ({})", meta.kind, code.as_str()),
+            meta.ref_id.as_deref(),
+            "offline_outbox",
+            Vec::new(),
+        );
+        let _deferred = self.store.record_attempt(msg_id, next).await;
+    }
+
+    async fn promote_next_candidate_for_hello(
+        &self,
+        project_id: &str,
+        peer_fp: &str,
+        failed_msg_id: &str,
+        expected_epoch: u64,
+    ) -> Result<CandidatePromoteOutcome, ErrorCode> {
+        let peer_fp_parsed =
+            Fingerprint::parse(peer_fp.trim()).map_err(|_| ErrorCode::NotPaired)?;
+        let peer_canon = peer_fp_parsed.to_hex();
+        let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+        self.kill_switch.guard()?;
+
+        let failed_blob: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT frame_blob FROM outbox WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
+        )
+        .bind(failed_msg_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+        let Some(failed_blob) = failed_blob else {
+            return Ok(CandidatePromoteOutcome::AlreadyResolved);
+        };
+        let failed_sealed_opt = serde_json::from_slice::<SealedFrame>(&failed_blob).ok();
+        let is_hello = failed_sealed_opt
+            .as_ref()
+            .is_some_and(|s| s.header.kind == peerpact_proto::FrameKind::Hello);
+
+        enum SpeculativeAction {
+            Promote {
+                cand_spec: PersistedCandidateSpec,
+                outgoing_snap: Option<SessionSnapshot>,
+                old_role: String,
+                old_project: String,
+                promoted_snap: SessionSnapshot,
+            },
+            Rollback {
+                rb: PersistedProbeRollback,
+                restored_snap: SessionSnapshot,
+            },
+        }
+
+        // Phase 1: Inspect and build the replacement SealedFrame without mutating live PeerSession or pending_hello.
+        let (
+            action,
+            sealed,
+            new_msg_id,
+            handshake_opt,
+            nonce_opt,
+            old_waiter_id,
+            recovered_source_snap,
+        ) = {
+            let Ok(state) = self.peer.state.lock() else {
+                return Err(ErrorCode::NotPaired);
+            };
+            if self
+                .peer
+                .superseded_outbox_msgs
+                .lock()
+                .ok()
+                .is_some_and(|sup| sup.contains(failed_msg_id))
+            {
+                return Ok(CandidatePromoteOutcome::AlreadyResolved);
+            }
+            let Some(session) = state.find_session(&peer_canon) else {
+                return Ok(CandidatePromoteOutcome::Exhausted {
+                    msg_id: failed_msg_id.to_owned(),
+                    epoch: expected_epoch,
+                });
+            };
+            if session.state == SessionState::Revoked {
+                return Err(ErrorCode::PeerRevoked);
+            }
+            if session.state != SessionState::Established {
+                return Ok(CandidatePromoteOutcome::Exhausted {
+                    msg_id: failed_msg_id.to_owned(),
+                    epoch: expected_epoch,
+                });
+            }
+            if session.session_epoch != expected_epoch {
+                return Ok(CandidatePromoteOutcome::AlreadyResolved);
+            }
+
+            let old_waiter_id = if is_hello {
+                state
+                    .pending_hello
+                    .iter()
+                    .find(|((fp, _), e)| {
+                        fp.eq_ignore_ascii_case(&peer_canon) && e.msg_id == failed_msg_id
+                    })
+                    .map_or(0, |(_, e)| e.waiter_id)
+            } else {
+                0
+            };
+
+            let own_pub = self.public_identity();
+            let recover_non_hello = |sess: &PeerSession| -> Option<(PeerFrame, SessionSnapshot)> {
+                let failed_sealed = failed_sealed_opt.as_ref()?;
+                if let Some(ref cur) = sess.session {
+                    let snap = cur.snapshot();
+                    if let Some(body) =
+                        crate::peer::frame::recover_own_sealed_frame(&snap, &own_pub, failed_sealed)
+                    {
+                        return Some((body, snap));
+                    }
+                }
+                if let Some(ref rb) = sess.probe_rollback {
+                    if let Some(body) = crate::peer::frame::recover_own_sealed_frame(
+                        &rb.snapshot,
+                        &own_pub,
+                        failed_sealed,
+                    ) {
+                        return Some((body, rb.snapshot.clone()));
+                    }
+                }
+                for prev in sess.previous_sessions.iter().rev() {
+                    let snap = prev.session.snapshot();
+                    if let Some(body) =
+                        crate::peer::frame::recover_own_sealed_frame(&snap, &own_pub, failed_sealed)
+                    {
+                        return Some((body, snap));
+                    }
+                }
+                for rsnap in sess.pending_outbox_reseal_snapshots.iter().rev() {
+                    if let Some(body) =
+                        crate::peer::frame::recover_own_sealed_frame(rsnap, &own_pub, failed_sealed)
+                    {
+                        return Some((body, rsnap.clone()));
+                    }
+                }
+                None
+            };
+
+            if let Some(cand) = session
+                .candidate_sessions
+                .iter()
+                .find(|c| c.spec.project_id == project_id)
+            {
+                let cand_snap = cand.session.snapshot();
+                let mut sess_copy = Session::from_snapshot(&cand_snap);
+                let (sealed, handshake_opt, nonce_opt, src_snap) = if is_hello {
+                    let handshake = InitiatorHandshake::start(&self.identity, &peer_fp_parsed);
+                    let eph_hex = hex::encode(handshake.public_key());
+                    let nonce_id = Identity::generate();
+                    let nonce = hex::encode(&nonce_id.fingerprint().as_bytes()[..4]);
+                    let msg = format!(
+                        "peerpact-hello-v2:init:{nonce}:{project_id}:{}:{eph_hex}",
+                        self.device_fp
+                    );
+                    let sig_hex = hex::encode(self.identity.sign(msg.as_bytes()));
+                    let frame = PeerFrame::Hello {
+                        project_id: project_id.to_owned(),
+                        ephemeral_key: eph_hex,
+                        signature: format!("v2:init:{nonce}:{sig_hex}"),
+                    };
+                    let seq = self.peer.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let sealed = seal_frame(
+                        &mut sess_copy,
+                        &self.identity,
+                        &peer_fp_parsed,
+                        project_id,
+                        seq,
+                        peerpact_store::now_ms(),
+                        &frame,
+                    )?;
+                    (sealed, Some(handshake), Some(nonce), None)
+                } else {
+                    let Some((body, src_snap)) = recover_non_hello(session) else {
+                        return Ok(CandidatePromoteOutcome::Exhausted {
+                            msg_id: failed_msg_id.to_owned(),
+                            epoch: expected_epoch,
+                        });
+                    };
+                    let seq = self.peer.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let sealed = seal_frame(
+                        &mut sess_copy,
+                        &self.identity,
+                        &peer_fp_parsed,
+                        project_id,
+                        seq,
+                        peerpact_store::now_ms(),
+                        &body,
+                    )?;
+                    (sealed, None, None, Some(src_snap))
+                };
+                let new_msg_id = if is_hello {
+                    format!(
+                        "{}-{}-{}",
+                        self.device_fp,
+                        sealed.header.seq,
+                        peerpact_store::now_ms()
+                    )
+                } else {
+                    failed_msg_id.to_owned()
+                };
+                let action = SpeculativeAction::Promote {
+                    cand_spec: cand.spec.clone(),
+                    outgoing_snap: session.session.as_ref().map(Session::snapshot),
+                    old_role: session.role.clone(),
+                    old_project: session.project_id.clone(),
+                    promoted_snap: sess_copy.snapshot(),
+                };
+                (
+                    action,
+                    sealed,
+                    new_msg_id,
+                    handshake_opt,
+                    nonce_opt,
+                    old_waiter_id,
+                    src_snap,
+                )
+            } else if let Some(ref rb) = session.probe_rollback {
+                let mut sess_copy = Session::from_snapshot(&rb.snapshot);
+                let (sealed, handshake_opt, nonce_opt, src_snap) = if is_hello {
+                    let handshake = InitiatorHandshake::start(&self.identity, &peer_fp_parsed);
+                    let eph_hex = hex::encode(handshake.public_key());
+                    let nonce_id = Identity::generate();
+                    let nonce = hex::encode(&nonce_id.fingerprint().as_bytes()[..4]);
+                    let msg = format!(
+                        "peerpact-hello-v2:init:{nonce}:{project_id}:{}:{eph_hex}",
+                        self.device_fp
+                    );
+                    let sig_hex = hex::encode(self.identity.sign(msg.as_bytes()));
+                    let frame = PeerFrame::Hello {
+                        project_id: project_id.to_owned(),
+                        ephemeral_key: eph_hex,
+                        signature: format!("v2:init:{nonce}:{sig_hex}"),
+                    };
+                    let seq = self.peer.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let sealed = seal_frame(
+                        &mut sess_copy,
+                        &self.identity,
+                        &peer_fp_parsed,
+                        project_id,
+                        seq,
+                        peerpact_store::now_ms(),
+                        &frame,
+                    )?;
+                    (sealed, Some(handshake), Some(nonce), None)
+                } else {
+                    let Some((body, src_snap)) = recover_non_hello(session) else {
+                        return Ok(CandidatePromoteOutcome::Exhausted {
+                            msg_id: failed_msg_id.to_owned(),
+                            epoch: expected_epoch,
+                        });
+                    };
+                    let seq = self.peer.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let sealed = seal_frame(
+                        &mut sess_copy,
+                        &self.identity,
+                        &peer_fp_parsed,
+                        project_id,
+                        seq,
+                        peerpact_store::now_ms(),
+                        &body,
+                    )?;
+                    (sealed, None, None, Some(src_snap))
+                };
+                let new_msg_id = if is_hello {
+                    format!(
+                        "{}-{}-{}",
+                        self.device_fp,
+                        sealed.header.seq,
+                        peerpact_store::now_ms()
+                    )
+                } else {
+                    failed_msg_id.to_owned()
+                };
+                let action = SpeculativeAction::Rollback {
+                    rb: rb.clone(),
+                    restored_snap: sess_copy.snapshot(),
+                };
+                (
+                    action,
+                    sealed,
+                    new_msg_id,
+                    handshake_opt,
+                    nonce_opt,
+                    old_waiter_id,
+                    src_snap,
+                )
+            } else {
+                return Ok(CandidatePromoteOutcome::Exhausted {
+                    msg_id: failed_msg_id.to_owned(),
+                    epoch: expected_epoch,
+                });
+            }
+        };
+
+        // Phase 2: Update the SQLite outbox row before mutating in-memory PeerSession / pending_hello.
+        let bytes = serde_json::to_vec(&sealed).map_err(|_| ErrorCode::HashMismatch)?;
+        let now = peerpact_store::now_ms();
+        let updated = sqlx::query(
+            "UPDATE outbox
+             SET msg_id = ?, frame_blob = ?, attempts = 0, next_attempt_at = ?
+             WHERE msg_id = ? AND acked_at IS NULL",
+        )
+        .bind(&new_msg_id)
+        .bind(&bytes)
+        .bind(now)
+        .bind(failed_msg_id)
+        .execute(self.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+        if updated.rows_affected() == 0 {
+            return Ok(CandidatePromoteOutcome::AlreadyResolved);
+        }
+
+        #[cfg(test)]
+        if let Some((entered_tx, proceed_rx)) = self
+            .peer
+            .test_promote_phase2_barrier
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            let _sent = entered_tx.send(());
+            let _waited = proceed_rx.await;
+        }
+
+        // Phase 3: Verify invariants under peer.state and commit atomically (or abort & restore/delete cleanly).
+        enum CommitResult {
+            Committed { is_promotion: bool, new_epoch: u64 },
+            Abort { revoked: bool },
+        }
+        let commit_res = {
             let Ok(mut state) = self.peer.state.lock() else {
                 return Err(ErrorCode::NotPaired);
             };
-            let Some(session) = state.sessions.get_mut(&sender) else {
-                return Err(ErrorCode::NotPaired);
-            };
-            let peer_identity = session.identity.clone();
-            let session_state = session.state;
-            let role_str = session.role.clone();
-            let session_project = session.project_id.clone();
-            let Some(cipher) = session.session.as_mut() else {
-                return Err(match session_state {
-                    SessionState::Revoked => ErrorCode::PeerRevoked,
-                    _ => ErrorCode::NotPaired,
-                });
-            };
-            let opened = open_frame(cipher, session_state, &peer_identity, &own, frame)?;
-            (opened, role_str, session_project)
-        };
-        if let Err(code) = self.save_peer_session(&sender).await {
-            tracing::debug!(
-                code = code.as_str(),
-                sender = %sender,
-                "failed to persist peer session after opening frame"
-            );
-        }
-        let auth_res = PeerRole::parse(&role_str).and_then(|role| {
-            authorize(
-                role,
-                &opened.body,
-                &opened.header.project_id,
-                &session_project,
-                &self.kill_switch,
-            )
-        });
-        if let Err(code) = auth_res {
-            let detail = json!({
-                "sender": sender,
-                "role": role_str,
-                "session_project": session_project,
-                "header_project": opened.header.project_id,
-                "frame_project": opened.body.project_id(),
-                "code": code.as_str(),
-            })
-            .to_string();
-            if let Err(err) = self
-                .store
-                .audit(
-                    "peer",
-                    "frame.authorize",
-                    Some(&sender),
-                    AuditResult::Denied,
-                    Some(&detail),
-                )
-                .await
-            {
-                tracing::warn!(error = %err, sender = %sender, "failed to record denied frame audit");
+            let was_superseded = self
+                .peer
+                .superseded_outbox_msgs
+                .lock()
+                .ok()
+                .is_some_and(|mut sup| sup.remove(failed_msg_id));
+            if let Some(session) = state.find_session_mut(&peer_canon) {
+                if session.state == SessionState::Revoked {
+                    CommitResult::Abort { revoked: true }
+                } else if was_superseded
+                    || session.state != SessionState::Established
+                    || session.session_epoch != expected_epoch
+                {
+                    if !is_hello && session.state == SessionState::Established {
+                        if let Some(ref src_snap) = recovered_source_snap {
+                            push_unique_reseal_snapshot(
+                                &mut session.pending_outbox_reseal_snapshots,
+                                src_snap.clone(),
+                            );
+                        }
+                    }
+                    CommitResult::Abort { revoked: false }
+                } else {
+                    let applied = match action {
+                        SpeculativeAction::Promote {
+                            cand_spec,
+                            outgoing_snap,
+                            old_role,
+                            old_project,
+                            promoted_snap,
+                        } => {
+                            let cand_pos = session.candidate_sessions.iter().position(|c| {
+                                c.spec.project_id == cand_spec.project_id
+                                    && c.spec.peer_salt_hex == cand_spec.peer_salt_hex
+                                    && c.spec.own_salt_hex == cand_spec.own_salt_hex
+                            });
+                            if let Some(idx) = cand_pos {
+                                let cand = session.candidate_sessions.remove(idx);
+                                if session.probe_rollback.is_none() {
+                                    if let Some(snap) = outgoing_snap {
+                                        session.probe_rollback = Some(PersistedProbeRollback {
+                                            snapshot: snap,
+                                            role: old_role,
+                                            project_id: old_project,
+                                        });
+                                    }
+                                }
+                                let was_unconfirmed = session.is_unconfirmed_candidate();
+                                let outgoing = session.session.take();
+                                if cand.spec.retain_primary_on_promote && !was_unconfirmed {
+                                    let now_ms = peerpact_store::now_ms();
+                                    session.previous_sessions.retain(|prev| {
+                                        prev.grace_until_ms.is_none_or(|until| until > now_ms)
+                                    });
+                                    if let Some(prev_sess) = outgoing {
+                                        let prev_id = self.alloc_prev_session_id();
+                                        session.previous_sessions.push(PreviousSession {
+                                            session: prev_sess,
+                                            grace_until_ms: None,
+                                            prev_id,
+                                            prev_hello_ignored: false,
+                                        });
+                                    }
+                                    if session.previous_sessions.len() > MAX_PREVIOUS_SESSIONS {
+                                        let excess =
+                                            session.previous_sessions.len() - MAX_PREVIOUS_SESSIONS;
+                                        session.previous_sessions.drain(..excess);
+                                    }
+                                }
+                                session.session = Some(Session::from_snapshot(&promoted_snap));
+                                session.role = cand.spec.role.clone();
+                                session.project_id = cand.spec.project_id.clone();
+                                session.unconfirmed_candidate_spec = Some(cand.spec);
+                                session.rotated_by_reply = false;
+                                session.session_epoch = session.session_epoch.saturating_add(1);
+                                Some((true, session.session_epoch))
+                            } else {
+                                None
+                            }
+                        }
+                        SpeculativeAction::Rollback { rb, restored_snap } => {
+                            if session.probe_rollback.is_some() {
+                                session.probe_rollback = None;
+                                session.unconfirmed_candidate_spec = None;
+                                session.rotated_by_reply = false;
+                                session.session = Some(Session::from_snapshot(&restored_snap));
+                                session.role = rb.role;
+                                session.project_id = rb.project_id;
+                                session.session_epoch = session.session_epoch.saturating_add(1);
+                                Some((false, session.session_epoch))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some((is_promotion, new_epoch)) = applied {
+                        if is_hello {
+                            let old_keys: Vec<(String, String)> = state
+                                .pending_hello
+                                .iter()
+                                .filter(|((fp, _), e)| {
+                                    fp.eq_ignore_ascii_case(&peer_canon)
+                                        && e.msg_id == failed_msg_id
+                                })
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            let mut probe_key = None;
+                            for k in old_keys {
+                                state.pending_hello.remove(&k);
+                            }
+                            if let Some(sess) = state.find_session(&peer_canon) {
+                                probe_key = sess
+                                    .unconfirmed_candidate_spec
+                                    .as_ref()
+                                    .map(|sp| (sp.peer_salt_hex.clone(), sp.own_salt_hex.clone()));
+                            }
+                            if let (Some(handshake), Some(nonce)) = (handshake_opt, nonce_opt) {
+                                state.pending_hello.insert(
+                                    (peer_canon.clone(), nonce),
+                                    PendingHelloEntry {
+                                        handshake,
+                                        session_epoch: new_epoch,
+                                        msg_id: new_msg_id.clone(),
+                                        waiter_id: old_waiter_id,
+                                        probe_key,
+                                        cached_probe_bytes: None,
+                                    },
+                                );
+                            }
+                        }
+                        CommitResult::Committed {
+                            is_promotion,
+                            new_epoch,
+                        }
+                    } else {
+                        if !is_hello && session.state == SessionState::Established {
+                            if let Some(ref src_snap) = recovered_source_snap {
+                                push_unique_reseal_snapshot(
+                                    &mut session.pending_outbox_reseal_snapshots,
+                                    src_snap.clone(),
+                                );
+                            }
+                        }
+                        CommitResult::Abort { revoked: false }
+                    }
+                }
+            } else {
+                CommitResult::Abort { revoked: false }
             }
-            return Err(code);
+        };
+
+        match commit_res {
+            CommitResult::Abort { revoked } => {
+                if is_hello {
+                    let _del =
+                        sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                            .bind(&new_msg_id)
+                            .execute(self.store.pool())
+                            .await;
+                    self.delete_outbox_revoked_marker(failed_msg_id).await;
+                    self.delete_outbox_revoked_marker(&new_msg_id).await;
+                    if let Ok(mut meta) = self.peer.outbox_meta.lock() {
+                        meta.remove(failed_msg_id);
+                        meta.remove(&new_msg_id);
+                    }
+                    if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                        errs.remove(failed_msg_id);
+                        errs.remove(&new_msg_id);
+                    }
+                    if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                        attempts.remove(failed_msg_id);
+                        attempts.remove(&new_msg_id);
+                    }
+                } else if self.is_outbox_revoked_rejected(failed_msg_id).await {
+                    let _del =
+                        sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                            .bind(&new_msg_id)
+                            .execute(self.store.pool())
+                            .await;
+                    self.delete_outbox_revoked_marker(failed_msg_id).await;
+                    if let Ok(mut meta) = self.peer.outbox_meta.lock() {
+                        meta.remove(failed_msg_id);
+                    }
+                    if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                        errs.remove(failed_msg_id);
+                    }
+                    if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                        attempts.remove(failed_msg_id);
+                    }
+                } else {
+                    let restore_now = peerpact_store::now_ms();
+                    if let Err(err) = sqlx::query(
+                        "UPDATE outbox
+                         SET msg_id = ?, frame_blob = ?, attempts = 0, next_attempt_at = ?
+                         WHERE msg_id = ? AND acked_at IS NULL",
+                    )
+                    .bind(failed_msg_id)
+                    .bind(&failed_blob)
+                    .bind(restore_now)
+                    .bind(&new_msg_id)
+                    .execute(self.store.pool())
+                    .await
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            msg_id = %failed_msg_id,
+                            "failed to restore non-hello outbox blob after concurrent epoch shift"
+                        );
+                        return Err(ErrorCode::HashMismatch);
+                    }
+                    if !revoked {
+                        if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                            errs.remove(failed_msg_id);
+                        }
+                    }
+                }
+                if revoked {
+                    return Err(ErrorCode::PeerRevoked);
+                }
+                Ok(CandidatePromoteOutcome::AlreadyResolved)
+            }
+            CommitResult::Committed {
+                is_promotion,
+                new_epoch,
+            } => {
+                if let Ok(mut meta) = self.peer.outbox_meta.lock() {
+                    if is_hello {
+                        meta.remove(failed_msg_id);
+                        meta.insert(
+                            new_msg_id.clone(),
+                            OutboxMeta {
+                                kind: "hello".to_owned(),
+                                channel: None,
+                                ref_id: None,
+                                is_hello_init: true,
+                            },
+                        );
+                    } else if new_msg_id != failed_msg_id {
+                        let prev_meta = meta.remove(failed_msg_id).unwrap_or_else(|| OutboxMeta {
+                            kind: "frame".to_owned(),
+                            channel: None,
+                            ref_id: None,
+                            is_hello_init: false,
+                        });
+                        meta.insert(new_msg_id.clone(), prev_meta);
+                    }
+                }
+                if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                    errs.remove(failed_msg_id);
+                }
+                if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                    attempts.remove(failed_msg_id);
+                }
+                drop(enqueue_guard);
+                self.save_peer_session(&peer_canon).await?;
+                if is_promotion {
+                    self.clear_peer_backoff(&peer_canon).await;
+                    Ok(CandidatePromoteOutcome::Promoted)
+                } else {
+                    Ok(CandidatePromoteOutcome::Exhausted {
+                        msg_id: new_msg_id,
+                        epoch: new_epoch,
+                    })
+                }
+            }
         }
-        if !matches!(opened.body, PeerFrame::Hello { .. }) {
-            self.rate_limiter
-                .admit(&sender, &session_project, peerpact_store::now_ms())
-                .map_err(|_| ErrorCode::RateLimited)?;
-        }
-        sync::apply(self, &sender, &opened.body).await
     }
 
-    /// Send every due outbox row through the installed sink.
-    ///
-    /// Returns how many rows were acknowledged. A row whose submit fails is left
-    /// unacked and its `next_attempt_at` is pushed forward, so one dead peer cannot
-    /// spin the loop or block the rows behind it.
-    pub async fn flush_outbox(&self) -> usize {
-        use sqlx::Row;
+    async fn reseal_orphaned_hello_init(
+        &self,
+        project_id: &str,
+        peer_fp: &str,
+        old_msg_id: &str,
+    ) -> bool {
+        let Ok(peer_fp_parsed) = Fingerprint::parse(peer_fp.trim()) else {
+            return false;
+        };
+        let peer_canon = peer_fp_parsed.to_hex();
+        let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
         if self.kill_switch.guard().is_err() {
-            return 0;
+            return false;
+        }
+        let still_unacked: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM outbox WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
+        )
+        .bind(old_msg_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .ok()
+        .flatten();
+        if still_unacked.is_none() {
+            return false;
+        }
+        let has_entry_already = self.peer.state.lock().ok().is_some_and(|st| {
+            st.pending_hello
+                .iter()
+                .any(|((fp, _), e)| fp.eq_ignore_ascii_case(&peer_canon) && e.msg_id == old_msg_id)
+        });
+        if has_entry_already {
+            return false;
+        }
+        let primary_probe_key = {
+            let unconfirmed_key = self.peer.state.lock().ok().and_then(|st| {
+                st.find_session(&peer_canon).and_then(|s| {
+                    s.unconfirmed_candidate_spec
+                        .as_ref()
+                        .map(|sp| (sp.peer_salt_hex.clone(), sp.own_salt_hex.clone()))
+                })
+            });
+            if let Some(k) = unconfirmed_key {
+                Some(k)
+            } else if self.has_candidate_sessions_for_project(&peer_canon, project_id) {
+                let peer_salt = self
+                    .store
+                    .get_local(&format!("auth_peer_salt.{project_id}.{peer_canon}"))
+                    .await
+                    .ok()
+                    .flatten();
+                let own_salt = self
+                    .store
+                    .get_local(&format!("auth_peer_own_salt.{project_id}.{peer_canon}"))
+                    .await
+                    .ok()
+                    .flatten();
+                peer_salt.map(|ps| (ps, own_salt))
+            } else {
+                None
+            }
+        };
+
+        let (sealed, handshake, nonce, session_epoch, before_snap, after_snap) = {
+            let Ok(state) = self.peer.state.lock() else {
+                return false;
+            };
+            let Some(session) = state.find_session(&peer_canon) else {
+                return false;
+            };
+            if session.state != SessionState::Established || session.project_id != project_id {
+                return false;
+            }
+            let Some(ref cipher) = session.session else {
+                return false;
+            };
+            let before_snap = cipher.snapshot();
+            let mut probe_cipher = Session::from_snapshot(&before_snap);
+            let handshake = InitiatorHandshake::start(&self.identity, &peer_fp_parsed);
+            let eph_hex = hex::encode(handshake.public_key());
+            let nonce_id = Identity::generate();
+            let nonce = hex::encode(&nonce_id.fingerprint().as_bytes()[..4]);
+            let msg = format!(
+                "peerpact-hello-v2:init:{nonce}:{project_id}:{}:{eph_hex}",
+                self.device_fp
+            );
+            let sig_hex = hex::encode(self.identity.sign(msg.as_bytes()));
+            let frame = PeerFrame::Hello {
+                project_id: project_id.to_owned(),
+                ephemeral_key: eph_hex,
+                signature: format!("v2:init:{nonce}:{sig_hex}"),
+            };
+            let seq = self.peer.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let Ok(sealed) = seal_frame(
+                &mut probe_cipher,
+                &self.identity,
+                &peer_fp_parsed,
+                project_id,
+                seq,
+                peerpact_store::now_ms(),
+                &frame,
+            ) else {
+                return false;
+            };
+            let after_snap = probe_cipher.snapshot();
+            (
+                sealed,
+                handshake,
+                nonce,
+                session.session_epoch,
+                before_snap,
+                after_snap,
+            )
+        };
+        let new_msg_id = format!(
+            "{}-{}-{}",
+            self.device_fp,
+            sealed.header.seq,
+            peerpact_store::now_ms()
+        );
+        let Ok(bytes) = serde_json::to_vec(&sealed) else {
+            return false;
+        };
+        let now = peerpact_store::now_ms();
+        let updated = sqlx::query(
+            "UPDATE outbox
+             SET msg_id = ?, frame_blob = ?, attempts = 0, next_attempt_at = ?
+             WHERE msg_id = ? AND acked_at IS NULL",
+        )
+        .bind(&new_msg_id)
+        .bind(&bytes)
+        .bind(now)
+        .bind(old_msg_id)
+        .execute(self.store.pool())
+        .await
+        .map(|r| r.rows_affected() > 0)
+        .unwrap_or(false);
+        if !updated {
+            return false;
+        }
+        let committed = {
+            let Ok(mut state) = self.peer.state.lock() else {
+                return false;
+            };
+            let valid = state.find_session_mut(&peer_canon).is_some_and(|session| {
+                let same_cipher = session.state == SessionState::Established
+                    && session.project_id == project_id
+                    && session.session_epoch == session_epoch
+                    && session.session.as_ref().is_some_and(|c| {
+                        let cs = c.snapshot();
+                        same_session_keys(&cs, &after_snap)
+                            && cs.send_counter == before_snap.send_counter
+                    });
+                if same_cipher {
+                    if let Some(cipher) = session.session.as_mut() {
+                        let mut updated_snap = cipher.snapshot();
+                        updated_snap.send_counter = after_snap.send_counter;
+                        *cipher = Session::from_snapshot(&updated_snap);
+                        return true;
+                    }
+                }
+                false
+            });
+            if valid {
+                state.pending_hello.insert(
+                    (peer_canon.clone(), nonce),
+                    PendingHelloEntry {
+                        handshake,
+                        session_epoch,
+                        msg_id: new_msg_id.clone(),
+                        waiter_id: 0,
+                        probe_key: primary_probe_key,
+                        cached_probe_bytes: None,
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if !committed {
+            let _del = sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                .bind(&new_msg_id)
+                .execute(self.store.pool())
+                .await;
+            self.delete_outbox_revoked_marker(old_msg_id).await;
+            self.delete_outbox_revoked_marker(&new_msg_id).await;
+            if let Ok(mut meta) = self.peer.outbox_meta.lock() {
+                meta.remove(old_msg_id);
+                meta.remove(&new_msg_id);
+            }
+            if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                errs.remove(old_msg_id);
+                errs.remove(&new_msg_id);
+            }
+            if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                attempts.remove(old_msg_id);
+                attempts.remove(&new_msg_id);
+            }
+            return false;
+        }
+        if let Ok(mut meta) = self.peer.outbox_meta.lock() {
+            meta.remove(old_msg_id);
+            meta.insert(
+                new_msg_id,
+                OutboxMeta {
+                    kind: "hello".to_owned(),
+                    channel: None,
+                    ref_id: None,
+                    is_hello_init: true,
+                },
+            );
+        }
+        if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+            errs.remove(old_msg_id);
+        }
+        if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+            attempts.remove(old_msg_id);
+        }
+        drop(enqueue_guard);
+        let _saved = self.save_peer_session(&peer_canon).await;
+        true
+    }
+
+    async fn flush_outbox_once(&self) -> FlushOnceReport {
+        use sqlx::Row;
+        let empty = FlushOnceReport {
+            sent: 0,
+            retry_candidates: Vec::new(),
+            orphaned_hello_inits: Vec::new(),
+            epoch_shifted: false,
+        };
+        if self.kill_switch.guard().is_err() {
+            return empty;
         }
         let _flush_guard = self.peer.outbox_flush_lock.lock().await;
         if self.kill_switch.guard().is_err() {
-            return 0;
+            return empty;
         }
         // Clone the `Arc` out and drop the guard before the first await: holding a
         // `std::sync::MutexGuard` across an await is the deadlock this repo forbids.
         let Ok(sink) = self.peer.sink.lock().map(|guard| guard.clone()) else {
-            return 0;
+            return empty;
         };
         let Some(sink) = sink else {
-            return 0;
+            return empty;
         };
         let now = peerpact_store::now_ms();
         if self.peer.outbox_reset_backoff.swap(false, Ordering::SeqCst) {
@@ -4913,15 +10000,17 @@ impl Node {
             .await;
         }
         let rows = sqlx::query(
-            "SELECT msg_id, project_id, peer_fp, frame_blob FROM outbox
-             WHERE acked_at IS NULL AND next_attempt_at <= ?
-             ORDER BY created_at LIMIT 64",
+            "SELECT o.msg_id, o.project_id, o.peer_fp, o.next_attempt_at,
+                    (instr(CAST(o.frame_blob AS TEXT), '\"kind\":\"hello\"') > 0) AS maybe_hello
+             FROM outbox o
+             WHERE o.acked_at IS NULL
+             ORDER BY o.rowid ASC
+             LIMIT 512",
         )
-        .bind(now)
         .fetch_all(self.store.pool())
         .await;
         let Ok(rows) = rows else {
-            return 0;
+            return empty;
         };
         let mut skip_peers: HashSet<String> = self
             .peer
@@ -4931,49 +10020,1101 @@ impl Node {
                 guard
                     .iter()
                     .filter(|(_, &until)| now < until)
-                    .map(|(fp, _)| fp.clone())
+                    .map(|(fp, _)| fp.trim().to_ascii_lowercase())
                     .collect()
             })
             .unwrap_or_default();
-        let mut sent = 0usize;
+
+        #[derive(Clone)]
+        struct CandidateRow {
+            msg_id: String,
+            project_id: String,
+            peer_fp: String,
+            next_attempt_at: i64,
+            maybe_hello: bool,
+        }
+        let mut parsed_rows = Vec::with_capacity(rows.len());
         for row in rows {
             let Ok(msg_id) = row.try_get::<String, _>("msg_id") else {
                 continue;
             };
             let project_id: String = row.try_get("project_id").unwrap_or_default();
-            let Ok(Some(to)) = row.try_get::<Option<String>, _>("peer_fp") else {
+            let Ok(Some(peer_fp)) = row.try_get::<Option<String>, _>("peer_fp") else {
                 continue;
             };
-            if skip_peers.contains(&to) {
+            let next_attempt_at: i64 = row.try_get("next_attempt_at").unwrap_or(0);
+            let maybe_hello: i64 = row.try_get("maybe_hello").unwrap_or(0);
+            parsed_rows.push(CandidateRow {
+                msg_id,
+                project_id,
+                peer_fp,
+                next_attempt_at,
+                maybe_hello: maybe_hello != 0,
+            });
+        }
+
+        let mut sent = 0usize;
+        let mut retry_candidates: Vec<(String, String, String, u64)> = Vec::new();
+        let mut orphaned_hello_inits: Vec<(String, String, String)> = Vec::new();
+        let mut epoch_shifted = false;
+        let mut prior_unacked_by_peer: HashMap<String, Vec<String>> = HashMap::new();
+        let mut deferred_for_hello_msgs: HashSet<String> = HashSet::new();
+        let mut peers_with_hello_behind: HashSet<String> = HashSet::new();
+        for (idx, r) in parsed_rows.iter().enumerate() {
+            if r.maybe_hello
+                && parsed_rows[..idx]
+                    .iter()
+                    .any(|p| p.peer_fp.eq_ignore_ascii_case(&r.peer_fp))
+            {
+                peers_with_hello_behind.insert(r.peer_fp.trim().to_ascii_lowercase());
+            }
+        }
+
+        for row in parsed_rows {
+            let msg_id = row.msg_id;
+            let project_id = row.project_id;
+            let to = row.peer_fp;
+            let to_norm = to.trim().to_ascii_lowercase();
+
+            if skip_peers.contains(&to_norm) {
+                prior_unacked_by_peer
+                    .entry(to_norm)
+                    .or_default()
+                    .push(msg_id);
                 continue;
             }
-            let Ok(frame) = row.try_get::<Vec<u8>, _>("frame_blob") else {
+            if row.next_attempt_at > now {
+                prior_unacked_by_peer
+                    .entry(to_norm)
+                    .or_default()
+                    .push(msg_id);
                 continue;
-            };
-            match sink.submit(&project_id, &to, &frame).await {
-                Ok(()) => {
-                    let _acked = self.store.ack(&msg_id).await;
-                    if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
-                        cooldowns.remove(&to);
-                    }
-                    sent = sent.saturating_add(1);
+            }
+            let is_superseded_before = self
+                .peer
+                .superseded_outbox_msgs
+                .lock()
+                .ok()
+                .is_some_and(|mut sup| sup.remove(&msg_id));
+            if is_superseded_before {
+                let _del = sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                    .bind(&msg_id)
+                    .execute(self.store.pool())
+                    .await;
+                self.delete_outbox_revoked_marker(&msg_id).await;
+                if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                    meta_map.remove(&msg_id);
                 }
-                Err(code) => {
-                    tracing::debug!(code = code.as_str(), peer = %to, "outbox row will be retried");
-                    let fail_now = peerpact_store::now_ms();
-                    let next = fail_now.saturating_add(1_000);
-                    if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
-                        if cooldowns.len() > 256 {
-                            cooldowns.retain(|_, &mut until| until > fail_now);
-                        }
-                        cooldowns.insert(to.clone(), next);
+                if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                    errs.remove(&msg_id);
+                }
+                if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                    attempts.remove(&msg_id);
+                }
+                epoch_shifted = true;
+                continue;
+            }
+
+            if !row.maybe_hello
+                && peers_with_hello_behind.contains(&to_norm)
+                && self.is_outbox_revoked_rejected(&msg_id).await
+            {
+                prior_unacked_by_peer
+                    .entry(to_norm)
+                    .or_default()
+                    .push(msg_id);
+                continue;
+            }
+
+            let prior_for_peer = prior_unacked_by_peer
+                .get(&to_norm)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !prior_for_peer.is_empty() && !row.maybe_hello {
+                prior_unacked_by_peer
+                    .entry(to_norm)
+                    .or_default()
+                    .push(msg_id);
+                continue;
+            }
+
+            if !row.maybe_hello
+                && self.should_defer_non_hello_while_hello_unconfirmed(&project_id, &to_norm)
+            {
+                deferred_for_hello_msgs.insert(msg_id.clone());
+                prior_unacked_by_peer
+                    .entry(to_norm)
+                    .or_default()
+                    .push(msg_id);
+                continue;
+            }
+
+            // Acquire outbox_enqueue_lock briefly to validate prior-row bypass, read fresh frame_blob,
+            // inspect v2:init / orphaned state, and register in_flight_outbox_msg before network I/O.
+            enum PreSubmitAction {
+                Proceed {
+                    frame: Vec<u8>,
+                    is_hello: bool,
+                    is_hello_init: bool,
+                    peer_epoch_before: u64,
+                },
+                SkipKeepPrior,
+                SkipEpochShifted,
+                OrphanedHelloInit,
+                SkipPeerDeferred,
+            }
+            let pre_action = {
+                let _enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+                let still_sup = self
+                    .peer
+                    .superseded_outbox_msgs
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut sup| sup.remove(&msg_id));
+                if still_sup {
+                    let _del =
+                        sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                            .bind(&msg_id)
+                            .execute(self.store.pool())
+                            .await;
+                    self.delete_outbox_revoked_marker(&msg_id).await;
+                    if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                        meta_map.remove(&msg_id);
                     }
-                    skip_peers.insert(to);
-                    let _deferred = self.store.record_attempt(&msg_id, next).await;
+                    if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                        errs.remove(&msg_id);
+                    }
+                    PreSubmitAction::SkipEpochShifted
+                } else {
+                    let mut inline_abort = false;
+                    if !row.maybe_hello {
+                        let inline_plan = self.peer.state.lock().ok().and_then(|mut st| {
+                            let s = st.find_session_mut(&to_norm)?;
+                            if s.state != SessionState::Established
+                                || s.project_id != project_id
+                                || s.is_unconfirmed_candidate()
+                                || (s.pending_outbox_reseal_snapshots.is_empty()
+                                    && !s.pending_outbox_purge_revoked)
+                            {
+                                return None;
+                            }
+                            let do_purge = s.pending_outbox_purge_revoked;
+                            s.pending_outbox_purge_revoked = false;
+                            let mut snaps = std::mem::take(&mut s.pending_outbox_reseal_snapshots);
+                            if !snaps.is_empty() {
+                                if let Some(ref rb) = s.probe_rollback {
+                                    push_unique_reseal_snapshot(&mut snaps, rb.snapshot.clone());
+                                }
+                                for prev in &s.previous_sessions {
+                                    push_unique_reseal_snapshot(
+                                        &mut snaps,
+                                        prev.session.snapshot(),
+                                    );
+                                }
+                            }
+                            Some((do_purge, snaps))
+                        });
+                        if let Some((do_purge, snaps)) = inline_plan {
+                            let purged = if do_purge {
+                                self.purge_revoked_outbox_rows_locked(
+                                    &_enqueue_guard,
+                                    &project_id,
+                                    &to_norm,
+                                )
+                                .await
+                            } else {
+                                false
+                            };
+                            let outcome = if snaps.is_empty() {
+                                ResealOutcome::default()
+                            } else {
+                                self.reseal_pending_non_hello_outbox_locked(
+                                    &_enqueue_guard,
+                                    &project_id,
+                                    &to_norm,
+                                    &snaps,
+                                    None,
+                                    false,
+                                )
+                                .await
+                            };
+                            if purged || outcome.reordered_tail {
+                                skip_peers.insert(to_norm.clone());
+                                inline_abort = true;
+                            }
+                        }
+                    }
+                    if inline_abort {
+                        PreSubmitAction::SkipEpochShifted
+                    } else {
+                        let row_blob: Option<(Vec<u8>, Option<i64>)> = sqlx::query_as(
+                            "SELECT frame_blob, acked_at FROM outbox WHERE msg_id = ? LIMIT 1",
+                        )
+                        .bind(&msg_id)
+                        .fetch_optional(self.store.pool())
+                        .await
+                        .ok()
+                        .flatten();
+                        match row_blob {
+                            None | Some((_, Some(_))) => PreSubmitAction::SkipEpochShifted,
+                            Some((frame, None)) => {
+                                let sealed_opt = serde_json::from_slice::<SealedFrame>(&frame).ok();
+                                let is_hello = sealed_opt.as_ref().is_some_and(|s| {
+                                    s.header.kind == peerpact_proto::FrameKind::Hello
+                                });
+                                let mut can_send = true;
+                                if !prior_for_peer.is_empty() {
+                                    if !is_hello {
+                                        can_send = false;
+                                    } else {
+                                        // Allow Hello to bypass prior unacked rows unless EVERY prior row
+                                        // is healthy and sealed under current_session (preserving S0 order).
+                                        let own_pub = self.public_identity();
+                                        let current_snap_opt =
+                                            self.peer.state.lock().ok().and_then(|st| {
+                                                st.find_session(&to_norm).and_then(|s| {
+                                                    s.session.as_ref().map(Session::snapshot)
+                                                })
+                                            });
+                                        let mut all_prior_valid_current = true;
+                                        for prev_mid in prior_for_peer {
+                                            if deferred_for_hello_msgs.contains(prev_mid) {
+                                                all_prior_valid_current = false;
+                                                break;
+                                            }
+                                            let is_err =
+                                                self.is_outbox_revoked_rejected(prev_mid).await
+                                                    || self
+                                                        .peer
+                                                        .outbox_last_error
+                                                        .lock()
+                                                        .ok()
+                                                        .is_some_and(|errs| {
+                                                            matches!(
+                                                                errs.get(prev_mid),
+                                                                Some(
+                                                                    ErrorCode::HashMismatch
+                                                                        | ErrorCode::PeerRevoked
+                                                                )
+                                                            )
+                                                        });
+                                            if is_err {
+                                                all_prior_valid_current = false;
+                                                break;
+                                            }
+                                            let prev_blob: Option<Vec<u8>> = sqlx::query_scalar(
+                                            "SELECT frame_blob FROM outbox WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
+                                        )
+                                        .bind(prev_mid)
+                                        .fetch_optional(self.store.pool())
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                            let valid_current = match (
+                                                &current_snap_opt,
+                                                prev_blob.and_then(|b| {
+                                                    serde_json::from_slice::<SealedFrame>(&b).ok()
+                                                }),
+                                            ) {
+                                                (Some(snap), Some(prev_sealed)) => {
+                                                    crate::peer::frame::recover_own_sealed_frame(
+                                                        snap,
+                                                        &own_pub,
+                                                        &prev_sealed,
+                                                    )
+                                                    .is_some()
+                                                }
+                                                _ => false,
+                                            };
+                                            if !valid_current {
+                                                all_prior_valid_current = false;
+                                                break;
+                                            }
+                                        }
+                                        if all_prior_valid_current {
+                                            can_send = false;
+                                        }
+                                    }
+                                }
+                                if !can_send {
+                                    PreSubmitAction::SkipKeepPrior
+                                } else if !is_hello
+                                    && self.should_defer_non_hello_while_hello_unconfirmed(
+                                        &project_id,
+                                        &to_norm,
+                                    )
+                                {
+                                    PreSubmitAction::SkipPeerDeferred
+                                } else {
+                                    let meta_init = self
+                                        .peer
+                                        .outbox_meta
+                                        .lock()
+                                        .ok()
+                                        .and_then(|m| m.get(&msg_id).map(|meta| meta.is_hello_init))
+                                        .unwrap_or(false);
+                                    let is_hello_init = if meta_init {
+                                        true
+                                    } else if is_hello {
+                                        if let Some(ref sealed) = sealed_opt {
+                                            let own_pub = self.public_identity();
+                                            let snaps: Vec<SessionSnapshot> = self
+                                                .peer
+                                                .state
+                                                .lock()
+                                                .ok()
+                                                .and_then(|st| {
+                                                    st.find_session(&to_norm).map(|s| {
+                                                        let mut v = Vec::new();
+                                                        if let Some(ref cur) = s.session {
+                                                            v.push(cur.snapshot());
+                                                        }
+                                                        if let Some(ref rb) = s.probe_rollback {
+                                                            v.push(rb.snapshot.clone());
+                                                        }
+                                                        for p in &s.previous_sessions {
+                                                            v.push(p.session.snapshot());
+                                                        }
+                                                        v
+                                                    })
+                                                })
+                                                .unwrap_or_default();
+                                            snaps.iter().any(|snap| {
+                                                matches!(
+                                                    crate::peer::frame::recover_own_sealed_frame(
+                                                        snap, &own_pub, sealed
+                                                    ),
+                                                    Some(PeerFrame::Hello { signature, .. })
+                                                        if signature.starts_with("v2:init:")
+                                                )
+                                            })
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    let is_orphaned_hello_init = is_hello_init
+                                        && self.peer.state.lock().ok().is_some_and(|st| {
+                                            !st.pending_hello.iter().any(|((fp, _), e)| {
+                                                fp.eq_ignore_ascii_case(&to_norm)
+                                                    && e.msg_id == msg_id
+                                            })
+                                        });
+                                    if is_orphaned_hello_init {
+                                        PreSubmitAction::OrphanedHelloInit
+                                    } else {
+                                        let peer_epoch_before = self.peer_session_epoch(&to_norm);
+                                        if let Ok(mut inflight) =
+                                            self.peer.in_flight_outbox_msg.lock()
+                                        {
+                                            *inflight = Some((
+                                                msg_id.clone(),
+                                                project_id.clone(),
+                                                to_norm.clone(),
+                                                peer_epoch_before,
+                                            ));
+                                        }
+                                        PreSubmitAction::Proceed {
+                                            frame,
+                                            is_hello,
+                                            is_hello_init,
+                                            peer_epoch_before,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            let (frame, is_hello, is_hello_init, peer_epoch_before) = match pre_action {
+                PreSubmitAction::Proceed {
+                    frame,
+                    is_hello,
+                    is_hello_init,
+                    peer_epoch_before,
+                } => (frame, is_hello, is_hello_init, peer_epoch_before),
+                PreSubmitAction::SkipKeepPrior | PreSubmitAction::SkipPeerDeferred => {
+                    prior_unacked_by_peer
+                        .entry(to_norm)
+                        .or_default()
+                        .push(msg_id);
+                    continue;
+                }
+                PreSubmitAction::SkipEpochShifted => {
+                    epoch_shifted = true;
+                    continue;
+                }
+                PreSubmitAction::OrphanedHelloInit => {
+                    orphaned_hello_inits.push((project_id, to_norm.clone(), msg_id));
+                    skip_peers.insert(to_norm);
+                    continue;
+                }
+            };
+
+            let submit_res = sink.submit_with_outcome(&project_id, &to, &frame).await;
+
+            // Clear in-flight guard under outbox_enqueue_lock and handle outcome.
+            enum PostSubmitFollowup {
+                RelayCandidateProbes(Vec<Vec<u8>>),
+                PromoteRetry(u64),
+                DeferQuietly,
+                RecordRevokedAndPromote { hello_msg_id: String },
+                RecordFailure(ErrorCode),
+                Done,
+            }
+            let post_followup = {
+                let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+                if let Ok(mut inflight) = self.peer.in_flight_outbox_msg.lock() {
+                    *inflight = None;
+                }
+                match submit_res {
+                    Ok(receipt) => {
+                        let hold_relay_init = is_hello_init
+                            && receipt == crate::peer::server::SubmitReceipt::RelayQueued
+                            && (self.has_candidate_sessions_for_project(&to_norm, &project_id)
+                                || self.has_unconfirmed_candidate(&to_norm));
+                        if hold_relay_init {
+                            let attempt_idx = self
+                                .peer
+                                .hello_relay_attempts
+                                .lock()
+                                .ok()
+                                .map(|mut map| {
+                                    if map.len() > 1024 {
+                                        map.clear();
+                                    }
+                                    let entry = map.entry(msg_id.clone()).or_insert(0);
+                                    let cur = *entry;
+                                    *entry = cur.saturating_add(1);
+                                    cur
+                                })
+                                .unwrap_or(0);
+                            let has_immediate_cold_candidates =
+                                self.peer.state.lock().ok().is_some_and(|st| {
+                                    st.find_session(&to_norm).is_some_and(|s| {
+                                        s.unconfirmed_candidate_spec.is_some()
+                                            || s.candidate_sessions.iter().any(|c| {
+                                                c.spec.project_id == project_id
+                                                    && !c.spec.retain_primary_on_promote
+                                            })
+                                    })
+                                });
+                            let backoff_ms = if attempt_idx == 0 && !has_immediate_cold_candidates {
+                                1_000
+                            } else {
+                                HELLO_RELAY_BACKOFF_MS
+                                    [usize::try_from(attempt_idx).unwrap_or(usize::MAX).min(3)]
+                            };
+                            let retry_at = peerpact_store::now_ms().saturating_add(backoff_ms);
+                            let _upd = sqlx::query(
+                                "UPDATE outbox SET next_attempt_at = ?
+                                 WHERE msg_id = ? AND acked_at IS NULL",
+                            )
+                            .bind(retry_at)
+                            .bind(&msg_id)
+                            .execute(self.store.pool())
+                            .await;
+                            skip_peers.insert(to_norm.clone());
+                            prior_unacked_by_peer
+                                .entry(to_norm.clone())
+                                .or_default()
+                                .push(msg_id.clone());
+
+                            let fanout_retained_candidates = attempt_idx >= 1;
+                            let probe_blobs = if !has_immediate_cold_candidates
+                                && !fanout_retained_candidates
+                            {
+                                Vec::new()
+                            } else if let Ok(peer_fp_parsed) = Fingerprint::parse(&to) {
+                                let mut created_or_cached = Vec::new();
+                                let mut created_new_probe = false;
+                                if let Ok(mut state) = self.peer.state.lock() {
+                                    let cur_epoch =
+                                        state.find_session(&to_norm).map_or(0, |s| s.session_epoch);
+                                    let primary_waiter_id = state
+                                        .pending_hello
+                                        .iter()
+                                        .find(|((fp, _), e)| {
+                                            fp.eq_ignore_ascii_case(&to_norm) && e.msg_id == msg_id
+                                        })
+                                        .map_or(0, |(_, e)| e.waiter_id);
+                                    let existing_by_key: HashMap<
+                                        (String, Option<String>),
+                                        Vec<u8>,
+                                    > = state
+                                        .pending_hello
+                                        .iter()
+                                        .filter(|((fp, _), e)| {
+                                            fp.eq_ignore_ascii_case(&to_norm)
+                                                && e.session_epoch == cur_epoch
+                                                && e.msg_id == msg_id
+                                        })
+                                        .filter_map(|(_, e)| {
+                                            e.probe_key.clone().zip(e.cached_probe_bytes.clone())
+                                        })
+                                        .collect();
+                                    let mut new_entries: Vec<(
+                                        (String, String),
+                                        PendingHelloEntry,
+                                    )> = Vec::new();
+                                    if let Some(session) = state.find_session_mut(&to_norm) {
+                                        if session.state == SessionState::Established {
+                                            for cand in &mut session.candidate_sessions {
+                                                if cand.spec.project_id != project_id {
+                                                    continue;
+                                                }
+                                                if cand.spec.retain_primary_on_promote
+                                                    && !fanout_retained_candidates
+                                                {
+                                                    continue;
+                                                }
+                                                let pkey = (
+                                                    cand.spec.peer_salt_hex.clone(),
+                                                    cand.spec.own_salt_hex.clone(),
+                                                );
+                                                if let Some(bytes) = existing_by_key.get(&pkey) {
+                                                    created_or_cached.push(bytes.clone());
+                                                } else {
+                                                    let handshake = InitiatorHandshake::start(
+                                                        &self.identity,
+                                                        &peer_fp_parsed,
+                                                    );
+                                                    let eph_hex =
+                                                        hex::encode(handshake.public_key());
+                                                    let nonce_id = Identity::generate();
+                                                    let nonce = hex::encode(
+                                                        &nonce_id.fingerprint().as_bytes()[..4],
+                                                    );
+                                                    let msg = format!(
+                                                        "peerpact-hello-v2:init:{nonce}:{project_id}:{}:{eph_hex}",
+                                                        self.device_fp
+                                                    );
+                                                    let sig_hex = hex::encode(
+                                                        self.identity.sign(msg.as_bytes()),
+                                                    );
+                                                    let probe_frame = PeerFrame::Hello {
+                                                        project_id: project_id.to_owned(),
+                                                        ephemeral_key: eph_hex,
+                                                        signature: format!(
+                                                            "v2:init:{nonce}:{sig_hex}"
+                                                        ),
+                                                    };
+                                                    let seq = self
+                                                        .peer
+                                                        .frame_seq
+                                                        .fetch_add(1, Ordering::SeqCst)
+                                                        + 1;
+                                                    if let Ok(sealed) = seal_frame(
+                                                        &mut cand.session,
+                                                        &self.identity,
+                                                        &peer_fp_parsed,
+                                                        &project_id,
+                                                        seq,
+                                                        peerpact_store::now_ms(),
+                                                        &probe_frame,
+                                                    ) {
+                                                        if let Ok(bytes) =
+                                                            serde_json::to_vec(&sealed)
+                                                        {
+                                                            created_or_cached.push(bytes.clone());
+                                                            new_entries.push((
+                                                                (to_norm.clone(), nonce),
+                                                                PendingHelloEntry {
+                                                                    handshake,
+                                                                    session_epoch: cur_epoch,
+                                                                    msg_id: msg_id.clone(),
+                                                                    waiter_id: primary_waiter_id,
+                                                                    probe_key: Some(pkey),
+                                                                    cached_probe_bytes: Some(bytes),
+                                                                },
+                                                            ));
+                                                            created_new_probe = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for (k, v) in new_entries {
+                                        state.pending_hello.insert(k, v);
+                                    }
+                                }
+                                if created_new_probe {
+                                    let _saved = self.save_peer_session(&to_norm).await;
+                                }
+                                created_or_cached
+                            } else {
+                                Vec::new()
+                            };
+                            PostSubmitFollowup::RelayCandidateProbes(probe_blobs)
+                        } else {
+                            let _acked = self.store.ack(&msg_id).await;
+                            self.delete_outbox_revoked_marker(&msg_id).await;
+                            if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+                                cooldowns.remove(&to_norm);
+                            }
+                            if let Ok(mut failed) = self.peer.delivery_failed_peers.lock() {
+                                failed.remove(&to_norm);
+                            }
+                            if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                                errs.remove(&msg_id);
+                            }
+                            if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                                attempts.remove(&msg_id);
+                            }
+                            if receipt == crate::peer::server::SubmitReceipt::PeerAcked {
+                                let confirmed_info =
+                                    self.peer.state.lock().ok().and_then(|mut st| {
+                                        let (info, epochs) = {
+                                            let s = st.find_session_mut(&to_norm)?;
+                                            let spec = s.unconfirmed_candidate_spec.take()?;
+                                            let rb = s.probe_rollback.take();
+                                            s.candidate_sessions.clear();
+                                            let old_epoch = s.session_epoch;
+                                            s.session_epoch = old_epoch.saturating_add(1);
+                                            let new_epoch = s.session_epoch;
+                                            let mut snaps = Vec::new();
+                                            for rsnap in std::mem::take(
+                                                &mut s.pending_outbox_reseal_snapshots,
+                                            ) {
+                                                push_unique_reseal_snapshot(&mut snaps, rsnap);
+                                            }
+                                            if let Some(rb) = rb {
+                                                push_unique_reseal_snapshot(
+                                                    &mut snaps,
+                                                    rb.snapshot,
+                                                );
+                                            }
+                                            for prev in &s.previous_sessions {
+                                                push_unique_reseal_snapshot(
+                                                    &mut snaps,
+                                                    prev.session.snapshot(),
+                                                );
+                                            }
+                                            (
+                                                (
+                                                    PromotedCandidateMeta {
+                                                        peer_fp: to_norm.clone(),
+                                                        spec,
+                                                    },
+                                                    snaps,
+                                                ),
+                                                (old_epoch, new_epoch),
+                                            )
+                                        };
+                                        for ((fp, _), e) in &mut st.pending_hello {
+                                            if fp.eq_ignore_ascii_case(&to_norm)
+                                                && e.session_epoch == epochs.0
+                                            {
+                                                e.session_epoch = epochs.1;
+                                            }
+                                        }
+                                        Some(info)
+                                    });
+                                if let Some((meta, snaps)) = confirmed_info {
+                                    let _committed =
+                                        crate::manual_auth::commit_promoted_candidate_metadata(
+                                            self, &meta,
+                                        )
+                                        .await;
+                                    let _purged = self
+                                        .purge_revoked_outbox_rows_locked(
+                                            &enqueue_guard,
+                                            &project_id,
+                                            &to_norm,
+                                        )
+                                        .await;
+                                    if !snaps.is_empty() {
+                                        let outcome = self
+                                            .reseal_pending_non_hello_outbox_locked(
+                                                &enqueue_guard,
+                                                &project_id,
+                                                &to_norm,
+                                                &snaps,
+                                                None,
+                                                false,
+                                            )
+                                            .await;
+                                        if outcome.reordered_tail {
+                                            skip_peers.insert(to_norm.clone());
+                                            epoch_shifted = true;
+                                        }
+                                    }
+                                    let _saved = self.save_peer_session(&to_norm).await;
+                                }
+                            }
+                            let meta = self
+                                .peer
+                                .outbox_meta
+                                .lock()
+                                .ok()
+                                .and_then(|mut m| m.remove(&msg_id))
+                                .unwrap_or_else(|| OutboxMeta {
+                                    kind: "frame".to_owned(),
+                                    channel: None,
+                                    ref_id: None,
+                                    is_hello_init,
+                                });
+                            self.record_flow_event(
+                                &project_id,
+                                "frame_sent",
+                                &self.device_fp,
+                                Some(&to),
+                                meta.channel.as_deref(),
+                                &format!("{} delivered", meta.kind),
+                                meta.ref_id.as_deref(),
+                                self.peer_transport_path(&project_id, &to),
+                                Vec::new(),
+                            );
+                            sent = sent.saturating_add(1);
+                            PostSubmitFollowup::Done
+                        }
+                    }
+                    Err(code) => {
+                        let is_superseded_after = self
+                            .peer
+                            .superseded_outbox_msgs
+                            .lock()
+                            .ok()
+                            .is_some_and(|mut sup| sup.remove(&msg_id));
+                        if is_superseded_after {
+                            let _del = sqlx::query(
+                                "DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL",
+                            )
+                            .bind(&msg_id)
+                            .execute(self.store.pool())
+                            .await;
+                            self.delete_outbox_revoked_marker(&msg_id).await;
+                            if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                                meta_map.remove(&msg_id);
+                            }
+                            if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                                errs.remove(&msg_id);
+                            }
+                            epoch_shifted = true;
+                            PostSubmitFollowup::Done
+                        } else if self.peer_session_epoch(&to_norm) != peer_epoch_before {
+                            if !is_hello {
+                                if self.is_outbox_revoked_rejected(&msg_id).await {
+                                    let _del = sqlx::query(
+                                        "DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL",
+                                    )
+                                    .bind(&msg_id)
+                                    .execute(self.store.pool())
+                                    .await;
+                                    self.delete_outbox_revoked_marker(&msg_id).await;
+                                    if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                                        meta_map.remove(&msg_id);
+                                    }
+                                    if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                                        errs.remove(&msg_id);
+                                    }
+                                } else {
+                                    let snaps_opt =
+                                        self.peer.state.lock().ok().and_then(|mut st| {
+                                            let s = st.find_session_mut(&to_norm)?;
+                                            if s.state != SessionState::Established
+                                                || s.project_id != project_id
+                                                || s.is_unconfirmed_candidate()
+                                            {
+                                                return None;
+                                            }
+                                            let mut v = Vec::new();
+                                            for rsnap in std::mem::take(
+                                                &mut s.pending_outbox_reseal_snapshots,
+                                            ) {
+                                                push_unique_reseal_snapshot(&mut v, rsnap);
+                                            }
+                                            if let Some(ref rb) = s.probe_rollback {
+                                                push_unique_reseal_snapshot(
+                                                    &mut v,
+                                                    rb.snapshot.clone(),
+                                                );
+                                            }
+                                            for prev in &s.previous_sessions {
+                                                push_unique_reseal_snapshot(
+                                                    &mut v,
+                                                    prev.session.snapshot(),
+                                                );
+                                            }
+                                            Some(v)
+                                        });
+                                    if let Some(snaps) = snaps_opt {
+                                        if !snaps.is_empty() {
+                                            let _resealed = self
+                                                .reseal_pending_non_hello_outbox_locked(
+                                                    &enqueue_guard,
+                                                    &project_id,
+                                                    &to_norm,
+                                                    &snaps,
+                                                    None,
+                                                    false,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                            skip_peers.insert(to_norm.clone());
+                            epoch_shifted = true;
+                            PostSubmitFollowup::Done
+                        } else if is_hello {
+                            match self.classify_hello_mismatch_action(
+                                &to_norm,
+                                &project_id,
+                                &msg_id,
+                                peer_epoch_before,
+                                code,
+                                true,
+                            ) {
+                                HelloMismatchAction::Superseded => {
+                                    let _del = sqlx::query(
+                                        "DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL",
+                                    )
+                                    .bind(&msg_id)
+                                    .execute(self.store.pool())
+                                    .await;
+                                    if let Ok(mut sup) = self.peer.superseded_outbox_msgs.lock() {
+                                        sup.remove(&msg_id);
+                                    }
+                                    if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                                        meta_map.remove(&msg_id);
+                                    }
+                                    if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                                        errs.remove(&msg_id);
+                                    }
+                                    epoch_shifted = true;
+                                    PostSubmitFollowup::Done
+                                }
+                                HelloMismatchAction::EpochShifted => {
+                                    skip_peers.insert(to_norm.clone());
+                                    epoch_shifted = true;
+                                    PostSubmitFollowup::Done
+                                }
+                                HelloMismatchAction::PromoteCandidate
+                                | HelloMismatchAction::RollbackSpeculative => {
+                                    skip_peers.insert(to_norm.clone());
+                                    retry_candidates.push((
+                                        project_id.clone(),
+                                        to_norm.clone(),
+                                        msg_id.clone(),
+                                        peer_epoch_before,
+                                    ));
+                                    PostSubmitFollowup::Done
+                                }
+                                HelloMismatchAction::RecordFailure => {
+                                    let still_exists: Option<i64> = sqlx::query_scalar(
+                                        "SELECT 1 FROM outbox WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
+                                    )
+                                    .bind(&msg_id)
+                                    .fetch_optional(self.store.pool())
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if still_exists.is_none() {
+                                        skip_peers.insert(to_norm.clone());
+                                        epoch_shifted = true;
+                                        PostSubmitFollowup::Done
+                                    } else {
+                                        PostSubmitFollowup::RecordFailure(code)
+                                    }
+                                }
+                            }
+                        } else if matches!(code, ErrorCode::HashMismatch | ErrorCode::PeerRevoked) {
+                            let has_cands_or_rb = self.peer.state.lock().ok().is_some_and(|st| {
+                                st.find_session(&to_norm).is_some_and(|s| {
+                                    s.state == SessionState::Established
+                                        && s.project_id == project_id
+                                        && (s
+                                            .candidate_sessions
+                                            .iter()
+                                            .any(|c| c.spec.project_id == project_id)
+                                            || (code == ErrorCode::HashMismatch
+                                                && (s.probe_rollback.is_some()
+                                                    || s.unconfirmed_candidate_spec.is_some())))
+                                })
+                            });
+                            if has_cands_or_rb {
+                                // Check whether an unacked FrameKind::Hello row exists for (project_id, to_norm).
+                                let hello_msg_id: Option<String> = sqlx::query_scalar(
+                                    "SELECT msg_id FROM outbox
+                                     WHERE acked_at IS NULL
+                                       AND project_id = ?
+                                       AND LOWER(peer_fp) = LOWER(?)
+                                       AND instr(CAST(frame_blob AS TEXT), '\"kind\":\"hello\"') > 0
+                                     ORDER BY rowid ASC LIMIT 1",
+                                )
+                                .bind(&project_id)
+                                .bind(&to_norm)
+                                .fetch_optional(self.store.pool())
+                                .await
+                                .ok()
+                                .flatten();
+                                if let Some(h_mid) = hello_msg_id {
+                                    if code == ErrorCode::PeerRevoked {
+                                        PostSubmitFollowup::RecordRevokedAndPromote {
+                                            hello_msg_id: h_mid,
+                                        }
+                                    } else {
+                                        let next_def =
+                                            peerpact_store::now_ms().saturating_add(5_000);
+                                        let _upd = sqlx::query(
+                                            "UPDATE outbox SET next_attempt_at = ?
+                                             WHERE msg_id = ? AND acked_at IS NULL",
+                                        )
+                                        .bind(next_def)
+                                        .bind(&msg_id)
+                                        .execute(self.store.pool())
+                                        .await;
+                                        skip_peers.insert(to_norm.clone());
+                                        retry_candidates.push((
+                                            project_id.clone(),
+                                            to_norm.clone(),
+                                            h_mid,
+                                            peer_epoch_before,
+                                        ));
+                                        PostSubmitFollowup::DeferQuietly
+                                    }
+                                } else if code == ErrorCode::HashMismatch {
+                                    PostSubmitFollowup::PromoteRetry(peer_epoch_before)
+                                } else {
+                                    PostSubmitFollowup::RecordFailure(code)
+                                }
+                            } else {
+                                PostSubmitFollowup::RecordFailure(code)
+                            }
+                        } else {
+                            PostSubmitFollowup::RecordFailure(code)
+                        }
+                    }
+                }
+            };
+
+            match post_followup {
+                PostSubmitFollowup::Done | PostSubmitFollowup::DeferQuietly => {}
+                PostSubmitFollowup::RelayCandidateProbes(probe_blobs) => {
+                    for probe_bytes in probe_blobs {
+                        let _res = sink
+                            .submit_with_outcome(&project_id, &to, &probe_bytes)
+                            .await;
+                    }
+                }
+                PostSubmitFollowup::PromoteRetry(epoch_before) => {
+                    skip_peers.insert(to_norm.clone());
+                    retry_candidates.push((project_id, to_norm, msg_id, epoch_before));
+                }
+                PostSubmitFollowup::RecordRevokedAndPromote { hello_msg_id } => {
+                    self.record_outbox_failure_for_row(
+                        &project_id,
+                        &to,
+                        &to_norm,
+                        &msg_id,
+                        ErrorCode::PeerRevoked,
+                        Some(peer_epoch_before),
+                    )
+                    .await;
+                    skip_peers.insert(to_norm.clone());
+                    retry_candidates.push((project_id, to_norm, hello_msg_id, peer_epoch_before));
+                }
+                PostSubmitFollowup::RecordFailure(code) => {
+                    self.record_outbox_failure_for_row(
+                        &project_id,
+                        &to,
+                        &to_norm,
+                        &msg_id,
+                        code,
+                        Some(peer_epoch_before),
+                    )
+                    .await;
+                    skip_peers.insert(to_norm);
                 }
             }
         }
-        sent
+        FlushOnceReport {
+            sent,
+            retry_candidates,
+            orphaned_hello_inits,
+            epoch_shifted,
+        }
+    }
+
+    /// Send every due outbox row through the installed sink.
+    ///
+    /// Returns how many rows were acknowledged. A row whose submit fails is left
+    /// unacked and its `next_attempt_at` is pushed forward, so one dead peer cannot
+    /// spin the loop or block the rows behind it.
+    pub async fn flush_outbox(&self) -> usize {
+        let mut total_sent = 0usize;
+        for _ in 0..=(crate::manual_auth::MAX_EXPORT_SALTS + 4) {
+            for (proj, peer_fp) in self.pending_reconcile_peers() {
+                self.reconcile_replaced_session_outbox_with_extra(&proj, &peer_fp, &[], false)
+                    .await;
+            }
+            let report = self.flush_outbox_once().await;
+            total_sent = total_sent.saturating_add(report.sent);
+            if self.kill_switch.guard().is_err() {
+                break;
+            }
+            let mut should_reflush = report.epoch_shifted;
+            for (project_id, peer_fp, msg_id) in report.orphaned_hello_inits {
+                if self
+                    .reseal_orphaned_hello_init(&project_id, &peer_fp, &msg_id)
+                    .await
+                {
+                    should_reflush = true;
+                }
+            }
+            for (project_id, peer_fp, msg_id, expected_epoch) in report.retry_candidates {
+                match self
+                    .promote_next_candidate_for_hello(
+                        &project_id,
+                        &peer_fp,
+                        &msg_id,
+                        expected_epoch,
+                    )
+                    .await
+                {
+                    Ok(
+                        CandidatePromoteOutcome::Promoted
+                        | CandidatePromoteOutcome::AlreadyResolved,
+                    ) => {
+                        should_reflush = true;
+                    }
+                    Ok(CandidatePromoteOutcome::Exhausted {
+                        msg_id: eff_msg_id,
+                        epoch: eff_epoch,
+                    }) => {
+                        self.record_outbox_failure_for_row(
+                            &project_id,
+                            &peer_fp,
+                            &peer_fp,
+                            &eff_msg_id,
+                            ErrorCode::HashMismatch,
+                            Some(eff_epoch),
+                        )
+                        .await;
+                    }
+                    Err(code) => {
+                        self.record_outbox_failure_for_row(
+                            &project_id,
+                            &peer_fp,
+                            &peer_fp,
+                            &msg_id,
+                            code,
+                            Some(expected_epoch),
+                        )
+                        .await;
+                    }
+                }
+            }
+            if !should_reflush {
+                break;
+            }
+        }
+        total_sent
     }
 
     /// Feed a relay-delivered payload that is not a sealed frame to the pairing layer.
@@ -5037,6 +11178,10 @@ impl Node {
                 return Ok(());
             };
             let _outcome = self.host_pair_complete(&proof).await?;
+            if self.kill_switch.guard().is_ok() && self.store.pending_count().await.unwrap_or(0) > 0
+            {
+                let _flushed = self.flush_outbox().await;
+            }
         }
         Ok(())
     }
@@ -5174,6 +11319,12 @@ impl Node {
                 let _cleared = self.clear_local_key(KEY_PAIR_HOST_REQUEST).await;
                 let _persisted = self.persist_host_sessions().await;
                 let fingerprint = established.peer.fingerprint.to_hex();
+                let (persisted_extra_snaps, persisted_was_revoked) = self
+                    .load_persisted_session_snapshots_for_reconcile(
+                        &fingerprint,
+                        &request.project_id,
+                    )
+                    .await;
                 self.install_session(
                     &established.peer,
                     &request.project_id,
@@ -5187,6 +11338,13 @@ impl Node {
                         "failed to persist host peer session"
                     );
                 }
+                self.reconcile_replaced_session_outbox_with_extra(
+                    &request.project_id,
+                    &fingerprint,
+                    &persisted_extra_snaps,
+                    persisted_was_revoked,
+                )
+                .await;
                 self.record_peer(
                     &request.project_id,
                     &established.peer,
@@ -5196,6 +11354,11 @@ impl Node {
                     request.github_username.as_deref(),
                 )
                 .await;
+                if self.kill_switch.guard().is_ok() {
+                    let _synced = self
+                        .enqueue_local_member_tags_to(&request.project_id, &fingerprint)
+                        .await;
+                }
                 let _audit = self
                     .store
                     .audit(
@@ -5297,11 +11460,63 @@ impl Node {
         project_id: &str,
         channel: &str,
     ) -> Option<String> {
-        self.store
-            .get_local(&format!("channel_sub.{project_id}.{channel}"))
-            .await
-            .ok()
-            .flatten()
+        let pid_t = project_id.trim();
+        let ch_t = channel.trim();
+        if pid_t.is_empty() || ch_t.is_empty() {
+            return None;
+        }
+        let v2_key = crate::graph::format_channel_sub_v2_key(project_id, ch_t);
+        if let Ok(Some(val)) = self.store.get_local(&v2_key).await {
+            return Some(val);
+        }
+        let legacy_key = format!("channel_sub.{project_id}.{ch_t}");
+        let legacy_val = self.store.get_local(&legacy_key).await.ok().flatten()?;
+        let raw_tail = format!("{project_id}.{ch_t}");
+
+        let v2_keys = sqlx::query_scalar::<_, String>(
+            "SELECT k FROM local_device WHERE k LIKE 'channel_sub_v2.%'",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .ok()?;
+        for k in v2_keys {
+            if let Some((owner, ch)) = crate::graph::parse_channel_sub_v2_key(&k) {
+                if (owner != project_id || ch != ch_t) && format!("{owner}.{ch}") == raw_tail {
+                    return None;
+                }
+            }
+        }
+
+        let raw_channel_pairs: Vec<(String, String)> =
+            sqlx::query_as::<_, (String, String)>("SELECT project_id, name FROM channels")
+                .fetch_all(self.store.pool())
+                .await
+                .ok()?;
+        let db_known_projects: Vec<String> =
+            sqlx::query_scalar::<_, String>("SELECT project_id FROM projects")
+                .fetch_all(self.store.pool())
+                .await
+                .ok()?
+                .into_iter()
+                .filter(|pid| !pid.trim().is_empty())
+                .collect();
+        let channel_pairs = crate::graph::augment_channel_pairs_from_known_projects(
+            &raw_channel_pairs,
+            &db_known_projects,
+            &[raw_tail.as_str()],
+        );
+        let mut known_projects = db_known_projects;
+        if !known_projects.iter().any(|p| p.trim() == project_id) {
+            known_projects.push(project_id.to_owned());
+        }
+
+        let (owner, ch) = crate::graph::resolve_legacy_channel_sub_owner(
+            &raw_tail,
+            &channel_pairs,
+            &known_projects,
+            false,
+        )?;
+        (owner == project_id && ch == ch_t).then_some(legacy_val)
     }
 
     pub(crate) async fn resolve_thread_id_for_ref_seq(
@@ -5383,6 +11598,10 @@ impl Node {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let local_role = self.local_role_for_project(project_id).await;
+        let mut local_tags_cache: Option<Vec<String>> = None;
+        let mut peer_tags_cache: Option<HashMap<String, crate::member_tags::PeerMemberTagsRecord>> =
+            None;
+        let mut project_fps_cache: Option<Vec<String>> = None;
 
         let mut resolved = Vec::new();
         let mut seen = HashSet::new();
@@ -5395,6 +11614,70 @@ impl Node {
         for raw in candidates {
             if raw.eq_ignore_ascii_case("@all") || raw.eq_ignore_ascii_case("all") {
                 push_unique("@all".to_owned());
+                continue;
+            }
+            let tag_opt = if raw
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("@tag:"))
+            {
+                Some(&raw[5..])
+            } else if raw.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tag:")) {
+                Some(&raw[4..])
+            } else {
+                None
+            };
+            if let Some(tag_raw) = tag_opt {
+                if let Ok(norm_tag) = crate::member_tags::normalize_member_tag(tag_raw) {
+                    if local_tags_cache.is_none() {
+                        local_tags_cache = Some(
+                            crate::member_tags::load_local_member_tags(&self.store, project_id)
+                                .await
+                                .map(|r| r.tags)
+                                .unwrap_or_default(),
+                        );
+                    }
+                    if local_tags_cache
+                        .as_deref()
+                        .is_some_and(|tags| tags.iter().any(|t| t == &norm_tag))
+                    {
+                        push_unique(format!("@{}", self.device_fp));
+                    }
+                    if project_fps_cache.is_none() {
+                        project_fps_cache = Some(
+                            sqlx::query_scalar::<_, String>(
+                                "SELECT fingerprint FROM peers
+                                 WHERE project_id = ? AND trust_state != 'revoked'
+                                 ORDER BY fingerprint",
+                            )
+                            .bind(project_id)
+                            .fetch_all(self.store.pool())
+                            .await
+                            .unwrap_or_default(),
+                        );
+                    }
+                    if peer_tags_cache.is_none() {
+                        peer_tags_cache = Some(
+                            crate::member_tags::load_project_peer_tags(&self.store, project_id)
+                                .await
+                                .unwrap_or_default(),
+                        );
+                    }
+                    if let (Some(fps), Some(tag_map)) =
+                        (project_fps_cache.as_deref(), peer_tags_cache.as_ref())
+                    {
+                        for fp in fps {
+                            if let Some(rec) = tag_map.get(&fp.to_ascii_lowercase()) {
+                                let merged = crate::member_tags::merge_member_tags(
+                                    &rec.self_tags,
+                                    &rec.local_tags,
+                                );
+                                if merged.iter().any(|t| t == &norm_tag) {
+                                    push_unique(format!("@{fp}"));
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if let Some(role_raw) = raw
@@ -5489,6 +11772,193 @@ impl Node {
         resolved
     }
 
+    pub(crate) async fn resolve_peer_targets(
+        &self,
+        project_id: &str,
+        raw_targets: &[String],
+    ) -> Result<Vec<String>, ErrorCode> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |fp: String| {
+            if seen.insert(fp.clone()) {
+                out.push(fp);
+            }
+        };
+
+        let mut project_peers_cache: Option<Vec<(String, String, String)>> = None;
+        let mut peer_tags_cache: Option<HashMap<String, crate::member_tags::PeerMemberTagsRecord>> =
+            None;
+        let mut local_alias_cache: Option<Option<String>> = None;
+
+        for raw in raw_targets {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let tag_opt = if trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("@tag:"))
+            {
+                Some(&trimmed[5..])
+            } else if trimmed
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("tag:"))
+            {
+                Some(&trimmed[4..])
+            } else {
+                None
+            };
+            if let Some(tag_raw) = tag_opt {
+                let norm_tag =
+                    crate::member_tags::normalize_member_tag(tag_raw).map_err(|err| err.code)?;
+                if project_peers_cache.is_none() {
+                    let rows: Vec<(String, String, String)> = sqlx::query_as(
+                        "SELECT fingerprint, display_name, role FROM peers
+                         WHERE project_id = ? AND trust_state != 'revoked'
+                         ORDER BY fingerprint",
+                    )
+                    .bind(project_id)
+                    .fetch_all(self.store.pool())
+                    .await
+                    .unwrap_or_default();
+                    project_peers_cache = Some(rows);
+                }
+                if peer_tags_cache.is_none() {
+                    peer_tags_cache = Some(
+                        crate::member_tags::load_project_peer_tags(&self.store, project_id)
+                            .await
+                            .unwrap_or_default(),
+                    );
+                }
+                let peers = project_peers_cache.as_deref().unwrap_or(&[]);
+                let tags_map = peer_tags_cache.as_ref();
+                let mut matched = 0usize;
+                for (fp, _, _) in peers {
+                    if let Some(rec) = tags_map.and_then(|m| m.get(&fp.to_ascii_lowercase())) {
+                        let merged =
+                            crate::member_tags::merge_member_tags(&rec.self_tags, &rec.local_tags);
+                        if merged.iter().any(|t| t == &norm_tag) {
+                            push_unique(fp.clone());
+                            matched += 1;
+                        }
+                    }
+                }
+                if matched == 0 {
+                    return Err(ErrorCode::NotPaired);
+                }
+                continue;
+            }
+
+            let role_opt = if trimmed
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("@role:"))
+            {
+                Some(&trimmed[6..])
+            } else if trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("role:"))
+            {
+                Some(&trimmed[5..])
+            } else {
+                None
+            };
+            if let Some(role_raw) = role_opt {
+                let role = role_raw.trim().to_ascii_lowercase();
+                if role.is_empty() {
+                    return Err(ErrorCode::ConsentRequired);
+                }
+                if project_peers_cache.is_none() {
+                    let rows: Vec<(String, String, String)> = sqlx::query_as(
+                        "SELECT fingerprint, display_name, role FROM peers
+                         WHERE project_id = ? AND trust_state != 'revoked'
+                         ORDER BY fingerprint",
+                    )
+                    .bind(project_id)
+                    .fetch_all(self.store.pool())
+                    .await
+                    .unwrap_or_default();
+                    project_peers_cache = Some(rows);
+                }
+                let peers = project_peers_cache.as_deref().unwrap_or(&[]);
+                let mut matched = 0usize;
+                for (fp, _, peer_role) in peers {
+                    if peer_role.eq_ignore_ascii_case(&role) {
+                        push_unique(fp.clone());
+                        matched += 1;
+                    }
+                }
+                if matched == 0 {
+                    return Err(ErrorCode::NotPaired);
+                }
+                continue;
+            }
+
+            let ident = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+            if ident.is_empty() {
+                continue;
+            }
+            if ident.eq_ignore_ascii_case(&self.device_fp) {
+                push_unique(self.device_fp.clone());
+                continue;
+            }
+            if project_peers_cache.is_none() {
+                let rows: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT fingerprint, display_name, role FROM peers
+                     WHERE project_id = ? AND trust_state != 'revoked'
+                     ORDER BY fingerprint",
+                )
+                .bind(project_id)
+                .fetch_all(self.store.pool())
+                .await
+                .unwrap_or_default();
+                project_peers_cache = Some(rows);
+            }
+            let peers = project_peers_cache.as_deref().unwrap_or(&[]);
+            if let Some((fp, _, _)) = peers
+                .iter()
+                .find(|(fp, _, _)| fp.eq_ignore_ascii_case(ident))
+            {
+                push_unique(fp.clone());
+                continue;
+            }
+            if local_alias_cache.is_none() {
+                local_alias_cache = Some(self.local_display_name().await);
+            }
+            if local_alias_cache.as_ref().and_then(|opt| opt.as_deref()) == Some(ident) {
+                push_unique(self.device_fp.clone());
+                continue;
+            }
+            let name_matches: Vec<&String> = peers
+                .iter()
+                .filter(|(fp, name, _)| name == ident && !name.eq_ignore_ascii_case(fp))
+                .map(|(fp, _, _)| fp)
+                .collect();
+            if !name_matches.is_empty() {
+                for fp in name_matches {
+                    push_unique(fp.clone());
+                }
+                continue;
+            }
+            push_unique(ident.to_owned());
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn resolve_single_peer_target(
+        &self,
+        project_id: &str,
+        raw: &str,
+    ) -> Result<Option<String>, ErrorCode> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let resolved = self
+            .resolve_peer_targets(project_id, &[trimmed.to_owned()])
+            .await?;
+        Ok(resolved.into_iter().next())
+    }
+
     pub(crate) async fn event_matches_filter(&self, event: &Event, filter: &EventFilter) -> bool {
         if let Some(ref pid) = filter.project_id {
             if &event.project_id != pid {
@@ -5544,6 +12014,7 @@ impl Node {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let local_role = self.local_role_for_project(&event.project_id).await;
+        let mut local_tags_cache: Option<Vec<String>> = None;
         let self_fp_mention = format!("@{}", self.device_fp);
 
         for m in &event.mentions {
@@ -5558,6 +12029,27 @@ impl Node {
             if let Some(ref role) = local_role {
                 if m.eq_ignore_ascii_case(&format!("@role:{role}")) {
                     return true;
+                }
+            }
+            if m.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("@tag:")) {
+                if let Ok(norm_tag) = crate::member_tags::normalize_member_tag(&m[5..]) {
+                    if local_tags_cache.is_none() {
+                        local_tags_cache = Some(
+                            crate::member_tags::load_local_member_tags(
+                                &self.store,
+                                &event.project_id,
+                            )
+                            .await
+                            .map(|r| r.tags)
+                            .unwrap_or_default(),
+                        );
+                    }
+                    if local_tags_cache
+                        .as_deref()
+                        .is_some_and(|tags| tags.iter().any(|t| t == &norm_tag))
+                    {
+                        return true;
+                    }
                 }
             }
             if let Some(ch) = m.strip_prefix("@#") {
@@ -5931,6 +12423,178 @@ fn string_vec_arg(args: &Value, name: &str) -> Option<Vec<String>> {
             .map(str::to_owned)
             .collect(),
     )
+}
+
+fn strict_string_vec_arg(
+    args: &Value,
+    name: &str,
+) -> Result<Option<Vec<String>>, peerpact_proto::ProtoError> {
+    let raw = args
+        .get(name)
+        .or_else(|| args.get("args").and_then(|inner| inner.get(name)));
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(peerpact_proto::ProtoError::new(
+            ErrorCode::ConsentRequired,
+            format!("{name} must be an array of strings"),
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(peerpact_proto::ProtoError::new(
+                ErrorCode::ConsentRequired,
+                format!("{name} entries must be strings"),
+            ));
+        };
+        out.push(s.to_owned());
+    }
+    Ok(Some(out))
+}
+
+fn frame_flow_meta(
+    frame: &PeerFrame,
+) -> (
+    &'static str,
+    Option<String>,
+    Option<String>,
+    String,
+    Vec<String>,
+) {
+    match frame {
+        PeerFrame::Board {
+            channel,
+            msg_id,
+            tags,
+            ..
+        } => (
+            "board",
+            Some(channel.clone()),
+            Some(msg_id.clone()),
+            format!("board frame (#{channel})"),
+            tags.clone(),
+        ),
+        PeerFrame::Task { task_id, state, .. } => (
+            "task",
+            Some("tasks".to_owned()),
+            Some(task_id.clone()),
+            format!("task frame ({state})"),
+            Vec::new(),
+        ),
+        PeerFrame::Boost {
+            boost_id,
+            state,
+            round_index,
+            ..
+        } => (
+            "boost",
+            Some("boost".to_owned()),
+            Some(boost_id.clone()),
+            match round_index {
+                Some(r) => format!("boost frame ({state}, round {r})"),
+                None => format!("boost frame ({state})"),
+            },
+            Vec::new(),
+        ),
+        PeerFrame::Telemetry { kind, severity, .. } => (
+            "telemetry",
+            None,
+            None,
+            format!("telemetry ({kind}:{severity})"),
+            Vec::new(),
+        ),
+        PeerFrame::Blob {
+            hash, size_bytes, ..
+        } => (
+            "blob",
+            Some("files".to_owned()),
+            Some(hash.clone()),
+            format!("blob ({size_bytes} bytes)"),
+            Vec::new(),
+        ),
+        PeerFrame::Hello { .. } => (
+            "hello",
+            None,
+            None,
+            "hello rekey frame".to_owned(),
+            Vec::new(),
+        ),
+        PeerFrame::Goal {
+            goal_id,
+            workflow_mode,
+            state,
+            ..
+        } => (
+            "goal",
+            Some("goals".to_owned()),
+            Some(goal_id.clone()),
+            format!("goal frame ({workflow_mode}:{state})"),
+            Vec::new(),
+        ),
+        PeerFrame::GitSync {
+            branch,
+            bundle_hash,
+            ..
+        } => (
+            "git_sync",
+            Some("git".to_owned()),
+            Some(bundle_hash.clone()),
+            format!("git_sync frame ({branch})"),
+            Vec::new(),
+        ),
+        PeerFrame::MemberTags { tags, .. } => (
+            "member_tags",
+            Some("peers".to_owned()),
+            None,
+            format!("member_tags ({} tags)", tags.len()),
+            tags.clone(),
+        ),
+    }
+}
+
+fn dedup_candidates(candidates: Vec<CandidateSession>, keep_first: bool) -> Vec<CandidateSession> {
+    let cap = crate::manual_auth::MAX_EXPORT_SALTS;
+    if keep_first {
+        let mut seen: HashSet<(String, String, Option<String>)> = HashSet::new();
+        let mut out = Vec::with_capacity(candidates.len().min(cap));
+        for cand in candidates {
+            let key = (
+                cand.spec.project_id.clone(),
+                cand.spec.peer_salt_hex.clone(),
+                cand.spec.own_salt_hex.clone(),
+            );
+            if seen.insert(key) {
+                out.push(cand);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        out
+    } else {
+        let mut seen: HashSet<(String, String, Option<String>)> = HashSet::new();
+        let mut rev_out = Vec::with_capacity(candidates.len().min(cap));
+        for cand in candidates.into_iter().rev() {
+            let key = (
+                cand.spec.project_id.clone(),
+                cand.spec.peer_salt_hex.clone(),
+                cand.spec.own_salt_hex.clone(),
+            );
+            if seen.insert(key) {
+                rev_out.push(cand);
+                if rev_out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        rev_out.reverse();
+        rev_out
+    }
 }
 
 /// Read a string argument, falling back to the nested `args` object.
@@ -6947,5 +13611,1276 @@ mod tests {
         let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).unwrap();
         let outcome = node_a.handle_inbound_frame(&sealed).await.unwrap();
         assert_eq!(outcome.written, 1);
+    }
+
+    #[tokio::test]
+    async fn channel_subscription_state_uses_v2_disambiguation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_channel_join",
+                    &json!({"project_id": "acme", "channel": "v2.ops", "action": "subscribe"}),
+                )
+                .await
+        ));
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_channel_join",
+                    &json!({"project_id": "acme.v2", "channel": "ops", "action": "subscribe"}),
+                )
+                .await
+        ));
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_channel_join",
+                    &json!({"project_id": "acme", "channel": "v2.ops", "action": "unsubscribe"}),
+                )
+                .await
+        ));
+
+        assert_eq!(
+            node.channel_subscription_state("acme", "v2.ops")
+                .await
+                .as_deref(),
+            Some("unsubscribed")
+        );
+        assert_eq!(
+            node.channel_subscription_state("acme.v2", "ops")
+                .await
+                .as_deref(),
+            Some("subscribed")
+        );
+    }
+
+    #[tokio::test]
+    async fn single_sided_channel_join_does_not_leak_state_or_mute_colliding_project() {
+        // Ordering A: colliding project creates channel via board_post BEFORE single-sided channel_join.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_board_post",
+                    &json!({"project_id": "acme.v2", "channel": "ops", "text": "seed ops"}),
+                )
+                .await
+        ));
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_channel_join",
+                    &json!({"project_id": "acme", "channel": "v2.ops", "action": "subscribe"}),
+                )
+                .await
+        ));
+        assert_eq!(
+            node.channel_subscription_state("acme.v2", "ops").await,
+            None,
+            "single-sided channel_join on acme:v2.ops must not leak subscribed to acme.v2:ops"
+        );
+
+        let applied_sub = sync::apply(
+            &node,
+            "11223344",
+            &PeerFrame::Board {
+                project_id: "acme.v2".to_owned(),
+                channel: "ops".to_owned(),
+                msg_id: "m-ops-sub".to_owned(),
+                text: "ping @#ops".to_owned(),
+                seq: Some(1),
+                mentions: vec![],
+                tags: vec![],
+                markers: vec![],
+                ref_seq: None,
+                thread_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied_sub.event.unwrap().channel_subscribed, None);
+        let inbox_mentions = node
+            .call(
+                "peerpact_inbox",
+                &json!({"project_id": "acme.v2", "mentions_only": true}),
+            )
+            .await;
+        assert_eq!(inbox_mentions["data"]["count"], 0);
+
+        // Now acme mutes v2.ops: acme.v2:ops must NOT be muted.
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_channel_join",
+                    &json!({"project_id": "acme", "channel": "v2.ops", "action": "mute"}),
+                )
+                .await
+        ));
+        assert_eq!(
+            node.channel_subscription_state("acme.v2", "ops").await,
+            None
+        );
+        sync::apply(
+            &node,
+            "11223344",
+            &PeerFrame::Board {
+                project_id: "acme.v2".to_owned(),
+                channel: "ops".to_owned(),
+                msg_id: "m-ops-unmuted".to_owned(),
+                text: "still visible @all".to_owned(),
+                seq: Some(2),
+                mentions: vec![],
+                tags: vec![],
+                markers: vec![],
+                ref_seq: None,
+                thread_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let inbox_all = node
+            .call("peerpact_inbox", &json!({"project_id": "acme.v2"}))
+            .await;
+        assert_eq!(inbox_all["data"]["count"], 2);
+
+        // Ordering B: acme joins/mutes v2.ops BEFORE acme.v2 exists at all.
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_b = Store::open(&dir_b.path().join("node_b.db")).await.unwrap();
+        let node_b = Node::new(
+            store_b,
+            Ports::default(),
+            "bbccddee",
+            None,
+            dir_b.path().join("blobs"),
+        )
+        .unwrap();
+        assert!(mcp::is_ok(
+            &node_b
+                .call(
+                    "peerpact_channel_join",
+                    &json!({"project_id": "acme", "channel": "v2.ops", "action": "mute"}),
+                )
+                .await
+        ));
+        assert!(mcp::is_ok(
+            &node_b
+                .call(
+                    "peerpact_board_post",
+                    &json!({"project_id": "acme.v2", "channel": "ops", "text": "hello"}),
+                )
+                .await
+        ));
+        assert_eq!(
+            node_b.channel_subscription_state("acme.v2", "ops").await,
+            None
+        );
+        sync::apply(
+            &node_b,
+            "11223344",
+            &PeerFrame::Board {
+                project_id: "acme.v2".to_owned(),
+                channel: "ops".to_owned(),
+                msg_id: "m-b-unmuted".to_owned(),
+                text: "not muted".to_owned(),
+                seq: Some(1),
+                mentions: vec![],
+                tags: vec![],
+                markers: vec![],
+                ref_seq: None,
+                thread_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let inbox_b = node_b
+            .call("peerpact_inbox", &json!({"project_id": "acme.v2"}))
+            .await;
+        assert_eq!(inbox_b["data"]["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn channel_join_does_not_clobber_preexisting_legacy_colliding_row() {
+        for seed_channel in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+            let node = Node::new(
+                store,
+                Ports::default(),
+                "aabbccdd",
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap();
+
+            node.store
+                .upsert_project("acme.v2", "acme.v2", None)
+                .await
+                .unwrap();
+            if seed_channel {
+                node.store
+                    .ensure_channel("acme.v2:ops", "acme.v2", "ops")
+                    .await
+                    .unwrap();
+            }
+            node.store
+                .set_local("channel_sub.acme.v2.ops", "subscribed")
+                .await
+                .unwrap();
+
+            assert!(mcp::is_ok(
+                &node
+                    .call(
+                        "peerpact_channel_join",
+                        &json!({"project_id": "acme", "channel": "v2.ops", "action": "subscribe"}),
+                    )
+                    .await
+            ));
+            assert!(mcp::is_ok(
+                &node
+                    .call(
+                        "peerpact_channel_join",
+                        &json!({"project_id": "acme", "channel": "v2.ops", "action": "unsubscribe"}),
+                    )
+                    .await
+            ));
+
+            assert_eq!(
+                node.channel_subscription_state("acme.v2", "ops")
+                    .await
+                    .as_deref(),
+                Some("subscribed"),
+                "seed_channel={seed_channel}: pre-existing legacy owner must stay subscribed"
+            );
+            assert_eq!(
+                node.channel_subscription_state("acme", "v2.ops")
+                    .await
+                    .as_deref(),
+                Some("unsubscribed")
+            );
+            assert_eq!(
+                node.store
+                    .get_local("channel_sub.acme.v2.ops")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("subscribed")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_only_channel_sub_does_not_leak_across_dotted_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        node.store
+            .upsert_project("acme.v2", "acme.v2", None)
+            .await
+            .unwrap();
+        node.store
+            .set_local("channel_sub.acme.v2.ops", "muted")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            node.channel_subscription_state("acme", "v2.ops").await,
+            None
+        );
+        assert_eq!(
+            node.channel_subscription_state("acme.v2", "ops")
+                .await
+                .as_deref(),
+            Some("muted")
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_join_colliding_dotted_project_does_not_leak_legacy_subscription_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_channel_join",
+                    &json!({"project_id": "acme", "channel": "v2.ops", "action": "subscribe"}),
+                )
+                .await
+        ));
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_channel_join",
+                    &json!({"project_id": "acme", "channel": "v2.ops", "action": "mute"}),
+                )
+                .await
+        ));
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_board_post",
+                    &json!({"project_id": "acme.v2", "channel": "ops", "text": "hello"}),
+                )
+                .await
+        ));
+        assert_eq!(
+            node.channel_subscription_state("acme.v2", "ops").await,
+            None
+        );
+        assert_eq!(
+            node.channel_subscription_state("acme", "v2.ops")
+                .await
+                .as_deref(),
+            Some("muted")
+        );
+
+        // Re-joining ("acme", "v2.ops") purges stale colliding legacy channel_sub.acme.v2.ops.
+        assert!(mcp::is_ok(
+            &node
+                .call(
+                    "peerpact_channel_join",
+                    &json!({"project_id": "acme", "channel": "v2.ops", "action": "subscribe"}),
+                )
+                .await
+        ));
+        assert_eq!(
+            node.store
+                .get_local("channel_sub.acme.v2.ops")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            node.channel_subscription_state("acme.v2", "ops").await,
+            None
+        );
+        assert_eq!(
+            node.channel_subscription_state("acme", "v2.ops")
+                .await
+                .as_deref(),
+            Some("subscribed")
+        );
+
+        // ensure_project_and_channel also resolves legacy owner using known_projects when
+        // projects has "acme.v2" before a channels row for "acme.v2:ops" exists.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open(&dir2.path().join("node2.db")).await.unwrap();
+        let node2 = Node::new(
+            store2,
+            Ports::default(),
+            "bbccddee",
+            None,
+            dir2.path().join("blobs"),
+        )
+        .unwrap();
+        node2
+            .store
+            .upsert_project("acme.v2", "acme.v2", None)
+            .await
+            .unwrap();
+        node2
+            .store
+            .set_local("channel_sub.acme.v2.ops", "subscribed")
+            .await
+            .unwrap();
+        node2
+            .ensure_project_and_channel("acme", "v2.ops")
+            .await
+            .unwrap();
+        assert_eq!(
+            node2.channel_subscription_state("acme", "v2.ops").await,
+            None
+        );
+        assert_eq!(
+            node2
+                .channel_subscription_state("acme.v2", "ops")
+                .await
+                .as_deref(),
+            Some("subscribed")
+        );
+
+        // Scenario Y: projects has "acme.v2", channels already has ("acme", "v2.ops"), and
+        // legacy channel_sub.acme.v2.ops = "muted" exists; "acme.v2" later calls
+        // ensure_project_and_channel("acme.v2", "ops") and must NOT lose its legacy subscription.
+        let dir3 = tempfile::tempdir().unwrap();
+        let store3 = Store::open(&dir3.path().join("node3.db")).await.unwrap();
+        let node3 = Node::new(
+            store3,
+            Ports::default(),
+            "ccddeeff",
+            None,
+            dir3.path().join("blobs"),
+        )
+        .unwrap();
+        node3
+            .store
+            .upsert_project("acme.v2", "acme.v2", None)
+            .await
+            .unwrap();
+        node3
+            .store
+            .upsert_project("acme", "acme", None)
+            .await
+            .unwrap();
+        node3
+            .store
+            .ensure_channel("acme:v2.ops", "acme", "v2.ops")
+            .await
+            .unwrap();
+        node3
+            .store
+            .set_local("channel_sub.acme.v2.ops", "muted")
+            .await
+            .unwrap();
+        assert_eq!(
+            node3.channel_subscription_state("acme", "v2.ops").await,
+            None
+        );
+        node3
+            .ensure_project_and_channel("acme.v2", "ops")
+            .await
+            .unwrap();
+        assert_eq!(
+            node3.channel_subscription_state("acme", "v2.ops").await,
+            None
+        );
+        assert_eq!(
+            node3
+                .channel_subscription_state("acme.v2", "ops")
+                .await
+                .as_deref(),
+            Some("muted")
+        );
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_speculative_candidate_exhaustion_rolls_back_without_committing_salt_metadata(
+    ) {
+        #[derive(Debug)]
+        struct RejectAllHashMismatchSink;
+        #[async_trait::async_trait]
+        impl FrameSink for RejectAllHashMismatchSink {
+            async fn submit(
+                &self,
+                _project_id: &str,
+                _to: &str,
+                _frame: &[u8],
+            ) -> Result<(), ErrorCode> {
+                Err(ErrorCode::HashMismatch)
+            }
+        }
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let id_a = Identity::generate();
+        let id_a_clone =
+            Identity::from_secret_bytes(&id_a.signing_secret_bytes(), &id_a.static_secret_bytes())
+                .unwrap();
+        let id_b = Identity::generate();
+        let id_b_clone =
+            Identity::from_secret_bytes(&id_b.signing_secret_bytes(), &id_b.static_secret_bytes())
+                .unwrap();
+        let node_a = Arc::new(
+            Node::with_identity(
+                Store::open(&dir_a.path().join("a.db")).await.unwrap(),
+                Ports::default(),
+                id_a,
+                None,
+                dir_a.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let node_b = Arc::new(
+            Node::with_identity(
+                Store::open(&dir_b.path().join("b.db")).await.unwrap(),
+                Ports::default(),
+                id_b,
+                None,
+                dir_b.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+
+        let proj = "p-rollback";
+        let ca1 = manual_auth::export_peer_auth(
+            &node_a,
+            &id_a_clone,
+            AuthExportOptions {
+                format: AuthFormat::Json,
+                project_id: Some(proj.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let _ca2 = manual_auth::export_peer_auth(
+            &node_a,
+            &id_a_clone,
+            AuthExportOptions {
+                format: AuthFormat::Json,
+                project_id: Some(proj.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let cb1 = manual_auth::export_peer_auth(
+            &node_b,
+            &id_b_clone,
+            AuthExportOptions {
+                format: AuthFormat::Json,
+                project_id: Some(proj.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        manual_auth::import_peer_auth(
+            &node_b,
+            &id_b_clone,
+            AuthImportOptions {
+                content: Some(ca1.content),
+                role: Some("collaborator".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        manual_auth::import_peer_auth(
+            &node_a,
+            &id_a_clone,
+            AuthImportOptions {
+                content: Some(cb1.content),
+                role: Some("collaborator".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let before_eff = node_a
+            .store
+            .get_local(&format!("auth_effective_salt.{proj}.{}", node_b.device_fp))
+            .await
+            .unwrap();
+        let before_own = node_a
+            .store
+            .get_local(&format!("auth_peer_own_salt.{proj}.{}", node_b.device_fp))
+            .await
+            .unwrap();
+        let before_salts = node_a
+            .store
+            .get_local(&format!("auth_export_salts.{proj}"))
+            .await
+            .unwrap();
+        let before_snap = node_a
+            .peer
+            .state
+            .lock()
+            .unwrap()
+            .find_session(&node_b.device_fp)
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .snapshot();
+
+        node_a.set_sink(Arc::new(RejectAllHashMismatchSink));
+        node_a
+            .initiate_hello_rekey(proj, &node_b.device_fp)
+            .await
+            .unwrap();
+
+        // Both ca1 and ca2 failed with HashMismatch -> rolled back cleanly to S(ca1, cb1),
+        // without committing ca2 metadata.
+        assert_eq!(
+            node_a
+                .store
+                .get_local(&format!("auth_effective_salt.{proj}.{}", node_b.device_fp))
+                .await
+                .unwrap(),
+            before_eff
+        );
+        assert_eq!(
+            node_a
+                .store
+                .get_local(&format!("auth_peer_own_salt.{proj}.{}", node_b.device_fp))
+                .await
+                .unwrap(),
+            before_own
+        );
+        assert_eq!(
+            node_a
+                .store
+                .get_local(&format!("auth_export_salts.{proj}"))
+                .await
+                .unwrap(),
+            before_salts
+        );
+        {
+            let st = node_a.peer.state.lock().unwrap();
+            let s = st.find_session(&node_b.device_fp).unwrap();
+            assert!(s.unconfirmed_candidate_spec.is_none());
+            assert!(s.probe_rollback.is_none());
+            assert!(s.candidate_sessions.is_empty());
+            let snap = s.session.as_ref().unwrap().snapshot();
+            assert_eq!(
+                snap.initiator_to_responder,
+                before_snap.initiator_to_responder
+            );
+            assert_eq!(
+                snap.responder_to_initiator,
+                before_snap.responder_to_initiator
+            );
+            assert!(snap.send_counter > 0);
+        }
+
+        // Now deliver via InProcessRelaySink to B (which holds S(ca1, cb1)): must succeed!
+        let relay = peerpact_relay::Relay::new();
+        relay.register_in(proj, &node_a.device_fp).unwrap();
+        relay.register_in(proj, &node_b.device_fp).unwrap();
+        node_a.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
+            relay.clone(),
+            node_a.device_fp.clone(),
+        )));
+        node_b.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
+            relay.clone(),
+            node_b.device_fp.clone(),
+        )));
+        node_a.clear_peer_backoff(&node_b.device_fp).await;
+        node_a.flush_outbox().await;
+        let b_in = relay.drain_in(proj, &node_b.device_fp).unwrap();
+        if let Some(max_seq) = b_in.iter().map(|f| f.delivery_seq).max() {
+            relay.ack_in(proj, &node_b.device_fp, max_seq).unwrap();
+        }
+        for f in b_in {
+            let s: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
+            node_b.handle_inbound_frame(&s).await.unwrap();
+        }
+        node_b.flush_outbox().await;
+        let a_in = relay.drain_in(proj, &node_a.device_fp).unwrap();
+        if let Some(max_seq) = a_in.iter().map(|f| f.delivery_seq).max() {
+            relay.ack_in(proj, &node_a.device_fp, max_seq).unwrap();
+        }
+        for f in a_in {
+            let s: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
+            node_a.handle_inbound_frame(&s).await.unwrap();
+        }
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 0);
+        assert!(mcp::is_ok(
+            &node_a
+                .call(
+                    "peerpact_board_post",
+                    &json!({"project_id": proj, "text": "post-rollback-ok"}),
+                )
+                .await
+        ));
+        let post = relay.drain_in(proj, &node_b.device_fp).unwrap();
+        if let Some(max_seq) = post.iter().map(|f| f.delivery_seq).max() {
+            relay.ack_in(proj, &node_b.device_fp, max_seq).unwrap();
+        }
+        let s: SealedFrame = serde_json::from_slice(&post[0].ciphertext).unwrap();
+        let out = node_b.handle_inbound_frame(&s).await.unwrap();
+        assert_eq!(out.event.unwrap().body, "post-rollback-ok");
+    }
+
+    #[tokio::test]
+    async fn stale_outbox_failure_does_not_clobber_post_epoch_recovery_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let init = InitiatorHandshake::start(&id_a, &id_b.fingerprint());
+        let resp =
+            ResponderHandshake::answer(&id_b, &id_a.fingerprint(), init.public_key()).unwrap();
+        let sess_a = init.finish(resp.public_key()).unwrap();
+        let node = Node::with_identity(
+            Store::open(&dir.path().join("a.db")).await.unwrap(),
+            Ports::default(),
+            id_a,
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+        let pub_b = id_b.public();
+        let fp_b = pub_b.fingerprint.to_hex();
+        node.install_persisted_session(&pub_b, "p1", "collaborator", sess_a);
+        let epoch_0 = node.peer_session_epoch(&fp_b);
+        node.store
+            .enqueue_to("m-stale", "p1", Some(&fp_b), b"{}")
+            .await
+            .unwrap();
+
+        // Advance epoch and clear backoff (simulating inbound recovery racing with an in-flight failure).
+        let fresh_snap = node
+            .peer
+            .state
+            .lock()
+            .unwrap()
+            .find_session(&fp_b)
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .snapshot();
+        node.rotate_session_with_fallback(
+            &pub_b,
+            "p1",
+            "collaborator",
+            Session::from_snapshot(&fresh_snap),
+            peerpact_store::now_ms(),
+        )
+        .unwrap();
+        node.clear_peer_backoff(&fp_b).await;
+
+        // Stale failure carrying epoch_0 MUST be ignored completely.
+        node.record_outbox_failure_for_row(
+            "p1",
+            &fp_b,
+            &fp_b.to_ascii_lowercase(),
+            "m-stale",
+            ErrorCode::NotPaired,
+            Some(epoch_0),
+        )
+        .await;
+        assert!(!node.is_peer_delivery_offline(&fp_b));
+        assert!(node.peer.outbox_retry_until_ms.lock().unwrap().is_empty());
+        assert!(node.peer.outbox_last_error.lock().unwrap().is_empty());
+        let attempts: i64 =
+            sqlx::query_scalar("SELECT attempts FROM outbox WHERE msg_id = 'm-stale'")
+                .fetch_one(node.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn promote_phase2_zero_rows_leaves_in_memory_session_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let id_a = Identity::generate();
+        let id_a_clone =
+            Identity::from_secret_bytes(&id_a.signing_secret_bytes(), &id_a.static_secret_bytes())
+                .unwrap();
+        let id_b = Identity::generate();
+        let node_a = Node::with_identity(
+            Store::open(&dir.path().join("a.db")).await.unwrap(),
+            Ports::default(),
+            id_a,
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+        let pub_b = id_b.public();
+        let fp_b = pub_b.fingerprint.to_hex();
+        let s1 = Session::establish_salted_static(&id_a_clone, &pub_b, &[1u8; 16]).unwrap();
+        let s2 = Session::establish_salted_static(&id_a_clone, &pub_b, &[2u8; 16]).unwrap();
+        node_a.install_persisted_session(&pub_b, "p-z", "collaborator", s1);
+        node_a.set_peer_candidates(
+            &fp_b,
+            vec![CandidateSession {
+                session: s2,
+                spec: PersistedCandidateSpec {
+                    project_id: "p-z".to_owned(),
+                    peer_salt_hex: hex::encode([3u8; 16]),
+                    own_salt_hex: Some(hex::encode([2u8; 16])),
+                    role: "collaborator".to_owned(),
+                    unconfirm_prior_own_salt: None,
+                    retain_primary_on_promote: false,
+                    send_counter: 0,
+                },
+            }],
+        );
+        let epoch_before = node_a.peer_session_epoch(&fp_b);
+        let outcome = node_a
+            .promote_next_candidate_for_hello("p-z", &fp_b, "already-acked-msg-id", epoch_before)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CandidatePromoteOutcome::AlreadyResolved);
+        assert_eq!(node_a.peer_session_epoch(&fp_b), epoch_before);
+        let st = node_a.peer.state.lock().unwrap();
+        let s = st.find_session(&fp_b).unwrap();
+        assert_eq!(s.candidate_sessions.len(), 1);
+        assert!(s.unconfirmed_candidate_spec.is_none());
+    }
+
+    #[tokio::test]
+    async fn promote_non_hello_epoch_shift_between_phase2_and_phase3_keeps_and_restores_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let id_a = Identity::generate();
+        let id_a_clone =
+            Identity::from_secret_bytes(&id_a.signing_secret_bytes(), &id_a.static_secret_bytes())
+                .unwrap();
+        let id_b = Identity::generate();
+        let node_a = Arc::new(
+            Node::with_identity(
+                Store::open(&dir.path().join("a.db")).await.unwrap(),
+                Ports::default(),
+                id_a,
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let pub_b = id_b.public();
+        let fp_b = pub_b.fingerprint.to_hex();
+        let s1 = Session::establish_salted_static(&id_a_clone, &pub_b, &[1u8; 16]).unwrap();
+        let s2 = Session::establish_salted_static(&id_a_clone, &pub_b, &[2u8; 16]).unwrap();
+        node_a.install_persisted_session(&pub_b, "p-race", "collaborator", s1);
+        // Queue a non-Hello row sealed under the primary session s1 (no sink: stays pending).
+        assert!(mcp::is_ok(
+            &node_a
+                .call(
+                    "peerpact_board_post",
+                    &json!({"project_id": "p-race", "text": "survives-epoch-shift"}),
+                )
+                .await
+        ));
+        let (msg_id, original_blob): (String, Vec<u8>) =
+            sqlx::query_as("SELECT msg_id, frame_blob FROM outbox WHERE acked_at IS NULL LIMIT 1")
+                .fetch_one(node_a.store.pool())
+                .await
+                .unwrap();
+        node_a.set_peer_candidates(
+            &fp_b,
+            vec![CandidateSession {
+                session: s2,
+                spec: PersistedCandidateSpec {
+                    project_id: "p-race".to_owned(),
+                    peer_salt_hex: hex::encode([3u8; 16]),
+                    own_salt_hex: Some(hex::encode([2u8; 16])),
+                    role: "collaborator".to_owned(),
+                    unconfirm_prior_own_salt: None,
+                    retain_primary_on_promote: false,
+                    send_counter: 0,
+                },
+            }],
+        );
+        let epoch_before = node_a.peer_session_epoch(&fp_b);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+        *node_a.peer.test_promote_phase2_barrier.lock().unwrap() = Some((entered_tx, proceed_rx));
+
+        let promoter = {
+            let node = Arc::clone(&node_a);
+            let fp = fp_b.clone();
+            let mid = msg_id.clone();
+            tokio::spawn(async move {
+                node.promote_next_candidate_for_hello("p-race", &fp, &mid, epoch_before)
+                    .await
+            })
+        };
+        // Phase 2 has now rewritten the row under the uncommitted candidate key.
+        entered_rx.await.unwrap();
+        let speculative_blob: Vec<u8> =
+            sqlx::query_scalar("SELECT frame_blob FROM outbox WHERE msg_id = ?")
+                .bind(&msg_id)
+                .fetch_one(node_a.store.pool())
+                .await
+                .unwrap();
+        assert_ne!(
+            speculative_blob, original_blob,
+            "phase 2 must have written the speculative ciphertext"
+        );
+        // A concurrent inbound frame shifts the session epoch (as handle_inbound_frame does).
+        {
+            let mut st = node_a.peer.state.lock().unwrap();
+            let s = st.find_session_mut(&fp_b).unwrap();
+            s.session_epoch = s.session_epoch.saturating_add(1);
+            s.candidate_sessions.clear();
+        }
+        proceed_tx.send(()).unwrap();
+        let outcome = promoter.await.unwrap().unwrap();
+        assert_eq!(outcome, CandidatePromoteOutcome::AlreadyResolved);
+
+        // The unacked user frame is neither deleted nor left under the uncommitted key.
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 1);
+        let restored: Vec<u8> = sqlx::query_scalar(
+            "SELECT frame_blob FROM outbox WHERE msg_id = ? AND acked_at IS NULL",
+        )
+        .bind(&msg_id)
+        .fetch_one(node_a.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(restored, original_blob);
+        // The key that sealed the row is retained for re-sealing under the new session.
+        let st = node_a.peer.state.lock().unwrap();
+        let s = st.find_session(&fp_b).unwrap();
+        assert!(!s.pending_outbox_reseal_snapshots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn spake2_re_pair_reseals_pre_existing_offline_outbox_rows() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let pub_a = id_a.public();
+        let pub_b = id_b.public();
+
+        let i_old = InitiatorHandshake::start(&id_a, &pub_b.fingerprint);
+        let r_old =
+            ResponderHandshake::answer(&id_b, &pub_a.fingerprint, i_old.public_key()).unwrap();
+        let s_old_a = i_old.finish(r_old.public_key()).unwrap();
+        let s_old_b = r_old.finish().unwrap();
+
+        let i_new = InitiatorHandshake::start(&id_a, &pub_b.fingerprint);
+        let r_new =
+            ResponderHandshake::answer(&id_b, &pub_a.fingerprint, i_new.public_key()).unwrap();
+        let s_new_a = i_new.finish(r_new.public_key()).unwrap();
+        let s_new_b = r_new.finish().unwrap();
+
+        let node_a = Node::with_identity(
+            Store::open(&dir_a.path().join("a.db")).await.unwrap(),
+            Ports::default(),
+            id_a,
+            None,
+            dir_a.path().join("blobs"),
+        )
+        .unwrap();
+        let node_b = Node::with_identity(
+            Store::open(&dir_b.path().join("b.db")).await.unwrap(),
+            Ports::default(),
+            id_b,
+            None,
+            dir_b.path().join("blobs"),
+        )
+        .unwrap();
+
+        node_a.install_persisted_session(&pub_b, "p-spake", "collaborator", s_old_a);
+        node_b.install_persisted_session(&pub_a, "p-spake", "collaborator", s_old_b);
+
+        // Queue m_offline under S_old while offline.
+        assert!(mcp::is_ok(
+            &node_a
+                .call(
+                    "peerpact_board_post",
+                    &json!({"project_id": "p-spake", "text": "offline-spake2"}),
+                )
+                .await
+        ));
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 1);
+
+        // Simulate SPAKE2 re-pair replacing session on both nodes.
+        node_a.install_persisted_session(&pub_b, "p-spake", "collaborator", s_new_a);
+        node_b.install_persisted_session(&pub_a, "p-spake", "collaborator", s_new_b);
+
+        let relay = peerpact_relay::Relay::new();
+        relay.register_in("p-spake", &node_b.device_fp).unwrap();
+        node_a.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
+            relay.clone(),
+            node_a.device_fp.clone(),
+        )));
+
+        node_a.flush_outbox().await;
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 0);
+        let frames = relay.drain_in("p-spake", &node_b.device_fp).unwrap();
+        assert_eq!(frames.len(), 1);
+        let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).unwrap();
+        let out = node_b.handle_inbound_frame(&sealed).await.unwrap();
+        assert_eq!(out.event.unwrap().body, "offline-spake2");
+    }
+
+    #[tokio::test]
+    async fn non_hello_candidate_fallback_accept_pair_false_converges_and_rolls_back() {
+        #[derive(Debug)]
+        struct DirectVerifySink {
+            target: Arc<Node>,
+        }
+        #[async_trait::async_trait]
+        impl FrameSink for DirectVerifySink {
+            async fn submit(
+                &self,
+                _project_id: &str,
+                _to: &str,
+                frame: &[u8],
+            ) -> Result<(), ErrorCode> {
+                let sealed: SealedFrame =
+                    serde_json::from_slice(frame).map_err(|_| ErrorCode::HashMismatch)?;
+                self.target.handle_inbound_frame(&sealed).await.map(|_| ())
+            }
+        }
+
+        // Subtest A: accept_pair: false, A has ca1 + ca2, B only has ca2 -> non-Hello board_post promotes ca2 and confirms!
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let id_a = Identity::generate();
+        let id_a_clone =
+            Identity::from_secret_bytes(&id_a.signing_secret_bytes(), &id_a.static_secret_bytes())
+                .unwrap();
+        let id_b = Identity::generate();
+        let id_b_clone =
+            Identity::from_secret_bytes(&id_b.signing_secret_bytes(), &id_b.static_secret_bytes())
+                .unwrap();
+        let node_a = Arc::new(
+            Node::with_identity(
+                Store::open(&dir_a.path().join("a.db")).await.unwrap(),
+                Ports::default(),
+                id_a,
+                None,
+                dir_a.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let node_b = Arc::new(
+            Node::with_identity(
+                Store::open(&dir_b.path().join("b.db")).await.unwrap(),
+                Ports::default(),
+                id_b,
+                None,
+                dir_b.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let proj = "p-nonhello";
+        let _ca1 = manual_auth::export_peer_auth(
+            &node_a,
+            &id_a_clone,
+            AuthExportOptions {
+                format: AuthFormat::Json,
+                project_id: Some(proj.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ca2 = manual_auth::export_peer_auth(
+            &node_a,
+            &id_a_clone,
+            AuthExportOptions {
+                format: AuthFormat::Json,
+                project_id: Some(proj.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let cb1 = manual_auth::export_peer_auth(
+            &node_b,
+            &id_b_clone,
+            AuthExportOptions {
+                format: AuthFormat::Json,
+                project_id: Some(proj.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        manual_auth::import_peer_auth(
+            &node_b,
+            &id_b_clone,
+            AuthImportOptions {
+                content: Some(ca2.content),
+                role: Some("collaborator".to_owned()),
+                accept_pair: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        manual_auth::import_peer_auth(
+            &node_a,
+            &id_a_clone,
+            AuthImportOptions {
+                content: Some(cb1.content),
+                role: Some("collaborator".to_owned()),
+                accept_pair: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        node_a.set_sink(Arc::new(DirectVerifySink {
+            target: Arc::clone(&node_b),
+        }));
+        assert!(mcp::is_ok(
+            &node_a
+                .call(
+                    "peerpact_board_post",
+                    &json!({"project_id": proj, "text": "non-hello-cand-ok"}),
+                )
+                .await
+        ));
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 0);
+        assert!(node_b
+            .events
+            .pending(0)
+            .iter()
+            .any(|e| e.body == "non-hello-cand-ok"));
+        assert_eq!(
+            node_a
+                .store
+                .get_local(&format!("auth_peer_own_salt.{proj}.{}", node_b.device_fp))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(ca2.card.auth_epoch_salt.as_str())
+        );
+
+        assert!(mcp::is_ok(
+            &node_a
+                .call(
+                    "peerpact_board_post",
+                    &json!({"project_id": proj, "text": "non-hello-cand-2"}),
+                )
+                .await
+        ));
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 0);
+        assert!(node_b
+            .events
+            .pending(0)
+            .iter()
+            .any(|e| e.body == "non-hello-cand-2"));
+
+        // Subtest B: when all candidates fail HashMismatch on non-Hello post, A rolls back to primary without committing ca2.
+        #[derive(Debug)]
+        struct AlwaysMismatchSink;
+        #[async_trait::async_trait]
+        impl FrameSink for AlwaysMismatchSink {
+            async fn submit(
+                &self,
+                _project_id: &str,
+                _to: &str,
+                _frame: &[u8],
+            ) -> Result<(), ErrorCode> {
+                Err(ErrorCode::HashMismatch)
+            }
+        }
+        let dir_c = tempfile::tempdir().unwrap();
+        let dir_d = tempfile::tempdir().unwrap();
+        let id_c = Identity::generate();
+        let id_c_clone =
+            Identity::from_secret_bytes(&id_c.signing_secret_bytes(), &id_c.static_secret_bytes())
+                .unwrap();
+        let id_d = Identity::generate();
+        let id_d_clone =
+            Identity::from_secret_bytes(&id_d.signing_secret_bytes(), &id_d.static_secret_bytes())
+                .unwrap();
+        let node_c = Node::with_identity(
+            Store::open(&dir_c.path().join("c.db")).await.unwrap(),
+            Ports::default(),
+            id_c,
+            None,
+            dir_c.path().join("blobs"),
+        )
+        .unwrap();
+        let node_d = Node::with_identity(
+            Store::open(&dir_d.path().join("d.db")).await.unwrap(),
+            Ports::default(),
+            id_d,
+            None,
+            dir_d.path().join("blobs"),
+        )
+        .unwrap();
+        let proj_rb = "p-nh-rb";
+        let cc1 = manual_auth::export_peer_auth(
+            &node_c,
+            &id_c_clone,
+            AuthExportOptions {
+                format: AuthFormat::Json,
+                project_id: Some(proj_rb.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let _cc2 = manual_auth::export_peer_auth(
+            &node_c,
+            &id_c_clone,
+            AuthExportOptions {
+                format: AuthFormat::Json,
+                project_id: Some(proj_rb.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let cd1 = manual_auth::export_peer_auth(
+            &node_d,
+            &id_d_clone,
+            AuthExportOptions {
+                format: AuthFormat::Json,
+                project_id: Some(proj_rb.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        manual_auth::import_peer_auth(
+            &node_c,
+            &id_c_clone,
+            AuthImportOptions {
+                content: Some(cd1.content),
+                role: Some("collaborator".to_owned()),
+                accept_pair: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        node_c.set_sink(Arc::new(AlwaysMismatchSink));
+        assert!(mcp::is_ok(
+            &node_c
+                .call(
+                    "peerpact_board_post",
+                    &json!({"project_id": proj_rb, "text": "nh-rb"}),
+                )
+                .await
+        ));
+        assert_eq!(
+            node_c
+                .store
+                .get_local(&format!(
+                    "auth_peer_own_salt.{proj_rb}.{}",
+                    node_d.device_fp
+                ))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(cc1.card.auth_epoch_salt.as_str())
+        );
+        let st_c = node_c.peer.state.lock().unwrap();
+        let sess_c = st_c.find_session(&node_d.device_fp).unwrap();
+        assert!(sess_c.unconfirmed_candidate_spec.is_none());
+        assert!(sess_c.probe_rollback.is_none());
     }
 }

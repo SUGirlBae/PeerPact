@@ -34,6 +34,6 @@ pub use frame::{BoardMarker, PeerFrame, SealedFrame, SessionState};
 pub use pairing::{PairingSession, PairingSessions, PendingPairing, Spake2Side};
 pub use server::{
     normalise_relay_url, spawn as spawn_peer_surfaces, DirectTcpSink, FrameSink,
-    InProcessRelaySink, PeerHandles, RelayHttpSink,
+    InProcessRelaySink, PeerHandles, RelayHttpSink, SubmitReceipt,
 };
 pub use sync::{InboundOutcome, SyncPayload};

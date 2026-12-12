@@ -91,6 +91,25 @@ pub async fn apply(
     author_fp: &str,
     body: &PeerFrame,
 ) -> Result<InboundOutcome, ErrorCode> {
+    apply_with_prev_hello(node, author_fp, body, None).await
+}
+
+pub(crate) async fn apply_with_prev_hello(
+    node: &Node,
+    author_fp: &str,
+    body: &PeerFrame,
+    opened_via_prev_id: Option<u64>,
+) -> Result<InboundOutcome, ErrorCode> {
+    apply_with_prev_hello_locked(node, author_fp, body, opened_via_prev_id, None).await
+}
+
+pub(crate) async fn apply_with_prev_hello_locked(
+    node: &Node,
+    author_fp: &str,
+    body: &PeerFrame,
+    opened_via_prev_id: Option<u64>,
+    enqueue_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
+) -> Result<InboundOutcome, ErrorCode> {
     match body {
         PeerFrame::Board {
             project_id,
@@ -192,7 +211,18 @@ pub async fn apply(
             project_id,
             ephemeral_key,
             signature,
-        } => apply_hello(node, author_fp, project_id, ephemeral_key, signature).await,
+        } => {
+            apply_hello(
+                node,
+                author_fp,
+                project_id,
+                ephemeral_key,
+                signature,
+                opened_via_prev_id,
+                enqueue_guard,
+            )
+            .await
+        }
         PeerFrame::Goal {
             project_id,
             title,
@@ -224,6 +254,22 @@ pub async fn apply(
             )
             .await
         }
+        PeerFrame::MemberTags {
+            project_id,
+            fingerprint,
+            tags,
+            updated_at_ms,
+        } => {
+            apply_member_tags(
+                node,
+                author_fp,
+                project_id,
+                fingerprint,
+                tags,
+                *updated_at_ms,
+            )
+            .await
+        }
     }
 }
 
@@ -250,15 +296,10 @@ async fn apply_board(
         return Err(ErrorCode::ConsentRequired);
     }
 
-    node.store
-        .upsert_project(project_id, project_id, None)
+    node.ensure_project_and_channel(project_id, channel)
         .await
         .map_err(store_code)?;
     let channel_id = format!("{project_id}:{channel}");
-    node.store
-        .ensure_channel(&channel_id, project_id, channel)
-        .await
-        .map_err(store_code)?;
 
     let resolved_mentions = node
         .extract_and_resolve_mentions(project_id, text, mentions)
@@ -323,6 +364,7 @@ async fn apply_board(
         .await
         .map(|s| s == "subscribed");
 
+    let author_name = node.resolve_display_name(project_id, author_fp).await;
     let event_seq = node.events.allocate_seq();
     let event = Event {
         seq: event_seq,
@@ -330,7 +372,7 @@ async fn apply_board(
         channel_id,
         kind: "board.post".to_owned(),
         author_fp: author_fp.to_owned(),
-        author_name: author_fp.to_owned(),
+        author_name,
         body: text.to_owned(),
         received_at: peerpact_store::now_ms(),
         mentions: resolved_mentions,
@@ -809,12 +851,13 @@ async fn apply_task(
     } else {
         Some(author_fp)
     };
-    let _updated_goals = crate::workflow::handle_task_event(
+    let _updated_goals = crate::workflow::handle_task_event_with_flush(
         node,
         project_id,
         task_id,
         effective_state,
         actor_for_goal,
+        false,
     )
     .await?;
 
@@ -839,13 +882,14 @@ async fn apply_task(
         };
         (kind, body)
     };
+    let author_name = node.resolve_display_name(project_id, author_fp).await;
     let event = Event {
         seq: node.events.allocate_seq(),
         project_id: project_id.to_owned(),
         channel_id: format!("{project_id}:tasks"),
         kind,
         author_fp: author_fp.to_owned(),
-        author_name: author_fp.to_owned(),
+        author_name,
         body,
         received_at: now,
         mentions: Vec::new(),
@@ -1029,13 +1073,14 @@ async fn apply_boost(
         _ => "boost.round",
     }
     .to_owned();
+    let author_name = node.resolve_display_name(project_id, author_fp).await;
     let event = Event {
         seq: node.events.allocate_seq(),
         project_id: project_id.to_owned(),
         channel_id: format!("{project_id}:boost"),
         kind,
         author_fp: author_fp.to_owned(),
-        author_name: author_fp.to_owned(),
+        author_name,
         body: text.to_owned(),
         received_at: now,
         mentions: Vec::new(),
@@ -1151,6 +1196,7 @@ async fn apply_telemetry(
                     &tid,
                     "quota_exhausted",
                     replacement.as_deref(),
+                    false,
                 )
                 .await
                 {
@@ -1159,13 +1205,14 @@ async fn apply_telemetry(
             } else {
                 // Non-author replicas emit task.reclaimable locally without mutating tasks
                 // or picking divergent replacement assignees.
+                let author_name = node.resolve_display_name(project_id, author_fp).await;
                 let ev = Event {
                     seq: node.events.allocate_seq(),
                     project_id: project_id.to_owned(),
                     channel_id: format!("{project_id}:tasks"),
                     kind: "task.reclaimable".to_owned(),
                     author_fp: author_fp.to_owned(),
-                    author_name: author_fp.to_owned(),
+                    author_name,
                     body: serde_json::json!({
                         "task_id": tid,
                         "project_id": project_id,
@@ -1356,13 +1403,14 @@ async fn apply_blob(
                 return Err(ErrorCode::HashMismatch);
             }
             let now = peerpact_store::now_ms();
+            let author_name = node.resolve_display_name(project_id, author_fp).await;
             let file_event = Event {
                 seq: node.events.allocate_seq(),
                 project_id: project_id.to_owned(),
                 channel_id: format!("{project_id}:files"),
                 kind: "file.changed".to_owned(),
                 author_fp: author_fp.to_owned(),
-                author_name: author_fp.to_owned(),
+                author_name,
                 body: rel_str.clone(),
                 received_at: now,
                 mentions: Vec::new(),
@@ -1403,6 +1451,8 @@ async fn apply_hello(
     project_id: &str,
     ephemeral_key: &str,
     signature: &str,
+    opened_via_prev_id: Option<u64>,
+    enqueue_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
 ) -> Result<InboundOutcome, ErrorCode> {
     let raw = hex::decode(ephemeral_key).map_err(|_| ErrorCode::HashMismatch)?;
     let eph_bytes: [u8; 32] = raw.try_into().map_err(|_| ErrorCode::HashMismatch)?;
@@ -1430,14 +1480,36 @@ async fn apply_hello(
             .verify(msg.as_bytes(), &sig_bytes)
             .map_err(|_| ErrorCode::HashMismatch)?;
 
-        if !node.mark_hello_nonce_seen(&format!("{author_fp}:{flag}:{nonce}")) {
+        let author_low = author_fp.trim().to_ascii_lowercase();
+        if !node.mark_hello_nonce_seen(&format!("{author_low}:{flag}:{nonce}")) {
             return Ok(InboundOutcome::ignored(format!(
                 "duplicate hello {flag} ignored from {author_fp}"
             )));
         }
 
         if flag == "init" {
-            node.handle_hello_v2_init(author_fp, project_id, nonce, &eph_bytes)
+            if let Some(eg) = enqueue_guard {
+                node.handle_hello_v2_init_with_prev_locked(
+                    eg,
+                    author_fp,
+                    project_id,
+                    nonce,
+                    &eph_bytes,
+                    opened_via_prev_id,
+                )
+                .await?;
+            } else {
+                node.handle_hello_v2_init_with_prev(
+                    author_fp,
+                    project_id,
+                    nonce,
+                    &eph_bytes,
+                    opened_via_prev_id,
+                )
+                .await?;
+            }
+        } else if let Some(eg) = enqueue_guard {
+            node.handle_hello_v2_reply_locked(eg, author_fp, project_id, nonce, &eph_bytes)
                 .await?;
         } else {
             node.handle_hello_v2_reply(author_fp, project_id, nonce, &eph_bytes)
@@ -1449,6 +1521,14 @@ async fn apply_hello(
         peer_pub
             .verify(msg.as_bytes(), &sig_bytes)
             .map_err(|_| ErrorCode::HashMismatch)?;
+        let _synced = if let Some(eg) = enqueue_guard {
+            node.enqueue_local_member_tags_to_locked(eg, project_id, author_fp)
+                .await
+        } else {
+            node.enqueue_local_member_tags_to(project_id, author_fp)
+                .await
+        };
+        node.clear_peer_backoff(author_fp).await;
     }
 
     let _audit = node
@@ -1484,13 +1564,14 @@ async fn apply_goal(
         "goal.updated"
     }
     .to_owned();
+    let author_name = node.resolve_display_name(project_id, author_fp).await;
     let event = Event {
         seq: node.events.allocate_seq(),
         project_id: project_id.to_owned(),
         channel_id: format!("{project_id}:goals"),
         kind,
         author_fp: author_fp.to_owned(),
-        author_name: author_fp.to_owned(),
+        author_name,
         body: format!("goal {goal_id} ({title}): {state}"),
         received_at: now,
         mentions: Vec::new(),
@@ -1577,13 +1658,14 @@ async fn apply_git_sync(
         .await
         .map_err(store_code)?;
 
+    let author_name = node.resolve_display_name(project_id, author_fp).await;
     let event = Event {
         seq: node.events.allocate_seq(),
         project_id: project_id.to_owned(),
         channel_id: format!("{project_id}:git"),
         kind: "git.sync".to_owned(),
         author_fp: author_fp.to_owned(),
-        author_name: author_fp.to_owned(),
+        author_name,
         body: format!("git sync {repo_name}@{branch} ({head_commit}): {patch_summary}"),
         received_at: now,
         mentions: Vec::new(),
@@ -1598,6 +1680,178 @@ async fn apply_git_sync(
         written: 1,
         event: Some(event),
         summary: format!("git sync {repo_name}@{branch} ({head_commit})"),
+    })
+}
+
+async fn apply_member_tags(
+    node: &Node,
+    author_fp: &str,
+    project_id: &str,
+    fingerprint: &str,
+    tags: &[String],
+    updated_at_ms: i64,
+) -> Result<InboundOutcome, ErrorCode> {
+    if !author_fp.eq_ignore_ascii_case(fingerprint.trim()) {
+        let detail = serde_json::json!({
+            "author_fp": author_fp,
+            "claimed_fingerprint": fingerprint,
+            "project_id": project_id,
+            "reason": "fingerprint_mismatch",
+        })
+        .to_string();
+        let _audit = node
+            .store
+            .audit(
+                "peer",
+                "member.tags_receive",
+                Some(author_fp),
+                AuditResult::Denied,
+                Some(&detail),
+            )
+            .await;
+        return Err(ErrorCode::ConsentRequired);
+    }
+    if updated_at_ms < 0 {
+        return Err(ErrorCode::ConsentRequired);
+    }
+    let normalized = crate::member_tags::normalize_member_tags(tags).map_err(|e| e.code)?;
+
+    node.store
+        .upsert_project(project_id, project_id, None)
+        .await
+        .map_err(store_code)?;
+
+    let key = crate::member_tags::peer_member_tags_key(project_id, author_fp);
+    let mut conn = node
+        .store
+        .pool()
+        .acquire()
+        .await
+        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+
+    let tx_res: Result<Option<crate::member_tags::PeerMemberTagsRecord>, ErrorCode> = async {
+        let existing_raw: Option<String> =
+            sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                .bind(&key)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+        let mut record = existing_raw
+            .as_deref()
+            .map(crate::member_tags::parse_peer_member_tags_json)
+            .unwrap_or_default();
+
+        if let Some(prev_ts) = record.self_updated_at_ms {
+            if updated_at_ms <= prev_ts {
+                return Ok(None);
+            }
+        }
+
+        record.self_tags = normalized.clone();
+        record.self_updated_at_ms = Some(updated_at_ms);
+        let encoded = serde_json::to_string(&record).map_err(|_| ErrorCode::HashMismatch)?;
+
+        sqlx::query(
+            "INSERT INTO local_device (k, v) VALUES (?, ?)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        )
+        .bind(&key)
+        .bind(&encoded)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+
+        Ok(Some(record))
+    }
+    .await;
+
+    let Some(record) = (match tx_res {
+        Ok(Some(rec)) => {
+            if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
+                return Err(store_code(peerpact_store::StoreError::Sqlx(err)));
+            }
+            Some(rec)
+        }
+        Ok(None) => {
+            sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
+            None
+        }
+        Err(code) => {
+            sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
+            return Err(code);
+        }
+    }) else {
+        return Ok(InboundOutcome::ignored(format!(
+            "stale or duplicate member_tags from {author_fp} ignored"
+        )));
+    };
+
+    let merged_tags = crate::member_tags::merge_member_tags(&record.self_tags, &record.local_tags);
+    let detail = serde_json::json!({
+        "project_id": project_id,
+        "fingerprint": author_fp,
+        "self_tags": normalized,
+        "tags": merged_tags,
+        "updated_at_ms": updated_at_ms,
+    })
+    .to_string();
+    let _audit = node
+        .store
+        .audit(
+            "peer",
+            "member.tags_receive",
+            Some(author_fp),
+            AuditResult::Ok,
+            Some(&detail),
+        )
+        .await;
+
+    let author_name = node.resolve_display_name(project_id, author_fp).await;
+    let now = peerpact_store::now_ms();
+    let event = Event {
+        seq: node.events.allocate_seq(),
+        project_id: project_id.to_owned(),
+        channel_id: format!("{project_id}:peers"),
+        kind: "member.tags".to_owned(),
+        author_fp: author_fp.to_owned(),
+        author_name,
+        body: serde_json::json!({
+            "fingerprint": author_fp,
+            "self_tags": normalized,
+            "tags": merged_tags,
+            "updated_at_ms": updated_at_ms,
+        })
+        .to_string(),
+        received_at: now,
+        mentions: Vec::new(),
+        tags: merged_tags.clone(),
+        ref_seq: None,
+        thread_id: None,
+        channel_subscribed: None,
+    };
+    node.events.push(event.clone());
+
+    node.record_flow_event(
+        project_id,
+        "member_tags",
+        author_fp,
+        Some(&node.device_fp),
+        Some("peers"),
+        &format!("member_tags received ({} tags)", merged_tags.len()),
+        Some(author_fp),
+        node.peer_transport_path(project_id, author_fp),
+        merged_tags,
+    );
+
+    Ok(InboundOutcome {
+        written: 1,
+        event: Some(event),
+        summary: format!("member tags from {author_fp} updated"),
     })
 }
 
@@ -1815,6 +2069,7 @@ mod tests {
             .handle_inbound_frame(&sealed_init)
             .await
             .expect("B handles v2:init");
+        node_b.flush_outbox().await;
         relay
             .ack_in("p-hello", &node_b.device_fp, to_b[0].delivery_seq)
             .expect("ack B init");
@@ -2337,5 +2592,194 @@ mod tests {
             )),
             ErrorCode::RateLimited
         );
+    }
+
+    #[tokio::test]
+    async fn apply_member_tags_enforces_sender_bound_validation_and_lww() {
+        let (node, _dir) = test_node().await;
+        node.store
+            .upsert_project("proj-tags", "proj-tags", None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO peers
+               (project_id, fingerprint, display_name, github_username, os_arch, role, pubkey,
+                paired_at, last_seen_at, trust_state)
+             VALUES ('proj-tags', 'aabbccdd', 'Alice', NULL, 'linux-x86_64', 'collaborator', X'00', 1000, 1000, 'pinned')",
+        )
+        .execute(node.store.pool())
+        .await
+        .unwrap();
+
+        // Pre-seed coordinator local_tags to ensure inbound MemberTags never clobbers them.
+        node.store
+            .set_local(
+                "member_tags.proj-tags.aabbccdd",
+                r#"{"self_tags":[],"local_tags":["coord-pin"]}"#,
+            )
+            .await
+            .unwrap();
+
+        // 1. Spoofed fingerprint must be denied before DB write.
+        let spoof_err = apply(
+            &node,
+            "aabbccdd",
+            &PeerFrame::MemberTags {
+                project_id: "proj-tags".into(),
+                fingerprint: "deadbeef".into(),
+                tags: vec!["rust".into()],
+                updated_at_ms: 10,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(spoof_err, ErrorCode::ConsentRequired);
+
+        // 2. Negative timestamp and invalid tag fail before DB write.
+        assert_eq!(
+            apply(
+                &node,
+                "aabbccdd",
+                &PeerFrame::MemberTags {
+                    project_id: "proj-tags".into(),
+                    fingerprint: "aabbccdd".into(),
+                    tags: vec!["rust".into()],
+                    updated_at_ms: -1,
+                },
+            )
+            .await
+            .unwrap_err(),
+            ErrorCode::ConsentRequired
+        );
+        assert_eq!(
+            apply(
+                &node,
+                "aabbccdd",
+                &PeerFrame::MemberTags {
+                    project_id: "proj-tags".into(),
+                    fingerprint: "aabbccdd".into(),
+                    tags: vec!["bad.tag".into()],
+                    updated_at_ms: 0,
+                },
+            )
+            .await
+            .unwrap_err(),
+            ErrorCode::ConsentRequired
+        );
+
+        // 3. Initial frame with updated_at_ms == 0 is accepted and pushes Event with resolved author_name.
+        let out0 = apply(
+            &node,
+            "aabbccdd",
+            &PeerFrame::MemberTags {
+                project_id: "proj-tags".into(),
+                fingerprint: "AABBCCDD".into(),
+                tags: vec!["Rust".into(), "team:core".into()],
+                updated_at_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out0.written, 1);
+        let ev0 = out0.event.expect("member.tags event");
+        assert_eq!(ev0.kind, "member.tags");
+        assert_eq!(ev0.author_name, "Alice");
+        assert_eq!(ev0.channel_id, "proj-tags:peers");
+        assert_eq!(ev0.tags, vec!["coord-pin", "rust", "team:core"]);
+
+        // 4. Stale / duplicate timestamp <= 0 ignored without clobbering self_tags or local_tags.
+        let stale = apply(
+            &node,
+            "aabbccdd",
+            &PeerFrame::MemberTags {
+                project_id: "proj-tags".into(),
+                fingerprint: "aabbccdd".into(),
+                tags: vec!["stale".into()],
+                updated_at_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale.written, 0);
+        assert!(stale.event.is_none());
+
+        // 5. Newer timestamp updates self_tags while preserving local_tags.
+        let out1 = apply(
+            &node,
+            "aabbccdd",
+            &PeerFrame::MemberTags {
+                project_id: "proj-tags".into(),
+                fingerprint: "aabbccdd".into(),
+                tags: vec!["qa".into()],
+                updated_at_ms: 5,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1.written, 1);
+        let stored =
+            crate::member_tags::load_peer_member_tags(&node.store, "proj-tags", "aabbccdd")
+                .await
+                .unwrap();
+        assert_eq!(stored.self_tags, vec!["qa"]);
+        assert_eq!(stored.local_tags, vec!["coord-pin"]);
+        assert_eq!(stored.self_updated_at_ms, Some(5));
+    }
+
+    #[tokio::test]
+    async fn inbound_events_resolve_author_display_name() {
+        let (node, _dir) = test_node().await;
+        node.store
+            .upsert_project("proj-names", "proj-names", None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO peers
+               (project_id, fingerprint, display_name, github_username, os_arch, role, pubkey,
+                paired_at, last_seen_at, trust_state)
+             VALUES ('proj-names', 'peer1111', 'Grace', NULL, 'linux-x86_64', 'collaborator', X'00', 1000, 1000, 'pinned')",
+        )
+        .execute(node.store.pool())
+        .await
+        .unwrap();
+
+        let board_out = apply(
+            &node,
+            "peer1111",
+            &PeerFrame::Board {
+                project_id: "proj-names".into(),
+                channel: "general".into(),
+                msg_id: "m-grace-1".into(),
+                text: "hello".into(),
+                seq: Some(1),
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                markers: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(board_out.event.unwrap().author_name, "Grace");
+
+        let boost_out = apply(
+            &node,
+            "peer1111",
+            &PeerFrame::Boost {
+                project_id: "proj-names".into(),
+                boost_id: "b-grace-1".into(),
+                text: "check".into(),
+                state: "open".into(),
+                round_index: None,
+                max_rounds: None,
+                turn_budget: None,
+                turns_used: None,
+                conclusion: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(boost_out.event.unwrap().author_name, "Grace");
     }
 }

@@ -96,9 +96,13 @@ pub const TOOLS: [ToolSpec; 50] = [
     ToolSpec {
         name: "peerpact_status",
         group: ToolGroup::Lifecycle,
-        summary: "Node state, active transport, online peers, kill switch",
+        summary: "Node state, active transport, online peers, kill switch, and local member tags",
         required: &[],
-        optional: &[],
+        optional: &[ToolArgSpec {
+            name: "project_id",
+            json_type: "string",
+            description: "Optional project id for local_tags (defaults to \"default\")",
+        }],
     },
     ToolSpec {
         name: "peerpact_pair_create",
@@ -131,13 +135,45 @@ pub const TOOLS: [ToolSpec; 50] = [
     ToolSpec {
         name: "peerpact_peer_list",
         group: ToolGroup::Lifecycle,
-        summary: "List peers with role, online status, and activity_state",
+        summary: "List peers with role, online status, activity_state, member tags, and metrics",
         required: &[],
-        optional: &[ToolArgSpec {
-            name: "project_id",
-            json_type: "string",
-            description: "Optional project id filter",
-        }],
+        optional: &[
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Optional project id filter",
+            },
+            ToolArgSpec {
+                name: "tag",
+                json_type: "string",
+                description: "Optional normalized lowercase member tag filter",
+            },
+            ToolArgSpec {
+                name: "include_self",
+                json_type: "boolean",
+                description: "Include top-level self_node metadata when true",
+            },
+            ToolArgSpec {
+                name: "set_tags",
+                json_type: "array",
+                description: "Replace member tags for self or target_fp (max 16)",
+            },
+            ToolArgSpec {
+                name: "target_fp",
+                json_type: "string",
+                description: "Optional peer fingerprint to annotate locally (defaults to self)",
+            },
+            ToolArgSpec {
+                name: "add_tags",
+                json_type: "array",
+                description: "Add member tags for self or target_fp",
+            },
+            ToolArgSpec {
+                name: "remove_tags",
+                json_type: "array",
+                description: "Remove member tags for self or target_fp",
+            },
+        ],
     },
     // Board (5).
     ToolSpec {
@@ -160,7 +196,7 @@ pub const TOOLS: [ToolSpec; 50] = [
                 name: "mentions",
                 json_type: "array",
                 description:
-                    "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @#<ch>)",
+                    "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @tag:<tag>, @#<ch>)",
             },
             ToolArgSpec {
                 name: "tags",
@@ -755,7 +791,7 @@ pub const TOOLS: [ToolSpec; 50] = [
             ToolArgSpec {
                 name: "assigned_to",
                 json_type: "string",
-                description: "Optional assigned peer fingerprint",
+                description: "Optional target peer fingerprint, alias, or @tag:<tag>",
             },
             ToolArgSpec {
                 name: "dispatch",
@@ -796,7 +832,7 @@ pub const TOOLS: [ToolSpec; 50] = [
             ToolArgSpec {
                 name: "peers",
                 json_type: "array",
-                description: "Candidate peer fingerprints (defaults to online peers)",
+                description: "Candidate peer fingerprints, aliases, or @tag:<tag> (defaults to online peers)",
             },
             ToolArgSpec {
                 name: "owned_paths",

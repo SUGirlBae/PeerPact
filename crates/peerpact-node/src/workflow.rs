@@ -509,7 +509,42 @@ pub async fn goal_create(
         None => None,
     };
 
-    validate_subtask_paths(node, &params.subtasks)?;
+    let mut resolved_subtasks = params.subtasks;
+    for sub in &mut resolved_subtasks {
+        if let Some(ref raw) = sub.assigned_to {
+            if raw.trim().is_empty() {
+                sub.assigned_to = None;
+            } else {
+                sub.assigned_to = node
+                    .resolve_single_peer_target(&project_id, raw)
+                    .await
+                    .map_err(|code| {
+                        WorkflowError::new(
+                            code,
+                            format!(
+                                "could not resolve subtask assigned_to target '{raw}' in project '{project_id}'"
+                            ),
+                        )
+                    })?;
+            }
+        }
+    }
+    let resolved_assigned_to = match params.assigned_to {
+        Some(ref raw) if !raw.trim().is_empty() => node
+            .resolve_single_peer_target(&project_id, raw)
+            .await
+            .map_err(|code| {
+                WorkflowError::new(
+                    code,
+                    format!(
+                        "could not resolve goal assigned_to target '{raw}' in project '{project_id}'"
+                    ),
+                )
+            })?,
+        _ => None,
+    };
+
+    validate_subtask_paths(node, &resolved_subtasks)?;
 
     node.store
         .upsert_project(&project_id, &project_id, None)
@@ -524,9 +559,9 @@ pub async fn goal_create(
         workflow_mode: mode.clone(),
         title: title.clone(),
         description: params.description.clone(),
-        subtasks: params.subtasks.clone(),
+        subtasks: resolved_subtasks,
         state: "open".to_owned(),
-        assigned_to: params.assigned_to.clone(),
+        assigned_to: resolved_assigned_to,
         author_fp: node.device_fp.clone(),
         workflow_id: None,
         created_at: now,
@@ -582,12 +617,8 @@ pub async fn goal_list(
     project_id: Option<&str>,
     state_filter: Option<&str>,
 ) -> Result<Vec<GoalRecord>, WorkflowError> {
-    let pattern = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(pid) => format!("goal.{pid}.%"),
-        None => "goal.%".to_owned(),
-    };
-    let rows = sqlx::query("SELECT v FROM local_device WHERE k LIKE ? ORDER BY k")
-        .bind(pattern)
+    let filter_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    let rows = sqlx::query("SELECT v FROM local_device WHERE k LIKE 'goal.%' ORDER BY k")
         .fetch_all(node.store.pool())
         .await
         .map_err(StoreError::Sqlx)?;
@@ -599,6 +630,11 @@ pub async fn goal_list(
         let Some(mut goal) = parse_goal_json(&raw) else {
             continue;
         };
+        if let Some(pid) = filter_pid {
+            if goal.project_id != pid {
+                continue;
+            }
+        }
         let changed = refresh_goal_subtasks_from_db(node, &mut goal).await?;
         if changed {
             save_goal(node, &goal).await?;
@@ -663,13 +699,36 @@ pub async fn workflow_run(
     let peers = if params.peers.is_empty() {
         node.established_peers_for(&project_id)
     } else {
-        params
-            .peers
-            .iter()
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty())
-            .collect()
+        node.resolve_peer_targets(&project_id, &params.peers)
+            .await
+            .map_err(|code| {
+                WorkflowError::new(
+                    code,
+                    format!("could not resolve workflow peers in project '{project_id}'"),
+                )
+            })?
     };
+
+    let mut explicit_subtasks = params.subtasks;
+    for sub in &mut explicit_subtasks {
+        if let Some(ref raw) = sub.assigned_to {
+            if raw.trim().is_empty() {
+                sub.assigned_to = None;
+            } else {
+                sub.assigned_to = node
+                    .resolve_single_peer_target(&project_id, raw)
+                    .await
+                    .map_err(|code| {
+                        WorkflowError::new(
+                            code,
+                            format!(
+                                "could not resolve subtask assigned_to target '{raw}' in project '{project_id}'"
+                            ),
+                        )
+                    })?;
+            }
+        }
+    }
 
     // Validate boost budgets upfront before writing anything so invalid
     // budgets fail cleanly with zero writes.
@@ -701,7 +760,7 @@ pub async fn workflow_run(
         &goal_title,
         &peers,
         &params.owned_paths,
-        params.subtasks,
+        explicit_subtasks,
     )?;
     validate_subtask_paths(node, &subtasks)?;
 
@@ -1399,7 +1458,7 @@ pub async fn boost_advance_round(
         .await?;
 
     let now = peerpact_store::now_ms();
-    let next_rounds = rounds_used + 1;
+    let next_rounds = rounds_used.saturating_add(1);
     let clean_conclusion = conclusion.map(str::trim).filter(|s| !s.is_empty());
     let next_state = if clean_conclusion.is_some() || next_rounds >= max_rounds {
         "concluded"
@@ -1709,9 +1768,18 @@ pub async fn handle_task_event(
     new_state: &str,
     actor_fp: Option<&str>,
 ) -> Result<Vec<GoalRecord>, ErrorCode> {
-    let pattern = format!("goal.{project_id}.%");
-    let rows = sqlx::query("SELECT v FROM local_device WHERE k LIKE ? ORDER BY k")
-        .bind(pattern)
+    handle_task_event_with_flush(node, project_id, task_id, new_state, actor_fp, true).await
+}
+
+pub(crate) async fn handle_task_event_with_flush(
+    node: &Node,
+    project_id: &str,
+    task_id: &str,
+    new_state: &str,
+    actor_fp: Option<&str>,
+    flush_outbound: bool,
+) -> Result<Vec<GoalRecord>, ErrorCode> {
+    let rows = sqlx::query("SELECT v FROM local_device WHERE k LIKE 'goal.%' ORDER BY k")
         .fetch_all(node.store.pool())
         .await
         .map_err(sqlx_to_error_code)?;
@@ -1724,6 +1792,9 @@ pub async fn handle_task_event(
         let Some(mut goal) = parse_goal_json(&raw) else {
             continue;
         };
+        if goal.project_id != project_id {
+            continue;
+        }
         let mut touched = false;
         for subtask in &mut goal.subtasks {
             if subtask.task_id.as_deref() == Some(task_id) {
@@ -1744,10 +1815,10 @@ pub async fn handle_task_event(
         if !touched {
             continue;
         }
+        let prev_state = goal.state.clone();
         let _refreshed = refresh_goal_subtasks_from_db(node, &mut goal)
             .await
             .map_err(|e| e.code)?;
-        let prev_state = goal.state.clone();
         recompute_goal_state(&mut goal);
         goal.updated_at = now;
         save_goal(node, &goal).await.map_err(|e| e.code)?;
@@ -1793,7 +1864,12 @@ pub async fn handle_task_event(
                     state: "completed".to_owned(),
                     assigned_to: goal.assigned_to.clone(),
                 };
-                if let Err(code) = node.send_frame(project_id, &frame).await {
+                let send_res = if flush_outbound {
+                    node.send_frame(project_id, &frame).await
+                } else {
+                    node.enqueue_frame(project_id, &frame).await
+                };
+                if let Err(code) = send_res {
                     tracing::debug!(
                         code = code.as_str(),
                         "completion goal frame stayed in outbox"
@@ -2073,7 +2149,7 @@ pub async fn reclaim_stale_task(
     replacement_fp: Option<&str>,
 ) -> Result<bool, WorkflowError> {
     Ok(
-        reclaim_stale_task_with_event(node, project_id, task_id, reason, replacement_fp)
+        reclaim_stale_task_with_event(node, project_id, task_id, reason, replacement_fp, true)
             .await?
             .0,
     )
@@ -2085,6 +2161,7 @@ pub(crate) async fn reclaim_stale_task_with_event(
     task_id: &str,
     reason: &str,
     replacement_fp: Option<&str>,
+    flush_outbound: bool,
 ) -> Result<(bool, Option<crate::events::Event>), WorkflowError> {
     let row = sqlx::query(
         "SELECT state, assignee_fp, contract_json, updated_at
@@ -2119,7 +2196,7 @@ pub(crate) async fn reclaim_stale_task_with_event(
         .and_then(|r| r.get("pass"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let next_pass = observed_pass + 1;
+    let next_pass = observed_pass.saturating_add(1);
     let target_state = if next_pass >= 3 {
         "cancelled"
     } else {
@@ -2206,12 +2283,13 @@ pub(crate) async fn reclaim_stale_task_with_event(
         )
         .await;
 
-    let _goals = handle_task_event(
+    let _goals = handle_task_event_with_flush(
         node,
         project_id,
         task_id,
         target_state,
         target_assignee.as_deref(),
+        flush_outbound,
     )
     .await;
 
@@ -2223,7 +2301,12 @@ pub(crate) async fn reclaim_stale_task_with_event(
             state: target_state.to_owned(),
             contract_json: frame_contract,
         };
-        if let Err(code) = node.send_frame(project_id, &frame).await {
+        let send_res = if flush_outbound {
+            node.send_frame(project_id, &frame).await
+        } else {
+            node.enqueue_frame(project_id, &frame).await
+        };
+        if let Err(code) = send_res {
             tracing::debug!(code = code.as_str(), "reclaim task frame stayed in outbox");
         }
     }
@@ -2240,13 +2323,17 @@ pub(crate) async fn reclaim_stale_task_with_event(
         } else {
             ("task.reclaimable".to_owned(), Vec::new())
         };
+        let author_name = node
+            .local_display_name()
+            .await
+            .unwrap_or_else(|| node.device_fp.clone());
         let ev = crate::events::Event {
             seq: node.events.allocate_seq(),
             project_id: project_id.to_owned(),
             channel_id: format!("{project_id}:tasks"),
             kind,
             author_fp: node.device_fp.clone(),
-            author_name: node.device_fp.clone(),
+            author_name,
             body: json!({
                 "task_id": task_id,
                 "project_id": project_id,

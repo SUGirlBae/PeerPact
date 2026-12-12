@@ -725,7 +725,7 @@ async fn serve(
     // The peer listener and the relay client are best-effort by design: a taken port
     // is the documented `OfflineOutbox` transition, not a reason to refuse to start.
     let peer = peerpact_node::peer::server::spawn(Arc::clone(&shared)).await;
-    shared.set_listening(!peer.tasks.is_empty());
+    shared.set_listening(peer.listener_bound);
 
     tracing::info!(
         device_fp = %device_fp,
