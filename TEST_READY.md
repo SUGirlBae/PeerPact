@@ -4,29 +4,29 @@
 
 **PASS: 92/92 tests, 0 failed, 0 skipped, exit 0**, across all four tiers and six suite files. This is the observed suite pass rate, **not a claim of complete feature coverage**.
 
-- Verified: 2026-12-12, full log finalized 18:54:30 UTC+07:00.
-- Product revision: `b402974286884829b05a716101647e1435519151` (`fix(node): enforce task assignee guard and align MCP/OpenAI schemas`), rebuilt before this run. Test changes were uncommitted during verification.
+- Verified: 2026-12-13, final gates completed 03:19:54 UTC+07:00.
+- Product revision (`CODE_SHA`): `566d790921fd6ddc5edc99ec93c261d4b17c0e1b`, clean committed code and rebuilt binaries before this run. This documentation update precedes its own commit and final exact-SHA remote CI check.
 - Runtime: Ubuntu-26.04 through WSL; actual node and relay binaries in the explicitly configured Cargo target cache.
-- Runner duration: **75,298 ms**; surrounding WSL command wall time: approximately 1m49s.
-- Full stdout/stderr and shell exit: [e2e-tiers1-4-pass.log](file:///C:/Users/Administrator/.gemini/antigravity/brain/c5fea820-dcfa-44d2-9d27-462ab36dafcf/scratch/e2e-tiers1-4-pass.log).
+- Runner duration: **75,503 ms**; the entire ten-stage Linux final-gates command took 9m27s, not E2E alone.
+- Full E2E JSON: [final-e2e.log](file:///C:/Users/Administrator/.gemini/antigravity/brain/c5fea820-dcfa-44d2-9d27-462ab36dafcf/scratch/final-e2e.log); command exit 0 is recorded in [task-2892.log](file:///C:/Users/Administrator/.gemini/antigravity/brain/c5fea820-dcfa-44d2-9d27-462ab36dafcf/.system_generated/tasks/task-2892.log).
 - WSL emitted a systemd user-session warning; the command nevertheless completed, and every suite reported exit 0.
 
 ## Exact verified command
 
 ```powershell
-wsl -d Ubuntu-26.04 --cd /mnt/d/AI-Community --exec env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin PEERPACT_E2E_NODE_BIN=/root/.cache/peerpact-cargo-target/debug/peerpact-node PEERPACT_E2E_RELAY_BIN=/root/.cache/peerpact-cargo-target/debug/peerpact-relay node tests_e2e/run_all.mjs --json
+wsl -d Ubuntu-26.04 -u root --cd /mnt/d/AI-Community --exec env PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin PEERPACT_E2E_NODE_BIN=/root/.cache/peerpact-cargo-target/debug/peerpact-node PEERPACT_E2E_RELAY_BIN=/root/.cache/peerpact-cargo-target/debug/peerpact-relay node tests_e2e/run_all.mjs --json
 ```
 
 ## Observed counts
 
 | Suite | Pass / total | Fail | Skip | Exit | Runner duration |
 |---|---:|---:|---:|---:|---:|
-| [tier1_backend_graph.test.mjs](file:///D:/AI-Community/tests_e2e/tier1_backend_graph.test.mjs) | 10/10 | 0 | 0 | 0 | 8,147 ms |
-| [tier1_plugin_ui_install.test.mjs](file:///D:/AI-Community/tests_e2e/tier1_plugin_ui_install.test.mjs) | 21/21 | 0 | 0 | 0 | 11,745 ms |
-| [tier2_backend_graph.test.mjs](file:///D:/AI-Community/tests_e2e/tier2_backend_graph.test.mjs) | 10/10 | 0 | 0 | 0 | 3,377 ms |
-| [tier2_plugin_ui_install.test.mjs](file:///D:/AI-Community/tests_e2e/tier2_plugin_ui_install.test.mjs) | 20/20 | 0 | 0 | 0 | 13,703 ms |
-| [tier3_pairwise.test.mjs](file:///D:/AI-Community/tests_e2e/tier3_pairwise.test.mjs) | 25/25 | 0 | 0 | 0 | 20,669 ms |
-| [tier4_workflows.test.mjs](file:///D:/AI-Community/tests_e2e/tier4_workflows.test.mjs) | 6/6 | 0 | 0 | 0 | 16,988 ms |
+| [tier1_backend_graph.test.mjs](file:///D:/AI-Community/tests_e2e/tier1_backend_graph.test.mjs) | 10/10 | 0 | 0 | 0 | 5,376 ms |
+| [tier1_plugin_ui_install.test.mjs](file:///D:/AI-Community/tests_e2e/tier1_plugin_ui_install.test.mjs) | 21/21 | 0 | 0 | 0 | 10,997 ms |
+| [tier2_backend_graph.test.mjs](file:///D:/AI-Community/tests_e2e/tier2_backend_graph.test.mjs) | 10/10 | 0 | 0 | 0 | 2,899 ms |
+| [tier2_plugin_ui_install.test.mjs](file:///D:/AI-Community/tests_e2e/tier2_plugin_ui_install.test.mjs) | 20/20 | 0 | 0 | 0 | 13,986 ms |
+| [tier3_pairwise.test.mjs](file:///D:/AI-Community/tests_e2e/tier3_pairwise.test.mjs) | 25/25 | 0 | 0 | 0 | 23,736 ms |
+| [tier4_workflows.test.mjs](file:///D:/AI-Community/tests_e2e/tier4_workflows.test.mjs) | 6/6 | 0 | 0 | 0 | 17,856 ms |
 
 Tier totals: **Tier 1 31/31; Tier 2 30/30; Tier 3 25/25; Tier 4 6/6**. Duration fields are runner observations, not performance guarantees.
 
@@ -68,6 +68,11 @@ Unit fixture references describe separate coverage; they are not included in the
 ## Verification scope and NOT RUN
 
 - All six modified/new E2E code files passed `node --check`; final scoped whitespace validation and strict seven-file secret/compliance scan both exited 0: [e2e-final-static.log](file:///C:/Users/Administrator/.gemini/antigravity/brain/c5fea820-dcfa-44d2-9d27-462ab36dafcf/scratch/e2e-final-static.log).
-- **NOT RUN in this E2E pass:** native Windows runtime E2E, full Rust workspace/unit suites, production network interoperability, actual external agent/model execution, native-browser rendering or Antigravity host-runtime end-to-end execution.
-- Product-unit/build verification was coordinated separately; this document does not relabel it as E2E evidence.
-- No commit, push, host binary installation, credential change or authentication relaxation was performed by this E2E worker.
+- Separate final gates on CODE_SHA passed: Rust workspace **759/0/0** across 49 result blocks (39.09s summed reported test execution), explicit MCP **13/0** (0.04s) and TOS **8/0** (0.56s), fmt/Clippy/rustdoc/build/shell checks all exit 0, Cargo audit exit 0 with no vulnerabilities reported (286 dependencies). These are not added to the 92 E2E count.
+- All 10 Linux plugin JS files: **291 pass / 0 fail / 1 skip**, 32,374.40905ms. Isolated Windows rerun: **293/0/0**, 25,385.794ms. Earlier concurrent Windows run hit one `ENOBUFS`; it passed the single isolated rerun without test/code/network changes. Resource pressure remains a hypothesis.
+- Docker Compose v5.8.0 validated both configurations (exit 0). CI-style text scan covered 39 HEAD-ancestry commits / 200 files; strict scan covered 81 changed files, clean. Full-tree and working diff checks passed.
+- Manual independent review **#328 APPROVE, 0/0/0**, closed 16/16 findings within accepted limits. Reviewer inspected source/logs without rerunning tests. This is not OCR success (Windows Git ownership blocked OCR). Post-review synthetic PEM header concatenation and two mechanical Clippy fixes are covered by the fresh final gates.
+- Native Windows copy install: dry-run/apply/check exit 0 and `ok:true`, 64 assets; **35** installed JS/MJS syntax checks passed; installed `--arm` hook smoke returned `{}`/exit 0. Legacy `ai-comm` non-credential snapshots (44 files, links not followed) matched exactly. No live UI activation, native host Rust binary install or credential/authentication change is claimed.
+- **Accepted limits:** claim timestamps are recipient `created_at - 60s` bounded and self-reported (old catch-up rejection/in-window backdating remain; not consensus). Local CAS does not replace inbound `apply_task` UPSERT or guarantee global terminal immutability. Installer atomicity is per-file, without multi-file rollback; same-user TOCTOU remains. Binary/non-UTF8 content is outside text scanning. The two explicit E2E gaps above remain separate unit-fixture evidence.
+- **NOT RUN locally:** native Windows Rust/E2E runtime, production multi-host interoperability, actual external model execution, native-browser rendering and live Antigravity UI activation. GitHub Windows Rust CI must be checked on the final pushed SHA and does not establish Windows JS E2E.
+- Full gate/native-install evidence and protected-boundary details: [HANDOFF.md](file:///D:/AI-Community/docs/HANDOFF.md). Final remote exact-SHA CI is pending after this documentation commit, not inferred from earlier green runs.

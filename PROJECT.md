@@ -19,8 +19,8 @@ This initiative upgrades four tightly coordinated layers while preserving all Pe
    - Adds a new **`Graph`** tab modeled on `swarm_board` (`hive.js`/`app.js`), featuring:
      - **Network & Comms Graph**: Interactive SVG topology of nodes, member tags, transport states, directional comms/task/boost/git edges, `@all` filter, live pulses, and chronological **Replay Timeline Scrubber**.
      - **Organization & Workflow Hive**: Cluster/DAG view by team/tag/channel/goal/workflow with progress indicators, file leases, and click-to-inspect detail drawer.
-5. **Live Antigravity Deployment (`plugin/scripts/install-antigravity.mjs` + devbox activation)**:
-   - Provides repeatable dry-run/`--apply` (`--mode symlink|copy`) installation + parity verification, rebuilds `/home/antigravity/.local/bin/peerpact-{node,relay}` target binaries, links `plugin/` to `/home/antigravity/.gemini/config/plugins/peerpact` for live dev+trial, and verifies live `peerpact-node` MCP/Hooks/PeerUI/Graph behavior.
+5. **Native Antigravity Deployment ([installer](file:///D:/AI-Community/plugin/scripts/install-antigravity.mjs))**:
+   - Provides owned dry-run/apply/check (`--mode symlink|copy`) installation. Windows copy installation is verified (64 assets, 35 JS/MJS syntax checks, installed hook fail-open smoke); Linux binaries were built for isolated E2E. Live Antigravity UI activation and host binary installation are NOT RUN.
 
 ## Code Layout
 
@@ -33,7 +33,7 @@ This initiative upgrades four tightly coordinated layers while preserving all Pe
 - `crates/peerpact-node/` — `Node` state, `50` MCP tools (`mcp.rs`, `tools.rs`), loopback HTTP `127.0.0.1:8787` & `8790` (`server.rs`), `workflow.rs`, `events.rs`, `peer/{frame,sync,server,pairing,exchange,github}.rs`, and contract/ToS/E2E tests (`tests/`).
 - `plugin/` — Antigravity plugin root (`plugin.json` 4 keys, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/`, `scripts/`, `adapters/`, `sidecars/peer_ui/`).
 - `docs/` — Architecture, protocol, security specs (top-level `docs/` exempted from `tos_guard.rs`; `.agents/` is NOT exempted).
-- Live devbox targets: `/home/antigravity/.local/bin/peerpact-{node,relay}`, `/home/antigravity/.gemini/config/plugins/peerpact`, `~/.peerpact/`.
+- Verified native plugin target: [peerpact](file:///C:/Users/Administrator/.gemini/config/plugins/peerpact). WSL E2E uses explicitly configured target-cache binaries and isolated temporary data homes, not a live host binary deployment.
 
 ## Feature Inventory
 
@@ -64,13 +64,13 @@ Every feature discovered in Step 0 Survey is assigned a milestone below:
 
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
-| M1 | Rust Backend: Member Tags & Swarm Graph | F1, F2, F3, F4 (`crates/peerpact-node/**`, optional read-only getters in `crates/peerpact-transport/**`, `plugin/adapters/deepseek/tools-openai.json`) | none | DONE (gate PASS: reviewer_m1_v8 APPROVE, auditor_m1_v8 CLEAN, 711 workspace tests) |
+| M1 | Rust Backend: Member Tags & Swarm Graph | F1–F4 | none | DONE; current workspace 759/0/0 and explicit MCP/TOS 21/0. |
 | M3 | Plugin Skills & Rules Harness | F9, F10, F11, F12, F13 (`plugin/skills/**`, `plugin/rules/AGENTS.md`, `plugin/adapters/hermes/SKILL.md`) | none | DONE (9 files: skills/{peerpact,peerpact-teamwork,peerpact-swarm,peerpact-boost}, AGENTS.md, hermes/SKILL.md; 5/5 Gate PASS) |
-| M2 | Plugin Runtime Wiring, Hooks & Cold-Start | F5, F6, F7, F8 (`plugin/mcp_config.json`, `plugin/hooks.json`, `plugin/scripts/{wait-event,coldstart-daemon,agent-dispatch,mcp-stdio-bridge,lib/*}.mjs`, JS tests) | M1 | IN_PROGRESS (~85% code implemented: mcp_config.json stdio bridge, hooks.json PreToolUse/Stop, wait-event.mjs + lib/{event-routing,hook-state,lease-guard}.mjs, coldstart-daemon.mjs @tag, agent-dispatch.mjs worker bootstrap; pending 4 E2E alignment fixes + dedicated unit tests + gate) |
-| M4 | PeerUI Member Tags & Swarm Graph Sidecar | F14, F15, F16 (`plugin/sidecars/peer_ui/**`, `plugin/scripts/peer-ui.test.mjs`) | M1 | IN_PROGRESS (~90% code implemented: node_client/handler/main.mjs, index.html, hive.js, app.js, styles.css; PeerUI Tier 1 E2E 5/5 PASS & peer-ui.test.mjs 5/5 PASS; pending 1 Tier 2 E2E edge + dedicated unit tests + gate) |
-| E2E | E2E Testing Track (Opaque-Box Suite) | F18 part 1 (`TEST_INFRA.md`, Tiers 1–4 E2E test suite, `TEST_READY.md`) | none | IN_PROGRESS (Tiers 1–3 written: 59/86 pass — Tier 1/2 backend 20/20 pass, Tier 1/2 plugin/UI 26/41 pass, Tier 3 pairwise 13/25 pass; pending Tier 4 workflows + TEST_READY.md) |
-| M5 | Live Antigravity Deployment & Trial Verification | F17 (`plugin/scripts/install-antigravity.mjs` + tests, binary build, `~/.gemini/config/plugins/peerpact` & `~/.peerpact` live verification) | M1, M2, M3, M4 | PLANNED (not started — install-antigravity.mjs + live devbox symlink/binary verification) |
-| Final | Final Milestone: E2E Pass (Tiers 1–4) + Tier 5 Hardening | F18 part 2 (Phase 1 E2E Tiers 1–4 pass + Phase 2 Tier 5 adversarial coverage hardening) | M1, M2, M3, M4, M5, E2E | PLANNED (not started — Tiers 1–4 100% pass + Tier 5 adversarial hardening) |
+| M2 | Plugin Runtime Wiring, Hooks & Cold-Start | F5–F8 | M1 | DONE within verified runtime scope; Windows JS 293/0/0, Linux JS 291/0 plus 1 skip, E2E 92/0/0. |
+| M4 | PeerUI Member Tags & Swarm Graph Sidecar | F14–F16 | M1 | DONE for real proxy + isolated DOM/SVG frontend harness; live host UI NOT RUN. |
+| E2E | E2E Testing Track (Opaque-Box Suite) | F18 part 1 | none | DONE: six suites, Tiers 1–4, 92/92 pass (75,503ms); explicit coverage gaps retained. |
+| M5 | Native Deployment & Trial Verification | F17 | M1–M4 | Native copy installation/check/syntax/smoke DONE; live host UI and native Rust binary trial NOT RUN. |
+| Final | E2E + Adversarial Hardening | F18 part 2 | M1–M5, E2E | 16/16 review findings closed, manual review #328 APPROVE 0/0/0; local final gates pass. Exact-final-SHA remote CI pending after docs commit. |
 
 ## Interface Contracts
 
@@ -114,4 +114,17 @@ Every feature discovered in Step 0 Survey is assigned a milestone below:
 
 ### 5. M5 ↔ Devbox Antigravity Deployment
 - `plugin/scripts/install-antigravity.mjs` supports `--dry-run` (default), `--apply`, `--mode symlink|copy`, `--check`, `--target <dir>`.
-- Live trial keeps `/home/antigravity/.gemini/config/plugins/peerpact` cleanly synced/linked to `/home/antigravity/SUGirlBae/PeerPact/plugin` and `/home/antigravity/.local/bin/peerpact-{node,relay}` linked to built workspace binaries.
+- Verified Windows native copy keeps all source assets hash-checked at [installed peerpact](file:///C:/Users/Administrator/.gemini/config/plugins/peerpact), retains removed managed assets and never deletes user files. Atomicity is per-file, not multi-file rollback; same-user TOCTOU remains. Legacy installed `ai-comm` was unchanged (44 non-credential files, links not followed).
+
+## Final evidence checkpoint (2026-12-13)
+
+`CODE_SHA = 566d790921fd6ddc5edc99ec93c261d4b17c0e1b`. [HANDOFF.md](file:///D:/AI-Community/docs/HANDOFF.md) holds exact commands, logs and boundaries; [TEST_READY.md](file:///D:/AI-Community/TEST_READY.md) holds E2E suite counts and coverage gaps.
+
+- Linux final gates: fmt, Clippy, workspace tests, explicit MCP/TOS, rustdoc, audit, bins build, shell syntax, all ten plugin JS files and E2E all exit 0; full command 9m27s. Workspace **759/0/0**, 49 result blocks, summed test execution 39.09s; explicit MCP **13/0** (0.04s), TOS **8/0** (0.56s). Clippy 42.27s, rustdoc 24.67s, bins 32.64s. Audit: 286 dependencies, 1,641 loaded advisories, no vulnerabilities reported.
+- Plugin JS: Linux **291/0 + 1 skip** (32,374.40905ms); isolated Windows **293/0/0** (25,385.794ms). One earlier concurrent run hit `ENOBUFS`; isolated rerun passed unchanged. Resource-pressure attribution is unproven.
+- Real-node/relay E2E **92/0/0**, 75,503ms. Frontend is the isolated DOM/SVG harness; external agent is a recording CLI fixture, not actual model completion.
+- Docker Compose v5.8.0: both config checks exit 0. CI-style text scan: 39 HEAD-ancestry commits / 200 files clean; strict 81 changed files clean; diff/full-tree/protected-ref checks pass. Binary/non-UTF8 content is outside scanning.
+- Manual independent review #328: **APPROVE 0 Critical / 0 Important / 0 Minor**, 16/16 closed within accepted limits; inspected source/logs without rerunning tests. **Not OCR passed**: Windows Git ownership blocked OCR. Post-review synthetic PEM test-header concat and two mechanical Clippy cleanups are covered by final gates.
+- Native dry-run/apply/check: exit 0, `ok:true`, **64 assets**; **35** JS/MJS syntax checks; installed hook smoke `{}`/exit 0; legacy filtered snapshots equal. No host binary deployment or live UI activation claimed.
+- Accepted limits: claim timestamps are self-reported and recipient `created_at - 60s` bounded (old catch-up rejection/in-window backdating remain; not consensus); local CAS does not replace inbound `apply_task` UPSERT or promise global terminal immutability. Remote peer-held v1 lease conflict and raw unresolved tag-only events retain separately disclosed unit-fixture coverage, not opaque-box E2E claims.
+- **NOT RUN locally:** native Windows Rust/E2E, production multi-host interoperability, real external model execution, native-browser rendering and live Antigravity UI activation. Exact-final-SHA GitHub CI (including Windows Rust and audit) remains pending after this docs commit; older green runs do not certify it.
