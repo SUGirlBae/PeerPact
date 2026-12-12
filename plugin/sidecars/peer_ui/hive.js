@@ -37,7 +37,8 @@
   const CATEGORY_LANE = { transport: 0, comms: 1, task: 2, boost: 3, git: 4, lease: 5 };
 
   function edgeCategory(kind) {
-    return CATEGORY_BY_KIND[String(kind || '')] || 'comms';
+    const key = String(kind || '');
+    return Object.hasOwn(CATEGORY_BY_KIND, key) ? CATEGORY_BY_KIND[key] : 'comms';
   }
 
   function str(value) {

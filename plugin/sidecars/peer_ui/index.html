@@ -32,6 +32,10 @@
           <input id="project-filter" type="text" class="input sm" placeholder="All projects" autocomplete="off">
         </label>
         <span id="events-summary" class="meta-text">0 pending · 0 dropped</span>
+        <label class="toggle" title="Node-controlled automatic context handoff when a worker stops">
+          <input id="auto-handoff-toggle" type="checkbox" checked>
+          <span>Auto-handoff on stop</span>
+        </label>
       </div>
 
       <div id="kill-banner" class="banner error hidden" role="alert">
@@ -64,6 +68,7 @@
       </section>
 
       <section id="tab-workflow" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-workflow">
+        <div id="workflow-overview" aria-live="polite"></div>
         <div class="panel">
           <h2 class="section-title">Run Workflow</h2>
           <form id="workflow-form" class="form-grid">
@@ -95,6 +100,15 @@
                 <input id="wf-channel" type="text" class="input" placeholder="general">
               </label>
             </div>
+            <div class="form-row">
+              <label class="field"><span class="field-label">Roles (comma-separated)</span><input id="wf-roles" type="text" class="input" placeholder="author, reviewer"></label>
+              <label class="field"><span class="field-label">Groups (comma-separated)</span><input id="wf-groups" type="text" class="input" placeholder="core, tests"></label>
+            </div>
+            <div class="form-row">
+              <label class="field"><span class="field-label">Coordinator role</span><input id="wf-coordinator-role" type="text" class="input" placeholder="coordinator"></label>
+              <label class="field"><span class="field-label">Sharded prefix</span><input id="wf-sharded-prefix" type="text" class="input" placeholder="worker"></label>
+            </div>
+            <label class="toggle"><input id="wf-verify-gate" type="checkbox" checked><span>Require verification gate</span></label>
             <div class="form-actions">
               <button type="submit" class="primary-btn">Start Workflow</button>
             </div>

@@ -293,6 +293,37 @@ export function createNodeClient(options = {}) {
     },
 
     /**
+     * Fetch sync settings from `GET /v1/sync-settings`.
+     *
+     * @param {string} [projectId]
+     */
+    fetchSyncSettings(projectId) {
+      const pid = nonEmptyString(projectId);
+      const query = pid ? `?project_id=${encodeURIComponent(pid)}` : '';
+      return requestJson('GET', `/v1/sync-settings${query}`);
+    },
+
+    /**
+     * Update sync settings through `POST /v1/sync-settings`.
+     *
+     * @param {{ auto_handoff_on_stop?: boolean, project_id?: string }} [params]
+     */
+    updateSyncSettings(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      if (typeof params?.auto_handoff_on_stop !== 'boolean') {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: 'auto_handoff_on_stop must be a boolean' },
+        });
+      }
+      const body = { auto_handoff_on_stop: params.auto_handoff_on_stop };
+      const projectId = nonEmptyString(params?.project_id);
+      if (projectId) body.project_id = projectId;
+      return requestJson('POST', '/v1/sync-settings', body);
+    },
+
+    /**
      * Update member tags through `POST /v1/members/tags`.
      * Omitting `fingerprint` edits the local node (and syncs to peers); naming a
      * paired peer edits only the local coordinator annotations for that peer.
@@ -437,6 +468,11 @@ export function createNodeClient(options = {}) {
      *   goal?: string,
      *   project_id?: string,
      *   peers?: string[],
+     *   roles?: string[],
+     *   groups?: string[],
+     *   coordinator_role?: string,
+     *   verify_gate?: boolean,
+     *   sharded_prefix?: string,
      *   owned_paths?: string[],
      *   channel?: string,
      *   max_rounds?: number,
@@ -457,8 +493,18 @@ export function createNodeClient(options = {}) {
       const body = { mode, goal };
       const projectId = nonEmptyString(params?.project_id);
       const channel = nonEmptyString(params?.channel);
+      const coordinatorRole = nonEmptyString(params?.coordinator_role);
+      const shardedPrefix = nonEmptyString(params?.sharded_prefix);
       if (projectId) body.project_id = projectId;
       if (channel) body.channel = channel;
+      if (coordinatorRole) body.coordinator_role = coordinatorRole;
+      if (shardedPrefix) body.sharded_prefix = shardedPrefix;
+      if (typeof params?.verify_gate === 'boolean') body.verify_gate = params.verify_gate;
+      for (const key of ['roles', 'groups']) {
+        if (Array.isArray(params?.[key])) {
+          body[key] = params[key].map((value) => nonEmptyString(value));
+        }
+      }
       if (Array.isArray(params?.peers)) {
         const peers = params.peers.map((p) => nonEmptyString(p)).filter(Boolean);
         if (peers.length > 0) body.peers = peers;

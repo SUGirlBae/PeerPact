@@ -277,6 +277,156 @@
     return { ok: false, error: `Unknown tag edit mode: ${String(mode)}` };
   }
 
+  const SEQ_CITATION_RE = /(^|[^\p{L}\p{N}_&#/-])#([1-9]\d{0,8})(?![\p{L}\p{N}_-])/gu;
+
+  function extractSeqCitations(text) {
+    const seen = new Set();
+    if (typeof text !== 'string') return [];
+    for (const match of text.matchAll(new RegExp(SEQ_CITATION_RE.source, 'gu'))) seen.add(Number(match[2]));
+    return [...seen];
+  }
+
+  function parseBodyObject(value) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+    if (typeof value !== 'string') return null;
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null; // External display metadata may be malformed; never execute it.
+    }
+  }
+
+  function classifyBoardMarkers(msg) {
+    const body = parseBodyObject(msg?.body_json) || parseBodyObject(msg?.body) || {};
+    const kinds = new Set();
+    const markers = Array.isArray(msg?.markers) ? msg.markers : (Array.isArray(body.markers) ? body.markers : []);
+    for (const marker of markers) {
+      const kind = String(marker?.kind || marker || '').toLowerCase();
+      if (['checkpoint', 'done', 'stall'].includes(kind)) kinds.add(kind);
+    }
+    for (const line of String(typeof msg === 'string' ? msg : extractBoardText(msg)).split(/\r?\n/)) {
+      const text = line.trimStart().replace(/^(?:\[swarm:[^\]]*\]\s*)+/, '');
+      const match = /^\[(checkpoint|done|stall)\]/i.exec(text);
+      if (match) kinds.add(match[1].toLowerCase());
+    }
+    return { checkpoint: kinds.has('checkpoint'), done: kinds.has('done'), stall: kinds.has('stall') };
+  }
+
+  function extractTaskGateInfo(task) {
+    const contract = parseBodyObject(task?.contract_json) || parseBodyObject(task?.contract) || {};
+    const rawReclaim = parseBodyObject(task?.reclaim) || parseBodyObject(contract.reclaim);
+    const findings = Array.isArray(task?.findings) ? task.findings : (Array.isArray(contract.findings) ? contract.findings : []);
+    return {
+      role: String(task?.role ?? contract.role ?? '').trim(),
+      group: String(task?.group ?? contract.group ?? '').trim(),
+      gateVerdict: String(task?.gate_verdict ?? contract.gate_verdict ?? '').trim(),
+      verifierEvidence: String(task?.verifier_evidence ?? contract.verifier_evidence ?? task?.evidence ?? contract.evidence ?? '').trim(),
+      findings: findings.filter((value) => value !== null && value !== undefined && String(value).trim()),
+      declineReason: String(task?.decline_reason ?? contract.decline_reason ?? '').trim(),
+      reclaim: rawReclaim ? {
+        pass: Number.isFinite(Number(rawReclaim.pass)) ? Number(rawReclaim.pass) : 0,
+        reason: String(rawReclaim.reason || ''),
+        deadOwnerFp: String(rawReclaim.dead_owner_fp ?? rawReclaim.deadOwnerFp ?? ''),
+      } : null,
+    };
+  }
+
+  const ATTENTION_KIND_RANK = new Map(['decision', 'failure', 'review', 'stuck', 'quota', 'error', 'fyi'].map((kind, index) => [kind, index]));
+  const ATTENTION_SEV_RANK = new Map([['high', 0], ['med', 1], ['low', 2]]);
+
+  function extractWorkflowOverview(deck) {
+    const workflows = Array.isArray(deck?.workflows) ? deck.workflows.filter(Boolean) : [];
+    const tasks = Array.isArray(deck?.tasks) ? deck.tasks.filter(Boolean) : [];
+    const taskList = tasks.length ? tasks : workflows.flatMap((wf) => Array.isArray(wf.subtasks) ? wf.subtasks.filter(Boolean) : []);
+    const messages = Array.isArray(deck?.board_messages) ? deck.board_messages.filter(Boolean) : [];
+    // Deck rows are key-ordered, not chronological. Select explicitly without mutating the snapshot.
+    const createdAt = (workflow) => Number.isFinite(Number(workflow?.created_at)) ? Number(workflow.created_at) : 0;
+    const latest = workflows.reduce((selected, workflow) => {
+      if (!selected) return workflow;
+      const delta = createdAt(workflow) - createdAt(selected);
+      return delta > 0 || (delta === 0 && String(workflow.workflow_id || '') > String(selected.workflow_id || '')) ? workflow : selected;
+    }, null);
+    const deckOv = parseBodyObject(deck?.overview);
+    const wfOv = parseBodyObject(latest?.overview);
+    const countMap = Object.create(null);
+    for (const kind of ['proposed', 'accepted', 'active', 'blocked', 'submitted', 'verified', 'rejected', 'cancelled']) countMap[kind] = 0;
+    for (const task of taskList) {
+      const state = String(task.state || '').trim().toLowerCase();
+      if (state) countMap[state] = (Object.hasOwn(countMap, state) ? countMap[state] : 0) + 1;
+    }
+    for (const [key, value] of Object.entries(deckOv?.counts || wfOv?.counts || {})) {
+      if (Number.isFinite(Number(value)) && Number(value) >= 0) countMap[key] = Number(value);
+    }
+    const numberOr = (value, fallback) => value !== null && value !== undefined && Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : fallback;
+    const progress_total = numberOr(deckOv?.progress_total, numberOr(wfOv?.progress_total, taskList.length));
+    const progress_done = numberOr(deckOv?.progress_done, numberOr(wfOv?.progress_done, countMap.verified));
+    const markers = { checkpoint: 0, done: 0, stall: 0 };
+    for (const message of messages) {
+      const found = classifyBoardMarkers(message);
+      for (const key of Object.keys(markers)) if (found[key]) markers[key] += 1;
+    }
+    for (const key of Object.keys(markers)) {
+      const wfCount = workflows.reduce((sum, wf) => sum + (Array.isArray(wf[`${key}_markers`]) ? wf[`${key}_markers`].length : 0), 0);
+      markers[key] = numberOr(deckOv?.markers?.[key], Math.max(markers[key], wfCount));
+    }
+    const risks = new Map();
+    const pushRisk = (raw) => {
+      if (!raw || typeof raw !== 'object') return;
+      const risk = {
+        task_id: raw.task_id ? String(raw.task_id) : null,
+        boost_id: raw.boost_id ? String(raw.boost_id) : null,
+        title: String(raw.title || raw.task_id || raw.boost_id || 'Residual risk'),
+        reason: String(raw.reason || ''),
+        pass: raw.pass !== null && raw.pass !== undefined && Number.isFinite(Number(raw.pass)) ? Number(raw.pass) : null,
+        dead_owner_fp: raw.dead_owner_fp ? String(raw.dead_owner_fp) : null,
+        ref_seq: Number.isInteger(Number(raw.ref_seq)) && Number(raw.ref_seq) > 0 ? Number(raw.ref_seq) : null,
+      };
+      const key = JSON.stringify([risk.task_id, risk.boost_id, risk.title, risk.reason]);
+      if (!risks.has(key)) risks.set(key, risk);
+    };
+    for (const raw of Array.isArray(deckOv?.residual_risks) ? deckOv.residual_risks : []) pushRisk(raw);
+    for (const wf of workflows) {
+      for (const raw of Array.isArray(wf.residual_risks) ? wf.residual_risks : []) pushRisk(raw);
+      for (const raw of Array.isArray(wf.overview?.residual_risks) ? wf.overview.residual_risks : []) pushRisk(raw);
+      if (wf.boost?.state === 'budget_exhausted') pushRisk({ boost_id: wf.boost.boost_id || wf.workflow_id, title: wf.goal_title || 'Boost budget exhausted', reason: wf.boost.conclusion || 'budget_exhausted' });
+    }
+    for (const task of taskList) {
+      const gate = extractTaskGateInfo(task);
+      if (gate.reclaim?.pass >= 3) pushRisk({ task_id: task.task_id, title: task.title || task.task_id, reason: gate.reclaim.reason || 'circuit_breaker_tripped', pass: gate.reclaim.pass, dead_owner_fp: gate.reclaim.deadOwnerFp });
+    }
+    const residual_risks = [...risks.values()];
+    const circuit_breaker_tripped = Boolean(deckOv?.circuit_breaker_tripped) || workflows.some((wf) => wf.overview?.circuit_breaker_tripped) || residual_risks.some((risk) => risk.pass >= 3);
+    const explicitPhase = parseBodyObject(deckOv?.phase) || parseBodyObject(wfOv?.phase);
+    const phase = explicitPhase?.label ? { label: String(explicitPhase.label), index: numberOr(explicitPhase.index, 1), total: numberOr(explicitPhase.total, 4) }
+      : circuit_breaker_tripped ? { label: 'Tripped', index: 4, total: 4 }
+        : progress_total > 0 && progress_done >= progress_total ? { label: 'Completed', index: 4, total: 4 }
+          : countMap.submitted || countMap.rejected ? { label: 'Verification / Review', index: 3, total: 4 }
+            : countMap.accepted || countMap.active || countMap.blocked || workflows.some((wf) => wf.state === 'active') ? { label: 'In Progress', index: 2, total: 4 }
+              : { label: 'Queued', index: 1, total: 4 };
+    const rawAttention = [...(Array.isArray(deckOv?.attention) ? deckOv.attention : [])];
+    for (const wf of workflows) if (Array.isArray(wf.overview?.attention)) rawAttention.push(...wf.overview.attention);
+    if (!rawAttention.length) {
+      for (const task of taskList) {
+        const gate = extractTaskGateInfo(task);
+        const state = String(task.state || '');
+        if (['blocked', 'rejected', 'declined', 'submitted'].includes(state)) rawAttention.push({ id: `task-${task.task_id}`, kind: state === 'submitted' ? 'review' : 'failure', severity: 'high', title: `${task.title || task.task_id} (${state})`, detail: gate.declineReason || gate.verifierEvidence || gate.findings.join('; ') });
+      }
+      for (const wf of workflows) if (wf.boost?.state === 'budget_exhausted') rawAttention.push({ id: `quota-${wf.workflow_id}`, kind: 'quota', severity: 'high', title: 'Boost budget exhausted', detail: wf.boost.conclusion || wf.goal_title });
+      for (const message of messages) if (classifyBoardMarkers(message).stall) rawAttention.push({ id: `stall-${message.seq}`, kind: 'stuck', severity: 'med', title: `Stall reported${message.seq ? ` #${message.seq}` : ''}`, detail: extractBoardText(message).slice(0, 140), refs: [message.seq] });
+    }
+    const attentionMap = new Map();
+    for (const raw of rawAttention) {
+      if (!raw || typeof raw !== 'object') continue;
+      const kind = String(raw.kind || 'fyi').toLowerCase();
+      const id = String(raw.id || `${kind}:${raw.title || ''}`);
+      if (!attentionMap.has(id)) attentionMap.set(id, { id, kind, severity: String(raw.severity || 'med').toLowerCase(), title: String(raw.title || id), detail: String(raw.detail || ''), task_id: raw.task_id || null, refs: Array.isArray(raw.refs) ? raw.refs : [] });
+    }
+    const attention = [...attentionMap.values()].sort((a, b) => ((ATTENTION_KIND_RANK.get(a.kind) ?? 99) - (ATTENTION_KIND_RANK.get(b.kind) ?? 99)) || ((ATTENTION_SEV_RANK.get(a.severity) ?? 99) - (ATTENTION_SEV_RANK.get(b.severity) ?? 99)));
+    const headline = String(deckOv?.headline || wfOv?.headline || latest?.goal_title || (progress_total ? `${progress_done}/${progress_total} tasks verified · ${phase.label}` : 'No active workflow'));
+    return { headline, phase, progress_done, progress_total, counts: countMap, markers, attention, residual_risks, circuit_breaker_tripped, mention_edges: Array.isArray(deckOv?.mention_edges) ? deckOv.mention_edges : [] };
+  }
+
   const logicApi = {
     canPauseTask,
     canResumeTask,
@@ -291,6 +441,10 @@
     memberPills,
     planTagEdit,
     formatAgo,
+    extractSeqCitations,
+    extractTaskGateInfo,
+    extractWorkflowOverview,
+    classifyBoardMarkers,
   };
   if (typeof globalThis !== 'undefined') {
     globalThis.__PEER_UI_LOGIC__ = logicApi;
@@ -318,6 +472,7 @@
     tagDrafts: new Map(),
     membersSig: '',
     hive: null,
+    settingsInFlight: false,
   };
 
   function syncScheme() {
@@ -409,6 +564,102 @@
     container.replaceChildren(el('div', 'empty-state', text));
   }
 
+  function appendCitedText(container, value) {
+    const text = String(value ?? '');
+    const re = new RegExp(SEQ_CITATION_RE.source, 'gu');
+    let offset = 0;
+    for (const match of text.matchAll(re)) {
+      const start = match.index + match[1].length;
+      if (start > offset) container.appendChild(document.createTextNode(text.slice(offset, start)));
+      const seq = Number(match[2]);
+      const link = el('button', 'seq-link', `#${seq}`);
+      link.type = 'button';
+      link.title = `Show board message #${seq}`;
+      link.addEventListener('click', () => {
+        switchTab('board');
+        const card = $(`board-msg-${seq}`);
+        if (!card) { showToast(`Message #${seq} is outside the loaded board window`); return; }
+        for (const previous of document.querySelectorAll('.citation-target')) previous.classList.remove('citation-target');
+        card.classList.add('citation-target');
+        card.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+        card.focus?.({ preventScroll: true });
+      });
+      container.appendChild(link);
+      offset = start + match[2].length + 1;
+    }
+    if (offset < text.length) container.appendChild(document.createTextNode(text.slice(offset)));
+    return container;
+  }
+
+  function renderTaskGate(card, task) {
+    const gate = extractTaskGateInfo(task);
+    const badges = el('div', 'card-meta gate-badges');
+    for (const [label, value] of [['role', gate.role], ['group', gate.group], ['gate', gate.gateVerdict]]) {
+      if (value) badges.appendChild(el('span', 'badge', `${label}:${value}`));
+    }
+    if (gate.reclaim) {
+      const badge = el('span', `badge ${gate.reclaim.pass >= 3 ? 'error' : 'blocked'}`, `reclaim:${gate.reclaim.pass}`);
+      badge.title = [gate.reclaim.reason, gate.reclaim.deadOwnerFp].filter(Boolean).join(' · ');
+      badges.appendChild(badge);
+    }
+    if (badges.childNodes.length) card.appendChild(badges);
+    if (gate.verifierEvidence) card.appendChild(appendCitedText(el('div', 'card-body gate-evidence'), `Evidence: ${gate.verifierEvidence}`));
+    if (gate.declineReason) card.appendChild(appendCitedText(el('div', 'card-body'), `Declined: ${gate.declineReason}`));
+    if (gate.findings.length) {
+      const findings = el('ul', 'gate-findings');
+      for (const finding of gate.findings) findings.appendChild(appendCitedText(el('li'), typeof finding === 'string' ? finding : JSON.stringify(finding)));
+      card.appendChild(findings);
+    }
+  }
+
+  function renderWorkflowOverview(deck) {
+    const container = $('workflow-overview');
+    if (!container) return;
+    const overview = extractWorkflowOverview(deck);
+    const panel = el('article', 'panel overview-panel');
+    const head = el('div', 'card-head');
+    head.appendChild(appendCitedText(el('h2', 'section-title'), overview.headline));
+    head.appendChild(el('span', `badge ${overview.circuit_breaker_tripped ? 'error' : ''}`, `${overview.phase.index}/${overview.phase.total} · ${overview.phase.label}`));
+    panel.appendChild(head);
+    panel.appendChild(el('div', 'card-meta', `${overview.progress_done}/${overview.progress_total} tasks verified`));
+    const progress = el('progress', 'workflow-progress');
+    progress.max = Math.max(1, overview.progress_total);
+    progress.value = Math.min(overview.progress_done, progress.max);
+    progress.setAttribute('aria-label', 'Verified workflow tasks');
+    panel.appendChild(progress);
+    const counts = el('div', 'card-meta');
+    for (const [state, count] of Object.entries(overview.counts)) if (count) counts.appendChild(el('span', 'badge', `${state}:${count}`));
+    for (const [kind, count] of Object.entries(overview.markers)) counts.appendChild(el('span', 'badge mono', `${kind}:${count}`));
+    panel.appendChild(counts);
+    panel.appendChild(el('h3', 'section-title', 'Attention (ranked)'));
+    const attention = el('div', 'stack');
+    for (const item of overview.attention) {
+      const card = el('div', `attention-item severity-${item.severity}`);
+      card.appendChild(el('span', 'badge', `${item.kind} · ${item.severity}`));
+      card.appendChild(appendCitedText(el('strong'), item.title));
+      if (item.detail) card.appendChild(appendCitedText(el('div', 'card-body'), item.detail));
+      for (const ref of item.refs) {
+        const seq = typeof ref === 'object' && ref !== null ? ref.seq ?? ref.ref_seq : ref;
+        if (Number.isInteger(Number(seq)) && Number(seq) > 0) card.appendChild(appendCitedText(el('span'), ` #${Number(seq)}`));
+      }
+      attention.appendChild(card);
+    }
+    if (!overview.attention.length) renderEmpty(attention, 'No attention items.');
+    panel.appendChild(attention);
+    panel.appendChild(el('h3', 'section-title', `Residual risks (${overview.residual_risks.length})`));
+    if (overview.circuit_breaker_tripped) panel.appendChild(el('div', 'banner warning', 'Circuit breaker tripped: review residual risk before restarting.'));
+    const ledger = el('div', 'stack residual-risk-ledger');
+    for (const risk of overview.residual_risks) {
+      const entry = el('div', 'risk-entry');
+      entry.appendChild(appendCitedText(el('strong'), risk.title));
+      entry.appendChild(appendCitedText(el('div', 'card-body'), [risk.reason, risk.pass === null ? '' : `pass:${risk.pass}`, risk.dead_owner_fp ? `owner:${risk.dead_owner_fp}` : '', risk.ref_seq ? `#${risk.ref_seq}` : ''].filter(Boolean).join(' · ')));
+      ledger.appendChild(entry);
+    }
+    if (!overview.residual_risks.length) renderEmpty(ledger, 'No residual risks recorded.');
+    panel.appendChild(ledger);
+    container.replaceChildren(panel);
+  }
+
   function renderTasks(deck) {
     const container = $('tasks-list');
     const tasks = Array.isArray(deck?.tasks) ? deck.tasks : [];
@@ -456,6 +707,7 @@
         card.appendChild(el('div', 'card-body mono', `paths: ${paths.join(', ')}`));
       }
 
+      renderTaskGate(card, task);
       const actions = el('div', 'card-actions');
       if (canPauseTask(task)) {
         const pauseBtn = el('button', 'ghost-btn sm', 'Pause');
@@ -509,6 +761,7 @@
   }
 
   function renderWorkflowsAndGoals(deck) {
+    renderWorkflowOverview(deck);
     const wfContainer = $('workflows-list');
     const goalContainer = $('goals-list');
     const workflows = Array.isArray(deck?.workflows) ? deck.workflows : [];
@@ -532,6 +785,8 @@
         if (wf.channel) meta.appendChild(el('span', 'mono', `#${wf.channel}`));
         card.appendChild(meta);
 
+        if (wf.overview?.phase) card.appendChild(el('div', 'card-meta', `Phase: ${wf.overview.phase.label || ''}`));
+        if (wf.boost?.question) card.appendChild(appendCitedText(el('div', 'card-body'), wf.boost.question));
         if (wf.boost) {
           const boostText = `boost ${wf.boost.boost_id || ''}: round ${wf.boost.rounds_used ?? 0}/${wf.boost.max_rounds ?? 0} (${wf.boost.state || ''})`;
           card.appendChild(el('div', 'card-body', boostText));
@@ -552,6 +807,7 @@
             if (item.assigned_to) {
               node.appendChild(el('div', 'dag-edges mono', `assignee: ${item.assigned_to}`));
             }
+            renderTaskGate(node, item);
             dag.appendChild(node);
           }
           card.appendChild(dag);
@@ -807,8 +1063,13 @@
         head.appendChild(el('div', 'card-title', msg.author_name || msg.author_fp || 'peer'));
         const tag = msg.channel_id || msg.channel || 'general';
         head.appendChild(el('span', 'badge mono', msg.seq ? `#${msg.seq} · ${tag}` : tag));
+        const seq = Number(msg.seq);
+        if (Number.isInteger(seq) && seq > 0) {
+          card.id = `board-msg-${seq}`;
+          card.setAttribute('tabindex', '-1');
+        }
         card.appendChild(head);
-        card.appendChild(el('div', 'card-body', extractBoardText(msg)));
+        card.appendChild(appendCitedText(el('div', 'card-body'), extractBoardText(msg)));
         frag.appendChild(card);
       }
       boardContainer.replaceChildren(frag);
@@ -853,6 +1114,10 @@
     const droppedCount = Number(deck?.dropped_events || 0);
     $('events-summary').textContent = `${pendingCount} pending · ${droppedCount} dropped`;
 
+    const autoHandoff = $('auto-handoff-toggle');
+    if (autoHandoff && !uiState.settingsInFlight) {
+      autoHandoff.checked = deck?.sync_settings?.auto_handoff_on_stop !== false;
+    }
     renderTasks(deck);
     renderWorkflowsAndGoals(deck);
     renderPeersAndLeases(deck);
@@ -968,6 +1233,28 @@
     await refreshDeck();
   });
 
+  $('auto-handoff-toggle')?.addEventListener('change', async (event) => {
+    if (uiState.settingsInFlight) return;
+    const toggle = event.target;
+    const requested = Boolean(toggle.checked);
+    const previous = uiState.deck?.sync_settings?.auto_handoff_on_stop !== false;
+    uiState.settingsInFlight = true;
+    toggle.disabled = true;
+    try {
+      const projectId = currentProjectId();
+      const reply = await apiPost('/api/actions/sync-settings', { auto_handoff_on_stop: requested, ...(projectId ? { project_id: projectId } : {}) });
+      if (!reply.ok) throw new Error(formatErrorReply(reply));
+      if (uiState.deck) uiState.deck.sync_settings = { ...uiState.deck.sync_settings, auto_handoff_on_stop: requested };
+      showToast(`Automatic stop handoff ${requested ? 'enabled' : 'disabled'}`);
+    } catch (error) {
+      toggle.checked = previous;
+      showToast(`Settings update failed: ${error?.message || error}`);
+    } finally {
+      uiState.settingsInFlight = false;
+      toggle.disabled = false;
+    }
+  });
+
   $('board-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const text = $('board-text').value.trim();
@@ -1003,6 +1290,15 @@
     if (rawPaths) {
       payload.owned_paths = rawPaths.split(',').map((s) => s.trim()).filter(Boolean);
     }
+    for (const [id, key] of [['wf-roles', 'roles'], ['wf-groups', 'groups']]) {
+      const values = $(id)?.value.split(',').map((value) => value.trim()) || [];
+      if (values.some(Boolean)) payload[key] = values;
+    }
+    for (const [id, key] of [['wf-coordinator-role', 'coordinator_role'], ['wf-sharded-prefix', 'sharded_prefix']]) {
+      const value = $(id)?.value.trim();
+      if (value) payload[key] = value;
+    }
+    payload.verify_gate = Boolean($('wf-verify-gate')?.checked);
     const res = await apiPost('/api/actions/workflow-run', payload);
     if (!res.ok) {
       showToast(`Workflow start failed: ${formatErrorReply(res)}`);

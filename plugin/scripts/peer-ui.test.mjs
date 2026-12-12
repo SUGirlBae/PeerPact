@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 import { createNodeClient } from '../sidecars/peer_ui/lib/node_client.mjs';
 import { createPeerUiHandler } from '../sidecars/peer_ui/lib/handler.mjs';
+import { evalPeerUiFrontend } from '../../tests_e2e/lib/harness.mjs';
 
 const PLUGIN_DIR = fileURLToPath(new URL('..', import.meta.url));
 const SIDECAR_DIR = join(PLUGIN_DIR, 'sidecars', 'peer_ui');
@@ -27,6 +28,10 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
     boardPosts: [],
     workflows: [],
     mutations: [],
+    tags: [],
+    autoHandoffOnStop: true,
+    graphQueries: [],
+    overview: null,
   };
 
   return new Promise((resolve) => {
@@ -58,6 +63,11 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
               device_fp: 'aa11bb22',
               killed: state.killed,
               transport_state: 'online',
+              project_id: 'proj-1',
+              local_node: { fingerprint: 'aa11bb22', display_name: 'Local', tags: state.tags, channels: ['general'] },
+              sync_settings: { auto_handoff_on_stop: state.autoHandoffOnStop },
+              overview: state.overview,
+              graph: fixtureGraph(),
               peers: [{ fingerprint: 'cc33dd44', display_name: 'peer-b', role: 'collaborator', trust_state: 'pinned', online: true, activity_state: 'working', project_id: 'proj-1' }],
               goals: [{ goal_id: 'g-1', title: 'Ship M3', workflow_mode: 'teamwork', state: 'active' }],
               workflows: state.workflows,
@@ -70,6 +80,35 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
               project_filter: parsedUrl.searchParams.get('project_id') || null,
             },
           }));
+          return;
+        }
+
+        if (req.method === 'GET' && parsedUrl.pathname === '/v1/graph') {
+          state.graphQueries.push(Object.fromEntries(parsedUrl.searchParams));
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: fixtureGraph() }));
+          return;
+        }
+        if (parsedUrl.pathname === '/v1/sync-settings') {
+          const body = raw ? JSON.parse(raw) : {};
+          if (req.method === 'POST') {
+            state.autoHandoffOnStop = body.auto_handoff_on_stop;
+            state.mutations.push({ tool: 'sync_settings', body });
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: {
+            auto_handoff_on_stop: state.autoHandoffOnStop,
+            project_id: body.project_id || parsedUrl.searchParams.get('project_id') || null,
+          } }));
+          return;
+        }
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1/members/tags') {
+          const body = raw ? JSON.parse(raw) : {};
+          state.tags = body.tags ?? [...new Set([...state.tags, ...(body.add || [])])];
+          state.tags = state.tags.filter((tag) => !(body.remove || []).includes(tag));
+          state.mutations.push({ tool: 'member_tags', body });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: { tags: state.tags, self_tags: state.tags, local_tags: [] } }));
           return;
         }
 
@@ -488,4 +527,227 @@ test('proposed_task_pause_guard_enforced_in_ui_logic_and_handler', async () => {
   } finally {
     await mock.close();
   }
+});
+
+// Hand-checked two-node graph covers both structural and replayed edges.
+function fixtureGraph() {
+  return {
+    project_id: 'proj-1', self_fp: 'aa11bb22', generated_at_ms: 200,
+    nodes: [
+      { id: 'aa11bb22', display_name: 'Local', is_self: true, online: true, tags: ['team:core'], channels: ['general'] },
+      { id: 'cc33dd44', display_name: '<img src=x>', online: true, tags: ['team:core'], channels: ['general'] },
+    ],
+    groups: { tags: [{ tag: 'team:core', members: ['aa11bb22', 'cc33dd44'] }], channels: [], roles: [], goals: [] },
+    edges: [
+      { id: 'link', from: 'aa11bb22', to: 'cc33dd44', kind: 'transport', ts_ms: 200 },
+      { id: 'msg', from: 'aa11bb22', to: 'cc33dd44', kind: 'broadcast', label: '@all', seq: 12, ts_ms: 100 },
+    ],
+    flows: [{ id: 'f1', seq: 12, ts_ms: 100, kind: 'broadcast', from_fp: 'aa11bb22', to_fp: 'cc33dd44', summary: 'hello' }],
+    stats: { total_nodes: 2, online_nodes: 2, total_edges: 2 },
+  };
+}
+
+function uiLogic() {
+  const context = {};
+  vm.runInNewContext(readFileSync(join(SIDECAR_DIR, 'app.js'), 'utf8'), context);
+  return context.__PEER_UI_LOGIC__;
+}
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test('sync_settings_proxy_authentication_validation_and_workflow_roles_roundtrip', async () => {
+  const mock = await startMockNode();
+  const handler = createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) });
+  try {
+    const read = await handler.dispatch({ url: '/api/sync-settings?project_id=project%20one' });
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.body.data, { auto_handoff_on_stop: true, project_id: 'project one' });
+    const write = await handler.dispatch({ method: 'POST', url: '/api/actions/sync-settings', body: { auto_handoff_on_stop: false, project_id: 'proj-1' } });
+    assert.equal(write.status, 200);
+    assert.deepEqual(write.body.data, { auto_handoff_on_stop: false, project_id: 'proj-1' });
+    const mutations = mock.state.mutations.length;
+    for (const auto_handoff_on_stop of [null, 'false', 1]) {
+      const invalid = await handler.dispatch({ method: 'POST', url: '/api/actions/sync-settings', body: { auto_handoff_on_stop } });
+      assert.equal(invalid.status, 400);
+    }
+    assert.equal(mock.state.mutations.length, mutations);
+    const wrong = createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: 'wrong' }) });
+    assert.equal((await wrong.dispatch({ method: 'POST', url: '/api/actions/sync-settings', body: { auto_handoff_on_stop: true } })).status, 403);
+    assert.equal(mock.state.autoHandoffOnStop, false);
+    const workflow = await handler.dispatch({ method: 'POST', url: '/api/actions/workflow-run', body: {
+      mode: 'swarm', goal: 'Ship', roles: ['author', 'reviewer'], groups: ['core'], coordinator_role: 'integrator', verify_gate: false, sharded_prefix: 'worker',
+    } });
+    assert.equal(workflow.status, 200);
+    assert.deepEqual(mock.state.mutations.at(-1).body, {
+      mode: 'swarm', goal: 'Ship', roles: ['author', 'reviewer'], groups: ['core'], coordinator_role: 'integrator', verify_gate: false, sharded_prefix: 'worker',
+    });
+    assert.ok(!JSON.stringify(write.body).includes(SECRET_TOKEN));
+  } finally { await mock.close(); }
+});
+
+test('graph_and_member_tag_proxy_preserves_good_x_after_later_bad_auth', async () => {
+  const mock = await startMockNode();
+  const handler = createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) });
+  try {
+    const graph = await handler.dispatch({ url: '/api/graph?project_id=project%20one&window_ms=100&limit=25' });
+    assert.equal(graph.status, 200);
+    assert.equal(graph.body.data.nodes.length, 2);
+    assert.deepEqual(mock.state.graphQueries, [{ project_id: 'project one', window_ms: '100', limit: '25' }]);
+    assert.equal((await handler.dispatch({ method: 'POST', url: '/api/actions/member-tags', body: { tags: ['x'] } })).status, 200);
+    for (const token of ['', 'wrong']) {
+      const bad = createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token }) });
+      const reply = await bad.dispatch({ method: 'POST', url: '/api/actions/member-tags', body: { tags: ['hacked'] } });
+      assert.ok([401, 403].includes(reply.status));
+    }
+    assert.deepEqual(mock.state.tags, ['x']);
+    assert.equal(mock.state.mutations.length, 1);
+  } finally { await mock.close(); }
+});
+
+test('standalone_token_fallback_reads_file_honours_explicit_empty_and_never_leaks', async () => {
+  const mock = await startMockNode();
+  const dir = mkdtempSync(join(tmpdir(), 'peer-ui-fallback-'));
+  try {
+    copyFileSync(join(SIDECAR_DIR, 'lib', 'node_client.mjs'), join(dir, 'node_client.mjs'));
+    writeFileSync(join(dir, 'control.token'), `${SECRET_TOKEN}\n`);
+    const standalone = await import(pathToFileURL(join(dir, 'node_client.mjs')).href);
+    const client = standalone.createNodeClient({ port: mock.port, dataDir: dir, env: {} });
+    const reply = await client.fetchGraph();
+    assert.equal(reply.status, 200);
+    assert.ok(!JSON.stringify(reply.body).includes(SECRET_TOKEN));
+    assert.equal((await standalone.createNodeClient({ port: mock.port, dataDir: dir, token: '', env: {} }).fetchDeck()).status, 401);
+    assert.throws(() => standalone.createNodeClient({ baseUrl: 'http://example.com' }), /non-loopback/);
+  } finally { await mock.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('router_rejects_inherited_object_property_paths_without_exceptions', async () => {
+  const handler = createPeerUiHandler({ nodeClient: createNodeClient({ token: '' }) });
+  for (const name of ['constructor', 'toString', '__proto__']) {
+    assert.equal(handler.readAsset(name), null);
+    assert.equal((await handler.handleApi('GET', name)).status, 404);
+  }
+  for (const url of ['/constructor', '/toString', '/__proto__', '/api/constructor', '/api/actions/__proto__']) {
+    for (const method of ['GET', 'POST']) {
+      assert.equal((await handler.dispatch({ url, method })).status, 404, `${method} ${url}`);
+    }
+  }
+});
+
+test('workflow_overview_gates_citations_rank_attention_and_proto_states_safely', () => {
+  const logic = uiLogic();
+  assert.deepEqual(plain(logic.extractSeqCitations('See #12 and #3, #12 again. Ignore foo#8 #0 #123abc /#5')), [12, 3]);
+  const gate = logic.extractTaskGateInfo({ contract_json: JSON.stringify({
+    role: 'reviewer', group: 'core', gate_verdict: 'request_changes', verifier_evidence: 'See #12', findings: ['add coverage'],
+    reclaim: { pass: 3, reason: 'stall_timeout', dead_owner_fp: 'dead' },
+  }) });
+  assert.equal(gate.gateVerdict, 'request_changes');
+  assert.deepEqual(plain(gate.findings), ['add coverage']);
+  const overview = logic.extractWorkflowOverview({ tasks: [
+    { task_id: 'one', state: 'verified' }, { task_id: 'two', state: 'submitted' },
+    { task_id: 'three', state: 'cancelled', contract_json: JSON.stringify({ reclaim: { pass: 3 } }) },
+    { task_id: 'four', state: '__proto__' },
+  ], overview: { attention: [
+    { id: 's', kind: 'stuck', severity: 'high', title: 'Stuck' },
+    { id: 'r', kind: 'review', title: 'Review' }, { id: 'd', kind: 'decision', title: 'Decide' },
+  ] } });
+  assert.equal(overview.progress_done, 1);
+  assert.equal(overview.progress_total, 4);
+  assert.equal(overview.circuit_breaker_tripped, true);
+  assert.equal(overview.phase.label, 'Tripped');
+  assert.equal(overview.counts.__proto__, 1);
+  assert.deepEqual(plain(overview.attention.map((item) => item.kind)), ['decision', 'review', 'stuck']);
+  assert.ok(overview.residual_risks.some((risk) => risk.task_id === 'three'));
+});
+
+test('real_frontend_renders_overview_gate_citations_tag_editor_and_svg_replay', async () => {
+  const mock = await startMockNode();
+  mock.state.tags = ['team:core'];
+  mock.state.tasks['t-active'].contract_json = JSON.stringify({ gate_verdict: 'request_changes', verifier_evidence: 'Review #12', findings: ['add coverage'], reclaim: { pass: 3 } });
+  mock.state.boardPosts.push({ seq: 12, project_id: 'proj-1', channel: 'general', author_name: '<img src=x>', text: '[checkpoint] Evidence #12' });
+  mock.state.overview = { headline: 'Ship safely', phase: { label: 'Verification / Review', index: 3, total: 4 }, progress_done: 1, progress_total: 4,
+    attention: [{ id: 'review', kind: 'review', title: 'Review #12', refs: [12] }],
+    residual_risks: [{ task_id: 't-active', title: 'Risk', reason: 'stall_timeout', pass: 3, ref_seq: 12 }],
+  };
+  const server = await startPeerUiServer(createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }));
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+    assert.match(doc.getElementById('workflow-overview')?.textContent || '', /Ship safely/);
+    assert.match(doc.getElementById('tasks-list').textContent, /gate:request_changes/);
+    assert.match(doc.getElementById('tasks-list').textContent, /add coverage/);
+    assert.equal(doc.querySelectorAll('img').length, 0);
+    assert.ok(doc.querySelector('.seq-link'));
+    doc.querySelector('.seq-link').click();
+    await frontend.flush();
+    assert.equal(doc.getElementById('tabbtn-board').getAttribute('aria-selected'), 'true');
+    assert.ok(doc.getElementById('board-msg-12'));
+    const toggle = doc.getElementById('auto-handoff-toggle');
+    toggle.checked = false;
+    toggle.dispatchEvent(new frontend.window.Event('change', { bubbles: true }));
+    await frontend.flush();
+    assert.equal(mock.state.autoHandoffOnStop, false);
+    const input = doc.querySelector('input[name="member-tags"]');
+    input.value = 'gpu';
+    input.parentNode.dispatchEvent(new frontend.window.Event('submit', { bubbles: true, cancelable: true }));
+    await frontend.flush();
+    assert.deepEqual(mock.state.tags, ['team:core', 'gpu']);
+    doc.getElementById('tabbtn-graph').click();
+    await frontend.flush();
+    assert.ok(doc.querySelector('#graph-comms-canvas svg'));
+    assert.ok(doc.querySelector('#graph-comms-canvas path'));
+    doc.getElementById('replay-start').click();
+    await frontend.flush();
+    assert.notEqual(doc.getElementById('replay-position').textContent, 'live');
+    doc.getElementById('graph-view-hive').click();
+    await frontend.flush();
+    assert.match(doc.getElementById('hive-groups').textContent, /core/);
+    doc.getElementById('wf-mode').value = 'swarm';
+    doc.getElementById('wf-goal').value = 'UI workflow';
+    doc.getElementById('wf-roles').value = 'author, reviewer';
+    doc.getElementById('wf-groups').value = 'core, , qa';
+    doc.getElementById('wf-coordinator-role').value = 'integrator';
+    doc.getElementById('wf-sharded-prefix').value = 'worker';
+    doc.getElementById('wf-verify-gate').checked = false;
+    doc.getElementById('workflow-form').dispatchEvent(new frontend.window.Event('submit', { bubbles: true, cancelable: true }));
+    await frontend.flush();
+    const request = mock.state.mutations.find((entry) => entry.tool === 'peerpact_workflow_run' && entry.body.goal === 'UI workflow');
+    assert.deepEqual(request?.body, { mode: 'swarm', goal: 'UI workflow', roles: ['author', 'reviewer'], groups: ['core', '', 'qa'], coordinator_role: 'integrator', sharded_prefix: 'worker', verify_gate: false });
+    assert.ok(!doc.documentElement.textContent.includes(SECRET_TOKEN));
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
+
+test('hive_edge_categories_reject_inherited_names_and_scripts_remain_text_only', () => {
+  const source = readFileSync(join(SIDECAR_DIR, 'hive.js'), 'utf8');
+  const ctx = vm.createContext({});
+  vm.runInContext(source, ctx, { filename: 'hive.js' });
+  for (const name of ['__proto__', 'constructor', 'toString', 'unknown']) {
+    assert.equal(ctx.__PEER_HIVE__.edgeCategory(name), 'comms');
+  }
+  assert.equal(ctx.__PEER_HIVE__.edgeCategory('task_verify'), 'task');
+  assert.ok(!source.includes('innerHTML'));
+  assert.ok(!source.includes(SECRET_TOKEN));
+  const html = readFileSync(join(SIDECAR_DIR, 'index.html'), 'utf8');
+  assert.ok(html.indexOf('/preload.js') < html.indexOf('/hive.js'));
+  assert.ok(html.indexOf('/hive.js') < html.indexOf('/app.js'));
+});
+
+
+test('overview_selects_newest_workflow_by_timestamp_not_unspecified_deck_order', () => {
+  const logic = uiLogic();
+  const workflow = (id, created_at, headline, progress_done) => ({ workflow_id: id, created_at, overview: { headline, phase: { label: headline, index: 2, total: 4 }, progress_done, progress_total: 5 } });
+  const newest = workflow('a-new', 2000, 'Newest workflow', 4);
+  const older = workflow('z-old', 1000, 'Older workflow', 1);
+  for (const workflows of [[newest, older], [older, newest]]) {
+    const overview = logic.extractWorkflowOverview({ workflows });
+    assert.equal(overview.headline, 'Newest workflow');
+    assert.equal(overview.phase.label, 'Newest workflow');
+    assert.equal(overview.progress_done, 4);
+  }
+  const tied = logic.extractWorkflowOverview({ workflows: [workflow('a', 2000, 'A', 2), workflow('b', 2000, 'B', 3)] });
+  assert.equal(tied.headline, 'B');
 });

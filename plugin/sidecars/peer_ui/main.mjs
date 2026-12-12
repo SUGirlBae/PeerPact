@@ -38,6 +38,12 @@ export function startPeerUiSidecar(options = {}) {
     'GET',
   );
 
+  app.api(
+    '/api/sync-settings',
+    async (data) => toSdkResponse(await handler.handleApi('GET', '/api/sync-settings', data, data)),
+    'GET',
+  );
+
   for (const path of [
     '/api/actions/task-pause',
     '/api/actions/task-resume',
@@ -45,6 +51,7 @@ export function startPeerUiSidecar(options = {}) {
     '/api/actions/board-post',
     '/api/actions/workflow-run',
     '/api/actions/member-tags',
+    '/api/actions/sync-settings',
   ]) {
     app.api(
       path,

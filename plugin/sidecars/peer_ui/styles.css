@@ -959,3 +959,15 @@ button:disabled {
     top: 110px;
   }
 }
+
+/* Workflow review/attention panels share host theme tokens with the M1 deck. */
+.overview-panel { margin-bottom: 14px; }
+.workflow-progress { width: 100%; height: 8px; accent-color: var(--pp-primary); }
+.attention-item, .risk-entry { padding: 8px; border: 1px solid var(--pp-border); border-radius: 6px; overflow-wrap: anywhere; }
+.attention-item > strong { margin-inline-start: 6px; }
+.attention-item.severity-high { border-inline-start: 3px solid var(--pp-warning); }
+.residual-risk-ledger { margin-top: 6px; }
+.gate-findings { padding-inline-start: 22px; margin-block: 6px; overflow-wrap: anywhere; }
+.seq-link { display: inline; padding: 0 2px; border: 0; border-radius: 2px; background: none; color: var(--pp-primary); font: inherit; text-decoration: underline; cursor: pointer; }
+.seq-link:focus-visible { outline: 2px solid var(--pp-primary); outline-offset: 2px; }
+.citation-target { outline: 2px solid var(--pp-primary); outline-offset: 2px; scroll-margin-top: 170px; }
