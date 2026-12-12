@@ -753,6 +753,7 @@ test('tier2_area5_zero_token_leakage_auth_failures_and_non_loopback_rejection', 
     ]) {
       const r = await fetch(url, init);
       const body = await r.text();
+      assert.equal(r.status, 200, `Authorized ${label} request failed`);
       assert.equal(body.includes(node.token), false, `Token leaked in ${label}`);
     }
 
@@ -773,7 +774,8 @@ test('tier2_area5_zero_token_leakage_auth_failures_and_non_loopback_rejection', 
     assert.ok(wrongMut.status === 401 || wrongMut.status === 403);
 
     const st = await node.toolCall('peerpact_status', {}, { requireOk: true });
-    assert.deepEqual(st.data.local_tags || [], []);
+    assert.deepEqual(st.data.local_tags, ['x'], 'Rejected requests must preserve the authorized tag update');
+    assert.equal(st.data.local_tags.includes('hacked'), false, 'Rejected requests must not mutate member tags');
   } finally {
     if (wrongTokUi) await wrongTokUi.close();
     if (emptyTokUi) await emptyTokUi.close();

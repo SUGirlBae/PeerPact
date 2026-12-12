@@ -47,7 +47,6 @@ import {
   refreshUntil,
   runWaitEvent,
   startHubTeam,
-  startPerspectiveDeckProxy,
   visibleText,
   waitDeckTask,
   waitEvent,
@@ -204,12 +203,18 @@ test('tier3_tag_targeted_workflow_assigns_only_matching_peer_and_graph_agrees', 
     assert.ok(goalGroup.members.includes(rustNode.deviceFp));
     assert.equal(goalGroup.members.includes(webNode.deviceFp), false);
 
+    // Task metadata is broadcast for shared observability; targeting restricts assignment, not visibility.
+    await waitDeckTask(webNode, 'proj-t3-wf', taskIds[0]);
     const webDeck = await getDeck(webNode, 'proj-t3-wf');
-    assert.equal(
-      webDeck.tasks.some((t) => taskIds.includes(t.task_id)),
-      false,
-      'web-tagged node must not receive rust-targeted subtasks',
-    );
+    const replicated = webDeck.tasks.filter((t) => taskIds.includes(t.task_id));
+    assert.ok(replicated.length >= 1, 'non-assignee should observe broadcast task metadata');
+    for (const task of replicated) {
+      assert.equal(task.assignee_fp, rustNode.deviceFp, 'replication must not retarget the task to the observer');
+    }
+    const unauthorizedAccept = await webNode.toolCallRaw('peerpact_task_accept', {
+      project_id: 'proj-t3-wf', task_id: taskIds[0],
+    });
+    assert.equal(unauthorizedAccept.json?.ok, false, 'non-assignee must not accept the rust-targeted task');
   } finally {
     await fleet.stopAll();
   }
@@ -407,13 +412,27 @@ test('tier3_task_dag_lifecycle_drives_graph_edges_counters_and_flows', async () 
       project_id: 'proj-t3-dag', title: 'dag step 2', assigned_to: worker.deviceFp, owned_paths: ['two.txt'], depends_on: [t1.data.task_id],
     }, { requireOk: true });
 
-    const mid = await getGraph(lead, 'proj-t3-dag');
-    assert.ok(mid.edges.some((e) => e.kind === 'task_dep'), 'graph must expose task_dep edge for depends_on');
-    assert.ok(mid.edges.some((e) => e.kind === 'task_assign' && e.to === worker.deviceFp));
-    const workerNode = mid.nodes.find((n) => n.id === worker.deviceFp);
-    assert.ok(workerNode.active_tasks_count >= 1, `worker.active_tasks_count=${workerNode.active_tasks_count}`);
+    const proposedGraph = await getGraph(lead, 'proj-t3-dag');
+    assert.ok(proposedGraph.edges.some((e) => e.kind === 'task_dep'), 'graph must expose task_dep edge for depends_on');
+    assert.ok(proposedGraph.edges.some((e) => e.kind === 'task_assign' && e.to === worker.deviceFp));
+    assert.equal(proposedGraph.nodes.find((n) => n.id === worker.deviceFp).active_tasks_count, 0,
+      'proposed tasks are not active work');
 
-    await completeTask(lead, worker, 'proj-t3-dag', t1.data.task_id, 'step-1-evidence');
+    await waitDeckTask(worker, 'proj-t3-dag', t1.data.task_id);
+    await waitDeckTask(worker, 'proj-t3-dag', t2.data.task_id);
+    const blocked = await worker.toolCallRaw('peerpact_task_accept', { project_id: 'proj-t3-dag', task_id: t2.data.task_id });
+    assert.equal(blocked.json?.ok, false, 'dependent task must not start before its dependency is verified');
+    await worker.toolCall('peerpact_task_accept', { project_id: 'proj-t3-dag', task_id: t1.data.task_id }, { requireOk: true });
+    await worker.toolCall('peerpact_task_update', { project_id: 'proj-t3-dag', task_id: t1.data.task_id, state: 'active' }, { requireOk: true });
+    await waitDeckTask(lead, 'proj-t3-dag', t1.data.task_id, 'active');
+    const mid = await getGraph(lead, 'proj-t3-dag');
+    assert.equal(mid.nodes.find((n) => n.id === worker.deviceFp).active_tasks_count, 1,
+      'one active task must be reflected in the assignee counter');
+    await worker.toolCall('peerpact_task_submit', {
+      project_id: 'proj-t3-dag', task_id: t1.data.task_id, evidence: 'step-1-evidence',
+    }, { requireOk: true });
+    await waitDeckTask(lead, 'proj-t3-dag', t1.data.task_id, 'submitted');
+    await lead.toolCall('peerpact_task_verify', { project_id: 'proj-t3-dag', task_id: t1.data.task_id }, { requireOk: true });
 
     const end = await waitFor(async () => {
       const g = await getGraph(lead, 'proj-t3-dag');
@@ -421,7 +440,9 @@ test('tier3_task_dag_lifecycle_drives_graph_edges_counters_and_flows', async () 
     }, { message: 'graph never exposed task_verify edge after verification' });
     assert.ok(end.flows.some((f) => String(f.kind).startsWith('task') && f.ref_id === t1.data.task_id));
     assert.equal(typeof end.stats.stalled_tasks, 'number');
-    assert.ok(t2.data.task_id);
+    assert.equal(end.nodes.find((n) => n.id === worker.deviceFp).active_tasks_count, 0);
+    await waitDeckTask(worker, 'proj-t3-dag', t1.data.task_id, 'verified');
+    await completeTask(lead, worker, 'proj-t3-dag', t2.data.task_id, 'step-2-evidence');
   } finally {
     await fleet.stopAll();
   }
@@ -472,54 +493,42 @@ test('tier3_boost_session_conclusion_visible_in_both_decks_graph_edge_and_flows'
 // Deck x PreToolUse lease guard (F4, F7)
 // ============================================================================
 
-test('tier3_pretooluse_lease_guard_blocks_edit_tools_on_peer_leased_deck_path_and_fails_open_when_offline', async () => {
+test('tier3_pretooluse_real_two_node_local_leases_self_unleased_release_and_offline', async () => {
   const fleet = createFleet();
-  let proxy = null;
   try {
     const { nodes } = await startHubTeam(fleet, [
       { name: 'GuardPeer', bindWorkspace: true },
       { name: 'GuardEditor', bindWorkspace: true },
     ], { projectId: 'default' });
     const [peer, editor] = nodes;
-    await peer.toolCall('peerpact_lease_acquire', { project_id: 'default', rel_path: 'src/shared.rs', ttl_s: 300 }, { requireOk: true });
-
-    // Present the peer's REAL deck (holding its REAL lease) from the editor's perspective.
-    proxy = await startPerspectiveDeckProxy({ source: peer, perspective: editor });
+    const relPath = 'src/shared.rs';
+    await peer.toolCall('peerpact_lease_acquire', { project_id: 'default', rel_path: relPath, ttl_s: 300 }, { requireOk: true });
+    const peerDeck = await getDeck(peer, 'default');
+    assert.ok(peerDeck.leases.some((lease) => lease.rel_path === relPath && lease.holder_fp === peer.deviceFp));
+    const editorDeck = await getDeck(editor, 'default');
+    assert.equal(editorDeck.leases.some((lease) => lease.rel_path === relPath), false,
+      'v1 local advisory leases must not appear as replicated remote-held leases');
     const preArgs = hookArgsFromHooksJson('PreToolUse', { toolName: 'write_to_file' });
-    const guardEnv = hookEnv(editor, { PEERPACT_PORT_MCP: String(proxy.port) });
-    const target = path.join(editor.wsDir, 'src/shared.rs');
-
-    for (const [toolName, args] of [
-      ['write_to_file', { TargetFile: target, CodeContent: 'x' }],
-      ['replace_file_content', { TargetFile: target, TargetContent: 'a', ReplacementContent: 'b' }],
-      ['multi_replace_file_content', { TargetFile: target, ReplacementChunks: [] }],
-    ]) {
-      const res = await runWaitEvent(editor, preArgs, {
-        hookEventName: 'PreToolUse', conversationId: 'conv-guard', toolCall: { id: `t-${toolName}`, name: toolName, args },
-      }, { env: guardEnv });
+    const checkAllowed = async (node, toolName, pathName, id) => {
+      const res = await runWaitEvent(node, preArgs, {
+        hookEventName: 'PreToolUse', conversationId: 'conv-guard',
+        toolCall: { id, name: toolName, args: { TargetFile: path.join(node.wsDir, pathName), CodeContent: 'x' } },
+      });
       assert.equal(res.code, 0, res.stderr);
-      assert.ok(['deny', 'ask', 'force_ask'].includes(res.json?.decision), `${toolName} must be guarded: ${res.stdout}`);
-      assert.match(String(res.json.reason), /shared\.rs|lease|holder/i, res.stdout);
+      assert.equal(isAllowResult(res.json), true, `${id} must allow: ${res.stdout}`);
+    };
+    for (const toolName of ['write_to_file', 'replace_file_content', 'multi_replace_file_content']) {
+      await checkAllowed(peer, toolName, relPath, `self-${toolName}`);
+      await checkAllowed(editor, toolName, relPath, `local-only-${toolName}`);
+      await checkAllowed(editor, toolName, 'src/free.rs', `free-${toolName}`);
     }
-
-    const free = await runWaitEvent(editor, preArgs, {
-      hookEventName: 'PreToolUse', conversationId: 'conv-guard',
-      toolCall: { id: 't-free', name: 'write_to_file', args: { TargetFile: path.join(editor.wsDir, 'src/free.rs'), CodeContent: 'ok' } },
-    }, { env: guardEnv });
-    assert.equal(free.code, 0, free.stderr);
-    assert.equal(isAllowResult(free.json), true, `unleased path must be allowed: ${free.stdout}`);
-
-    // Fail-open: nothing listens on the MCP port -> {} and exit 0, never a block.
-    await proxy.close();
-    proxy = null;
-    const offline = await runWaitEvent(editor, preArgs, {
-      hookEventName: 'PreToolUse', conversationId: 'conv-guard',
-      toolCall: { id: 't-off', name: 'write_to_file', args: { TargetFile: target, CodeContent: 'x' } },
-    }, { env: guardEnv });
-    assert.equal(offline.code, 0, offline.stderr);
-    assert.equal(isAllowResult(offline.json), true, `offline node must fail open: ${offline.stdout}`);
+    await peer.toolCall('peerpact_lease_release', { project_id: 'default', rel_path: relPath }, { requireOk: true });
+    assert.equal((await getDeck(peer, 'default')).leases.some((lease) => lease.rel_path === relPath), false);
+    await checkAllowed(peer, 'write_to_file', relPath, 'released');
+    await editor.stop({ keepTempDir: true });
+    await checkAllowed(editor, 'write_to_file', relPath, 'offline');
+    // Public APIs cannot construct a remote-held lease; conflict policy belongs to unit coverage.
   } finally {
-    if (proxy) await proxy.close();
     await fleet.stopAll();
   }
 });
@@ -568,11 +577,7 @@ test('tier3_offline_peer_graph_shows_outbox_then_message_delivered_after_peer_re
     const ports = { mcpPort: spoke.mcpPort, peerPort: spoke.peerPort, metricsPort: spoke.metricsPort };
 
     await spoke.stop({ keepTempDir: true });
-    await waitFor(async () => {
-      const g = await getGraph(hub, 'proj-t3-outbox');
-      return g.nodes.find((n) => n.id === spoke.deviceFp)?.online === false;
-    }, { message: 'hub never marked stopped peer offline' });
-
+    // v1 has no periodic wire heartbeat: attempting delivery detects the closed transport.
     await hub.toolCall('peerpact_board_post', {
       project_id: 'proj-t3-outbox', channel: 'ops', text: 'T3_OUTBOX_MSG', to: spoke.deviceFp,
     }, { requireOk: true });
@@ -800,11 +805,13 @@ test('tier3_swarm_skill_documented_markers_and_tag_syntax_are_honoured_by_live_b
     const [, worker] = nodes;
 
     const posted = await worker.toolCall('peerpact_board_post', {
-      project_id: 'proj-t3-swarm', channel: 'ops', text: 'T3_SWARM_DONE [done] shipped #1',
+      project_id: 'proj-t3-swarm', channel: 'ops', text: '[done] T3_SWARM_DONE shipped #1',
+      markers: [{ kind: 'done' }],
     }, { requireOk: true });
     assert.ok(posted.data.msg_id);
     const stalled = await worker.toolCall('peerpact_board_post', {
-      project_id: 'proj-t3-swarm', channel: 'ops', text: 'T3_SWARM_STALL [stall] blocked on @tag:builder',
+      project_id: 'proj-t3-swarm', channel: 'ops', text: '[stall] T3_SWARM_STALL blocked on @tag:builder',
+      markers: [{ kind: 'stall' }],
     }, { requireOk: true });
     assert.ok(stalled.data.mentions.includes(`@${worker.deviceFp}`), `@tag:builder must resolve to its holder: ${JSON.stringify(stalled.data.mentions)}`);
 
@@ -1073,10 +1080,25 @@ test('tier3_peerui_graph_org_view_surfaces_workflow_goal_lease_and_team_tag', as
     assert.ok(toggle, 'Graph tab must provide a visible Organization/Hive view toggle');
     await ui.click(toggle);
 
-    await ui.waitForUi(() => {
-      const text = visibleText(panel);
-      return text.includes('T3 Org Goal Title') && text.includes('src/t3org.rs') && text.includes('team:core');
-    }, { message: 'Org/Hive view never showed workflow goal, lease path and team tag group' });
+    await ui.waitForUi(() => visibleText(panel).includes('team:core'), {
+      message: 'Team grouping never showed the team:core tag',
+    });
+    for (const group of ['workflow', 'goal']) {
+      const grouping = panel.querySelector(`[data-group="${group}"]`);
+      assert.ok(grouping, `${group} grouping control is missing`);
+      await ui.click(grouping);
+      const card = await ui.waitForUi(() => panel.querySelector(`[data-group-kind="${group}"]`), {
+        message: `${group} group never appeared`,
+      });
+      assert.ok(visibleText(card).includes('T3 Org Goal Title'), `${group} card must show the goal title`);
+      assert.ok(visibleText(card).includes('src/t3org.rs'), `${group} card must show the linked lease path`);
+      const header = card.querySelector('[role="button"]');
+      assert.ok(header, `${group} card must be inspectable`);
+      await ui.click(header);
+      const drawer = ui.getById('graph-drawer');
+      assert.ok(visibleText(drawer).includes('T3 Org Goal Title'));
+      assert.ok(visibleText(drawer).includes('src/t3org.rs'), 'detail drawer must show linked lease');
+    }
     assert.deepEqual(ui.getErrors(), []);
   } finally {
     await fleet.stopAll();

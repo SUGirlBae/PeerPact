@@ -198,6 +198,8 @@ export function resolveBinary(name) {
   if (hasDebug) return debugBin;
   if (hasRelease) return releaseBin;
 
+  const currentHomeBin = path.join(os.homedir(), '.local', 'bin', exe);
+  if (existsSync(currentHomeBin)) return currentHomeBin;
   const localBin = path.join('/home/antigravity/.local/bin', exe);
   if (existsSync(localBin)) return localBin;
 
@@ -207,7 +209,7 @@ export function resolveBinary(name) {
     if (existsSync(candidate)) return candidate;
   }
 
-  throw new Error(`Unable to locate ${name} binary (checked ${envKey}, target/{debug,release}, /home/antigravity/.local/bin, PATH)`);
+  throw new Error(`Unable to locate ${name} binary (checked ${envKey}, target/{debug,release}, ~/.local/bin, /home/antigravity/.local/bin, PATH)`);
 }
 
 export function resolveNodeBinary() {

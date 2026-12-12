@@ -2,7 +2,6 @@
 // Pure composition over lib/harness.mjs: no mocks of PeerPact node, crypto, store, sync, MCP, hooks or PeerUI logic.
 
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -12,7 +11,6 @@ import {
   evalPeerUiFrontend,
   isHarnessElementVisible,
   pairTwoNodes,
-  rawHttp,
   runHookScript,
   startNode,
   startPeerUiHttpServer,
@@ -188,56 +186,6 @@ export function runWaitEvent(node, args, stdin, { env = null, script = 'wait-eve
 
 export function isAllowResult(json) {
   return (json && Object.keys(json).length === 0) || json?.decision === 'allow';
-}
-
-/**
- * Serve `source`'s real /v1/deck (with a real lease held by `source`) from the point of view of `perspective`:
- * Bearer auth is checked against the perspective node's control.token, everything is forwarded to the real
- * source node, and only deck identity fields are relabelled so source-held leases appear peer-held.
- */
-export async function startPerspectiveDeckProxy({ source, perspective }) {
-  const server = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', async () => {
-      if (req.headers.authorization !== `Bearer ${perspective.token}`) {
-        res.writeHead(401, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
-        return;
-      }
-      try {
-        const body = Buffer.concat(chunks).toString('utf8');
-        const upstream = await rawHttp(source.baseUrl, req.method || 'GET', req.url || '/', {
-          headers: { authorization: `Bearer ${source.token}` },
-          ...(body ? { body } : {}),
-        });
-        let text = upstream.text;
-        if ((req.url || '').startsWith('/v1/deck') && upstream.json?.data) {
-          const relabelled = JSON.parse(JSON.stringify(upstream.json));
-          relabelled.data.device_fp = perspective.deviceFp;
-          if (relabelled.data.local_node) relabelled.data.local_node.fingerprint = perspective.deviceFp;
-          text = JSON.stringify(relabelled);
-        }
-        res.writeHead(upstream.status, { 'content-type': 'application/json' });
-        res.end(text);
-      } catch (err) {
-        res.writeHead(502, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: String(err) }));
-      }
-    });
-  });
-  await new Promise((resolve, reject) => {
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  const port = server.address().port;
-  return {
-    port,
-    close: () => new Promise((resolve) => {
-      server.closeAllConnections?.();
-      server.close(() => resolve());
-    }),
-  };
 }
 
 // ---------------------------------------------------------------------------
