@@ -49,6 +49,9 @@
         <button type="button" role="tab" id="tabbtn-peers" class="tab" data-tab="peers" aria-selected="false">
           Peers &amp; Leases <span id="count-peers" class="tab-count">0</span>
         </button>
+        <button type="button" role="tab" id="tabbtn-graph" class="tab" data-tab="graph" aria-selected="false">
+          Graph <span id="count-graph" class="tab-count">0</span>
+        </button>
         <button type="button" role="tab" id="tabbtn-board" class="tab" data-tab="board" aria-selected="false">
           Board <span id="count-board" class="tab-count">0</span>
         </button>
@@ -106,11 +109,77 @@
       </section>
 
       <section id="tab-peers" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-peers">
+        <h2 class="section-title">Local Machine</h2>
+        <div id="local-node-card" class="stack"></div>
+
         <h2 class="section-title">Peers</h2>
+        <p class="hint">Member tags: authoritative <span class="tag-pill kind-custom">self</span> tags come from the peer; <span class="tag-pill kind-custom local">local</span> tags are your own coordinator annotations. Allowed: a-z, 0-9, _ : - (max 16 tags, 32 chars each).</p>
+
         <div id="peers-list" class="stack"></div>
 
         <h2 class="section-title">Active File Leases</h2>
         <div id="leases-list" class="stack"></div>
+      </section>
+
+      <section id="tab-graph" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-graph">
+        <div class="graph-toolbar">
+          <div class="seg" role="group" aria-label="Graph view">
+            <button type="button" id="graph-view-comms" class="seg-btn active" data-view="comms" aria-pressed="true" title="Network and communication graph">Comms</button>
+            <button type="button" id="graph-view-hive" class="seg-btn" data-view="org" aria-pressed="false" title="Organization and workflow hive">Org / Hive</button>
+          </div>
+          <span id="graph-stats" class="meta-text">0 nodes · 0 edges</span>
+        </div>
+
+        <div id="graph-comms-view" class="graph-view">
+          <div class="graph-filters" role="group" aria-label="Edge filters">
+            <label class="toggle"><input type="checkbox" id="graph-toggle-at-all" data-filter="@all" checked><span>@all</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-tasks" data-filter="task" checked><span>Tasks</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-boost" data-filter="boost" checked><span>Boost</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-git" data-filter="git" checked><span>Git</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-links" data-filter="transport" checked><span>Links</span></label>
+          </div>
+          <div id="graph-comms-canvas" class="graph-canvas" aria-label="Network and communication graph"></div>
+          <div class="replay-bar" role="group" aria-label="Timeline replay">
+            <button type="button" id="replay-start" class="ghost-btn sm" title="Jump to the first event">Start</button>
+            <button type="button" id="replay-back" class="ghost-btn sm" title="Step back one event">Back</button>
+            <button type="button" id="replay-play" class="primary-btn sm" title="Play or pause the replay">Play</button>
+            <button type="button" id="replay-fwd" class="ghost-btn sm" title="Step forward one event">Next</button>
+            <button type="button" id="replay-live" class="ghost-btn sm" title="Return to the live view">Live</button>
+            <select id="replay-speed" class="input sm" aria-label="Replay speed">
+              <option value="0.5">0.5x</option>
+              <option value="1" selected>1x</option>
+              <option value="2">2x</option>
+              <option value="4">4x</option>
+            </select>
+            <input id="replay-scrubber" class="scrubber" type="range" min="0" max="0" step="1" value="0" aria-label="Timeline replay scrubber">
+            <span id="replay-position" class="meta-text">live</span>
+          </div>
+          <div id="replay-caption" class="replay-caption meta-text">No flow events yet.</div>
+        </div>
+
+        <div id="graph-org-view" class="graph-view hidden">
+          <div class="graph-filters" role="group" aria-label="Group by">
+            <span class="field-label">Group by</span>
+            <div class="seg">
+              <button type="button" class="seg-btn active" data-group="team" aria-pressed="true">Team</button>
+              <button type="button" class="seg-btn" data-group="tag" aria-pressed="false">Tag</button>
+              <button type="button" class="seg-btn" data-group="channel" aria-pressed="false">Channel</button>
+              <button type="button" class="seg-btn" data-group="goal" aria-pressed="false">Goal</button>
+              <button type="button" class="seg-btn" data-group="workflow" aria-pressed="false">Workflow</button>
+            </div>
+          </div>
+          <div id="hive-groups" class="hive-groups"></div>
+        </div>
+
+        <aside id="graph-drawer" class="graph-drawer" aria-label="Details" tabindex="-1">
+          <div class="drawer-head">
+            <h3 id="drawer-title" class="drawer-title">Details</h3>
+            <button type="button" id="drawer-close" class="ghost-btn sm" title="Clear the selection">Close</button>
+          </div>
+          <div id="drawer-body" class="drawer-body">
+            <div class="empty-state">Select a node, group, task or lease to inspect it.</div>
+          </div>
+        </aside>
       </section>
 
       <section id="tab-board" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-board">
@@ -151,6 +220,7 @@
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
+  <script src="/hive.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

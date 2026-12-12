@@ -23,12 +23,18 @@ export function startPeerUiSidecar(options = {}) {
 
   app.page('/', () => toSdkResponse(handler.readAsset('/')));
   app.page('/index.html', () => toSdkResponse(handler.readAsset('/index.html')));
+  app.page('/hive.js', () => toSdkResponse(handler.readAsset('/hive.js')));
   app.page('/app.js', () => toSdkResponse(handler.readAsset('/app.js')));
   app.page('/styles.css', () => toSdkResponse(handler.readAsset('/styles.css')));
 
   app.api(
     '/api/state',
     async (data) => toSdkResponse(await handler.handleApi('GET', '/api/state', data, data)),
+    'GET',
+  );
+  app.api(
+    '/api/graph',
+    async (data) => toSdkResponse(await handler.handleApi('GET', '/api/graph', data, data)),
     'GET',
   );
 
@@ -38,6 +44,7 @@ export function startPeerUiSidecar(options = {}) {
     '/api/actions/kill-switch',
     '/api/actions/board-post',
     '/api/actions/workflow-run',
+    '/api/actions/member-tags',
   ]) {
     app.api(
       path,

@@ -10,6 +10,7 @@ const DEFAULT_ASSET_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 const STATIC_ASSETS = {
   '/': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
+  '/hive.js': { file: 'hive.js', contentType: 'application/javascript; charset=utf-8' },
   '/app.js': { file: 'app.js', contentType: 'application/javascript; charset=utf-8' },
   '/styles.css': { file: 'styles.css', contentType: 'text/css; charset=utf-8' },
 };
@@ -20,6 +21,7 @@ const ACTION_ROUTES = {
   '/api/actions/kill-switch': (client, data) => client.setKillSwitch(data),
   '/api/actions/board-post': (client, data) => client.postBoard(data),
   '/api/actions/workflow-run': (client, data) => client.runWorkflow(data),
+  '/api/actions/member-tags': (client, data) => client.updateMemberTags(data),
 };
 
 function jsonReply(status, body) {
@@ -68,6 +70,18 @@ export function createPeerUiHandler(options) {
       return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
     }
 
+    if (pathname === '/api/graph') {
+      if (upperMethod !== 'GET') {
+        return jsonReply(405, { ok: false, error: 'method_not_allowed' });
+      }
+      const result = await nodeClient.fetchGraph({
+        project_id: query?.project_id ?? data?.project_id,
+        window_ms: query?.window_ms ?? data?.window_ms,
+        limit: query?.limit ?? data?.limit,
+      });
+      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
+    }
+
     const action = ACTION_ROUTES[pathname];
     if (action) {
       if (upperMethod !== 'POST') {
@@ -90,7 +104,7 @@ export function createPeerUiHandler(options) {
       return readAsset(pathname);
     }
 
-    if (pathname === '/api/state' || ACTION_ROUTES[pathname]) {
+    if (pathname === '/api/state' || pathname === '/api/graph' || ACTION_ROUTES[pathname]) {
       let data = {};
       if (upperMethod === 'POST' && body) {
         if (typeof body === 'string') {

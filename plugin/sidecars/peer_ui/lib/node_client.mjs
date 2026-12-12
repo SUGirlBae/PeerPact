@@ -1,12 +1,60 @@
 // Node-side loopback HTTP client for the PeerPact local daemon (127.0.0.1:8787).
 // Reads `control.token` in Node via `control-token.mjs` and NEVER exposes it
 // to browser HTML, JS, or API responses.
+//
+// Standalone fallback: if the sidecar is bundled without `plugin/scripts/`,
+// the shared helper cannot be imported; an inline resolver with the exact same
+// precedence (explicit token > PEERPACT_CONTROL_TOKEN > <data_dir>/control.token)
+// takes over so member-tag edits and deck reads keep authenticating.
 
 import http from 'node:http';
-import {
-  resolveControlToken,
-  controlAuthHeaders,
-} from '../../../scripts/lib/control-token.mjs';
+import { readFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+function fallbackDataDir(env) {
+  const e = env && typeof env === 'object' ? env : process.env;
+  for (const key of ['PEERPACT_DATA_DIR', 'PEERPACT_HOME']) {
+    if (typeof e[key] === 'string' && e[key].trim() !== '') return e[key].trim();
+  }
+  const home = (typeof e.USERPROFILE === 'string' && e.USERPROFILE.trim() !== '' ? e.USERPROFILE.trim() : '')
+    || (typeof e.HOME === 'string' && e.HOME.trim() !== '' ? e.HOME.trim() : '')
+    || os.homedir();
+  return path.join(home, '.peerpact');
+}
+
+function fallbackResolveControlToken(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const env = opts.env !== undefined ? opts.env : process.env;
+  if (opts.token !== undefined) {
+    return opts.token === null ? null : (String(opts.token).trim() || null);
+  }
+  if (env && env.PEERPACT_CONTROL_TOKEN !== undefined) {
+    return env.PEERPACT_CONTROL_TOKEN === null ? null : (String(env.PEERPACT_CONTROL_TOKEN).trim() || null);
+  }
+  const dir = typeof opts.dataDir === 'string' && opts.dataDir.trim() !== ''
+    ? opts.dataDir.trim()
+    : fallbackDataDir(env);
+  try {
+    return readFileSync(path.join(dir, 'control.token'), 'utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function fallbackControlAuthHeaders(options = {}) {
+  const tok = fallbackResolveControlToken(options);
+  return tok ? { Authorization: `Bearer ${tok}` } : {};
+}
+
+let shared = null;
+try {
+  shared = await import('../../../scripts/lib/control-token.mjs');
+} catch {
+  shared = null;
+}
+const resolveControlToken = shared?.resolveControlToken ?? fallbackResolveControlToken;
+const controlAuthHeaders = shared?.controlAuthHeaders ?? fallbackControlAuthHeaders;
 
 export const DEFAULT_MCP_PORT = 8787;
 export const DEFAULT_TIMEOUT_MS = 5_000;
@@ -225,6 +273,66 @@ export function createNodeClient(options = {}) {
       const pid = nonEmptyString(projectId);
       const query = pid ? `?project_id=${encodeURIComponent(pid)}` : '';
       return requestJson('GET', `/v1/deck${query}`);
+    },
+
+    /**
+     * Fetch the swarm graph snapshot from `GET /v1/graph`.
+     *
+     * @param {{ project_id?: string, window_ms?: number | string, limit?: number | string }} [params]
+     */
+    fetchGraph(params = {}) {
+      const query = new URLSearchParams();
+      const pid = nonEmptyString(params?.project_id);
+      if (pid) query.set('project_id', pid);
+      const windowMs = Number(params?.window_ms);
+      if (Number.isInteger(windowMs) && windowMs > 0) query.set('window_ms', String(windowMs));
+      const limit = Number(params?.limit);
+      if (Number.isInteger(limit) && limit > 0) query.set('limit', String(limit));
+      const qs = query.toString();
+      return requestJson('GET', `/v1/graph${qs ? `?${qs}` : ''}`);
+    },
+
+    /**
+     * Update member tags through `POST /v1/members/tags`.
+     * Omitting `fingerprint` edits the local node (and syncs to peers); naming a
+     * paired peer edits only the local coordinator annotations for that peer.
+     *
+     * @param {{
+     *   project_id?: string,
+     *   fingerprint?: string,
+     *   tags?: string[],
+     *   add?: string[],
+     *   remove?: string[],
+     *   sync?: boolean,
+     * }} [params]
+     */
+    updateMemberTags(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const body = {};
+      const projectId = nonEmptyString(params?.project_id);
+      const fingerprint = nonEmptyString(params?.fingerprint);
+      if (projectId) body.project_id = projectId;
+      if (fingerprint) body.fingerprint = fingerprint;
+      let mutations = 0;
+      for (const key of ['tags', 'add', 'remove']) {
+        if (Array.isArray(params?.[key])) {
+          body[key] = params[key].map((t) => nonEmptyString(t)).filter(Boolean);
+          mutations += 1;
+        }
+      }
+      if (mutations === 0) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: {
+            ok: false,
+            error: 'invalid_request',
+            message: 'one of tags, add, or remove is required',
+          },
+        });
+      }
+      if (typeof params?.sync === 'boolean') body.sync = params.sync;
+      return requestJson('POST', '/v1/members/tags', body);
     },
 
     /**

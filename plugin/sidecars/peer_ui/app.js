@@ -113,6 +113,170 @@
     return payload;
   }
 
+  // ---- Member tags (F14) -------------------------------------------------
+
+  // Mirrors the node contract: lowercase, <= 32 chars, namespace colons allowed.
+  const TAG_PATTERN = /^[a-z0-9][a-z0-9_:-]{0,31}$/;
+  const MAX_MEMBER_TAGS = 16;
+
+  function normalizeTag(raw) {
+    const tag = String(raw ?? '').trim().replace(/^#/, '').toLowerCase();
+    return TAG_PATTERN.test(tag) ? tag : '';
+  }
+
+  function parseTagInput(text) {
+    const tags = [];
+    const invalid = [];
+    for (const part of String(text ?? '').split(/[\s,;]+/)) {
+      const raw = part.trim();
+      if (!raw) continue;
+      const tag = normalizeTag(raw);
+      if (!tag) invalid.push(raw);
+      else if (!tags.includes(tag)) tags.push(tag);
+    }
+    return { tags, invalid };
+  }
+
+  function cleanTagList(list) {
+    return (Array.isArray(list) ? list : []).map((t) => String(t ?? '').trim()).filter(Boolean);
+  }
+
+  /**
+   * Normalize a deck local_node / peer row into one member view model.
+   * Editable tags are the authoritative self tags for the local node and the
+   * local coordinator annotations for a paired peer.
+   */
+  function normalizeMember(source, isSelf, fallbackFp = '') {
+    const s = source && typeof source === 'object' ? source : {};
+    const fingerprint = String(s.fingerprint || fallbackFp || '');
+    const tags = cleanTagList(s.tags);
+    const selfTags = isSelf ? tags : cleanTagList(s.self_tags);
+    const localTags = isSelf ? [] : cleanTagList(s.local_tags);
+    return {
+      is_self: Boolean(isSelf),
+      fingerprint,
+      display_name: String(s.display_name || '') || fingerprint || 'node',
+      project_id: s.project_id ? String(s.project_id) : '',
+      github_username: s.github_username ? String(s.github_username) : '',
+      os_arch: s.os_arch ? String(s.os_arch) : '',
+      role: s.role ? String(s.role) : '',
+      trust_state: isSelf ? 'self' : String(s.trust_state || ''),
+      activity_state: String(s.activity_state || (s.online ? 'online' : (isSelf ? 'waiting' : 'offline'))),
+      transport_path: s.transport_path ? String(s.transport_path) : '',
+      transport_state: s.transport_state ? String(s.transport_state) : '',
+      endpoint: s.endpoint ? String(s.endpoint) : '',
+      channels: cleanTagList(s.channels),
+      last_seen_at: s.last_seen_at ?? null,
+      outbox_pending: Number(s.outbox_pending) || 0,
+      active_tasks_count: Number(s.active_tasks_count) || 0,
+      active_leases_count: Number(s.active_leases_count) || 0,
+      listening: s.listening === true,
+      workspace_root: s.workspace_root ? String(s.workspace_root) : '',
+      stalled: s.stalled === true,
+      tags,
+      self_tags: selfTags,
+      local_tags: localTags,
+      editable_tags: isSelf ? selfTags : localTags,
+    };
+  }
+
+  function baseName(path) {
+    const parts = String(path || '').split(/[\\/]+/).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : '';
+  }
+
+  function formatAgo(ms, now = Date.now()) {
+    const ts = Number(ms);
+    if (!Number.isFinite(ts) || ts <= 0) return 'never';
+    const sec = Math.floor(Math.max(0, now - ts) / 1000);
+    if (sec < 10) return 'just now';
+    if (sec < 60) return `${sec}s ago`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}m ago`;
+    const hr = Math.floor(min / 60);
+    if (hr < 48) return `${hr}h ago`;
+    return `${Math.floor(hr / 24)}d ago`;
+  }
+
+  /**
+   * Structured (non-editable) member pills: host, role/trust, channel, activity,
+   * last seen, outbox, and work counters. Custom tags are rendered separately.
+   */
+  function memberPills(member, now = Date.now()) {
+    const pills = [];
+    const push = (kind, text, title) => {
+      if (text) pills.push({ kind, text, title: title || kind });
+    };
+    push('host', member.is_self ? 'local' : 'remote', 'Machine location');
+    push('host', member.os_arch, 'OS / architecture');
+    push('host', member.github_username ? `@${member.github_username}` : '', 'GitHub username');
+    push('role', member.role, 'Role');
+    push('trust', member.trust_state, 'Trust state');
+    push('activity', member.activity_state, 'Activity');
+    if (member.stalled) push('activity', 'stalled', 'Assigned work is idle');
+    push('transport', member.transport_path || member.transport_state, 'Transport path');
+    push('transport', member.endpoint, 'Direct endpoint');
+    if (member.is_self) {
+      push('transport', member.listening ? 'listening' : '', 'Peer listener bound');
+      push('host', baseName(member.workspace_root) ? `ws:${baseName(member.workspace_root)}` : '', 'Bound workspace');
+    } else {
+      push('seen', `last seen ${formatAgo(member.last_seen_at, now)}`, 'Last seen');
+    }
+    for (const ch of member.channels) push('channel', `#${ch}`, 'Channel');
+    if (member.outbox_pending > 0) push('outbox', `outbox: ${member.outbox_pending} queued`, 'Unacked frames');
+    if (member.active_tasks_count > 0) {
+      push('work', `${member.active_tasks_count} task${member.active_tasks_count === 1 ? '' : 's'}`, 'Active tasks');
+    }
+    if (member.active_leases_count > 0) {
+      push('work', `${member.active_leases_count} lease${member.active_leases_count === 1 ? '' : 's'}`, 'Held file leases');
+    }
+    return pills;
+  }
+
+  /**
+   * Validate a tag edit and build the `POST /api/actions/member-tags` payload.
+   * `mode`: 'add' | 'set' | 'remove'.
+   */
+  function planTagEdit({ mode, member, input, projectId }) {
+    const editable = member.editable_tags || [];
+    const payload = {};
+    const pid = String(projectId || member.project_id || '').trim();
+    if (pid) payload.project_id = pid;
+    if (!member.is_self && member.fingerprint) payload.fingerprint = member.fingerprint;
+
+    if (mode === 'remove') {
+      const tag = normalizeTag(input);
+      if (!tag) return { ok: false, error: `Invalid tag: ${String(input ?? '')}` };
+      payload.remove = [tag];
+      return { ok: true, payload };
+    }
+
+    const parsed = parseTagInput(input);
+    if (parsed.invalid.length > 0) {
+      return {
+        ok: false,
+        error: `Invalid tag(s): ${parsed.invalid.join(', ')} (use a-z 0-9 _ : -, max 32 chars)`,
+      };
+    }
+    if (mode === 'add') {
+      if (parsed.tags.length === 0) return { ok: false, error: 'Enter at least one tag to add' };
+      const union = new Set([...editable, ...parsed.tags]);
+      if (union.size > MAX_MEMBER_TAGS) {
+        return { ok: false, error: `At most ${MAX_MEMBER_TAGS} tags per member` };
+      }
+      payload.add = parsed.tags;
+      return { ok: true, payload };
+    }
+    if (mode === 'set') {
+      if (parsed.tags.length > MAX_MEMBER_TAGS) {
+        return { ok: false, error: `At most ${MAX_MEMBER_TAGS} tags per member` };
+      }
+      payload.tags = parsed.tags;
+      return { ok: true, payload };
+    }
+    return { ok: false, error: `Unknown tag edit mode: ${String(mode)}` };
+  }
+
   const logicApi = {
     canPauseTask,
     canResumeTask,
@@ -121,6 +285,12 @@
     orderNodesByDag,
     extractBoardText,
     unwrapDeck,
+    normalizeTag,
+    parseTagInput,
+    normalizeMember,
+    memberPills,
+    planTagEdit,
+    formatAgo,
   };
   if (typeof globalThis !== 'undefined') {
     globalThis.__PEER_UI_LOGIC__ = logicApi;
@@ -141,9 +311,13 @@
     tab: 'tasks',
     projectFilter: '',
     deck: null,
+    graph: null,
     pollTimer: 0,
     inFlight: false,
     toastTimer: 0,
+    tagDrafts: new Map(),
+    membersSig: '',
+    hive: null,
   };
 
   function syncScheme() {
@@ -408,37 +582,191 @@
     }
   }
 
-  function renderPeersAndLeases(deck) {
+  function currentProjectId() {
+    return uiState.projectFilter.trim() || String(uiState.deck?.project_id || '');
+  }
+
+  async function submitTagEdit(member, mode, input) {
+    const plan = planTagEdit({
+      mode,
+      member,
+      input,
+      projectId: member.project_id || currentProjectId(),
+    });
+    if (!plan.ok) {
+      showToast(plan.error);
+      return false;
+    }
+    const res = await apiPost('/api/actions/member-tags', plan.payload);
+    if (!res.ok) {
+      showToast(`Tag update failed: ${formatErrorReply(res)}`);
+      return false;
+    }
+    uiState.tagDrafts.delete(member.fingerprint);
+    uiState.membersSig = '';
+    const count = Array.isArray(res.body?.data?.tags) ? res.body.data.tags.length : null;
+    showToast(count === null ? 'Member tags updated' : `Member tags updated (${count} total)`);
+    await refreshDeck();
+    return true;
+  }
+
+  function buildTagPill(tag, member, kind, removable) {
+    const pillEl = el('span', `tag-pill kind-custom ${kind}`);
+    pillEl.appendChild(el('span', 'tag-text', tag));
+    pillEl.title = kind === 'local' ? 'Local coordinator tag' : 'Self-declared tag';
+    if (removable) {
+      const btn = el('button', 'tag-remove', '\u00d7');
+      btn.type = 'button';
+      btn.setAttribute('aria-label', `Remove tag ${tag}`);
+      btn.title = `Remove tag ${tag}`;
+      btn.dataset.action = 'remove-tag';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        const ok = await submitTagEdit(member, 'remove', tag);
+        if (!ok) btn.disabled = false;
+      });
+      pillEl.appendChild(btn);
+    }
+    return pillEl;
+  }
+
+  function buildTagEditor(member) {
+    const form = el('form', 'tag-editor');
+    form.setAttribute('data-fp', member.fingerprint);
+    const input = el('input', 'input sm mono');
+    input.type = 'text';
+    input.name = 'member-tags';
+    input.id = `tag-input-${member.fingerprint.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    input.placeholder = member.is_self ? 'tags, e.g. team:core gpu' : 'annotate peer, e.g. worker:gpu';
+    input.setAttribute('autocomplete', 'off');
+    input.setAttribute('aria-label', `Edit member tags for ${member.display_name}`);
+    input.value = uiState.tagDrafts.get(member.fingerprint) || '';
+    input.addEventListener('input', () => {
+      uiState.tagDrafts.set(member.fingerprint, input.value);
+    });
+
+    const addBtn = el('button', 'ghost-btn sm', 'Add tag');
+    addBtn.type = 'submit';
+    addBtn.dataset.action = 'add-tag';
+    addBtn.title = 'Add the listed tags';
+
+    const setBtn = el('button', 'ghost-btn sm', 'Set tags');
+    setBtn.type = 'button';
+    setBtn.dataset.action = 'set-tags';
+    setBtn.title = 'Replace all editable tags with the listed tags';
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      addBtn.disabled = true;
+      await submitTagEdit(member, 'add', input.value);
+      addBtn.disabled = false;
+    });
+    setBtn.addEventListener('click', async () => {
+      if (!input.value.trim()) {
+        showToast('Enter the tags to set, or use \u00d7 on a tag to remove it');
+        return;
+      }
+      setBtn.disabled = true;
+      await submitTagEdit(member, 'set', input.value);
+      setBtn.disabled = false;
+    });
+
+    form.appendChild(input);
+    form.appendChild(addBtn);
+    form.appendChild(setBtn);
+    return form;
+  }
+
+  function buildMemberCard(member) {
+    const card = el('article', `card member-card ${member.is_self ? 'local-card' : 'peer-card'}`);
+    card.setAttribute('data-fp', member.fingerprint);
+
+    const head = el('div', 'card-head');
+    head.appendChild(el('div', 'card-title', member.display_name));
+    head.appendChild(el('span', `badge ${member.activity_state}`, member.activity_state));
+    card.appendChild(head);
+
+    const meta = el('div', 'card-meta');
+    if (member.fingerprint) meta.appendChild(el('span', 'mono', member.fingerprint));
+    if (member.project_id) meta.appendChild(el('span', '', `project:${member.project_id}`));
+    card.appendChild(meta);
+
+    const pillRow = el('div', 'pill-row');
+    for (const p of memberPills(member)) {
+      const node = el('span', `tag-pill kind-${p.kind}`, p.text);
+      node.title = p.title;
+      pillRow.appendChild(node);
+    }
+    card.appendChild(pillRow);
+
+    const tagRow = el('div', 'tag-row');
+    tagRow.appendChild(el('span', 'field-label', 'Tags'));
+    let shown = 0;
+    if (member.is_self) {
+      for (const tag of member.self_tags) {
+        tagRow.appendChild(buildTagPill(tag, member, 'self', true));
+        shown += 1;
+      }
+    } else {
+      for (const tag of member.self_tags) {
+        tagRow.appendChild(buildTagPill(tag, member, 'self', false));
+        shown += 1;
+      }
+      for (const tag of member.local_tags) {
+        if (member.self_tags.includes(tag)) continue;
+        tagRow.appendChild(buildTagPill(tag, member, 'local', true));
+        shown += 1;
+      }
+    }
+    if (shown === 0) tagRow.appendChild(el('span', 'meta-text', 'no tags'));
+    card.appendChild(tagRow);
+
+    card.appendChild(buildTagEditor(member));
+    return card;
+  }
+
+  function renderMembers(deck) {
+    const localContainer = $('local-node-card');
     const peersContainer = $('peers-list');
-    const leasesContainer = $('leases-list');
     const peers = Array.isArray(deck?.peers) ? deck.peers : [];
-    const leases = Array.isArray(deck?.leases) ? deck.leases : [];
     $('count-peers').textContent = String(peers.length);
 
-    if (peers.length === 0) {
+    let local = null;
+    if (deck?.local_node && typeof deck.local_node === 'object') {
+      local = normalizeMember(deck.local_node, true, deck.device_fp);
+    } else if (deck?.device_fp) {
+      local = normalizeMember({ display_name: 'This machine' }, true, deck.device_fp);
+    }
+    const members = peers.map((p) => normalizeMember(p, false));
+
+    // Keep the user's in-progress tag edit: skip a repaint while an input in
+    // the Peers tab has focus, and skip identical repaints entirely.
+    const panel = $('tab-peers');
+    const focused = document.activeElement;
+    if (panel && focused && focused.tagName === 'INPUT' && panel.contains(focused)) return;
+    const sig = JSON.stringify([local, members, Math.floor(Date.now() / 30000)]);
+    if (sig === uiState.membersSig) return;
+    uiState.membersSig = sig;
+
+    if (local) {
+      localContainer.replaceChildren(buildMemberCard(local));
+    } else {
+      renderEmpty(localContainer, 'Local node identity unavailable.');
+    }
+
+    if (members.length === 0) {
       renderEmpty(peersContainer, 'No paired peers yet.');
     } else {
       const frag = document.createDocumentFragment();
-      for (const peer of peers) {
-        const card = el('article', 'card');
-        const head = el('div', 'card-head');
-        const name = peer.display_name || peer.fingerprint || 'Peer';
-        head.appendChild(el('div', 'card-title', name));
-        const activity = peer.activity_state || (peer.online ? 'online' : 'offline');
-        head.appendChild(el('span', `badge ${activity}`, activity));
-        card.appendChild(head);
-
-        const meta = el('div', 'card-meta');
-        if (peer.fingerprint) meta.appendChild(el('span', 'mono', peer.fingerprint));
-        if (peer.role) meta.appendChild(el('span', '', peer.role));
-        if (peer.trust_state) meta.appendChild(el('span', '', peer.trust_state));
-        if (peer.project_id) meta.appendChild(el('span', '', `project:${peer.project_id}`));
-        if (peer.github_username) meta.appendChild(el('span', '', `@${peer.github_username}`));
-        card.appendChild(meta);
-        frag.appendChild(card);
-      }
+      for (const member of members) frag.appendChild(buildMemberCard(member));
       peersContainer.replaceChildren(frag);
     }
+  }
+
+  function renderPeersAndLeases(deck) {
+    const leasesContainer = $('leases-list');
+    const leases = Array.isArray(deck?.leases) ? deck.leases : [];
+    renderMembers(deck);
 
     if (leases.length === 0) {
       renderEmpty(leasesContainer, 'No active file leases.');
@@ -505,7 +833,7 @@
     }
   }
 
-  function renderDeck(deck) {
+  function renderDeck(deck, graphSnapshot = null) {
     uiState.deck = deck;
     $('device-fp').textContent = deck?.device_fp || '---';
     const transportEl = $('transport-state');
@@ -529,6 +857,35 @@
     renderWorkflowsAndGoals(deck);
     renderPeersAndLeases(deck);
     renderBoardAndAudit(deck);
+    renderGraphTab(deck, graphSnapshot);
+  }
+
+  function renderGraphTab(deck, graphSnapshot) {
+    const graph = graphSnapshot || deck?.graph;
+    const nodeCount = Array.isArray(graph?.nodes)
+      ? graph.nodes.length
+      : (Array.isArray(deck?.peers) ? deck.peers.length + 1 : 0);
+    $('count-graph').textContent = String(nodeCount);
+    if (!uiState.hive) return;
+    try {
+      uiState.hive.update(deck, graphSnapshot);
+    } catch (err) {
+      console.error('[peer_ui] graph render failed:', err);
+      showToast(`Graph render failed: ${err?.message || err}`);
+    }
+  }
+
+  async function fetchGraphSnapshot() {
+    try {
+      const pid = uiState.projectFilter.trim();
+      const query = `?limit=500${pid ? `&project_id=${encodeURIComponent(pid)}` : ''}`;
+      const reply = await apiGet(`/api/graph${query}`);
+      if (!reply.ok) return null;
+      const graph = unwrapDeck(reply.body);
+      return graph && Array.isArray(graph.nodes) ? graph : null;
+    } catch {
+      return null;
+    }
   }
 
   async function refreshDeck() {
@@ -551,7 +908,11 @@
       setErrorBanner('');
       setLiveStatus('ok', 'Live');
       const deck = unwrapDeck(reply.body);
-      if (deck) renderDeck(deck);
+      if (deck) {
+        const graphSnapshot = uiState.tab === 'graph' ? await fetchGraphSnapshot() : null;
+        uiState.graph = graphSnapshot;
+        renderDeck(deck, graphSnapshot);
+      }
     } catch (err) {
       setLiveStatus('stale', 'Offline');
       setErrorBanner(`Deck refresh failed: ${err?.message || err}`);
@@ -569,6 +930,14 @@
     }
     for (const panel of document.querySelectorAll('.tab-body')) {
       panel.classList.toggle('active', panel.id === `tab-${tabName}`);
+    }
+    if (tabName === 'graph' && uiState.hive) {
+      try {
+        uiState.hive.refresh();
+      } catch (err) {
+        console.error('[peer_ui] graph refresh failed:', err);
+      }
+      void refreshDeck();
     }
   }
 
@@ -650,6 +1019,10 @@
       if (!document.hidden) await refreshDeck();
       schedulePoll();
     }, POLL_MS);
+  }
+
+  if (globalThis.PeerHive && typeof globalThis.PeerHive.mount === 'function') {
+    uiState.hive = globalThis.PeerHive.mount({ isActive: () => uiState.tab === 'graph' });
   }
 
   void refreshDeck();
