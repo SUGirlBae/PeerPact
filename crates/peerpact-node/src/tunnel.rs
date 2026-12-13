@@ -1352,10 +1352,15 @@ async fn spawn_cloudflared_named(
 
         let mut guard = ChildGuard::new(child);
         let deadline = Instant::now() + Duration::from_millis(settle_ms);
-        while Instant::now() < deadline {
+        loop {
             match guard.try_wait() {
                 Ok(Some(status)) => {
-                    std::thread::sleep(Duration::from_millis(25));
+                    for _ in 0..10 {
+                        if !lines.lock().map(|q| q.is_empty()).unwrap_or(false) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     let tail = lines.lock().ok().map(|q| join_tail(&q)).unwrap_or_default();
                     let redacted = redact_opt_secret(&tail, Some(&token));
                     remove_pid_file(&data_dir);
@@ -1365,7 +1370,12 @@ async fn spawn_cloudflared_named(
                         format!("named cloudflared exited prematurely ({status}): {redacted}")
                     }));
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
                 Err(err) => {
                     remove_pid_file(&data_dir);
                     return Err(TunnelError::ProcessFailed(format!(

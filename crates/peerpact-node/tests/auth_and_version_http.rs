@@ -116,7 +116,7 @@ async fn auth_export_auto_injects_active_tunnel_and_import_validates_strictly() 
     let mock_cf = dir.path().join("mock-cf.sh");
     std::fs::write(
         &mock_cf,
-        "#!/usr/bin/env bash\necho 'INF | https://auth-inject-99.trycloudflare.com |' >&2\nsleep 30\n",
+        "#!/bin/sh\necho 'INF | https://auth-inject-99.trycloudflare.com |' >&2\nexec sleep 30\n",
     )
     .unwrap();
     {

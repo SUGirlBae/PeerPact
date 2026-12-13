@@ -197,24 +197,24 @@ async fn cloudflare_quick_and_named_lifecycle_and_token_redaction() {
         dir.path(),
         "mock-cloudflared.sh",
         &format!(
-            r#"#!/usr/bin/env bash
-set -euo pipefail
-echo "$@" > "{args_log}"
-echo "${{TUNNEL_TOKEN:-}}" > "{env_tok_log}"
-if [[ "${{1:-}}" == "tunnel" && "${{2:-}}" == "--no-autoupdate" && "${{3:-}}" == "--url" ]]; then
-  if [[ "${{MOCK_CF_FAIL_QUICK:-0}}" == "1" ]]; then
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" > "{args_log}"
+printf '%s\n' "${{TUNNEL_TOKEN:-}}" > "{env_tok_log}"
+if [ "${{1:-}}" = "tunnel" ] && [ "${{2:-}}" = "--no-autoupdate" ] && [ "${{3:-}}" = "--url" ]; then
+  if [ "${{MOCK_CF_FAIL_QUICK:-0}}" = "1" ]; then
     echo "quick boot failed" >&2
     exit 2
   fi
   echo "2026-12-13T00:00:00Z INF +-----------------------------------+" >&2
   echo "2026-12-13T00:00:00Z INF |  https://mock-peer-123.trycloudflare.com  |" >&2
-  sleep 30
-elif [[ "${{1:-}}" == "tunnel" && "${{2:-}}" == "--no-autoupdate" && "${{3:-}}" == "run" ]]; then
-  if [[ "${{MOCK_CF_FAIL_NAMED:-0}}" == "1" ]]; then
+  exec sleep 30
+elif [ "${{1:-}}" = "tunnel" ] && [ "${{2:-}}" = "--no-autoupdate" ] && [ "${{3:-}}" = "run" ]; then
+  if [ "${{MOCK_CF_FAIL_NAMED:-0}}" = "1" ]; then
     echo "named error for token ${{TUNNEL_TOKEN:-}}" >&2
     exit 3
   fi
-  sleep 30
+  exec sleep 30
 fi
 exit 1
 "#,
@@ -230,7 +230,7 @@ exit 1
         ),
         ("PEERPACT_TUNNEL_SKIP_PUBLIC_PROBE", Some("1")),
         ("PEERPACT_TUNNEL_START_TIMEOUT_MS", Some("3000")),
-        ("PEERPACT_TUNNEL_NAMED_SETTLE_MS", Some("120")),
+        ("PEERPACT_TUNNEL_NAMED_SETTLE_MS", Some("1000")),
     ]);
 
     let tok = "ctrl-tok-cf";
