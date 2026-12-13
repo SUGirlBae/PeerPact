@@ -32,6 +32,10 @@
           <input id="project-filter" type="text" class="input sm" placeholder="All projects" autocomplete="off">
         </label>
         <span id="events-summary" class="meta-text">0 pending · 0 dropped</span>
+        <label class="toggle" title="Node-controlled automatic context handoff when a worker stops">
+          <input id="auto-handoff-toggle" type="checkbox" checked>
+          <span>Auto-handoff on stop</span>
+        </label>
       </div>
 
       <div id="kill-banner" class="banner error hidden" role="alert">
@@ -49,8 +53,17 @@
         <button type="button" role="tab" id="tabbtn-peers" class="tab" data-tab="peers" aria-selected="false">
           Peers &amp; Leases <span id="count-peers" class="tab-count">0</span>
         </button>
+        <button type="button" role="tab" id="tabbtn-graph" class="tab" data-tab="graph" aria-selected="false">
+          Graph <span id="count-graph" class="tab-count">0</span>
+        </button>
         <button type="button" role="tab" id="tabbtn-board" class="tab" data-tab="board" aria-selected="false">
           Board <span id="count-board" class="tab-count">0</span>
+        </button>
+        <button type="button" role="tab" id="tabbtn-connect" class="tab" data-tab="connect" aria-selected="false">
+          Connect <span id="connect-tunnel-badge" class="tab-count hidden">live</span>
+        </button>
+        <button type="button" role="tab" id="tabbtn-updates" class="tab" data-tab="updates" aria-selected="false">
+          Updates <span id="updates-badge" class="tab-badge hidden" aria-label="Update available">1</span>
         </button>
       </nav>
     </header>
@@ -61,6 +74,7 @@
       </section>
 
       <section id="tab-workflow" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-workflow">
+        <div id="workflow-overview" aria-live="polite"></div>
         <div class="panel">
           <h2 class="section-title">Run Workflow</h2>
           <form id="workflow-form" class="form-grid">
@@ -92,6 +106,15 @@
                 <input id="wf-channel" type="text" class="input" placeholder="general">
               </label>
             </div>
+            <div class="form-row">
+              <label class="field"><span class="field-label">Roles (comma-separated)</span><input id="wf-roles" type="text" class="input" placeholder="author, reviewer"></label>
+              <label class="field"><span class="field-label">Groups (comma-separated)</span><input id="wf-groups" type="text" class="input" placeholder="core, tests"></label>
+            </div>
+            <div class="form-row">
+              <label class="field"><span class="field-label">Coordinator role</span><input id="wf-coordinator-role" type="text" class="input" placeholder="coordinator"></label>
+              <label class="field"><span class="field-label">Sharded prefix</span><input id="wf-sharded-prefix" type="text" class="input" placeholder="worker"></label>
+            </div>
+            <label class="toggle"><input id="wf-verify-gate" type="checkbox" checked><span>Require verification gate</span></label>
             <div class="form-actions">
               <button type="submit" class="primary-btn">Start Workflow</button>
             </div>
@@ -106,11 +129,132 @@
       </section>
 
       <section id="tab-peers" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-peers">
+        <h2 class="section-title">Local Machine</h2>
+        <div id="local-node-card" class="stack"></div>
+
         <h2 class="section-title">Peers</h2>
+        <p class="hint">Member tags: authoritative <span class="tag-pill kind-custom">self</span> tags come from the peer; <span class="tag-pill kind-custom local">local</span> tags are your own coordinator annotations. Allowed: a-z, 0-9, _ : - (max 16 tags, 32 chars each).</p>
+
         <div id="peers-list" class="stack"></div>
 
         <h2 class="section-title">Active File Leases</h2>
         <div id="leases-list" class="stack"></div>
+      </section>
+
+      <section id="tab-graph" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-graph">
+        <div class="graph-toolbar">
+          <div class="seg" role="group" aria-label="Graph view">
+            <button type="button" id="graph-view-comms" class="seg-btn active" data-view="comms" aria-pressed="true" title="Network and communication graph">Comms</button>
+            <button type="button" id="graph-view-hive" class="seg-btn" data-view="org" aria-pressed="false" title="Organization and workflow hive">Org / Hive</button>
+            <button type="button" id="graph-view-overview" class="seg-btn" data-view="overview" aria-pressed="false" title="Swarm overview">Overview</button>
+            <button type="button" id="graph-view-plan" class="seg-btn" data-view="plan" aria-pressed="false" title="Goals, workflows and task plan">Plan</button>
+            <button type="button" id="graph-view-members" class="seg-btn" data-view="members" aria-pressed="false" title="Swarm members and AI models">Members</button>
+            <button type="button" id="graph-view-projects" class="seg-btn" data-view="projects" aria-pressed="false" title="Workspace projects">Projects</button>
+            <button type="button" id="graph-view-conversations" class="seg-btn" data-view="conversations" aria-pressed="false" title="Node-to-node flows and channel conversations">Conversations</button>
+          </div>
+          <span id="graph-stats" class="meta-text">0 nodes · 0 edges</span>
+        </div>
+
+        <form id="node-profile-form" class="node-profile-bar" aria-label="Local node AI model">
+          <label class="field-inline">
+            <span class="field-label">My AI Model</span>
+            <input id="node-profile-model" type="text" class="input sm mono" placeholder="e.g. claude-sonnet-4" maxlength="128" autocomplete="off">
+          </label>
+          <label class="field-inline">
+            <span class="field-label">Provider</span>
+            <input id="node-profile-provider" type="text" class="input sm" placeholder="anthropic" maxlength="128" autocomplete="off">
+          </label>
+          <label class="field-inline">
+            <span class="field-label">Adapter</span>
+            <input id="node-profile-adapter" type="text" class="input sm" placeholder="antigravity" maxlength="128" autocomplete="off">
+          </label>
+          <button id="node-profile-save" type="submit" class="ghost-btn sm">Set Model</button>
+        </form>
+
+        <div id="graph-comms-view" class="graph-view">
+          <div class="graph-filters" role="group" aria-label="Edge filters">
+            <label class="toggle"><input type="checkbox" id="graph-toggle-at-all" data-filter="@all" checked><span>@all</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-tasks" data-filter="task" checked><span>Tasks</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-boost" data-filter="boost" checked><span>Boost</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-git" data-filter="git" checked><span>Git</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-links" data-filter="transport" checked><span>Links</span></label>
+          </div>
+          <div id="graph-comms-canvas" class="graph-canvas" aria-label="Network and communication graph"></div>
+          <div class="replay-bar" role="group" aria-label="Timeline replay">
+            <button type="button" id="replay-start" class="ghost-btn sm" title="Jump to the first event">Start</button>
+            <button type="button" id="replay-back" class="ghost-btn sm" title="Step back one event">Back</button>
+            <button type="button" id="replay-play" class="primary-btn sm" title="Play or pause the replay">Play</button>
+            <button type="button" id="replay-fwd" class="ghost-btn sm" title="Step forward one event">Next</button>
+            <button type="button" id="replay-live" class="ghost-btn sm" title="Return to the live view">Live</button>
+            <select id="replay-speed" class="input sm" aria-label="Replay speed">
+              <option value="0.5">0.5x</option>
+              <option value="1" selected>1x</option>
+              <option value="2">2x</option>
+              <option value="4">4x</option>
+            </select>
+            <input id="replay-scrubber" class="scrubber" type="range" min="0" max="0" step="1" value="0" aria-label="Timeline replay scrubber">
+            <span id="replay-position" class="meta-text">live</span>
+          </div>
+          <div id="replay-caption" class="replay-caption meta-text">No flow events yet.</div>
+        </div>
+
+        <div id="graph-org-view" class="graph-view hidden">
+          <div class="graph-filters" role="group" aria-label="Group by">
+            <span class="field-label">Group by</span>
+            <div class="seg">
+              <button type="button" class="seg-btn active" data-group="team" aria-pressed="true">Team</button>
+              <button type="button" class="seg-btn" data-group="tag" aria-pressed="false">Tag</button>
+              <button type="button" class="seg-btn" data-group="channel" aria-pressed="false">Channel</button>
+              <button type="button" class="seg-btn" data-group="goal" aria-pressed="false">Goal</button>
+              <button type="button" class="seg-btn" data-group="workflow" aria-pressed="false">Workflow</button>
+            </div>
+          </div>
+          <div id="hive-groups" class="hive-groups"></div>
+        </div>
+
+        <div id="graph-overview-view" class="graph-view hidden">
+          <div id="swarm-overview-content" class="stack"></div>
+        </div>
+
+        <div id="graph-plan-view" class="graph-view hidden">
+          <div id="swarm-plan-content" class="stack"></div>
+        </div>
+
+        <div id="graph-members-view" class="graph-view hidden">
+          <div id="swarm-members-content" class="stack"></div>
+        </div>
+
+        <div id="graph-projects-view" class="graph-view hidden">
+          <div id="swarm-projects-content" class="stack"></div>
+        </div>
+
+        <div id="graph-conversations-view" class="graph-view hidden">
+          <div class="graph-filters" role="group" aria-label="Conversation filters">
+            <label class="field-inline">
+              <span class="field-label">Node</span>
+              <select id="conv-filter-node" class="input sm">
+                <option value="">All nodes</option>
+              </select>
+            </label>
+            <label class="field-inline">
+              <span class="field-label">Channel</span>
+              <select id="conv-filter-channel" class="input sm">
+                <option value="">All channels</option>
+              </select>
+            </label>
+          </div>
+          <div id="swarm-conversations-content" class="stack"></div>
+        </div>
+
+        <aside id="graph-drawer" class="graph-drawer" aria-label="Details" tabindex="-1">
+          <div class="drawer-head">
+            <h3 id="drawer-title" class="drawer-title">Details</h3>
+            <button type="button" id="drawer-close" class="ghost-btn sm" title="Clear the selection">Close</button>
+          </div>
+          <div id="drawer-body" class="drawer-body">
+            <div class="empty-state">Select a node, group, task or lease to inspect it.</div>
+          </div>
+        </aside>
       </section>
 
       <section id="tab-board" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-board">
@@ -147,10 +291,212 @@
         <h2 class="section-title">Recent Audit</h2>
         <div id="audit-list" class="stack"></div>
       </section>
+
+      <section id="tab-connect" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-connect">
+        <article class="panel" id="tunnel-card">
+          <div class="card-head">
+            <h2 class="section-title">External Tunnel Publishing</h2>
+            <span id="tunnel-status-pill" class="badge">stopped</span>
+          </div>
+          <div class="tunnel-url-row">
+            <span class="field-label">Public URL</span>
+            <code id="tunnel-effective-url" class="mono tunnel-url-text">Not active</code>
+            <button type="button" id="tunnel-copy-url-btn" class="ghost-btn sm" disabled>Copy URL</button>
+          </div>
+          <div id="tunnel-meta" class="card-meta"></div>
+          <div id="tunnel-error-banner" class="banner warning hidden" role="alert"></div>
+
+          <div class="graph-filters">
+            <span class="field-label">Provider</span>
+            <div class="seg" role="group" aria-label="Tunnel provider">
+              <button type="button" id="tunnel-provider-cf" class="seg-btn active" data-tunnel-provider="cloudflare" aria-pressed="true">Cloudflare Tunnel</button>
+              <button type="button" id="tunnel-provider-ts" class="seg-btn" data-tunnel-provider="tailscale" aria-pressed="false">Tailscale</button>
+            </div>
+          </div>
+
+          <form id="tunnel-cf-panel" class="form-grid">
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label">Cloudflare Mode</span>
+                <select id="tunnel-cf-mode" class="input">
+                  <option value="quick">Quick Tunnel (trycloudflare.com)</option>
+                  <option value="named">Named Tunnel (Static URL + Token)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">Static URL (optional in quick, required in named)</span>
+                <input id="tunnel-cf-static-url" type="url" class="input mono" placeholder="https://peerpact.example.com" autocomplete="off">
+              </label>
+            </div>
+            <div id="tunnel-cf-token-row" class="form-row hidden">
+              <label class="field">
+                <span class="field-label">Cloudflare Tunnel Token (passed via env, never echoed)</span>
+                <input id="tunnel-cf-token" type="password" class="input mono" placeholder="Paste Cloudflare tunnel token" autocomplete="off">
+              </label>
+            </div>
+            <label class="toggle">
+              <input id="tunnel-cf-autorestart" type="checkbox">
+              <span>Auto-restart tunnel on disconnect</span>
+            </label>
+            <div class="card-actions">
+              <button type="submit" id="tunnel-cf-start-btn" class="primary-btn">Start Cloudflare</button>
+              <button type="button" id="tunnel-stop-btn" class="danger-btn">Stop Tunnel</button>
+            </div>
+          </form>
+
+          <form id="tunnel-ts-panel" class="form-grid hidden">
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label">Tailscale Mode</span>
+                <select id="tunnel-ts-mode" class="input">
+                  <option value="funnel">Funnel (Public Internet)</option>
+                  <option value="serve">Serve (Tailnet Only)</option>
+                </select>
+              </label>
+              <label class="toggle">
+                <input id="tunnel-ts-autorestart" type="checkbox">
+                <span>Auto-restart tunnel on disconnect</span>
+              </label>
+            </div>
+            <div id="tunnel-ts-info" class="card-body">Run Check Tailscale to inspect daemon status and DNS name.</div>
+            <div class="card-actions">
+              <button type="button" id="tunnel-ts-check-btn" class="ghost-btn">Check Tailscale</button>
+              <button type="submit" id="tunnel-ts-start-btn" class="primary-btn">Start Tailscale</button>
+              <button type="button" id="tunnel-ts-stop-btn" class="danger-btn">Stop Tunnel</button>
+            </div>
+          </form>
+        </article>
+
+        <article class="panel" id="auth-export-card">
+          <div class="card-head">
+            <h2 class="section-title">Generate &amp; Copy peerpact-auth</h2>
+            <span id="auth-export-tunnel-badge" class="badge hidden"></span>
+          </div>
+          <form id="auth-export-form" class="form-grid">
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label">Format</span>
+                <select id="auth-export-format" class="input">
+                  <option value="md" selected>Markdown (.md)</option>
+                  <option value="txt">Text (.txt)</option>
+                  <option value="json">JSON (.json)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">TTL</span>
+                <select id="auth-export-ttl" class="input">
+                  <option value="3600">1 hour</option>
+                  <option value="86400" selected>24 hours</option>
+                  <option value="604800">7 days</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label">Display Name (optional)</span>
+                <input id="auth-export-name" type="text" class="input" placeholder="Local display name" autocomplete="off">
+              </label>
+              <label class="field">
+                <span class="field-label">Endpoint Override (optional)</span>
+                <input id="auth-export-endpoint" type="text" class="input mono" placeholder="host:8788" autocomplete="off">
+              </label>
+              <label class="field">
+                <span class="field-label">Project ID (optional)</span>
+                <input id="auth-export-project" type="text" class="input" placeholder="default" autocomplete="off">
+              </label>
+            </div>
+            <div class="card-actions">
+              <button type="submit" id="auth-export-btn" class="primary-btn">Generate peerpact-auth</button>
+              <button type="button" id="auth-export-copy-btn" class="ghost-btn" disabled>Copy to Clipboard</button>
+            </div>
+            <label class="field">
+              <span class="field-label">Signed peerpact-auth Card</span>
+              <textarea id="auth-export-output" class="input textarea mono" rows="5" readonly placeholder="Click Generate peerpact-auth to create a signed connection card..."></textarea>
+            </label>
+          </form>
+        </article>
+
+        <article class="panel" id="auth-import-card">
+          <h2 class="section-title">Paste Peer peerpact-auth to Connect</h2>
+          <form id="auth-import-form" class="form-grid">
+            <label class="field">
+              <span class="field-label">Peer Card (.md / .txt / .json)</span>
+              <textarea id="auth-import-input" class="input textarea mono" rows="5" placeholder="Paste peerpact-auth Markdown, txt, or JSON card..." required></textarea>
+            </label>
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label">Peer Role</span>
+                <select id="auth-import-role" class="input">
+                  <option value="observer" selected>observer</option>
+                  <option value="collaborator">collaborator</option>
+                  <option value="owner">owner</option>
+                </select>
+              </label>
+              <label class="toggle">
+                <input id="auth-import-accept" type="checkbox" checked>
+                <span>Queue pair handshake immediately</span>
+              </label>
+            </div>
+            <div class="card-actions">
+              <button type="submit" id="auth-import-btn" class="primary-btn">Connect &amp; Pair</button>
+            </div>
+          </form>
+          <div id="auth-import-result" class="card-body hidden"></div>
+        </article>
+      </section>
+
+      <section id="tab-updates" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-updates">
+        <article class="panel" id="version-summary-card">
+          <div class="card-head">
+            <h2 class="section-title">Version Summary</h2>
+            <span id="ver-status-pill" class="badge">checking</span>
+          </div>
+          <div class="version-grid">
+            <div><span class="field-label">Current Version</span><div id="ver-current" class="mono">---</div></div>
+            <div><span class="field-label">Latest Version</span><div id="ver-latest" class="mono">---</div></div>
+            <div><span class="field-label">Last Checked</span><div id="ver-checked-at" class="meta-text">never</div></div>
+            <div><span class="field-label">Release</span><div id="ver-release-link" class="meta-text">---</div></div>
+          </div>
+          <div id="ver-error-banner" class="banner warning hidden" role="alert"></div>
+          <div class="card-actions">
+            <button type="button" id="ver-check-btn" class="primary-btn">Check for Updates</button>
+          </div>
+        </article>
+
+        <article class="panel" id="update-action-card">
+          <h2 class="section-title">Plugin Update Mode</h2>
+          <form id="update-apply-form" class="form-grid">
+            <div class="update-modes" role="radiogroup" aria-label="Update mode">
+              <label class="toggle">
+                <input type="radio" name="update-mode" id="update-mode-incremental" value="incremental" checked>
+                <span>Incremental Update (additive, keeps custom files)</span>
+              </label>
+              <label class="toggle">
+                <input type="radio" name="update-mode" id="update-mode-clean" value="clean">
+                <span>Clean Reinstall (fresh plugin files, keeps data dir)</span>
+              </label>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="update-dry-run">
+              <span>Dry run preview (no files modified)</span>
+            </label>
+            <div class="card-actions">
+              <button type="submit" id="update-apply-btn" class="primary-btn">Apply Update</button>
+            </div>
+          </form>
+          <div id="update-result-log" class="stack"></div>
+        </article>
+
+        <article class="panel" id="changelog-card">
+          <h2 class="section-title">Changelog</h2>
+          <div id="changelog-viewer" class="changelog-viewer"></div>
+        </article>
+      </section>
     </main>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
+  <script src="/hive.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

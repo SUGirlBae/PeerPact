@@ -1,12 +1,60 @@
 // Node-side loopback HTTP client for the PeerPact local daemon (127.0.0.1:8787).
 // Reads `control.token` in Node via `control-token.mjs` and NEVER exposes it
 // to browser HTML, JS, or API responses.
+//
+// Standalone fallback: if the sidecar is bundled without `plugin/scripts/`,
+// the shared helper cannot be imported; an inline resolver with the exact same
+// precedence (explicit token > PEERPACT_CONTROL_TOKEN > <data_dir>/control.token)
+// takes over so member-tag edits and deck reads keep authenticating.
 
 import http from 'node:http';
-import {
-  resolveControlToken,
-  controlAuthHeaders,
-} from '../../../scripts/lib/control-token.mjs';
+import { readFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+function fallbackDataDir(env) {
+  const e = env && typeof env === 'object' ? env : process.env;
+  for (const key of ['PEERPACT_DATA_DIR', 'PEERPACT_HOME']) {
+    if (typeof e[key] === 'string' && e[key].trim() !== '') return e[key].trim();
+  }
+  const home = (typeof e.USERPROFILE === 'string' && e.USERPROFILE.trim() !== '' ? e.USERPROFILE.trim() : '')
+    || (typeof e.HOME === 'string' && e.HOME.trim() !== '' ? e.HOME.trim() : '')
+    || os.homedir();
+  return path.join(home, '.peerpact');
+}
+
+function fallbackResolveControlToken(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const env = opts.env !== undefined ? opts.env : process.env;
+  if (opts.token !== undefined) {
+    return opts.token === null ? null : (String(opts.token).trim() || null);
+  }
+  if (env && env.PEERPACT_CONTROL_TOKEN !== undefined) {
+    return env.PEERPACT_CONTROL_TOKEN === null ? null : (String(env.PEERPACT_CONTROL_TOKEN).trim() || null);
+  }
+  const dir = typeof opts.dataDir === 'string' && opts.dataDir.trim() !== ''
+    ? opts.dataDir.trim()
+    : fallbackDataDir(env);
+  try {
+    return readFileSync(path.join(dir, 'control.token'), 'utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function fallbackControlAuthHeaders(options = {}) {
+  const tok = fallbackResolveControlToken(options);
+  return tok ? { Authorization: `Bearer ${tok}` } : {};
+}
+
+let shared = null;
+try {
+  shared = await import('../../../scripts/lib/control-token.mjs');
+} catch {
+  shared = null;
+}
+const resolveControlToken = shared?.resolveControlToken ?? fallbackResolveControlToken;
+const controlAuthHeaders = shared?.controlAuthHeaders ?? fallbackControlAuthHeaders;
 
 export const DEFAULT_MCP_PORT = 8787;
 export const DEFAULT_TIMEOUT_MS = 5_000;
@@ -40,13 +88,13 @@ function parseBaseTarget(options = {}, env = process.env) {
     const basePath = parsed.pathname.replace(/\/+$/, '');
     return { host, port, basePath };
   }
-  const host = String(options.host || env.AI_COMM_HOST || '127.0.0.1').trim() || '127.0.0.1';
+  const host = String(options.host || env.PEERPACT_HOST || '127.0.0.1').trim() || '127.0.0.1';
   if (!ALLOWED_LOOPBACK_HOSTS.has(host)) {
     throw new Error(`Refusing non-loopback PeerPact node host: ${host}`);
   }
   const port = options.port !== undefined
     ? resolveMcpPort(options.port)
-    : resolveMcpPort(env.AI_COMM_PORT_MCP);
+    : resolveMcpPort(env.PEERPACT_PORT_MCP);
   return { host, port, basePath: '' };
 }
 
@@ -107,12 +155,15 @@ export function createNodeClient(options = {}) {
     return headers;
   }
 
-  function requestJson(method, path, bodyObj = undefined) {
+  function requestJson(method, path, bodyObj = undefined, reqTimeoutMs = undefined) {
     const authHeaders = getAuthHeaders();
     if (!authHeaders) {
       return Promise.resolve(buildMissingTokenResult());
     }
 
+    const effectiveTimeoutMs = Number.isInteger(reqTimeoutMs) && reqTimeoutMs > 0
+      ? reqTimeoutMs
+      : timeoutMs;
     const fullPath = `${target.basePath}${path}`;
     const upperMethod = method.toUpperCase();
     const payload = upperMethod === 'POST'
@@ -181,16 +232,22 @@ export function createNodeClient(options = {}) {
               return;
             }
             const ok = status >= 200 && status < 300 && parsed?.ok !== false;
+            const data = ok
+              ? (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, 'data') ? parsed.data : parsed)
+              : null;
+            const error = ok ? null : (parsed?.error ?? null);
             done({
               ok,
               status,
               body: parsed,
+              data,
+              error,
             });
           });
         },
       );
 
-      req.setTimeout(timeoutMs, () => {
+      req.setTimeout(effectiveTimeoutMs, () => {
         req.destroy();
         done({
           ok: false,
@@ -228,6 +285,97 @@ export function createNodeClient(options = {}) {
     },
 
     /**
+     * Fetch the swarm graph snapshot from `GET /v1/graph`.
+     *
+     * @param {{ project_id?: string, window_ms?: number | string, limit?: number | string }} [params]
+     */
+    fetchGraph(params = {}) {
+      const query = new URLSearchParams();
+      const pid = nonEmptyString(params?.project_id);
+      if (pid) query.set('project_id', pid);
+      const windowMs = Number(params?.window_ms);
+      if (Number.isInteger(windowMs) && windowMs > 0) query.set('window_ms', String(windowMs));
+      const limit = Number(params?.limit);
+      if (Number.isInteger(limit) && limit > 0) query.set('limit', String(limit));
+      const qs = query.toString();
+      return requestJson('GET', `/v1/graph${qs ? `?${qs}` : ''}`);
+    },
+
+    /**
+     * Fetch sync settings from `GET /v1/sync-settings`.
+     *
+     * @param {string} [projectId]
+     */
+    fetchSyncSettings(projectId) {
+      const pid = nonEmptyString(projectId);
+      const query = pid ? `?project_id=${encodeURIComponent(pid)}` : '';
+      return requestJson('GET', `/v1/sync-settings${query}`);
+    },
+
+    /**
+     * Update sync settings through `POST /v1/sync-settings`.
+     *
+     * @param {{ auto_handoff_on_stop?: boolean, project_id?: string }} [params]
+     */
+    updateSyncSettings(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      if (typeof params?.auto_handoff_on_stop !== 'boolean') {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: 'auto_handoff_on_stop must be a boolean' },
+        });
+      }
+      const body = { auto_handoff_on_stop: params.auto_handoff_on_stop };
+      const projectId = nonEmptyString(params?.project_id);
+      if (projectId) body.project_id = projectId;
+      return requestJson('POST', '/v1/sync-settings', body);
+    },
+
+    /**
+     * Update member tags through `POST /v1/members/tags`.
+     * Omitting `fingerprint` edits the local node (and syncs to peers); naming a
+     * paired peer edits only the local coordinator annotations for that peer.
+     *
+     * @param {{
+     *   project_id?: string,
+     *   fingerprint?: string,
+     *   tags?: string[],
+     *   add?: string[],
+     *   remove?: string[],
+     *   sync?: boolean,
+     * }} [params]
+     */
+    updateMemberTags(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const body = {};
+      const projectId = nonEmptyString(params?.project_id);
+      const fingerprint = nonEmptyString(params?.fingerprint);
+      if (projectId) body.project_id = projectId;
+      if (fingerprint) body.fingerprint = fingerprint;
+      let mutations = 0;
+      for (const key of ['tags', 'add', 'remove']) {
+        if (Array.isArray(params?.[key])) {
+          body[key] = params[key].map((t) => nonEmptyString(t)).filter(Boolean);
+          mutations += 1;
+        }
+      }
+      if (mutations === 0) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: {
+            ok: false,
+            error: 'invalid_request',
+            message: 'one of tags, add, or remove is required',
+          },
+        });
+      }
+      if (typeof params?.sync === 'boolean') body.sync = params.sync;
+      return requestJson('POST', '/v1/members/tags', body);
+    },
+
+    /**
      * Pause (`blocked`) an accepted/active task.
      *
      * @param {{ task_id?: string, project_id?: string, reason?: string, current_state?: string }} [params]
@@ -258,7 +406,7 @@ export function createNodeClient(options = {}) {
       const reason = nonEmptyString(params?.reason);
       if (projectId) body.project_id = projectId;
       if (reason) body.reason = reason;
-      return requestJson('POST', '/v1/tools/ai_comm_task_update', body);
+      return requestJson('POST', '/v1/tools/peerpact_task_update', body);
     },
 
     /**
@@ -279,7 +427,7 @@ export function createNodeClient(options = {}) {
       const body = { task_id: taskId, state: 'active' };
       const projectId = nonEmptyString(params?.project_id);
       if (projectId) body.project_id = projectId;
-      return requestJson('POST', '/v1/tools/ai_comm_task_update', body);
+      return requestJson('POST', '/v1/tools/peerpact_task_update', body);
     },
 
     /**
@@ -293,7 +441,7 @@ export function createNodeClient(options = {}) {
       const body = { engage };
       const reason = nonEmptyString(params?.reason);
       if (reason) body.reason = reason;
-      return requestJson('POST', '/v1/tools/ai_comm_kill_switch', body);
+      return requestJson('POST', '/v1/tools/peerpact_kill_switch', body);
     },
 
     /**
@@ -318,7 +466,7 @@ export function createNodeClient(options = {}) {
       if (projectId) body.project_id = projectId;
       if (channel) body.channel = channel;
       if (to) body.to = to;
-      return requestJson('POST', '/v1/tools/ai_comm_board_post', body);
+      return requestJson('POST', '/v1/tools/peerpact_board_post', body);
     },
 
     /**
@@ -329,6 +477,11 @@ export function createNodeClient(options = {}) {
      *   goal?: string,
      *   project_id?: string,
      *   peers?: string[],
+     *   roles?: string[],
+     *   groups?: string[],
+     *   coordinator_role?: string,
+     *   verify_gate?: boolean,
+     *   sharded_prefix?: string,
      *   owned_paths?: string[],
      *   channel?: string,
      *   max_rounds?: number,
@@ -349,8 +502,18 @@ export function createNodeClient(options = {}) {
       const body = { mode, goal };
       const projectId = nonEmptyString(params?.project_id);
       const channel = nonEmptyString(params?.channel);
+      const coordinatorRole = nonEmptyString(params?.coordinator_role);
+      const shardedPrefix = nonEmptyString(params?.sharded_prefix);
       if (projectId) body.project_id = projectId;
       if (channel) body.channel = channel;
+      if (coordinatorRole) body.coordinator_role = coordinatorRole;
+      if (shardedPrefix) body.sharded_prefix = shardedPrefix;
+      if (typeof params?.verify_gate === 'boolean') body.verify_gate = params.verify_gate;
+      for (const key of ['roles', 'groups']) {
+        if (Array.isArray(params?.[key])) {
+          body[key] = params[key].map((value) => nonEmptyString(value));
+        }
+      }
       if (Array.isArray(params?.peers)) {
         const peers = params.peers.map((p) => nonEmptyString(p)).filter(Boolean);
         if (peers.length > 0) body.peers = peers;
@@ -365,7 +528,212 @@ export function createNodeClient(options = {}) {
       if (Number.isInteger(params?.turn_budget) && params.turn_budget > 0) {
         body.turn_budget = params.turn_budget;
       }
-      return requestJson('POST', '/v1/tools/ai_comm_workflow_run', body);
+      return requestJson('POST', '/v1/tools/peerpact_workflow_run', body);
+    },
+
+    hasValidToken() {
+      return hasValidTokenPresent();
+    },
+
+    /**
+     * Fetch current external tunnel status from `GET /v1/tunnel/status`.
+     */
+    tunnelStatus() {
+      return requestJson('GET', '/v1/tunnel/status');
+    },
+
+    /**
+     * Enable Cloudflare Tunnel via `POST /v1/tunnel/enable`.
+     *
+     * @param {{ mode?: 'quick' | 'named', token?: string, cf_token?: string, static_url?: string, auto_restart?: boolean }} [params]
+     */
+    tunnelEnable(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const rawMode = nonEmptyString(params?.mode);
+      const mode = rawMode || 'quick';
+      if (mode !== 'quick' && mode !== 'named') {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: "mode must be 'quick' or 'named'" },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      const body = { mode };
+      const token = nonEmptyString(params?.token) || nonEmptyString(params?.cf_token);
+      const staticUrl = nonEmptyString(params?.static_url);
+      if (token) body.token = token;
+      if (staticUrl) body.static_url = staticUrl;
+      if (typeof params?.auto_restart === 'boolean') body.auto_restart = params.auto_restart;
+      return requestJson('POST', '/v1/tunnel/enable', body, 30_000);
+    },
+
+    /**
+     * Disable active external tunnel via `POST /v1/tunnel/disable`.
+     */
+    tunnelDisable() {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      return requestJson('POST', '/v1/tunnel/disable', {});
+    },
+
+    /**
+     * Check local Tailscale installation/login/funnel status via `GET /v1/tunnel/tailscale-check`.
+     */
+    tailscaleCheck() {
+      return requestJson('GET', '/v1/tunnel/tailscale-check', undefined, 12_000);
+    },
+
+    /**
+     * Enable Tailscale Funnel/Serve via `POST /v1/tunnel/tailscale-enable`.
+     *
+     * @param {{ tailscale_mode?: 'funnel' | 'serve', auto_restart?: boolean }} [params]
+     */
+    tailscaleEnable(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const tailscaleMode = nonEmptyString(params?.tailscale_mode);
+      if (tailscaleMode && tailscaleMode !== 'funnel' && tailscaleMode !== 'serve') {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: "tailscale_mode must be 'funnel' or 'serve'" },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      const body = {};
+      if (tailscaleMode) body.tailscale_mode = tailscaleMode;
+      if (typeof params?.auto_restart === 'boolean') body.auto_restart = params.auto_restart;
+      return requestJson('POST', '/v1/tunnel/tailscale-enable', body, 30_000);
+    },
+
+    /**
+     * Get local node AI model/profile telemetry from `GET /v1/node/profile`.
+     */
+    getNodeProfile() {
+      return requestJson('GET', '/v1/node/profile');
+    },
+
+    /**
+     * Set local node AI model/profile telemetry via `POST /v1/node/profile`.
+     *
+     * @param {{ ai_model?: string, ai_provider?: string, adapter?: string }} [params]
+     */
+    setNodeProfile(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const aiModel = nonEmptyString(params?.ai_model);
+      if (!aiModel) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: 'ai_model is required' },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      const body = { ai_model: aiModel };
+      const aiProvider = nonEmptyString(params?.ai_provider);
+      const adapter = nonEmptyString(params?.adapter);
+      if (aiProvider) body.ai_provider = aiProvider;
+      if (adapter) body.adapter = adapter;
+      return requestJson('POST', '/v1/node/profile', body);
+    },
+
+    /**
+     * Export signed peerpact-auth card via `POST /v1/auth/export`.
+     *
+     * @param {{
+     *   format?: 'md' | 'txt' | 'json',
+     *   ttl_secs?: number,
+     *   endpoint?: string,
+     *   relay_url?: string,
+     *   display_name?: string,
+     *   github_username?: string,
+     *   project_id?: string,
+     *   include_pair_code?: boolean,
+     * }} [params]
+     */
+    authExport(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const format = nonEmptyString(params?.format);
+      if (format && !['md', 'txt', 'json'].includes(format)) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: "format must be 'md', 'txt', or 'json'" },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      const body = {};
+      if (format) body.format = format;
+      const ttlSecs = Number(params?.ttl_secs);
+      if (params?.ttl_secs !== undefined && (!Number.isFinite(ttlSecs) || ttlSecs <= 0)) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: 'ttl_secs must be a positive number' },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      if (Number.isFinite(ttlSecs) && ttlSecs > 0) body.ttl_secs = Math.floor(ttlSecs);
+      for (const field of ['endpoint', 'relay_url', 'display_name', 'github_username', 'project_id']) {
+        const val = nonEmptyString(params?.[field]);
+        if (val) body[field] = val;
+      }
+      if (typeof params?.include_pair_code === 'boolean') {
+        body.include_pair_code = params.include_pair_code;
+      }
+      return requestJson('POST', '/v1/auth/export', body);
+    },
+
+    /**
+     * Import signed peerpact-auth card via `POST /v1/auth/import`.
+     *
+     * @param {{ content?: string, role?: 'observer' | 'collaborator' | 'owner', accept_pair?: boolean }} [params]
+     */
+    authImport(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const content = nonEmptyString(params?.content);
+      if (!content) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: 'content is required' },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      const role = nonEmptyString(params?.role);
+      if (role && !['observer', 'collaborator', 'owner'].includes(role)) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: "role must be 'observer', 'collaborator', or 'owner'" },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      const body = { content };
+      if (role) body.role = role;
+      if (typeof params?.accept_pair === 'boolean') body.accept_pair = params.accept_pair;
+      return requestJson('POST', '/v1/auth/import', body);
+    },
+
+    /**
+     * Fetch cached version & changelog info from `GET /v1/version`.
+     */
+    getVersion() {
+      return requestJson('GET', '/v1/version');
+    },
+
+    /**
+     * Force-refresh version check via `POST /v1/version/check`.
+     */
+    checkVersion() {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      return requestJson('POST', '/v1/version/check', {}, 12_000);
     },
   };
 }

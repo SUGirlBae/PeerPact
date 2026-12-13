@@ -4,33 +4,43 @@
 // and `project` scope `mcpServers` from `<projectDir>/.mcp.json`.
 // Defaults to dry-run preview unless `--apply` is explicitly passed.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { REPO_ROOT, selectMcpCommand } from '../../scripts/agent-dispatch.mjs';
+import { isMainModule } from '../../scripts/lib/is-main.mjs';
+import { copyFileAtomic, writeFileAtomic } from '../../scripts/lib/atomic-write.mjs';
+import { assertSafeConfigPath, resolvePluginScript, resolveRoleGroupEnv, selectMcpCommand } from '../../scripts/agent-dispatch.mjs';
 
 export function buildInstallPlan(options = {}) {
   const scope = options.scope === 'project' ? 'project' : 'user';
   const projectDir = options.projectDir || options.cwd || process.cwd();
   const configDir = options.configDir
     || (scope === 'project' ? path.join(projectDir, '.qoder') : path.join(os.homedir(), '.qoder'));
-  const repoRoot = options.repoRoot || REPO_ROOT;
   const platform = options.platform || process.platform;
   const mcpUrl = options.mcpUrl || 'http://127.0.0.1:8787/mcp';
   const transport = options.transport === 'http' ? 'http' : 'stdio';
+  const roleGroupEnv = resolveRoleGroupEnv({ ...options, env: options.env ?? {} });
 
-  const stdio = selectMcpCommand({ platform, repoRoot, mcpUrl });
+  const stdio = selectMcpCommand({
+    platform,
+    repoRoot: options.repoRoot,
+    pluginRoot: options.pluginRoot,
+    mcpUrl,
+  });
   const mcpEntry = transport === 'http'
-    ? { type: 'http', url: mcpUrl }
-    : { command: stdio.command, args: stdio.args, env: { AI_COMM_MCP_URL: mcpUrl } };
+    ? { type: 'http', url: mcpUrl, ...(Object.keys(roleGroupEnv).length > 0 ? { env: roleGroupEnv } : {}) }
+    : { command: stdio.command, args: stdio.args, env: { PEERPACT_MCP_URL: mcpUrl, ...roleGroupEnv } };
 
-  const waitScript = path.join(repoRoot, 'plugin', 'scripts', 'wait-event.mjs');
+  const waitScript = resolvePluginScript('wait-event.mjs', {
+    platform,
+    repoRoot: options.repoRoot,
+    pluginRoot: options.pluginRoot,
+  }).replace(/\\/g, '/');
   const hooksPatch = {
-    SessionStart: [{ hooks: [{ type: 'command', command: `node ${JSON.stringify(waitScript)} --arm`, timeout: 10 }] }],
-    UserPromptSubmit: [{ hooks: [{ type: 'command', command: `node ${JSON.stringify(waitScript)} --drain`, timeout: 10 }] }],
-    PreToolUse: [{ hooks: [{ type: 'command', command: `node ${JSON.stringify(waitScript)} --drain`, timeout: 10 }] }],
-    Stop: [{ hooks: [{ type: 'command', command: `node ${JSON.stringify(waitScript)} --drain`, timeout: 10 }] }],
+    SessionStart: [{ hooks: [{ type: 'command', command: `node "${waitScript}" --arm --format qoder --event SessionStart --consumer qoder`, timeout: 10 }] }],
+    UserPromptSubmit: [{ hooks: [{ type: 'command', command: `node "${waitScript}" --drain --format qoder --event UserPromptSubmit --consumer qoder`, timeout: 10 }] }],
+    PreToolUse: [{ hooks: [{ type: 'command', command: `node "${waitScript}" --drain --format qoder --event PreToolUse --consumer qoder`, timeout: 10 }] }],
+    Stop: [{ hooks: [{ type: 'command', command: `node "${waitScript}" --drain --format qoder --event Stop --consumer qoder`, timeout: 10 }] }],
   };
 
   const settingsPath = path.join(configDir, 'settings.json');
@@ -47,8 +57,8 @@ export function buildInstallPlan(options = {}) {
     mcpEntry,
     hooksPatch,
     qodercliCommand: transport === 'http'
-      ? ['qodercli', 'mcp', 'add', '--transport', 'http', '--scope', scope, 'ai-comm', mcpUrl]
-      : ['qodercli', 'mcp', 'add', '--scope', scope, 'ai-comm', '--', stdio.command, ...stdio.args],
+      ? ['qodercli', 'mcp', 'add', '--transport', 'http', '--scope', scope, 'peerpact', mcpUrl]
+      : ['qodercli', 'mcp', 'add', '--scope', scope, 'peerpact', '--', stdio.command, ...stdio.args],
   };
 }
 
@@ -57,31 +67,56 @@ function readJsonOrEmpty(filePath) {
   return JSON.parse(readFileSync(filePath, 'utf8'));
 }
 
+function backupOnce(filePath) {
+  if (!existsSync(filePath)) return null;
+  const bakPath = `${filePath}.peerpact.bak`;
+  if (!existsSync(bakPath)) {
+    copyFileAtomic(filePath, bakPath);
+  }
+  return bakPath;
+}
+
 export function applyInstallPlan(plan, options = {}) {
   if (options.apply !== true) {
     return { applied: false, dryRun: true, plan };
   }
+  for (const filePath of [plan.mcpPath, plan.settingsPath]) {
+    assertSafeConfigPath(filePath);
+    assertSafeConfigPath(`${filePath}.peerpact.bak`);
+    assertSafeConfigPath(`${filePath}.peerpact.installed.json`);
+  }
   mkdirSync(plan.configDir, { recursive: true });
   mkdirSync(path.dirname(plan.mcpPath), { recursive: true });
 
+  const mcpBackup = backupOnce(plan.mcpPath);
   const mcpDoc = readJsonOrEmpty(plan.mcpPath);
   const mcpServers = mcpDoc.mcpServers && typeof mcpDoc.mcpServers === 'object' ? { ...mcpDoc.mcpServers } : {};
-  mcpServers['ai-comm'] = plan.mcpEntry;
-  writeFileSync(plan.mcpPath, `${JSON.stringify({ ...mcpDoc, mcpServers }, null, 2)}\n`, 'utf8');
+  mcpServers['peerpact'] = plan.mcpEntry;
+  writeFileAtomic(plan.mcpPath, `${JSON.stringify({ ...mcpDoc, mcpServers }, null, 2)}\n`, 'utf8');
 
+  const settingsBackup = plan.settingsPath === plan.mcpPath ? mcpBackup : backupOnce(plan.settingsPath);
   const settingsDoc = readJsonOrEmpty(plan.settingsPath);
   const existingHooks = settingsDoc.hooks && typeof settingsDoc.hooks === 'object' ? { ...settingsDoc.hooks } : {};
+  const previous = readJsonOrEmpty(`${plan.settingsPath}.peerpact.installed.json`);
   for (const [eventName, entries] of Object.entries(plan.hooksPatch)) {
     const current = Array.isArray(existingHooks[eventName]) ? existingHooks[eventName] : [];
-    const filtered = current.filter((item) => !JSON.stringify(item).includes('wait-event.mjs'));
+    const owned = new Set([...(previous.hooksPatch?.[eventName] ?? []), ...entries].map((item) => JSON.stringify(item)));
+    const filtered = current.filter((item) => !owned.has(JSON.stringify(item)));
     existingHooks[eventName] = [...filtered, ...entries];
   }
-  writeFileSync(plan.settingsPath, `${JSON.stringify({ ...settingsDoc, hooks: existingHooks }, null, 2)}\n`, 'utf8');
+  writeFileAtomic(plan.settingsPath, `${JSON.stringify({ ...settingsDoc, hooks: existingHooks }, null, 2)}\n`, 'utf8');
+  writeFileAtomic(`${plan.settingsPath}.peerpact.installed.json`, `${JSON.stringify({ mcpEntry: plan.scope === 'user' ? plan.mcpEntry : undefined, hooksPatch: plan.hooksPatch })}\n`, 'utf8');
 
-  return { applied: true, dryRun: false, mcpPath: plan.mcpPath, settingsPath: plan.settingsPath };
+  return {
+    applied: true,
+    dryRun: false,
+    mcpPath: plan.mcpPath,
+    settingsPath: plan.settingsPath,
+    backupPath: settingsBackup ?? mcpBackup,
+  };
 }
 
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   const args = process.argv.slice(2);
   const cfgIdx = args.indexOf('--config-dir');

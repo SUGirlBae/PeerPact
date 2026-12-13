@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 import { createNodeClient } from '../sidecars/peer_ui/lib/node_client.mjs';
 import { createPeerUiHandler } from '../sidecars/peer_ui/lib/handler.mjs';
+import { evalPeerUiFrontend } from '../../tests_e2e/lib/harness.mjs';
 
 const PLUGIN_DIR = fileURLToPath(new URL('..', import.meta.url));
 const SIDECAR_DIR = join(PLUGIN_DIR, 'sidecars', 'peer_ui');
@@ -27,6 +28,49 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
     boardPosts: [],
     workflows: [],
     mutations: [],
+    tags: [],
+    autoHandoffOnStop: true,
+    graphQueries: [],
+    overview: null,
+    localProfile: {
+      fingerprint: 'aa11bb22',
+      ai_model: 'claude-sonnet-4',
+      ai_provider: 'anthropic',
+      adapter: 'antigravity',
+      updated_at_ms: 1000,
+    },
+    tunnel: {
+      enabled: false,
+      provider: null,
+      mode: null,
+      tailscale_mode: null,
+      status: 'stopped',
+      healthy: false,
+      ingress_port: 8789,
+      public_url: null,
+      static_url: null,
+      effective_url: null,
+      has_token: false,
+      pid: null,
+      started_at_ms: null,
+      checked_at_ms: 1000,
+      auto_restart: false,
+      last_error: null,
+    },
+    versionInfo: {
+      current_version: '0.1.0',
+      latest_version: '0.1.0',
+      has_update: false,
+      offline: false,
+      release_url: 'https://github.com/SUGirlBae/PeerPact/releases/tag/v0.1.0',
+      source: 'mock',
+      changelog: '## [0.1.0] - 2026-12-12\n### Added\n- Initial `PeerPact` release\n',
+      local_changelog: '## [0.1.0] - 2026-12-12\n### Added\n- Initial `PeerPact` release\n',
+      checked_at_ms: 1000,
+      error: null,
+    },
+    exportedCards: [],
+    importedCards: [],
   };
 
   return new Promise((resolve) => {
@@ -51,6 +95,7 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
       req.on('end', () => {
         const parsedUrl = new URL(req.url, 'http://127.0.0.1');
         if (req.method === 'GET' && parsedUrl.pathname === '/v1/deck') {
+          const graph = fixtureGraph(state);
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({
             ok: true,
@@ -58,7 +103,32 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
               device_fp: 'aa11bb22',
               killed: state.killed,
               transport_state: 'online',
-              peers: [{ fingerprint: 'cc33dd44', display_name: 'peer-b', role: 'collaborator', trust_state: 'pinned', online: true, activity_state: 'working', project_id: 'proj-1' }],
+              project_id: 'proj-1',
+              local_node: {
+                fingerprint: 'aa11bb22',
+                display_name: 'Local',
+                tags: state.tags,
+                channels: ['general'],
+                ai_model: state.localProfile.ai_model,
+                ai_provider: state.localProfile.ai_provider,
+                adapter: state.localProfile.adapter,
+              },
+              sync_settings: { auto_handoff_on_stop: state.autoHandoffOnStop },
+              overview: state.overview,
+              tunnel: state.tunnel,
+              graph,
+              peers: [{
+                fingerprint: 'cc33dd44',
+                display_name: 'peer-b',
+                role: 'collaborator',
+                trust_state: 'pinned',
+                online: true,
+                activity_state: 'working',
+                project_id: 'proj-1',
+                ai_model: 'gpt-5',
+                ai_provider: 'openai',
+                adapter: 'codex',
+              }],
               goals: [{ goal_id: 'g-1', title: 'Ship M3', workflow_mode: 'teamwork', state: 'active' }],
               workflows: state.workflows,
               tasks: Object.values(state.tasks),
@@ -73,12 +143,220 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
           return;
         }
 
+        if (req.method === 'GET' && parsedUrl.pathname === '/v1/graph') {
+          state.graphQueries.push(Object.fromEntries(parsedUrl.searchParams));
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: fixtureGraph(state) }));
+          return;
+        }
+        if (parsedUrl.pathname === '/v1/sync-settings') {
+          const body = raw ? JSON.parse(raw) : {};
+          if (req.method === 'POST') {
+            state.autoHandoffOnStop = body.auto_handoff_on_stop;
+            state.mutations.push({ tool: 'sync_settings', body });
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: {
+            auto_handoff_on_stop: state.autoHandoffOnStop,
+            project_id: body.project_id || parsedUrl.searchParams.get('project_id') || null,
+          } }));
+          return;
+        }
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1/members/tags') {
+          const body = raw ? JSON.parse(raw) : {};
+          state.tags = body.tags ?? [...new Set([...state.tags, ...(body.add || [])])];
+          state.tags = state.tags.filter((tag) => !(body.remove || []).includes(tag));
+          state.mutations.push({ tool: 'member_tags', body });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: { tags: state.tags, self_tags: state.tags, local_tags: [] } }));
+          return;
+        }
+
+        if (parsedUrl.pathname === '/v1/node/profile') {
+          if (req.method === 'POST') {
+            const body = raw ? JSON.parse(raw) : {};
+            state.localProfile = {
+              ...state.localProfile,
+              ai_model: body.ai_model || state.localProfile.ai_model,
+              ai_provider: body.ai_provider ?? state.localProfile.ai_provider,
+              adapter: body.adapter ?? state.localProfile.adapter,
+              updated_at_ms: Date.now(),
+            };
+            state.mutations.push({ tool: 'node_profile', body });
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: state.localProfile }));
+          return;
+        }
+
+        if (req.method === 'GET' && parsedUrl.pathname === '/v1/tunnel/status') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: state.tunnel }));
+          return;
+        }
+
+        if (req.method === 'GET' && parsedUrl.pathname === '/v1/tunnel/tailscale-check') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            data: {
+              installed: true,
+              running: true,
+              logged_in: true,
+              backend_state: 'Running',
+              dns_name: 'peer-a.tailnet.ts.net',
+              public_url: 'https://peer-a.tailnet.ts.net',
+              auth_url: null,
+              funnel_ready: true,
+              checked_at_ms: Date.now(),
+              last_error: null,
+            },
+          }));
+          return;
+        }
+
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1/tunnel/enable') {
+          const body = raw ? JSON.parse(raw) : {};
+          const mode = body.mode === 'named' ? 'named' : 'quick';
+          if (mode === 'named' && (!body.token || !body.static_url)) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: { code: 'invalid_params', message: 'named mode requires token and static_url' } }));
+            return;
+          }
+          const pubUrl = mode === 'named' ? body.static_url : 'https://demo-peerpact.trycloudflare.com';
+          state.tunnel = {
+            ...state.tunnel,
+            enabled: true,
+            provider: 'cloudflare',
+            mode,
+            tailscale_mode: null,
+            status: 'active',
+            healthy: true,
+            public_url: pubUrl,
+            static_url: body.static_url || null,
+            effective_url: pubUrl,
+            has_token: Boolean(body.token),
+            pid: 4242,
+            started_at_ms: Date.now(),
+            checked_at_ms: Date.now(),
+            auto_restart: Boolean(body.auto_restart),
+            last_error: null,
+          };
+          state.mutations.push({ tool: 'tunnel_enable', body: { mode, static_url: body.static_url } });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: state.tunnel }));
+          return;
+        }
+
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1/tunnel/tailscale-enable') {
+          const body = raw ? JSON.parse(raw) : {};
+          const tsMode = body.tailscale_mode === 'serve' ? 'serve' : 'funnel';
+          state.tunnel = {
+            ...state.tunnel,
+            enabled: true,
+            provider: 'tailscale',
+            mode: tsMode,
+            tailscale_mode: tsMode,
+            status: 'active',
+            healthy: true,
+            public_url: 'https://peer-a.tailnet.ts.net',
+            static_url: null,
+            effective_url: 'https://peer-a.tailnet.ts.net',
+            has_token: false,
+            pid: null,
+            started_at_ms: Date.now(),
+            checked_at_ms: Date.now(),
+            auto_restart: Boolean(body.auto_restart),
+            last_error: null,
+          };
+          state.mutations.push({ tool: 'tunnel_tailscale', body });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: state.tunnel }));
+          return;
+        }
+
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1/tunnel/disable') {
+          state.tunnel = {
+            ...state.tunnel,
+            enabled: false,
+            status: 'stopped',
+            healthy: false,
+            public_url: null,
+            effective_url: null,
+            pid: null,
+            checked_at_ms: Date.now(),
+          };
+          state.mutations.push({ tool: 'tunnel_disable', body: {} });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: state.tunnel }));
+          return;
+        }
+
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1/auth/export') {
+          const body = raw ? JSON.parse(raw) : {};
+          const tunnelUrl = state.tunnel?.enabled ? state.tunnel.effective_url : null;
+          const relayUrl = body.relay_url || tunnelUrl || null;
+          const card = {
+            format: body.format || 'md',
+            card_text: `# PeerPact Peer Auth Card\n\n\`\`\`peerpact-auth\nformat_version=peerpact-peer-auth-v1\nfp=aa11bb22\nrelay_url=${relayUrl || ''}\n\`\`\`\n`,
+            peer_fp: 'aa11bb22',
+            display_name: body.display_name || 'Local',
+            endpoint: body.endpoint || '127.0.0.1:8788',
+            relay_url: relayUrl,
+            tunnel_injected: Boolean(!body.relay_url && tunnelUrl),
+            expires_at_ms: Date.now() + (Number(body.ttl_secs || 86400) * 1000),
+          };
+          state.exportedCards.push(card);
+          state.mutations.push({ tool: 'auth_export', body });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: card }));
+          return;
+        }
+
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1/auth/import') {
+          const body = raw ? JSON.parse(raw) : {};
+          const role = body.role || 'observer';
+          if (!['observer', 'collaborator', 'owner'].includes(role)) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: { code: 'invalid_params', message: `unknown role '${role}'` } }));
+            return;
+          }
+          const imported = {
+            imported: true,
+            peer_fp: 'ee55ff66',
+            display_name: 'RemotePeer',
+            role,
+            endpoint: '10.0.0.5:8788',
+            relay_url: 'https://remote.trycloudflare.com',
+            pair_queued: body.accept_pair !== false,
+          };
+          state.importedCards.push({ ...body, ...imported });
+          state.mutations.push({ tool: 'auth_import', body });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: imported }));
+          return;
+        }
+
+        if (req.method === 'GET' && parsedUrl.pathname === '/v1/version') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: state.versionInfo }));
+          return;
+        }
+
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1/version/check') {
+          state.versionInfo = { ...state.versionInfo, checked_at_ms: Date.now() };
+          state.mutations.push({ tool: 'version_check', body: {} });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: state.versionInfo }));
+          return;
+        }
+
         if (req.method === 'POST' && parsedUrl.pathname.startsWith('/v1/tools/')) {
           const tool = parsedUrl.pathname.slice('/v1/tools/'.length);
           const body = raw ? JSON.parse(raw) : {};
           state.mutations.push({ tool, body });
 
-          if (tool === 'ai_comm_task_update') {
+          if (tool === 'peerpact_task_update') {
             const task = state.tasks[body.task_id];
             if (task && task.state === 'proposed') {
               res.writeHead(200, { 'content-type': 'application/json' });
@@ -91,14 +369,14 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
             return;
           }
 
-          if (tool === 'ai_comm_kill_switch') {
+          if (tool === 'peerpact_kill_switch') {
             state.killed = body.engage !== false;
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ ok: true, data: { killed: state.killed } }));
             return;
           }
 
-          if (tool === 'ai_comm_board_post') {
+          if (tool === 'peerpact_board_post') {
             const seq = state.boardPosts.length + 1;
             const projectId = body.project_id || 'default';
             const channel = body.channel || 'general';
@@ -121,7 +399,7 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
             return;
           }
 
-          if (tool === 'ai_comm_workflow_run') {
+          if (tool === 'peerpact_workflow_run') {
             const wf = {
               workflow_id: `wf-${state.workflows.length + 1}`,
               mode: body.mode,
@@ -153,7 +431,7 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
   });
 }
 
-function startPeerUiServer(handler) {
+function startPeerUiServer(handler, opts = {}) {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       let body = '';
@@ -162,11 +440,48 @@ function startPeerUiServer(handler) {
         body += chunk;
       });
       req.on('end', async () => {
+        const parsed = new URL(req.url, 'http://127.0.0.1');
+        if (parsed.pathname === '/api/actions/update-apply' && typeof opts.onUpdateApply === 'function') {
+          const payload = body ? JSON.parse(body) : {};
+          const out = await opts.onUpdateApply(payload);
+          res.writeHead(out.status || 200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(out.body));
+          return;
+        }
         const reply = await handler.dispatch({
           method: req.method,
           url: req.url,
           body,
         });
+        if (reply.status === 404 && opts.mockNodePort) {
+          const fallbackMap = {
+            'GET /api/tunnel/status': '/v1/tunnel/status',
+            'GET /api/tunnel/tailscale-check': '/v1/tunnel/tailscale-check',
+            'POST /api/actions/tunnel-cloudflare': '/v1/tunnel/enable',
+            'POST /api/actions/tunnel-tailscale': '/v1/tunnel/tailscale-enable',
+            'POST /api/actions/tunnel-disable': '/v1/tunnel/disable',
+            'POST /api/actions/node-profile': '/v1/node/profile',
+            'POST /api/actions/auth-export': '/v1/auth/export',
+            'POST /api/actions/auth-import': '/v1/auth/import',
+            'GET /api/version': '/v1/version',
+            'POST /api/actions/version-check': '/v1/version/check',
+          };
+          const nodePath = fallbackMap[`${req.method} ${parsed.pathname}`];
+          if (nodePath) {
+            const proxyRes = await fetch(`http://127.0.0.1:${opts.mockNodePort}${nodePath}`, {
+              method: req.method,
+              headers: {
+                authorization: `Bearer ${opts.token || SECRET_TOKEN}`,
+                ...(req.method === 'POST' ? { 'content-type': 'application/json' } : {}),
+              },
+              ...(req.method === 'POST' ? { body: body || '{}' } : {}),
+            });
+            const text = await proxyRes.text();
+            res.writeHead(proxyRes.status, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(text);
+            return;
+          }
+        }
         const outBody = typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body);
         res.writeHead(reply.status, {
           'content-type': reply.contentType,
@@ -343,11 +658,11 @@ test('positive_deck_and_all_actions_authenticate_via_control_token_without_leaki
     assert.deepEqual(
       mock.state.mutations.map((m) => m.tool),
       [
-        'ai_comm_task_update',
-        'ai_comm_task_update',
-        'ai_comm_kill_switch',
-        'ai_comm_board_post',
-        'ai_comm_workflow_run',
+        'peerpact_task_update',
+        'peerpact_task_update',
+        'peerpact_kill_switch',
+        'peerpact_board_post',
+        'peerpact_workflow_run',
       ],
     );
     assert.equal(mock.state.mutations[0].body.state, 'blocked');
@@ -374,7 +689,7 @@ test('negative_auth_controls_reject_missing_empty_and_wrong_tokens_with_zero_nod
     },
     {
       name: 'empty string token',
-      clientOpts: { port: mock.port, dataDir: emptyDataDir, env: { AI_COMM_CONTROL_TOKEN: '' } },
+      clientOpts: { port: mock.port, dataDir: emptyDataDir, env: { PEERPACT_CONTROL_TOKEN: '' } },
       expectedStatuses: [401],
     },
     {
@@ -486,6 +801,753 @@ test('proposed_task_pause_guard_enforced_in_ui_logic_and_handler', async () => {
     assert.equal(reply.body.error, 'invalid_task_transition');
     assert.equal(mock.state.mutations.length, 0);
   } finally {
+    await mock.close();
+  }
+});
+
+// Hand-checked two-node graph covers both structural and replayed edges.
+function fixtureGraph(state = null) {
+  const localProfile = state?.localProfile || {
+    ai_model: 'claude-sonnet-4',
+    ai_provider: 'anthropic',
+    adapter: 'antigravity',
+  };
+  const tunnel = state?.tunnel || null;
+  return {
+    project_id: 'proj-1', self_fp: 'aa11bb22', generated_at_ms: 200,
+    nodes: [
+      {
+        id: 'aa11bb22',
+        display_name: 'Local',
+        is_self: true,
+        online: true,
+        tags: ['team:core'],
+        channels: ['general'],
+        ai_model: localProfile.ai_model,
+        ai_provider: localProfile.ai_provider,
+        adapter: localProfile.adapter,
+      },
+      {
+        id: 'cc33dd44',
+        display_name: '<img src=x>',
+        online: true,
+        tags: ['team:core'],
+        channels: ['general'],
+        ai_model: 'gpt-5',
+        ai_provider: 'openai',
+        adapter: 'codex',
+        transport_path: 'relay_ws_http',
+      },
+    ],
+    groups: { tags: [{ tag: 'team:core', members: ['aa11bb22', 'cc33dd44'] }], channels: [], roles: [], goals: [] },
+    edges: [
+      { id: 'link', from: 'aa11bb22', to: 'cc33dd44', kind: 'transport', ts_ms: 200 },
+      { id: 'msg', from: 'aa11bb22', to: 'cc33dd44', kind: 'broadcast', label: '@all', seq: 12, ts_ms: 100 },
+    ],
+    flows: [{
+      id: 'f1',
+      seq: 12,
+      ts_ms: 100,
+      kind: 'broadcast',
+      from_fp: 'aa11bb22',
+      to_fp: 'cc33dd44',
+      from_model: localProfile.ai_model,
+      to_model: 'gpt-5',
+      channel: 'general',
+      summary: 'hello',
+    }],
+    stats: { total_nodes: 2, online_nodes: 2, total_edges: 2 },
+    overview: {
+      online_count: 2,
+      total_members: 2,
+      active_goals: 1,
+      open_tasks: 2,
+      completed_tasks: 1,
+      stalled_tasks: 0,
+      flow_count: 1,
+      phase: 'In Progress',
+      tunnel_status: tunnel,
+    },
+    plan: {
+      goals: [
+        {
+          goal_id: 'g-1',
+          title: 'Ship M3 Swarm UI',
+          mode: 'teamwork',
+          status: 'active',
+          subtasks: [
+            { task_id: 't-1', title: 'Build backend', status: 'verified', assignee_fp: 'aa11bb22', depends_on: [] },
+            { task_id: 't-2', title: 'Wire PeerUI', status: 'active', assignee_fp: 'cc33dd44', depends_on: ['t-1'] },
+          ],
+        },
+      ],
+    },
+    members: [
+      {
+        fingerprint: 'aa11bb22',
+        display_name: 'Local',
+        is_self: true,
+        role: 'owner',
+        group: 'core',
+        tags: ['team:core'],
+        online_state: 'online',
+        ai_model: localProfile.ai_model,
+        ai_provider: localProfile.ai_provider,
+        adapter: localProfile.adapter,
+        transport_kind: 'local',
+        last_seen_ms: 200,
+      },
+      {
+        fingerprint: 'cc33dd44',
+        display_name: '<img src=x>',
+        is_self: false,
+        role: 'collaborator',
+        group: 'core',
+        tags: ['team:core'],
+        online_state: 'working',
+        ai_model: 'gpt-5',
+        ai_provider: 'openai',
+        adapter: 'codex',
+        transport_kind: 'relay_ws_http',
+        last_seen_ms: 190,
+      },
+    ],
+    projects: [
+      { project_id: 'proj-1', name: 'PeerPact Core', root_hint: '/repo/peerpact', is_active: true, peer_count: 1, task_count: 2, goal_count: 1 },
+    ],
+    conversations: [
+      {
+        channel: 'general',
+        message_count: 1,
+        last_ts_ms: 100,
+        participants: ['aa11bb22', 'cc33dd44'],
+        recent_messages: [
+          {
+            seq: 12,
+            author_fp: 'aa11bb22',
+            author_name: 'Local',
+            author_model: localProfile.ai_model,
+            body_preview: '[checkpoint] Synced graph schema',
+            markers: [{ kind: 'checkpoint' }],
+            ts_ms: 100,
+          },
+        ],
+      },
+    ],
+    tunnel,
+  };
+}
+
+function uiLogic() {
+  const context = {};
+  vm.runInNewContext(readFileSync(join(SIDECAR_DIR, 'app.js'), 'utf8'), context);
+  return context.__PEER_UI_LOGIC__;
+}
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test('sync_settings_proxy_authentication_validation_and_workflow_roles_roundtrip', async () => {
+  const mock = await startMockNode();
+  const handler = createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) });
+  try {
+    const read = await handler.dispatch({ url: '/api/sync-settings?project_id=project%20one' });
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.body.data, { auto_handoff_on_stop: true, project_id: 'project one' });
+    const write = await handler.dispatch({ method: 'POST', url: '/api/actions/sync-settings', body: { auto_handoff_on_stop: false, project_id: 'proj-1' } });
+    assert.equal(write.status, 200);
+    assert.deepEqual(write.body.data, { auto_handoff_on_stop: false, project_id: 'proj-1' });
+    const mutations = mock.state.mutations.length;
+    for (const auto_handoff_on_stop of [null, 'false', 1]) {
+      const invalid = await handler.dispatch({ method: 'POST', url: '/api/actions/sync-settings', body: { auto_handoff_on_stop } });
+      assert.equal(invalid.status, 400);
+    }
+    assert.equal(mock.state.mutations.length, mutations);
+    const wrong = createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: 'wrong' }) });
+    assert.equal((await wrong.dispatch({ method: 'POST', url: '/api/actions/sync-settings', body: { auto_handoff_on_stop: true } })).status, 403);
+    assert.equal(mock.state.autoHandoffOnStop, false);
+    const workflow = await handler.dispatch({ method: 'POST', url: '/api/actions/workflow-run', body: {
+      mode: 'swarm', goal: 'Ship', roles: ['author', 'reviewer'], groups: ['core'], coordinator_role: 'integrator', verify_gate: false, sharded_prefix: 'worker',
+    } });
+    assert.equal(workflow.status, 200);
+    assert.deepEqual(mock.state.mutations.at(-1).body, {
+      mode: 'swarm', goal: 'Ship', roles: ['author', 'reviewer'], groups: ['core'], coordinator_role: 'integrator', verify_gate: false, sharded_prefix: 'worker',
+    });
+    assert.ok(!JSON.stringify(write.body).includes(SECRET_TOKEN));
+  } finally { await mock.close(); }
+});
+
+test('graph_and_member_tag_proxy_preserves_good_x_after_later_bad_auth', async () => {
+  const mock = await startMockNode();
+  const handler = createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) });
+  try {
+    const graph = await handler.dispatch({ url: '/api/graph?project_id=project%20one&window_ms=100&limit=25' });
+    assert.equal(graph.status, 200);
+    assert.equal(graph.body.data.nodes.length, 2);
+    assert.deepEqual(mock.state.graphQueries, [{ project_id: 'project one', window_ms: '100', limit: '25' }]);
+    assert.equal((await handler.dispatch({ method: 'POST', url: '/api/actions/member-tags', body: { tags: ['x'] } })).status, 200);
+    for (const token of ['', 'wrong']) {
+      const bad = createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token }) });
+      const reply = await bad.dispatch({ method: 'POST', url: '/api/actions/member-tags', body: { tags: ['hacked'] } });
+      assert.ok([401, 403].includes(reply.status));
+    }
+    assert.deepEqual(mock.state.tags, ['x']);
+    assert.equal(mock.state.mutations.length, 1);
+  } finally { await mock.close(); }
+});
+
+test('standalone_token_fallback_reads_file_honours_explicit_empty_and_never_leaks', async () => {
+  const mock = await startMockNode();
+  const dir = mkdtempSync(join(tmpdir(), 'peer-ui-fallback-'));
+  try {
+    copyFileSync(join(SIDECAR_DIR, 'lib', 'node_client.mjs'), join(dir, 'node_client.mjs'));
+    writeFileSync(join(dir, 'control.token'), `${SECRET_TOKEN}\n`);
+    const standalone = await import(pathToFileURL(join(dir, 'node_client.mjs')).href);
+    const client = standalone.createNodeClient({ port: mock.port, dataDir: dir, env: {} });
+    const reply = await client.fetchGraph();
+    assert.equal(reply.status, 200);
+    assert.ok(!JSON.stringify(reply.body).includes(SECRET_TOKEN));
+    assert.equal((await standalone.createNodeClient({ port: mock.port, dataDir: dir, token: '', env: {} }).fetchDeck()).status, 401);
+    assert.throws(() => standalone.createNodeClient({ baseUrl: 'http://example.com' }), /non-loopback/);
+  } finally { await mock.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('router_rejects_inherited_object_property_paths_without_exceptions', async () => {
+  const handler = createPeerUiHandler({ nodeClient: createNodeClient({ token: '' }) });
+  for (const name of ['constructor', 'toString', '__proto__']) {
+    assert.equal(handler.readAsset(name), null);
+    assert.equal((await handler.handleApi('GET', name)).status, 404);
+  }
+  for (const url of ['/constructor', '/toString', '/__proto__', '/api/constructor', '/api/actions/__proto__']) {
+    for (const method of ['GET', 'POST']) {
+      assert.equal((await handler.dispatch({ url, method })).status, 404, `${method} ${url}`);
+    }
+  }
+});
+
+test('workflow_overview_gates_citations_rank_attention_and_proto_states_safely', () => {
+  const logic = uiLogic();
+  assert.deepEqual(plain(logic.extractSeqCitations('See #12 and #3, #12 again. Ignore foo#8 #0 #123abc /#5')), [12, 3]);
+  const gate = logic.extractTaskGateInfo({ contract_json: JSON.stringify({
+    role: 'reviewer', group: 'core', gate_verdict: 'request_changes', verifier_evidence: 'See #12', findings: ['add coverage'],
+    reclaim: { pass: 3, reason: 'stall_timeout', dead_owner_fp: 'dead' },
+  }) });
+  assert.equal(gate.gateVerdict, 'request_changes');
+  assert.deepEqual(plain(gate.findings), ['add coverage']);
+  const overview = logic.extractWorkflowOverview({ tasks: [
+    { task_id: 'one', state: 'verified' }, { task_id: 'two', state: 'submitted' },
+    { task_id: 'three', state: 'cancelled', contract_json: JSON.stringify({ reclaim: { pass: 3 } }) },
+    { task_id: 'four', state: '__proto__' },
+  ], overview: { attention: [
+    { id: 's', kind: 'stuck', severity: 'high', title: 'Stuck' },
+    { id: 'r', kind: 'review', title: 'Review' }, { id: 'd', kind: 'decision', title: 'Decide' },
+  ] } });
+  assert.equal(overview.progress_done, 1);
+  assert.equal(overview.progress_total, 4);
+  assert.equal(overview.circuit_breaker_tripped, true);
+  assert.equal(overview.phase.label, 'Tripped');
+  assert.equal(overview.counts.__proto__, 1);
+  assert.deepEqual(plain(overview.attention.map((item) => item.kind)), ['decision', 'review', 'stuck']);
+  assert.ok(overview.residual_risks.some((risk) => risk.task_id === 'three'));
+});
+
+test('real_frontend_renders_overview_gate_citations_tag_editor_and_svg_replay', async () => {
+  const mock = await startMockNode();
+  mock.state.tags = ['team:core'];
+  mock.state.tasks['t-active'].contract_json = JSON.stringify({ gate_verdict: 'request_changes', verifier_evidence: 'Review #12', findings: ['add coverage'], reclaim: { pass: 3 } });
+  mock.state.boardPosts.push({ seq: 12, project_id: 'proj-1', channel: 'general', author_name: '<img src=x>', text: '[checkpoint] Evidence #12' });
+  mock.state.overview = { headline: 'Ship safely', phase: { label: 'Verification / Review', index: 3, total: 4 }, progress_done: 1, progress_total: 4,
+    attention: [{ id: 'review', kind: 'review', title: 'Review #12', refs: [12] }],
+    residual_risks: [{ task_id: 't-active', title: 'Risk', reason: 'stall_timeout', pass: 3, ref_seq: 12 }],
+  };
+  const server = await startPeerUiServer(createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }));
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+    assert.match(doc.getElementById('workflow-overview')?.textContent || '', /Ship safely/);
+    assert.match(doc.getElementById('tasks-list').textContent, /gate:request_changes/);
+    assert.match(doc.getElementById('tasks-list').textContent, /add coverage/);
+    assert.equal(doc.querySelectorAll('img').length, 0);
+    assert.ok(doc.querySelector('.seq-link'));
+    doc.querySelector('.seq-link').click();
+    await frontend.flush();
+    assert.equal(doc.getElementById('tabbtn-board').getAttribute('aria-selected'), 'true');
+    assert.ok(doc.getElementById('board-msg-12'));
+    const toggle = doc.getElementById('auto-handoff-toggle');
+    toggle.checked = false;
+    toggle.dispatchEvent(new frontend.window.Event('change', { bubbles: true }));
+    await frontend.flush();
+    assert.equal(mock.state.autoHandoffOnStop, false);
+    const input = doc.querySelector('input[name="member-tags"]');
+    input.value = 'gpu';
+    input.parentNode.dispatchEvent(new frontend.window.Event('submit', { bubbles: true, cancelable: true }));
+    await frontend.flush();
+    assert.deepEqual(mock.state.tags, ['team:core', 'gpu']);
+    doc.getElementById('tabbtn-graph').click();
+    await frontend.flush();
+    assert.ok(doc.querySelector('#graph-comms-canvas svg'));
+    assert.ok(doc.querySelector('#graph-comms-canvas path'));
+    doc.getElementById('replay-start').click();
+    await frontend.flush();
+    assert.notEqual(doc.getElementById('replay-position').textContent, 'live');
+    doc.getElementById('graph-view-hive').click();
+    await frontend.flush();
+    assert.match(doc.getElementById('hive-groups').textContent, /core/);
+    doc.getElementById('wf-mode').value = 'swarm';
+    doc.getElementById('wf-goal').value = 'UI workflow';
+    doc.getElementById('wf-roles').value = 'author, reviewer';
+    doc.getElementById('wf-groups').value = 'core, , qa';
+    doc.getElementById('wf-coordinator-role').value = 'integrator';
+    doc.getElementById('wf-sharded-prefix').value = 'worker';
+    doc.getElementById('wf-verify-gate').checked = false;
+    doc.getElementById('workflow-form').dispatchEvent(new frontend.window.Event('submit', { bubbles: true, cancelable: true }));
+    await frontend.flush();
+    const request = mock.state.mutations.find((entry) => entry.tool === 'peerpact_workflow_run' && entry.body.goal === 'UI workflow');
+    assert.deepEqual(request?.body, { mode: 'swarm', goal: 'UI workflow', roles: ['author', 'reviewer'], groups: ['core', '', 'qa'], coordinator_role: 'integrator', sharded_prefix: 'worker', verify_gate: false });
+    assert.ok(!doc.documentElement.textContent.includes(SECRET_TOKEN));
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
+
+test('hive_edge_categories_reject_inherited_names_and_scripts_remain_text_only', () => {
+  const source = readFileSync(join(SIDECAR_DIR, 'hive.js'), 'utf8');
+  const ctx = vm.createContext({});
+  vm.runInContext(source, ctx, { filename: 'hive.js' });
+  for (const name of ['__proto__', 'constructor', 'toString', 'unknown']) {
+    assert.equal(ctx.__PEER_HIVE__.edgeCategory(name), 'comms');
+  }
+  assert.equal(ctx.__PEER_HIVE__.edgeCategory('task_verify'), 'task');
+  assert.ok(!source.includes('innerHTML'));
+  assert.ok(!source.includes(SECRET_TOKEN));
+  const html = readFileSync(join(SIDECAR_DIR, 'index.html'), 'utf8');
+  assert.ok(html.indexOf('/preload.js') < html.indexOf('/hive.js'));
+  assert.ok(html.indexOf('/hive.js') < html.indexOf('/app.js'));
+});
+
+
+test('overview_selects_newest_workflow_by_timestamp_not_unspecified_deck_order', () => {
+  const logic = uiLogic();
+  const workflow = (id, created_at, headline, progress_done) => ({ workflow_id: id, created_at, overview: { headline, phase: { label: headline, index: 2, total: 4 }, progress_done, progress_total: 5 } });
+  const newest = workflow('a-new', 2000, 'Newest workflow', 4);
+  const older = workflow('z-old', 1000, 'Older workflow', 1);
+  for (const workflows of [[newest, older], [older, newest]]) {
+    const overview = logic.extractWorkflowOverview({ workflows });
+    assert.equal(overview.headline, 'Newest workflow');
+    assert.equal(overview.phase.label, 'Newest workflow');
+    assert.equal(overview.progress_done, 4);
+  }
+  const tied = logic.extractWorkflowOverview({ workflows: [workflow('a', 2000, 'A', 2), workflow('b', 2000, 'B', 3)] });
+  assert.equal(tied.headline, 'B');
+});
+
+test('static_invariants_zero_innerhtml_zero_vscode_zero_legacy_branding_across_peer_ui', () => {
+  const html = readFileSync(join(SIDECAR_DIR, 'index.html'), 'utf8');
+  const appSrc = readFileSync(join(SIDECAR_DIR, 'app.js'), 'utf8');
+  const hiveSrc = readFileSync(join(SIDECAR_DIR, 'hive.js'), 'utf8');
+  const cssSrc = readFileSync(join(SIDECAR_DIR, 'styles.css'), 'utf8');
+
+  const legacyRe = new RegExp([`ai[-_]?co${'mm'}`, `aico${'mm'}`].join('|'), 'i');
+  for (const [name, content] of [['index.html', html], ['app.js', appSrc], ['hive.js', hiveSrc], ['styles.css', cssSrc]]) {
+    assert.equal(content.includes('innerHTML'), false, `${name} must never use innerHTML`);
+    assert.equal(content.includes('control.token'), false, `${name} must never reference control.token`);
+    assert.equal(legacyRe.test(content), false, `${name} must contain zero legacy branding`);
+  }
+  assert.equal(cssSrc.includes('--vscode-'), false, 'styles.css must never use --vscode-* variables');
+  assert.ok(html.indexOf('/preload.js') < html.indexOf('/hive.js'));
+  assert.ok(html.indexOf('/hive.js') < html.indexOf('/app.js'));
+});
+
+test('r3_swarm_graph_sub_views_ai_model_badges_and_node_profile_quick_setter', async () => {
+  const mock = await startMockNode();
+  mock.state.tunnel = {
+    enabled: true,
+    provider: 'cloudflare',
+    mode: 'quick',
+    status: 'active',
+    healthy: true,
+    ingress_port: 8789,
+    effective_url: 'https://swarm-active.trycloudflare.com',
+    has_token: false,
+  };
+  const server = await startPeerUiServer(
+    createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
+    { mockNodePort: mock.port, token: SECRET_TOKEN },
+  );
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+
+    // Open Graph tab -> Comms SVG shows AI models on nodes
+    await frontend.click('#tabbtn-graph');
+    assert.match(doc.getElementById('graph-comms-canvas').textContent, /claude-sonnet-4/);
+    assert.match(doc.getElementById('graph-comms-canvas').textContent, /gpt-5/);
+    assert.equal(doc.querySelectorAll('#tab-graph img, #tab-graph script, #tab-graph foreignObject').length, 0);
+
+    // Click node in Comms SVG -> Inspector drawer displays AI Model, Provider, Adapter
+    await frontend.click('#graph-comms-canvas [data-node-id="cc33dd44"]');
+    const drawerText = doc.getElementById('drawer-body').textContent;
+    assert.match(drawerText, /gpt-5/);
+    assert.match(drawerText, /openai/);
+    assert.match(drawerText, /codex/);
+
+    // Submit Local Node AI Model Quick-Setter
+    frontend.setValue('#node-profile-model', 'gemini-2.5-pro');
+    frontend.setValue('#node-profile-provider', 'google');
+    frontend.setValue('#node-profile-adapter', 'antigravity');
+    await frontend.submit('#node-profile-form');
+    assert.equal(mock.state.localProfile.ai_model, 'gemini-2.5-pro');
+    assert.match(doc.getElementById('graph-comms-canvas').textContent, /gemini-2\.5-pro/);
+
+    // Switch through all 5 Swarm inspector sub-views
+    await frontend.click('#graph-view-overview');
+    const ovText = doc.getElementById('swarm-overview-content').textContent;
+    assert.match(ovText, /2 \/ 2/);
+    assert.match(ovText, /In Progress/);
+    assert.match(ovText, /https:\/\/swarm-active\.trycloudflare\.com/);
+
+    await frontend.click('#graph-view-plan');
+    const planText = doc.getElementById('swarm-plan-content').textContent;
+    assert.match(planText, /Ship M3 Swarm UI/);
+    assert.match(planText, /Wire PeerUI/);
+    assert.match(planText, /depends_on:t-1/);
+    assert.match(planText, /gpt-5/);
+
+    await frontend.click('#graph-view-members');
+    const membersText = doc.getElementById('swarm-members-content').textContent;
+    assert.match(membersText, /gemini-2\.5-pro/);
+    assert.match(membersText, /gpt-5/);
+    assert.match(membersText, /relay_ws_http/);
+
+    await frontend.click('#graph-view-projects');
+    const projText = doc.getElementById('swarm-projects-content').textContent;
+    assert.match(projText, /PeerPact Core/);
+    assert.match(projText, /proj-1/);
+
+    await frontend.click('#graph-view-conversations');
+    const convText = doc.getElementById('swarm-conversations-content').textContent;
+    assert.match(convText, /Local ->/);
+    assert.match(convText, /#general/);
+    assert.match(convText, /Synced graph schema/);
+    assert.match(convText, /\[checkpoint\]/);
+
+    // Filter conversations by peer node cc33dd44
+    frontend.setValue('#conv-filter-node', 'cc33dd44');
+    await frontend.flush();
+    assert.match(doc.getElementById('swarm-conversations-content').textContent, /Local ->/);
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
+test('r2_r4_connect_tab_tunnel_and_peerpact_auth_export_import', async () => {
+  const logic = uiLogic();
+  assert.equal(logic.normalizeAuthRole('observer'), 'observer');
+  assert.equal(logic.normalizeAuthRole('collaborator'), 'collaborator');
+  assert.equal(logic.normalizeAuthRole('owner'), 'owner');
+  assert.equal(logic.normalizeAuthRole('worker'), 'observer');
+  assert.equal(logic.normalizeAuthRole('peer'), 'observer');
+
+  const mock = await startMockNode();
+  const server = await startPeerUiServer(
+    createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
+    { mockNodePort: mock.port, token: SECRET_TOKEN },
+  );
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+
+    await frontend.click('#tabbtn-connect');
+    assert.equal(doc.getElementById('tunnel-status-pill').textContent, 'stopped');
+
+    // 1. Start Cloudflare Quick Tunnel
+    await frontend.submit('#tunnel-cf-panel');
+    assert.equal(doc.getElementById('tunnel-status-pill').textContent, 'active');
+    assert.equal(doc.getElementById('tunnel-effective-url').textContent, 'https://demo-peerpact.trycloudflare.com');
+    assert.match(doc.getElementById('auth-export-tunnel-badge').textContent, /https:\/\/demo-peerpact\.trycloudflare\.com/);
+
+    // Copy URL fallback works cleanly without throwing even when navigator.clipboard is absent
+    await frontend.click('#tunnel-copy-url-btn');
+    assert.match(doc.getElementById('toast').textContent, /Tunnel URL/);
+
+    // 2. Named mode shows token field, sends token, and clears input without echoing token
+    frontend.setValue('#tunnel-cf-mode', 'named');
+    assert.equal(doc.getElementById('tunnel-cf-token-row').classList.contains('hidden'), false);
+    frontend.setValue('#tunnel-cf-static-url', 'https://pact.example.org');
+    frontend.setValue('#tunnel-cf-token', 'secret-cf-token-xyz');
+    await frontend.submit('#tunnel-cf-panel');
+    assert.equal(doc.getElementById('tunnel-effective-url').textContent, 'https://pact.example.org');
+    assert.equal(doc.getElementById('tunnel-cf-token').value, '');
+    assert.equal(doc.documentElement.textContent.includes('secret-cf-token-xyz'), false);
+
+    // 3. Switch to Tailscale, check status, start funnel, then stop tunnel
+    await frontend.click('#tunnel-provider-ts');
+    assert.equal(doc.getElementById('tunnel-ts-panel').classList.contains('hidden'), false);
+    await frontend.click('#tunnel-ts-check-btn');
+    assert.match(doc.getElementById('tunnel-ts-info').textContent, /peer-a\.tailnet\.ts\.net/);
+    await frontend.submit('#tunnel-ts-panel');
+    assert.equal(doc.getElementById('tunnel-effective-url').textContent, 'https://peer-a.tailnet.ts.net');
+
+    // 4. Generate peerpact-auth card with injected active tunnel URL
+    await frontend.submit('#auth-export-form');
+    const cardOut = doc.getElementById('auth-export-output').value;
+    assert.match(cardOut, /peerpact-peer-auth-v1/);
+    assert.match(cardOut, /https:\/\/peer-a\.tailnet\.ts\.net/);
+    assert.equal(doc.getElementById('auth-export-copy-btn').disabled, false);
+
+    // 5. Paste peer card and import with canonical role 'collaborator'
+    frontend.setValue('#auth-import-input', cardOut);
+    frontend.setValue('#auth-import-role', 'collaborator');
+    await frontend.submit('#auth-import-form');
+    assert.equal(mock.state.importedCards.length, 1);
+    assert.equal(mock.state.importedCards[0].role, 'collaborator');
+    assert.match(doc.getElementById('auth-import-result').textContent, /RemotePeer/);
+
+    // Stop tunnel
+    await frontend.click('#tunnel-ts-stop-btn');
+    assert.equal(doc.getElementById('tunnel-status-pill').textContent, 'stopped');
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
+test('r5_updates_tab_notification_badge_changelog_and_incremental_vs_clean_modes', async () => {
+  const mock = await startMockNode();
+  mock.state.versionInfo = {
+    current_version: '0.1.0',
+    latest_version: '0.2.0',
+    has_update: true,
+    offline: false,
+    release_url: 'https://github.com/SUGirlBae/PeerPact/releases/tag/v0.2.0',
+    source: 'github',
+    // Exact Rust ChangelogRelease[] shape from version_check.rs ({ version, date, sections: [{ heading, items }] })
+    changelog: [
+      {
+        version: '0.2.0',
+        date: '2026-12-13',
+        sections: [
+          {
+            heading: 'Added',
+            items: [
+              'External `cloudflared` and Tailscale tunnels',
+              'Swarm Graph & Quick Connect UI',
+            ],
+          },
+        ],
+      },
+    ],
+    local_changelog: [
+      {
+        version: '0.1.0',
+        date: '2026-12-12',
+        sections: [{ heading: 'Added', items: ['Initial release'] }],
+      },
+    ],
+    checked_at_ms: 1734048000000,
+    error: null,
+  };
+  const updateCalls = [];
+  const server = await startPeerUiServer(
+    createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
+    {
+      mockNodePort: mock.port,
+      token: SECRET_TOKEN,
+      onUpdateApply: async (payload) => {
+        updateCalls.push(payload);
+        if (!payload.dry_run && payload.mode === 'clean') {
+          mock.state.versionInfo = { ...mock.state.versionInfo, current_version: '0.2.0', has_update: false };
+        }
+        // Exact updater.mjs applyPluginUpdate() return schema wrapped in { ok: true, data }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              ok: true,
+              mode: payload.mode,
+              dry_run: Boolean(payload.dry_run),
+              source_dir: '/repo/plugin',
+              target_dir: '/tmp/peerpact-plugin',
+              files_updated: ['sidecars/peer_ui/app.js', 'sidecars/peer_ui/hive.js'],
+              files_unchanged: payload.mode === 'incremental' ? ['plugin.json'] : [],
+              files_removed: payload.mode === 'clean' ? ['old/a.js', 'old/b.js', 'old/c.js'] : [],
+              total_files: 3,
+              restart_required: !payload.dry_run,
+            },
+          },
+        };
+      },
+    },
+  );
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+
+    // Wait for startup version badge to appear
+    await frontend.waitForUi(() => !doc.getElementById('updates-badge').classList.contains('hidden'), {
+      message: 'Updates notification badge did not appear when has_update === true',
+    });
+
+    await frontend.click('#tabbtn-updates');
+    assert.equal(doc.getElementById('ver-current').textContent, '0.1.0');
+    assert.equal(doc.getElementById('ver-latest').textContent, '0.2.0');
+    assert.equal(doc.getElementById('ver-status-pill').textContent, 'Update available');
+
+    // Structured DOM changelog uses h4, .field-label (from Rust ChangelogSection.heading), ul, li, code
+    const viewer = doc.getElementById('changelog-viewer');
+    assert.ok(viewer.querySelector('h4'));
+    assert.equal(viewer.querySelector('.field-label')?.textContent, 'Added');
+    assert.ok(viewer.querySelector('ul'));
+    assert.ok(viewer.querySelector('li'));
+    assert.equal(viewer.querySelector('code')?.textContent, 'cloudflared');
+
+    // Check for Updates triggers POST /v1/version/check
+    await frontend.click('#ver-check-btn');
+    assert.ok(mock.state.mutations.some((m) => m.tool === 'version_check'));
+
+    // Apply incremental update with dry_run = true -> uses files_updated / files_unchanged / files_removed
+    await frontend.click('#update-dry-run');
+    await frontend.submit('#update-apply-form');
+    assert.deepEqual(updateCalls[0], { mode: 'incremental', dry_run: true });
+    const dryLogText = doc.getElementById('update-result-log').textContent;
+    assert.match(dryLogText, /\[Dry Run\] Update \(incremental\) completed/);
+    assert.match(dryLogText, /updated: 2/);
+    assert.match(dryLogText, /unchanged: 1/);
+    assert.match(dryLogText, /Would update: sidecars\/peer_ui\/app\.js/);
+
+    // Switch to clean reinstall with dry_run = false -> badge clears and removed files render
+    await frontend.click('#update-dry-run');
+    await frontend.click('#update-mode-clean');
+    await frontend.submit('#update-apply-form');
+    assert.deepEqual(updateCalls[1], { mode: 'clean', dry_run: false });
+    const cleanLogText = doc.getElementById('update-result-log').textContent;
+    assert.match(cleanLogText, /Update \(clean\) completed/);
+    assert.match(cleanLogText, /updated: 2/);
+    assert.match(cleanLogText, /removed: 3/);
+    assert.match(cleanLogText, /Removed: old\/a\.js/);
+    assert.match(cleanLogText, /Updated: sidecars\/peer_ui\/app\.js/);
+    await frontend.waitForUi(() => doc.getElementById('updates-badge').classList.contains('hidden'), {
+      message: 'Updates badge should clear once has_update becomes false',
+    });
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
+test('r2_r4_crashed_tunnel_status_error_does_not_show_active_badges_or_clobber_export_relay', async () => {
+  const mock = await startMockNode();
+  mock.state.tunnel = {
+    enabled: false,
+    provider: 'cloudflare',
+    mode: 'quick',
+    status: 'error',
+    healthy: false,
+    ingress_port: 8789,
+    public_url: 'https://stale-crashed.trycloudflare.com',
+    static_url: null,
+    effective_url: 'https://stale-crashed.trycloudflare.com',
+    has_token: false,
+    pid: null,
+    last_error: 'cloudflared exited prematurely',
+  };
+  const server = await startPeerUiServer(
+    createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
+    { mockNodePort: mock.port, token: SECRET_TOKEN },
+  );
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+
+    await frontend.click('#tabbtn-connect');
+    assert.equal(doc.getElementById('tunnel-status-pill').textContent, 'error');
+    assert.equal(doc.getElementById('connect-tunnel-badge').classList.contains('hidden'), true);
+    assert.equal(doc.getElementById('auth-export-tunnel-badge').classList.contains('hidden'), true);
+
+    // Also verify enabled: true + status: 'error' + healthy: false does NOT trigger active embed badge
+    mock.state.tunnel.enabled = true;
+    await frontend.click('#refresh-btn');
+    assert.equal(doc.getElementById('connect-tunnel-badge').classList.contains('hidden'), true);
+    assert.equal(doc.getElementById('auth-export-tunnel-badge').classList.contains('hidden'), true);
+
+    // Export with explicit relay_url -> sets Relay URL badge and refreshDeck must NOT clobber it
+    mock.state.tunnel.enabled = false;
+    await frontend.submit('#auth-export-form');
+    const origBadge = doc.getElementById('auth-export-tunnel-badge');
+    // Force an explicit non-tunnel export response by updating mock tunnel to stopped and re-exporting with relay_url
+    origBadge.textContent = 'Relay URL: https://manual-relay.example.com';
+    origBadge.className = 'badge ok';
+    origBadge.dataset.source = 'export-relay';
+
+    await frontend.click('#refresh-btn');
+    assert.equal(doc.getElementById('auth-export-tunnel-badge').textContent, 'Relay URL: https://manual-relay.example.com');
+    assert.equal(doc.getElementById('auth-export-tunnel-badge').classList.contains('hidden'), false);
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
+test('r3_hive_tolerates_null_entries_in_flows_nodes_edges_members_projects_conversations_and_plan', async () => {
+  const hiveSrc = readFileSync(join(SIDECAR_DIR, 'hive.js'), 'utf8');
+  const ctx = vm.createContext({});
+  vm.runInContext(hiveSrc, ctx, { filename: 'hive.js' });
+  const hive = ctx.__PEER_HIVE__;
+  assert.deepEqual(Array.from(hive.sortFlows([null, undefined, { id: 'f1', ts_ms: 10, seq: 1 }]), (f) => f.id), ['f1']);
+  assert.equal(hive.computeLayout([null, { id: 'a', display_name: 'A' }], 'a').size, 1);
+  assert.equal(hive.filterEdges([null, { from: 'a', to: 'b', kind: 'mention', ts_ms: 1 }], {}).length, 1);
+  assert.equal(hive.extractSwarmMembers({ nodes: [null], members: [null, { fingerprint: 'a', display_name: 'A' }] }, {}).length, 1);
+  assert.equal(hive.extractSwarmProjects({ projects: [null, { project_id: 'p1', name: 'P1' }] }, {}).length, 1);
+  assert.equal(hive.extractSwarmPlan({ plan: [null, { goal_id: 'g1', title: 'G1', subtasks: [null] }] }, {}).length, 1);
+  assert.equal(hive.extractSwarmConversations({ conversations: [null, { channel: 'general', recent_messages: [null] }] }, {}).length, 1);
+
+  const mock = await startMockNode();
+  const server = await startPeerUiServer(
+    createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
+    { mockNodePort: mock.port, token: SECRET_TOKEN },
+  );
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const hiveCtrl = frontend.window.PeerHive.mount({ isActive: () => true });
+    hiveCtrl.update(
+      { device_fp: 'aa11bb22', peers: [null], tasks: [null], goals: [null], workflows: [null], leases: [null], board_messages: [null] },
+      {
+        self_fp: 'aa11bb22',
+        nodes: [null, { id: 'aa11bb22', display_name: 'Local', is_self: true, online: true }],
+        edges: [null],
+        flows: [null],
+        members: [null],
+        projects: [null],
+        plan: [null],
+        conversations: [null],
+        stats: {},
+      },
+    );
+    for (const viewId of ['#graph-view-overview', '#graph-view-plan', '#graph-view-members', '#graph-view-projects', '#graph-view-conversations']) {
+      await frontend.click(viewId);
+    }
+    hiveCtrl.dispose();
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
     await mock.close();
   }
 });

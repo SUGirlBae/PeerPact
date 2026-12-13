@@ -1,0 +1,37 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./plugin/scripts/wait-event.mjs --arm --format codex --event SessionStart --consumer codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain --format codex --event UserPromptSubmit --consumer codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain --format codex --event Stop --consumer codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

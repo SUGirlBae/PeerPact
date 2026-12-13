@@ -1,0 +1,47 @@
+# Declarative environment for PeerPact (spec §8.1).
+#
+# This file is the contract the cross-OS doctor reads: what the repository needs,
+# what the machine has, and the exact commands that define "ready". It is read
+# verbatim — nothing here is inferred, and nothing here runs without the
+# operator approving the plan in chat first.
+#
+# Keep it in step with the workspace: `rust-version` in Cargo.toml and the Node
+# version the plugin scripts need are the two numbers that actually matter.
+
+schema = 1
+
+[toolchain]
+# The MSRV of the *locked dependency graph*, not the workspace's declared
+# `rust-version`. `cargo metadata --locked` measures the floor at 1.88:
+# `icu_* 2.4.0` (via `url` ← `reqwest`) and `postcard 1.2.0` all declare
+# `rust-version = 1.88`, and `cpufeatures 0.3.1` uses `edition2024`, which
+# Cargo 1.82 cannot even parse. Declaring the lower number here would let the
+# doctor report `env_ready` on a toolchain that provably cannot build the tree,
+# which inverts the purpose of this file.
+rust   = "1.88"
+# The plugin's hook and skill scripts are ESM `.mjs`, so Node is a real
+# requirement rather than an optional extra.
+node   = "22"
+
+[system]
+# Both peers build the same workspace, so the C linker and pkg-config are not
+# optional on Linux; the SQLite CLI is what makes `data/*.db` inspectable by
+# hand. winget and brew carry only what a developer machine genuinely lacks.
+apt    = ["build-essential", "pkg-config", "sqlite3"]
+winget = ["Git.Git", "Microsoft.VisualStudio.2022.BuildTools"]
+brew   = ["sqlite"]
+
+[verify]
+# The definition of env_ready (spec §8.1). Each entry is a program plus plain
+# arguments — no shell, no quoting, no pipes.
+commands = [
+  "cargo --version",
+  "node --version",
+]
+
+[container]
+# Optional, and off by default: `[container].enabled = true` runs every build and
+# test inside this image so two machines are byte-identical, but only if Docker
+# is healthy on both of them (spec §8.6).
+enabled = false
+image   = "ghcr.io/sugirlbae/peerpact-devenv:1"

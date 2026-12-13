@@ -1,0 +1,22 @@
+[package]
+name = "peerpact-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Wire protocol types, envelope framing and error codes for PeerPact"
+
+[dependencies]
+serde = { workspace = true }
+postcard = { workspace = true }
+blake3 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

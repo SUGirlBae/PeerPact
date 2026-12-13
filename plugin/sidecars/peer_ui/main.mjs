@@ -1,6 +1,8 @@
 // Antigravity Aux-Pane Sidecar entrypoint for PeerPact (PeerUI).
 
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { createNodeClient } from './lib/node_client.mjs';
 import { createPeerUiHandler } from './lib/handler.mjs';
@@ -19,29 +21,50 @@ function toSdkResponse(reply) {
 export function startPeerUiSidecar(options = {}) {
   const app = new SidecarApp();
   const nodeClient = createNodeClient(options);
-  const handler = createPeerUiHandler({ nodeClient });
+  const handler = createPeerUiHandler({ nodeClient, env: options.env });
 
   app.page('/', () => toSdkResponse(handler.readAsset('/')));
   app.page('/index.html', () => toSdkResponse(handler.readAsset('/index.html')));
+  app.page('/hive.js', () => toSdkResponse(handler.readAsset('/hive.js')));
   app.page('/app.js', () => toSdkResponse(handler.readAsset('/app.js')));
   app.page('/styles.css', () => toSdkResponse(handler.readAsset('/styles.css')));
 
-  app.api(
+  for (const apiPath of [
     '/api/state',
-    async (data) => toSdkResponse(await handler.handleApi('GET', '/api/state', data, data)),
-    'GET',
-  );
+    '/api/graph',
+    '/api/sync-settings',
+    '/api/tunnel/status',
+    '/api/tunnel/tailscale-check',
+    '/api/node/profile',
+    '/api/version',
+  ]) {
+    app.api(
+      apiPath,
+      async (data) => toSdkResponse(await handler.handleApi('GET', apiPath, data, data)),
+      'GET',
+    );
+  }
 
-  for (const path of [
+  for (const apiPath of [
     '/api/actions/task-pause',
     '/api/actions/task-resume',
     '/api/actions/kill-switch',
     '/api/actions/board-post',
     '/api/actions/workflow-run',
+    '/api/actions/member-tags',
+    '/api/actions/sync-settings',
+    '/api/actions/tunnel-cloudflare',
+    '/api/actions/tunnel-tailscale',
+    '/api/actions/tunnel-disable',
+    '/api/actions/node-profile',
+    '/api/actions/auth-export',
+    '/api/actions/auth-import',
+    '/api/actions/version-check',
+    '/api/actions/update-apply',
   ]) {
     app.api(
-      path,
-      async (data) => toSdkResponse(await handler.handleApi('POST', path, data)),
+      apiPath,
+      async (data) => toSdkResponse(await handler.handleApi('POST', apiPath, data)),
       'POST',
     );
   }
@@ -49,8 +72,21 @@ export function startPeerUiSidecar(options = {}) {
   return app.run().then((server) => ({ app, server, nodeClient, handler }));
 }
 
-const invokedDirectly =
-  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+// Keep this entrypoint check inline so the sidecar bundles independently.
+function isMainModule(metaUrl, argv1 = process.argv[1]) {
+  if (typeof metaUrl !== 'string' || !metaUrl.trim() || typeof argv1 !== 'string' || !argv1.trim()) return false;
+  let modulePath;
+  try { modulePath = fileURLToPath(metaUrl); } catch { return false; }
+  const canonical = (value) => {
+    const resolved = path.resolve(value);
+    let real;
+    try { real = (realpathSync.native ?? realpathSync)(resolved); } catch { real = resolved; }
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  };
+  return canonical(modulePath) === canonical(argv1);
+}
+
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   startPeerUiSidecar().catch((err) => {
     console.error('[peer_ui] failed to start sidecar:', err);

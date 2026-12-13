@@ -2,10 +2,13 @@
 /target
 
 # Local PeerPact state
-.aicomm/
+.peerpact/
 *.db
 *.db-wal
 *.db-shm
 
 # Editor / tooling backups
 **/*.rs.bk
+
+# Ephemeral local multi-agent orchestration logs (keep .agents/environment.json tracked)
+.agents/teamwork/

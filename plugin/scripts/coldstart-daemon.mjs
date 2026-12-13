@@ -7,12 +7,13 @@
 // to make that safe, and every one of them is enforced here rather than
 // documented and hoped for:
 //
-//   (a) `AI_COMM_COLDSTART=off` is a clean no-op — no request, no spawn, nothing.
+//   (a) `PEERPACT_COLDSTART=off` is a clean no-op — no request, no spawn, nothing.
 //   (b) only priority events wake anything: `task.propose`, `boost.request`, or a
-//       `board.post` that actually addresses this machine (`@all`, `@alias`, `@fp`).
+//       `board.post` that actually addresses this machine (`@all`, `@alias`, `@fp`,
+//       `@role:<role>`, `@#<channel>`, or `@tag:<tag>` for one of its member tags).
 //   (c) hard rate limits: 1 wake / 10 min / peer and 20 wakes / rolling 24 h.
 //   (d) no new conversation while one is `working` — and if that cannot be
-//       established, no wake either (see `AI_COMM_COLDSTART_ACTIVE_CHECK`).
+//       established, no wake either (see `PEERPACT_COLDSTART_ACTIVE_CHECK`).
 //   (e) the prompt is always `wrapPeerContent(event)`, never the peer's raw text.
 //
 // Gate (e) is enforced twice: once where the prompt is built and again at the
@@ -38,14 +39,25 @@
 // The authoritative copy lands in the node's `audit_log` table; this is the
 // host-side mirror for a daemon that has no database handle of its own.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import http from 'node:http';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { spawn as nodeSpawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { isMainModule } from './lib/is-main.mjs';
 
 import { buildAgentCommand, dispatchAgent } from './agent-dispatch.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
+import { writeFileAtomic } from './lib/atomic-write.mjs';
+import {
+  extractMentionTokens,
+  mentionTextOf,
+  parseTagList,
+  tagMentionsOf,
+} from './lib/event-routing.mjs';
 import { stripControl, wrapPeerContent } from './lib/peer-content.mjs';
 
 const DEFAULT_QODER_MCP_CONFIG_PATH = path.resolve(
@@ -57,7 +69,7 @@ const DEFAULT_QODER_MCP_CONFIG_PATH = path.resolve(
 );
 
 /** Tag every cold-start conversation carries, so the user can see its origin. */
-export const CONVERSATION_TAG = 'ai-comm-coldstart';
+export const CONVERSATION_TAG = 'peerpact-coldstart';
 
 /** The host's internal create-conversation RPC (§10.4). */
 export const CREATE_CONVERSATION_PATH = '/product.v1.ConversationService/CreateConversation';
@@ -76,12 +88,17 @@ export const PRIORITY_KINDS = Object.freeze([
   'task.reclaimable',
   'task.reassigned',
   'task.submitted',
+  'task.verified',
   'task.rejected',
+  'task.stalled',
   'boost.request',
   'boost.round',
+  'boost.concluded',
+  'boost.budget_exhausted',
   'goal.created',
   'goal.updated',
   'goal.assigned',
+  'workflow.stalled',
   'git.sync',
 ]);
 
@@ -90,6 +107,8 @@ const ACTIVE_WORKFLOW_KINDS = new Set([
   'task.claim_conflict',
   'task.reclaimable',
   'task.reassigned',
+  'task.stalled',
+  'workflow.stalled',
 ]);
 
 function isActiveWorkflowKind(kind) {
@@ -126,12 +145,107 @@ export const BACKOFF_CAP_MS = 30_000;
 
 /** Deadline for a control-plane call that is not a long poll. */
 export const CONTROL_TIMEOUT_MS = 10_000;
+/** Hard cap on one HTTP response body; larger replies are destroyed and rejected. */
+export const MAX_RESPONSE_BYTES = 1024 * 1024;
 
 /** Ceiling for one `agy` run. Long, because a headless turn can legitimately take minutes. */
 export const AGY_TIMEOUT_MS = 10 * 60 * 1000;
 
 const DEFAULT_PORT = 8787;
 const DEFAULT_HOST = '127.0.0.1';
+const runOnceLockStorage = new AsyncLocalStorage();
+
+/** Resolve the shared, per-adapter CLI mutex path. */
+export function cliLockPath(adapter, options = {}) {
+  const env = options.env ?? process.env;
+  const kind = (normalizeAdapterName(adapter) || 'cli').replace(/[^a-z0-9_-]/gi, '_');
+  const dir = firstString(options.lockDir, env && env.PEERPACT_LOCK_DIR,
+    options.dataDir, env && env.PEERPACT_DATA_DIR) || os.tmpdir();
+  return path.join(dir, `peerpact-coldstart-${kind}.lock`);
+}
+
+/** A permission-denied PID probe still means that a process exists. */
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+/** Inspect without deleting; malformed/incomplete writes fail closed. */
+export function inspectCliLock(adapter, options = {}) {
+  const lockPath = cliLockPath(adapter, options);
+  let holder;
+  try {
+    holder = JSON.parse(readFileSync(lockPath, 'utf8'));
+  } catch (error) {
+    return { locked: error?.code !== 'ENOENT', stale: false, lockPath, holder: null };
+  }
+  if (!Number.isInteger(holder?.pid) || holder.pid <= 0 || !Number.isFinite(holder?.ts)) {
+    return { locked: true, stale: false, lockPath, holder: null };
+  }
+  const alive = (options.isPidAlive ?? isPidAlive)(holder.pid);
+  // Daemon death does not prove its spawned CLI has exited. Recovery therefore
+  // requires an operator to verify inactivity and remove the abandoned lock.
+  return { locked: true, stale: !alive, lockPath, holder };
+}
+
+// Serialize acquisition and release: an unlink must never erase a new owner.
+function withCliLockGuard(lockPath, operation) {
+  const guardPath = `${lockPath}.guard`;
+  try {
+    mkdirSync(path.dirname(lockPath), { recursive: true });
+    writeFileSync(guardPath, '', { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    return { acquired: false, lockPath, holder: null, detail: error?.code ?? 'lock-error' };
+  }
+  try {
+    return operation();
+  } finally {
+    try { unlinkSync(guardPath); } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+}
+
+/** Atomically acquire; an abandoned lock requires explicit operator recovery. */
+export function acquireCliLock(adapter, options = {}) {
+  const lockPath = cliLockPath(adapter, options);
+  return withCliLockGuard(lockPath, () => {
+    const status = inspectCliLock(adapter, options);
+    if (status.locked) return {
+      acquired: false, lockPath, holder: status.holder,
+      detail: status.stale ? 'cli-lock-owner-dead:manual-recovery-required' : undefined,
+    };
+    const holder = {
+      pid: process.pid,
+      ts: typeof options.now === 'function' ? options.now() : Date.now(),
+      token: randomUUID(),
+    };
+    try {
+      writeFileSync(lockPath, `${JSON.stringify(holder)}\n`, { flag: 'wx', mode: 0o600 });
+      return { acquired: true, lockPath, ...holder, holder };
+    } catch (error) {
+      return { acquired: false, lockPath, holder: status.holder, detail: error?.code ?? 'lock-error' };
+    }
+  });
+}
+
+/** Release only the matching acquisition, not another lock by the same PID. */
+export function releaseCliLock(lockPath, expected) {
+  if (!lockPath || !expected?.token) return;
+  withCliLockGuard(lockPath, () => {
+    try {
+      const holder = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (holder?.pid === expected.pid && holder?.token === expected.token) unlinkSync(lockPath);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  });
+}
 
 // The frame is the data boundary, so the sentence above it says what the block
 // is before the model reads it. It is framing, not a peer instruction, and it is
@@ -153,7 +267,7 @@ const PROMPT_PREAMBLE =
  * @returns {boolean} True when the daemon may act.
  */
 export function coldstartEnabled(env = process.env) {
-  const raw = env && typeof env.AI_COMM_COLDSTART === 'string' ? env.AI_COMM_COLDSTART : '';
+  const raw = env && typeof env.PEERPACT_COLDSTART === 'string' ? env.PEERPACT_COLDSTART : '';
   return raw.trim().toLowerCase() !== 'off';
 }
 
@@ -169,7 +283,7 @@ export function localIdentity(env = process.env) {
     const value = env && typeof env[key] === 'string' ? env[key].trim() : '';
     return value.toLowerCase();
   };
-  return { name: read('AI_COMM_LOCAL_NAME'), fp: read('AI_COMM_LOCAL_FP') };
+  return { name: read('PEERPACT_LOCAL_NAME'), fp: read('PEERPACT_LOCAL_FP') };
 }
 
 /**
@@ -201,29 +315,7 @@ export function mentionsLocal(text, identity = {}) {
   return false;
 }
 
-function extractMentionTokens(text, explicitMentions) {
-  const tokens = [];
-  if (typeof text === 'string' && text !== '') {
-    for (const token of text.split(/\s+/)) {
-      const trimmed = token
-        .replace(/^[("'[<{,]+/, '')
-        .replace(/[:;,.)\]}>"']+$/, '');
-      if (trimmed.startsWith('@') && trimmed.length >= 2) {
-        tokens.push(trimmed.toLowerCase());
-      }
-    }
-  }
-  if (Array.isArray(explicitMentions)) {
-    for (const entry of explicitMentions) {
-      if (typeof entry !== 'string') continue;
-      const trimmed = entry.trim().toLowerCase();
-      if (trimmed.startsWith('@') && trimmed.length >= 2) {
-        tokens.push(trimmed);
-      }
-    }
-  }
-  return tokens;
-}
+// Mention tokenising lives in `lib/event-routing.mjs`, shared with the hooks.
 
 function bareChannelOf(ev) {
   const projectId = firstString(ev.project_id);
@@ -238,8 +330,8 @@ function bareChannelOf(ev) {
 }
 
 function subscribedChannelsFromEnv(env) {
-  const raw = env && typeof env.AI_COMM_SUBSCRIBED_CHANNELS === 'string'
-    ? env.AI_COMM_SUBSCRIBED_CHANNELS
+  const raw = env && typeof env.PEERPACT_SUBSCRIBED_CHANNELS === 'string'
+    ? env.PEERPACT_SUBSCRIBED_CHANNELS
     : '';
   const set = new Set();
   for (const part of raw.split(',')) {
@@ -298,9 +390,32 @@ export function shouldWake(event, options = {}) {
     return { wake: true, reason: 'mention:local', kind };
   }
 
-  const localRole = firstString(env && env.AI_COMM_LOCAL_ROLE).toLowerCase();
+  const localRole = firstString(env && env.PEERPACT_LOCAL_ROLE).toLowerCase();
   if (localRole !== '' && mentionTokens.includes(`@role:${localRole}`)) {
     return { wake: true, reason: `mention:@role:${localRole}`, kind };
+  }
+
+  // `@tag:<tag>` addresses every machine whose member tags include <tag>. The
+  // tag set comes from the caller (the loop reads it from the node) and falls
+  // back to PEERPACT_LOCAL_TAGS; a machine with no tags is never tag-addressed.
+  const localTags = options.tags !== undefined
+    ? parseTagList(options.tags)
+    : parseTagList(env && env.PEERPACT_LOCAL_TAGS);
+  if (localTags.length > 0) {
+    const hit = tagMentionsOf(mentionTokens).find((tag) => localTags.includes(tag));
+    if (hit !== undefined) return { wake: true, reason: `mention:@tag:${hit}`, kind };
+  }
+
+  const localGroup = firstString(env && env.PEERPACT_LOCAL_GROUP).toLowerCase();
+  if (localGroup !== '') {
+    for (const token of mentionTokens) {
+      if (!/^@[a-z0-9_-]+$/.test(token) || token === '@all') continue;
+      const target = token.slice(1);
+      if (localGroup === target || (localGroup.startsWith(`${target}-`)
+        && /^\d+$/.test(localGroup.slice(target.length + 1)))) {
+        return { wake: true, reason: `mention:@${target}`, kind };
+      }
+    }
   }
 
   const bareChannel = bareChannelOf(ev);
@@ -475,17 +590,17 @@ function normalizeAdapterName(raw) {
 /**
  * Resolve where a wake would go, without sending anything (gate d, availability).
  *
- * Explicit `AI_COMM_AGENT_ADAPTER` (when naming a supported adapter) or the host
+ * Explicit `PEERPACT_AGENT_ADAPTER` (when naming a supported adapter) or the host
  * RPC (`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`) selects the active
- * transport; `AI_COMM_COLDSTART_CLI` provides explicit fallback for headless
+ * transport; `PEERPACT_COLDSTART_CLI` provides explicit fallback for headless
  * hosts (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `hermes`).
  *
  * @param {Record<string, string | undefined>} [env] Environment to read.
  * @returns {{ kind: string, address?: string, token?: string, mcpConfig?: string, missing?: string[] }} Transport.
  */
 export function resolveTransport(env = process.env) {
-  const explicitAdapter = normalizeAdapterName(env && env.AI_COMM_AGENT_ADAPTER);
-  const mcpConfig = firstString(env && env.AI_COMM_MCP_CONFIG);
+  const explicitAdapter = normalizeAdapterName(env && env.PEERPACT_AGENT_ADAPTER);
+  const mcpConfig = firstString(env && env.PEERPACT_MCP_CONFIG);
   if (explicitAdapter !== '' && explicitAdapter !== 'conversation-service' && SUPPORTED_ADAPTERS.includes(explicitAdapter)) {
     return { kind: explicitAdapter, ...(mcpConfig ? { mcpConfig } : {}) };
   }
@@ -494,7 +609,7 @@ export function resolveTransport(env = process.env) {
   if (address !== '' && token !== '') {
     return { kind: 'conversation-service', address, token };
   }
-  const cli = normalizeAdapterName(env && env.AI_COMM_COLDSTART_CLI);
+  const cli = normalizeAdapterName(env && env.PEERPACT_COLDSTART_CLI);
   if (SUPPORTED_ADAPTERS.includes(cli)) {
     return { kind: cli, ...(mcpConfig ? { mcpConfig } : {}) };
   }
@@ -515,7 +630,7 @@ export function resolveTransport(env = process.env) {
  * @returns {'require' | 'best-effort' | 'off'} Policy.
  */
 export function activeCheckMode(env = process.env) {
-  const raw = firstString(env && env.AI_COMM_COLDSTART_ACTIVE_CHECK).toLowerCase();
+  const raw = firstString(env && env.PEERPACT_COLDSTART_ACTIVE_CHECK).toLowerCase();
   if (raw === 'off' || raw === 'best-effort') return raw;
   return 'require';
 }
@@ -541,6 +656,17 @@ export function activeCheckMode(env = process.env) {
  */
 export async function activeConversationState(transport, options = {}) {
   if (!transport || transport.kind !== 'conversation-service') {
+    const kind = normalizeAdapterName(transport?.kind);
+    if (SUPPORTED_ADAPTERS.includes(kind)) {
+      const lock = inspectCliLock(kind, options);
+      if (lock.locked || existsSync(`${lock.lockPath}.guard`)) {
+        return {
+          state: 'working',
+          detail: lock.stale ? `cli-lock:${kind}:owner-dead:manual-recovery-required`
+            : `cli-lock:${kind}:pid=${lock.holder?.pid ?? 'unknown'}`,
+        };
+      }
+    }
     return { state: 'idle', detail: 'no-host-rpc' };
   }
   const path = typeof options.path === 'string' && options.path !== ''
@@ -584,7 +710,7 @@ export async function activeConversationState(transport, options = {}) {
  * Adapt a node `Event` to the shape `wrapPeerContent` reads.
  *
  * The two shapes are genuinely different, and the difference is load-bearing:
- * the node's `Event` (crates/aicomm-node/src/events.rs) carries `body: String`
+ * the node's `Event` (crates/peerpact-node/src/events.rs) carries `body: String`
  * plus `author_name`/`author_fp`, while the framing helper reads `text` plus
  * `peer_display_name`/`peer_fp`. Passing a node event straight to
  * `wrapPeerContent` therefore renders an empty block with `from="unknown-peer"`
@@ -632,16 +758,31 @@ export function peerContentView(event) {
  */
 function preambleForKind(kind) {
   if (kind.startsWith('goal.')) {
-    return `${PROMPT_PREAMBLE} Workflow goal event (${kind}) — coordinate via ai_comm_goal_list / ai_comm_workflow_status.`;
+    return `${PROMPT_PREAMBLE} Workflow goal event (${kind}) — coordinate via peerpact_goal_list / peerpact_workflow_status.`;
+  }
+  if (kind === 'task.submitted') {
+    return `${PROMPT_PREAMBLE} Task verification gate (${kind}) — inspect submitted evidence and verify via peerpact_task_verify (verdict approve or request_changes); do not edit author owned_paths.`;
+  }
+  if (['task.stalled', 'workflow.stalled', 'task.reclaimable', 'task.reassigned'].includes(kind)) {
+    return `${PROMPT_PREAMBLE} Stall/reclaim event (${kind}) — diagnose blocker or claim cleanly, acquire lease before editing, and avoid repeating stall alerts.`;
+  }
+  if (kind === 'task.verified' || kind === 'task.rejected') {
+    return `${PROMPT_PREAMBLE} Task gate outcome (${kind}) — inspect verdict/findings, unblock downstream tasks, or address requested changes with evidence.`;
   }
   if (kind.startsWith('task.')) {
-    return `${PROMPT_PREAMBLE} Task lifecycle event (${kind}) — inspect contract, acquire lease before editing, and report evidence.`;
+    return `${PROMPT_PREAMBLE} Task lifecycle event (${kind}) — inspect contract, call peerpact_lease_acquire before editing, and report [checkpoint]/[done]/[stall] with evidence.`;
+  }
+  if (kind === 'boost.budget_exhausted') {
+    return `${PROMPT_PREAMBLE} Boost budget exhausted (${kind}) — conclude via peerpact_boost_conclude with residual_risks; never extend max_rounds or turn_budget.`;
+  }
+  if (kind === 'boost.concluded') {
+    return `${PROMPT_PREAMBLE} Boost concluded (${kind}) — review conclusion and residual_risks via peerpact_workflow_status.`;
   }
   if (kind.startsWith('boost.')) {
     return `${PROMPT_PREAMBLE} Bounded boost event (${kind}) — respond concisely within max_rounds/turn_budget.`;
   }
   if (kind === 'git.sync') {
-    return `${PROMPT_PREAMBLE} Peer git sync event (${kind}) — inspect staged patch/bundle via ai_comm_git_status/ai_comm_git_sync.`;
+    return `${PROMPT_PREAMBLE} Peer git sync event (${kind}) — inspect staged patch/bundle via peerpact_git_status/peerpact_git_sync.`;
   }
   return PROMPT_PREAMBLE;
 }
@@ -660,7 +801,7 @@ export function buildCreateConversationRequest(event, options = {}) {
     method: 'POST',
     headers: baseHeaders(token),
     body: {
-      title: `ai-comm: ${kind} từ ${peer}`,
+      title: `peerpact: ${kind} từ ${peer}`,
       model: COLDSTART_MODEL,
       tags: [CONVERSATION_TAG],
       prompt: [{ text: `${preambleForKind(kind)}\n${wrapped}` }],
@@ -720,7 +861,7 @@ export function buildAdapterCommand(adapter, request, options = {}) {
     return { ok: false, reason: `unsupported-adapter:${kind || 'unknown'}` };
   }
   const env = options.env ?? process.env;
-  const explicitMcp = firstString(options.mcpConfig, env && env.AI_COMM_MCP_CONFIG);
+  const explicitMcp = firstString(options.mcpConfig, env && env.PEERPACT_MCP_CONFIG);
   const cmd = buildAgentCommand(kind, request, {
     binary: options.binary,
     mcpConfig: explicitMcp || (kind === 'qodercli' ? DEFAULT_QODER_MCP_CONFIG_PATH : undefined),
@@ -741,40 +882,120 @@ export function buildAdapterCommand(adapter, request, options = {}) {
  * @returns {Promise<{ ok: boolean, reason: string, status: number, detail?: string }>} Outcome.
  */
 export async function dispatchAdapter(transport, request, options = {}) {
-  const kind = transport && typeof transport.kind === 'string' ? transport.kind : '';
+  const kind = normalizeAdapterName(transport && typeof transport.kind === 'string' ? transport.kind : '');
   const cmd = buildAdapterCommand(kind, request, {
     ...options,
     mcpConfig: firstString(options.mcpConfig, transport && transport.mcpConfig),
   });
   if (!cmd.ok) return { ok: false, reason: cmd.reason, status: 0 };
 
-  if (typeof options.spawn === 'function') {
-    const result = await runCommand([cmd.binary, ...cmd.args], {
-      spawn: options.spawn,
-      timeoutMs: positiveInt(options.timeoutMs, AGY_TIMEOUT_MS),
-    });
-    if (result.code === 0) return { ok: true, reason: 'created', status: 0 };
-    return {
-      ok: false,
-      reason: result.timedOut ? 'cli-timeout' : 'cli-failed',
-      status: result.code,
-      detail: truncate(firstLine(result.stderr), 200),
-    };
+  const context = runOnceLockStorage.getStore();
+  const nested = context?.lockPath === cliLockPath(kind, options) ? context : null;
+  let lock = null;
+  if (options.useLock !== false && activeCheckMode(options.env ?? process.env) !== 'off') {
+    if (nested?.dispatching) return { ok: false, reason: 'conversation-working', status: 0 };
+    if (!nested) {
+      lock = acquireCliLock(kind, options);
+      if (!lock.acquired) return { ok: false, reason: 'conversation-working', status: 0, detail: lock.detail };
+    } else nested.dispatching = true;
   }
 
-  return dispatchAgent(
-    { kind, mcpConfig: firstString(options.mcpConfig, transport && transport.mcpConfig) },
-    request,
-    {
-      ...options,
-      timeoutMs: positiveInt(options.timeoutMs, AGY_TIMEOUT_MS),
-    },
-  );
+  const owner = nested ?? lock;
+  const confirmedClose = () => {
+    if (!owner) return;
+    owner.childClosed = true;
+    try {
+      releaseCliLock(owner.lockPath, owner);
+      owner.retainUntilClose = false;
+      owner.dispatching = false;
+    } catch (error) {
+      process.stderr.write(`${JSON.stringify({ event: 'coldstart.lock-release-failed', detail: messageOf(error) })}\n`);
+    }
+  };
+  try {
+    if (typeof options.spawn === 'function') {
+      if (owner) owner.childClosed = false;
+      const result = await runCommand([cmd.binary, ...cmd.args], {
+        spawn: options.spawn,
+        timeoutMs: positiveInt(options.timeoutMs, AGY_TIMEOUT_MS),
+        onClose: confirmedClose,
+      });
+      const retainLock = result.terminationUncertain && owner && !owner.childClosed;
+      if (retainLock) owner.retainUntilClose = true;
+      if (result.code === 0) return { ok: true, reason: 'created', status: 0 };
+      return {
+        ok: false,
+        reason: retainLock
+          ? 'cli-timeout-lock-retained'
+          : (result.timedOut ? 'cli-timeout' : 'cli-failed'),
+        status: result.code,
+        detail: retainLock
+          ? 'CLI termination unconfirmed; mutex retained until close. Manual recovery requires verifying the child has stopped.'
+          : truncate(firstLine(result.stderr), 200),
+      };
+    }
+
+    let invoked = false;
+    let spawnedChild = false;
+    if (owner) owner.childClosed = false;
+    const execFile = (binary, args, settings, callback) => {
+      let callbackSeen = false;
+      let deadline;
+      const forward = (...values) => {
+        if (callbackSeen) return;
+        callbackSeen = true;
+        if (deadline !== undefined) clearTimeout(deadline);
+        callback(...values);
+      };
+      // Keep dispatchAgent's executable resolver, env/cwd and output cap intact.
+      const execute = typeof options.execFile === 'function' ? options.execFile : nodeExecFile;
+      const child = execute(binary, args, settings, forward);
+      invoked = true;
+      spawnedChild = child?.pid !== undefined && child.pid !== null;
+      if (child && typeof child.prependOnceListener === 'function') child.prependOnceListener('close', confirmedClose);
+      else if (child && typeof child.once === 'function') child.once('close', confirmedClose);
+      else if (child && typeof child.on === 'function') {
+        let closeSeen = false;
+        child.on('close', () => {
+          if (closeSeen) return;
+          closeSeen = true;
+          confirmedClose();
+        });
+      }
+      if (!callbackSeen) {
+        deadline = setTimeout(() => forward(Object.assign(new Error('CLI deadline exceeded'), {
+          code: -1, killed: true, signal: 'SIGTERM',
+        })), positiveInt(settings.timeout, AGY_TIMEOUT_MS));
+      }
+      return child;
+    };
+    const result = await dispatchAgent(
+      { kind, mcpConfig: firstString(options.mcpConfig, transport && transport.mcpConfig) },
+      request,
+      {
+        ...options,
+        execFile,
+        timeoutMs: positiveInt(options.timeoutMs, AGY_TIMEOUT_MS),
+      },
+    );
+    if (invoked && spawnedChild && owner && !owner.childClosed) {
+      owner.retainUntilClose = true;
+      return {
+        ...result, ok: false,
+        reason: 'cli-termination-unconfirmed-lock-retained',
+        detail: 'CLI termination unconfirmed; mutex retained until close. Manual recovery requires verifying the child has stopped.',
+      };
+    }
+    return result;
+  } finally {
+    if (lock?.acquired && !lock.retainUntilClose) releaseCliLock(lock.lockPath, lock);
+    if (nested && !nested.retainUntilClose) nested.dispatching = false;
+  }
 }
 
 /**
  * Fallback wake through the official headless CLI, used only when
- * `AI_COMM_COLDSTART_CLI=agy` is set and the host RPC variables are absent.
+ * `PEERPACT_COLDSTART_CLI=agy` is set and the host RPC variables are absent.
  *
  * `spawn` is called with an argv array and no shell, so the peer's text can never
  * be re-parsed as a command — the whole body is one argument.
@@ -793,8 +1014,8 @@ export async function dispatchAgy(request, options = {}) {
  *
  * Order is part of the design: availability and the working-conversation check
  * run before the limiter, so a no-op that never had a chance of waking anything
- * does not spend the peer's budget. Nothing here throws; every failure becomes a
- * `status` a caller can log and a supervisor can alert on.
+ * does not spend the peer's budget. Transport failures become status values;
+ * exceptions from injected collaborators propagate after releasing the mutex.
  *
  * @param {{ event?: unknown, env?: Record<string, string | undefined>, limiter?: ColdstartLimiter,
  *   transport?: object, identity?: object, dryRun?: boolean, dispatch?: Function,
@@ -809,7 +1030,7 @@ export async function runOnce(options = {}) {
   if (!coldstartEnabled(env)) return { status: 'noop', reason: 'disabled' };
 
   const event = options.event ?? null;
-  const decision = shouldWake(event, { env, identity: options.identity });
+  const decision = shouldWake(event, { env, identity: options.identity, tags: options.tags });
   if (!decision.wake) {
     return { status: 'noop', reason: decision.reason, kind: decision.kind };
   }
@@ -820,7 +1041,8 @@ export async function runOnce(options = {}) {
   }
 
   const mode = activeCheckMode(env);
-  if (transport.kind === 'conversation-service' && mode !== 'off') {
+  const isCliAdapter = SUPPORTED_ADAPTERS.includes(normalizeAdapterName(transport.kind));
+  if ((transport.kind === 'conversation-service' || isCliAdapter) && mode !== 'off') {
     const check = typeof options.activeCheck === 'function'
       ? options.activeCheck
       : activeConversationState;
@@ -858,8 +1080,8 @@ export async function runOnce(options = {}) {
   const peer = peerKeyFor(event);
   const checkOptions = {};
   if (isActiveWorkflowKind(decision.kind)) {
-    const rawCooldown = env && typeof env.AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS === 'string'
-      ? env.AI_COMM_ACTIVE_WORKFLOW_COOLDOWN_MS.trim()
+    const rawCooldown = env && typeof env.PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS === 'string'
+      ? env.PEERPACT_ACTIVE_WORKFLOW_COOLDOWN_MS.trim()
       : '';
     const parsedCooldown = Number(rawCooldown);
     if (Number.isInteger(parsedCooldown) && parsedCooldown > 0) {
@@ -879,39 +1101,55 @@ export async function runOnce(options = {}) {
     };
   }
 
-  const permit = limiter.tryAcquire(peer, limiter.now(), checkOptions);
-  if (!permit.allowed) {
+  let lock = null;
+  if (isCliAdapter && mode !== 'off' && options.useLock !== false) {
+    lock = acquireCliLock(transport.kind, { ...options, env });
+    if (!lock.acquired) {
+      return { status: 'skipped', reason: 'conversation-working', kind: decision.kind, detail: lock.detail };
+    }
+  }
+  const executeWake = async () => {
+    const permit = limiter.tryAcquire(peer, limiter.now(), checkOptions);
+    if (!permit.allowed) {
+      return {
+        status: 'skipped',
+        reason: permit.reason,
+        kind: decision.kind,
+        peer,
+        retryAfterMs: permit.retryAfterMs,
+      };
+    }
+
+    let result;
+    if (transport.kind === 'conversation-service') {
+      const dispatch = typeof options.dispatch === 'function' ? options.dispatch : dispatchWake;
+      result = await dispatch(request, options);
+    } else if (transport.kind === 'agy' && typeof options.dispatchAgy === 'function') {
+      result = await options.dispatchAgy(request, options);
+    } else if (typeof options.dispatchAdapter === 'function') {
+      result = await options.dispatchAdapter(transport, request, options);
+    } else if (typeof options.dispatch === 'function') {
+      result = await options.dispatch(request, options);
+    } else {
+      result = await dispatchAdapter(transport, request, options);
+    }
+
+    const base = { kind: decision.kind, peer, seq: sequenceOf(event) };
+    if (result && result.ok) return { status: 'woken', reason: result.reason, ...base, detail: undefined };
     return {
-      status: 'skipped',
-      reason: permit.reason,
-      kind: decision.kind,
-      peer,
-      retryAfterMs: permit.retryAfterMs,
+      status: 'failed',
+      reason: result ? result.reason : 'no-result',
+      ...base,
+      detail: result ? result.detail : undefined,
     };
-  }
-
-  let result;
-  if (transport.kind === 'conversation-service') {
-    const dispatch = typeof options.dispatch === 'function' ? options.dispatch : dispatchWake;
-    result = await dispatch(request, options);
-  } else if (transport.kind === 'agy' && typeof options.dispatchAgy === 'function') {
-    result = await options.dispatchAgy(request, options);
-  } else if (typeof options.dispatchAdapter === 'function') {
-    result = await options.dispatchAdapter(transport, request, options);
-  } else if (typeof options.dispatch === 'function') {
-    result = await options.dispatch(request, options);
-  } else {
-    result = await dispatchAdapter(transport, request, options);
-  }
-
-  const base = { kind: decision.kind, peer, seq: sequenceOf(event) };
-  if (result && result.ok) return { status: 'woken', reason: result.reason, ...base, detail: undefined };
-  return {
-    status: 'failed',
-    reason: result ? result.reason : 'no-result',
-    ...base,
-    detail: result ? result.detail : undefined,
   };
+  try {
+    return lock
+      ? await runOnceLockStorage.run(Object.assign(lock, { dispatching: false }), executeWake)
+      : await executeWake();
+  } finally {
+    if (lock?.acquired && !lock.retainUntilClose) releaseCliLock(lock.lockPath, lock);
+  }
 }
 
 /**
@@ -990,9 +1228,7 @@ function writeCursorFile(cursorFile, since) {
   try {
     const dir = path.dirname(cursorFile);
     if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
-    const tmp = `${cursorFile}.tmp.${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify({ since, updated_at: Date.now() })}\n`, 'utf8');
-    renameSync(tmp, cursorFile);
+    writeFileAtomic(cursorFile, `${JSON.stringify({ since, updated_at: Date.now() })}\n`, { encoding: 'utf8' });
   } catch {
     // Cursor persistence is fail-open; never crash the wakeup daemon.
   }
@@ -1006,7 +1242,7 @@ async function ackNodeCursor(host, port, since, authOptions = {}) {
       headers: {
         'content-type': 'application/json',
         accept: 'application/json',
-        ...controlAuthHeaders(authOptions),
+        ...controlAuthHeaders({ ...authOptions, host }),
       },
       body: JSON.stringify({ seq: since }),
       timeoutMs: 2_000,
@@ -1016,15 +1252,87 @@ async function ackNodeCursor(host, port, since, authOptions = {}) {
   }
 }
 
+/** How long node-reported local tags are trusted before the next `/v1/deck` read. */
+export const LOCAL_TAG_TTL_MS = 15_000;
+
+/**
+ * Whether an event carries at least one valid `@tag:<tag>` mention, so the
+ * daemon only asks the node for its local tags when the answer can matter.
+ *
+ * @param {unknown} event Event from `/v1/events/next`.
+ * @returns {boolean} True when a tag mention is present.
+ */
+export function eventMentionsAnyTag(event) {
+  const ev = event && typeof event === 'object' ? event : null;
+  if (ev === null || firstString(ev.kind) !== 'board.post') return false;
+  return tagMentionsOf(extractMentionTokens(mentionTextOf(ev), ev.mentions)).length > 0;
+}
+
+/**
+ * Read this node's own member tags from `GET /v1/deck` (`local_node.tags`).
+ *
+ * @param {string} host Node host.
+ * @param {number} port Node port.
+ * @param {{ token?: string, env?: object, dataDir?: string }} authOptions Control-token options.
+ * @returns {Promise<string[] | null>} Normalised tags, or `null` when unavailable.
+ */
+export async function fetchNodeLocalTags(host, port, authOptions = {}) {
+  try {
+    const response = await httpRequest({
+      method: 'GET',
+      url: `http://${host}:${port}/v1/deck`,
+      headers: { accept: 'application/json', ...controlAuthHeaders({ ...authOptions, host }) },
+      timeoutMs: 2_000,
+    });
+    if (response.status !== 200) return null;
+    const body = JSON.parse(response.text);
+    const deck = body && typeof body === 'object' && body.data && typeof body.data === 'object' ? body.data : body;
+    const tags = deck && deck.local_node && deck.local_node.tags;
+    return Array.isArray(tags) ? parseTagList(tags) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tiny TTL cache for the node's local tags, merged with `PEERPACT_LOCAL_TAGS`.
+ *
+ * A failed read keeps the last known tags (or the env-only set), so a node
+ * restart never turns tag routing into a crash or an accidental wake-everyone.
+ *
+ * @param {{ now?: () => number, ttlMs?: number, fetchTags?: Function }} [options] Injectables.
+ * @returns {{ get: Function, invalidate: () => void }} Cache handle.
+ */
+export function createLocalTagCache(options = {}) {
+  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const ttlMs = Number.isInteger(options.ttlMs) && options.ttlMs >= 0 ? options.ttlMs : LOCAL_TAG_TTL_MS;
+  const fetchTags = typeof options.fetchTags === 'function' ? options.fetchTags : fetchNodeLocalTags;
+  let fetchedAt = -Infinity;
+  let nodeTags = [];
+  return {
+    async get(host, port, authOptions, env) {
+      if (now() - fetchedAt >= ttlMs) {
+        const fresh = await fetchTags(host, port, authOptions);
+        if (Array.isArray(fresh)) nodeTags = parseTagList(fresh);
+        fetchedAt = now();
+      }
+      return parseTagList([...parseTagList(env && env.PEERPACT_LOCAL_TAGS), ...nodeTags]);
+    },
+    invalidate() {
+      fetchedAt = -Infinity;
+    },
+  };
+}
+
 export async function runLoop(options = {}) {
   const env = options.env ?? process.env;
   const log = typeof options.log === 'function'
     ? options.log
     : (record) => process.stderr.write(`${JSON.stringify(record)}\n`);
-  const host = firstString(options.host) || firstString(env.AI_COMM_HOST) || DEFAULT_HOST;
+  const host = firstString(options.host) || firstString(env.PEERPACT_HOST) || DEFAULT_HOST;
   const port = Number.isInteger(options.port) && options.port > 0
     ? options.port
-    : resolvePort(env.AI_COMM_PORT_MCP);
+    : resolvePort(env.PEERPACT_PORT_MCP);
   const longPollS = positiveInt(options.longPollS, DEFAULT_LONG_POLL_S);
   const maxIterations = Number.isInteger(options.maxIterations) && options.maxIterations > 0
     ? options.maxIterations
@@ -1032,9 +1340,9 @@ export async function runLoop(options = {}) {
   const sleep = typeof options.sleep === 'function' ? options.sleep : defaultSleep;
   const cursorFile = typeof options.cursorFile === 'string'
     ? options.cursorFile.trim()
-    : firstString(env.AI_COMM_CURSOR_FILE);
+    : firstString(env.PEERPACT_CURSOR_FILE);
   const ackCursor = options.ackCursor === true
-    || ['1', 'true', 'on'].includes(firstString(env.AI_COMM_ACK_CURSOR).toLowerCase());
+    || ['1', 'true', 'on'].includes(firstString(env.PEERPACT_ACK_CURSOR).toLowerCase());
 
   if (!coldstartEnabled(env)) {
     const outcome = { status: 'noop', reason: 'disabled' };
@@ -1046,6 +1354,8 @@ export async function runLoop(options = {}) {
     token: options.controlToken,
     env,
     dataDir: options.dataDir,
+    allowNonLoopback: options.allowNonLoopback,
+    host,
   };
 
   let since = Number.isInteger(options.since) && options.since >= 0
@@ -1053,6 +1363,7 @@ export async function runLoop(options = {}) {
     : (cursorFile !== '' ? readCursorFile(cursorFile) : 0);
   let attempt = 0;
   let last = { status: 'noop', reason: 'no-event' };
+  const tagCache = createLocalTagCache({ now: options.now, ttlMs: options.tagTtlMs, fetchTags: options.fetchTags });
 
   for (let iteration = 0; iteration < maxIterations; iteration += 1) {
     let event = null;
@@ -1084,7 +1395,12 @@ export async function runLoop(options = {}) {
     }
 
     const seq = sequenceOf(event);
-    last = await runOnce({ ...options, env, event });
+    if (eventKind(event) === 'member.tags') tagCache.invalidate();
+    let tags = options.tags;
+    if (tags === undefined && eventMentionsAnyTag(event)) {
+      tags = await tagCache.get(host, port, authOpts, env);
+    }
+    last = await runOnce({ ...options, env, event, ...(tags !== undefined ? { tags } : {}) });
     log(auditRecord(last, event));
 
     const holdForWorking = last.status === 'skipped' && last.reason === 'conversation-working';
@@ -1142,11 +1458,16 @@ export function resolvePort(value) {
  * @returns {Promise<{ status: number, text: string }>} Response.
  */
 export function httpRequest(spec) {
+  const maxBytes = MAX_RESPONSE_BYTES;
   return new Promise((resolve, reject) => {
     let settled = false;
+    let deadline = null;
+    let req = null;
+    // Single completion handler: settle once and always clear the wall-clock timer.
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
+      if (deadline) clearTimeout(deadline);
       fn(value);
     };
 
@@ -1164,7 +1485,7 @@ export function httpRequest(spec) {
       headers['content-length'] = String(Buffer.byteLength(payload, 'utf8'));
     }
 
-    const req = http.request(
+    req = http.request(
       {
         host: target.hostname,
         port: target.port === '' ? 80 : Number(target.port),
@@ -1174,8 +1495,16 @@ export function httpRequest(spec) {
       },
       (res) => {
         let raw = '';
+        let bytes = 0;
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
+          bytes += Buffer.byteLength(chunk, 'utf8');
+          if (bytes > maxBytes) {
+            finish(reject, new Error('response_too_large'));
+            res.destroy();
+            req.destroy();
+            return;
+          }
           raw += chunk;
         });
         res.on('error', (error) => finish(reject, error));
@@ -1183,10 +1512,10 @@ export function httpRequest(spec) {
       },
     );
 
-    req.setTimeout(positiveInt(spec.timeoutMs, CONTROL_TIMEOUT_MS), () => {
+    deadline = setTimeout(() => {
       finish(reject, new Error('timeout'));
       req.destroy();
-    });
+    }, positiveInt(spec.timeoutMs, CONTROL_TIMEOUT_MS));
     req.on('error', (error) => finish(reject, error));
     if (payload !== null) req.write(payload);
     req.end();
@@ -1352,6 +1681,8 @@ function runCommand(argv, options) {
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timedOut = false;
+    let closed = false;
     let child;
     let timer;
 
@@ -1363,15 +1694,16 @@ function runCommand(argv, options) {
     };
 
     timer = setTimeout(() => {
+      timedOut = true;
       if (child && typeof child.kill === 'function') {
         try {
           child.kill('SIGKILL');
-        } catch {
-          // A child that has already exited cannot be killed; the close handler
-          // will settle this promise, and the timeout result below is a fallback.
+        } catch (error) {
+          stderr = `${stderr}\n${messageOf(error)}`;
         }
       }
-      finish({ code: -1, stdout, stderr, timedOut: true });
+      // Return at the deadline, but a kill request is not proof of termination.
+      finish({ code: -1, stdout, stderr, timedOut: true, terminationUncertain: !closed });
     }, timeoutMs);
 
     try {
@@ -1396,17 +1728,20 @@ function runCommand(argv, options) {
       });
     }
     child.on('error', (error) => {
-      finish({ code: -1, stdout, stderr: messageOf(error), timedOut: false });
+      // Failed kill/IPC errors do not establish that a spawned child exited.
+      stderr = `${stderr}\n${messageOf(error)}`;
     });
     child.on('close', (code) => {
-      finish({ code: typeof code === 'number' ? code : -1, stdout, stderr, timedOut: false });
+      closed = true;
+      if (typeof options.onClose === 'function') options.onClose();
+      finish({ code: typeof code === 'number' ? code : -1, stdout, stderr, timedOut });
     });
   });
 }
 
 // Only run when executed directly; importing for tests must not start polling a
 // port the test never chose.
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   main().catch((error) => {
     process.stderr.write(`${JSON.stringify({ event: 'coldstart.fatal', detail: messageOf(error) })}\n`);

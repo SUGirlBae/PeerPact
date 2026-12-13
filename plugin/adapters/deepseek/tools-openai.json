@@ -2,11 +2,12 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_status",
-      "description": "Node state, active transport, online peers, kill switch",
+      "name": "peerpact_status",
+      "description": "Node state, active transport, online peers, kill switch, and local member tags",
       "parameters": {
         "type": "object",
         "properties": {
+          "project_id": { "type": "string", "description": "Optional project id for local_tags (defaults to \"default\")" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -17,7 +18,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_pair_create",
+      "name": "peerpact_pair_create",
       "description": "Mint a six-character pairing code for a project",
       "parameters": {
         "type": "object",
@@ -34,7 +35,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_pair_join",
+      "name": "peerpact_pair_join",
       "description": "Enter a code, run SPAKE2 and verify the GitHub identity",
       "parameters": {
         "type": "object",
@@ -54,7 +55,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_pair_approve",
+      "name": "peerpact_pair_approve",
       "description": "Owner approves a fingerprint with a role",
       "parameters": {
         "type": "object",
@@ -72,7 +73,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_pair_revoke",
+      "name": "peerpact_pair_revoke",
       "description": "Revoke a peer and rotate the project content key",
       "parameters": {
         "type": "object",
@@ -88,12 +89,18 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_peer_list",
-      "description": "List peers with role, online status, and activity_state",
+      "name": "peerpact_peer_list",
+      "description": "List peers with role, online status, activity_state, member tags, and metrics",
       "parameters": {
         "type": "object",
         "properties": {
           "project_id": { "type": "string", "description": "Optional project id filter" },
+          "tag": { "type": "string", "description": "Optional normalized lowercase member tag filter" },
+          "include_self": { "type": "boolean", "description": "Include top-level self_node metadata when true" },
+          "set_tags": { "type": "array", "description": "Replace member tags for self or target_fp (max 16)" },
+          "target_fp": { "type": "string", "description": "Optional peer fingerprint to annotate locally (defaults to self)" },
+          "add_tags": { "type": "array", "description": "Add member tags for self or target_fp" },
+          "remove_tags": { "type": "array", "description": "Remove member tags for self or target_fp" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -104,7 +111,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_board_post",
+      "name": "peerpact_board_post",
       "description": "Post a message with text, mentions, tags, markers and thread references",
       "parameters": {
         "type": "object",
@@ -112,14 +119,14 @@
           "text": { "type": "string", "description": "text (required)" },
           "project_id": { "type": "string", "description": "Project identifier (defaults to \"default\")" },
           "channel": { "type": "string", "description": "Board channel name (defaults to \"general\")" },
-          "mentions": { "type": "array", "description": "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @#<ch>)" },
+          "mentions": { "type": "array", "description": "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @tag:<tag>, @#<ch>)" },
           "tags": { "type": "array", "description": "Optional lowercase tags (<=16, [a-z0-9_-]{1,32})" },
           "markers": { "type": "array", "description": "Optional structured machine-readable markers" },
           "ref_seq": { "type": "integer", "description": "Optional parent message sequence number for reply threading" },
           "thread_id": { "type": "string", "description": "Optional root thread identifier" },
           "to": { "type": "string", "description": "Optional target peer fingerprint for project-scoped unicast" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "attachments": {"type": "array", "description": "Optional content-addressed blob attachments (<=64 KiB total inline)"}, "auto_redact": {"type": "boolean", "description": "Automatically redact detected secrets and PII as [REDACTED:<KIND>] instead of failing closed"}},
         "required": ["text"],
         "additionalProperties": true
       }
@@ -128,7 +135,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_board_read",
+      "name": "peerpact_board_read",
       "description": "Read board messages by since_seq, seqs, thread_id, ref_seq, tag, or marker",
       "parameters": {
         "type": "object",
@@ -152,7 +159,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_board_search",
+      "name": "peerpact_board_search",
       "description": "Search project-scoped board messages by keyword, author, tag, marker or thread",
       "parameters": {
         "type": "object",
@@ -175,7 +182,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_channel_list",
+      "name": "peerpact_channel_list",
       "description": "List channels",
       "parameters": {
         "type": "object",
@@ -191,7 +198,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_channel_join",
+      "name": "peerpact_channel_join",
       "description": "Subscribe, unsubscribe, or mute a channel",
       "parameters": {
         "type": "object",
@@ -209,7 +216,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_wait",
+      "name": "peerpact_wait",
       "description": "Long-poll since_seq with optional mention, channel, tag, kind and thread filters",
       "parameters": {
         "type": "object",
@@ -232,7 +239,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_inbox",
+      "name": "peerpact_inbox",
       "description": "Read unprocessed events without blocking, with optional filters",
       "parameters": {
         "type": "object",
@@ -254,7 +261,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_propose",
+      "name": "peerpact_task_propose",
       "description": "Propose a TaskContract",
       "parameters": {
         "type": "object",
@@ -268,7 +275,7 @@
           "depends_on": { "type": "array", "description": "Optional dependency task IDs that must be verified first" },
           "unicast": { "type": "boolean", "description": "When true, deliver only to assigned_to within project_id" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "role": {"type": "string", "description": "Optional worker role (author, verifier, reviewer, researcher, coordinator)"}, "group": {"type": "string", "description": "Optional sharded pool/group prefix (e.g. worker for worker-1..k)"}},
         "required": ["title"],
         "additionalProperties": true
       }
@@ -277,7 +284,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_accept",
+      "name": "peerpact_task_accept",
       "description": "Accept an assigned task",
       "parameters": {
         "type": "object",
@@ -294,7 +301,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_decline",
+      "name": "peerpact_task_decline",
       "description": "Decline a task with a reason",
       "parameters": {
         "type": "object",
@@ -303,7 +310,7 @@
           "reason": { "type": "string", "description": "reason (required)" },
           "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "findings": {"type": "array", "description": "Optional structured defect or rejection findings"}},
         "required": ["task_id", "reason"],
         "additionalProperties": true
       }
@@ -312,7 +319,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_update",
+      "name": "peerpact_task_update",
       "description": "Update progress, [stall] or blocker",
       "parameters": {
         "type": "object",
@@ -330,7 +337,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_submit",
+      "name": "peerpact_task_submit",
       "description": "Submit with evidence",
       "parameters": {
         "type": "object",
@@ -348,7 +355,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_task_verify",
+      "name": "peerpact_task_verify",
       "description": "Verify and close a task",
       "parameters": {
         "type": "object",
@@ -356,7 +363,7 @@
           "task_id": { "type": "string", "description": "task_id (required)" },
           "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "verdict": {"type": "string", "description": "Gate verdict: \"approve\" (default -> verified) or \"request_changes\" (-> rejected)"}, "evidence": {"type": "string", "description": "Optional verification evidence summary or #seq reference"}, "findings": {"type": "array", "description": "Optional structured verification or review findings"}},
         "required": ["task_id"],
         "additionalProperties": true
       }
@@ -365,7 +372,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_boost_request",
+      "name": "peerpact_boost_request",
       "description": "Open a deep-escalation session",
       "parameters": {
         "type": "object",
@@ -386,7 +393,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_boost_round",
+      "name": "peerpact_boost_round",
       "description": "Send one round",
       "parameters": {
         "type": "object",
@@ -405,7 +412,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_boost_conclude",
+      "name": "peerpact_boost_conclude",
       "description": "Conclude or decline",
       "parameters": {
         "type": "object",
@@ -413,7 +420,7 @@
           "boost_id": { "type": "string", "description": "boost_id (required)" },
           "conclusion": { "type": "string", "description": "Final conclusion summary" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "residual_risks": {"type": "array", "description": "Optional residual risk summaries on early or budgeted conclusion"}},
         "required": ["boost_id"],
         "additionalProperties": true
       }
@@ -422,7 +429,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_file_send",
+      "name": "peerpact_file_send",
       "description": "Send a file from the workspace or raw bytes",
       "parameters": {
         "type": "object",
@@ -438,7 +445,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_file_fetch",
+      "name": "peerpact_file_fetch",
       "description": "Fetch a blob by hash into the workspace",
       "parameters": {
         "type": "object",
@@ -455,7 +462,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_blob_list",
+      "name": "peerpact_blob_list",
       "description": "List blobs and their state",
       "parameters": {
         "type": "object",
@@ -470,7 +477,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_blob_verify",
+      "name": "peerpact_blob_verify",
       "description": "Check a local hash against the manifest",
       "parameters": {
         "type": "object",
@@ -486,7 +493,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_workspace_bind",
+      "name": "peerpact_workspace_bind",
       "description": "Bind a local abs_root to a project",
       "parameters": {
         "type": "object",
@@ -503,7 +510,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_workspace_status",
+      "name": "peerpact_workspace_status",
       "description": "Binding, manifest diff and files in flight",
       "parameters": {
         "type": "object",
@@ -518,7 +525,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_sync_now",
+      "name": "peerpact_sync_now",
       "description": "Trigger a sync immediately",
       "parameters": {
         "type": "object",
@@ -533,7 +540,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_lease_acquire",
+      "name": "peerpact_lease_acquire",
       "description": "Hold write ownership of a path",
       "parameters": {
         "type": "object",
@@ -552,7 +559,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_lease_release",
+      "name": "peerpact_lease_release",
       "description": "Release write ownership",
       "parameters": {
         "type": "object",
@@ -569,7 +576,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_conflict_list",
+      "name": "peerpact_conflict_list",
       "description": "List conflict sidecars",
       "parameters": {
         "type": "object",
@@ -584,7 +591,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_conflict_resolve",
+      "name": "peerpact_conflict_resolve",
       "description": "Resolve and delete a sidecar",
       "parameters": {
         "type": "object",
@@ -600,7 +607,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_env_doctor",
+      "name": "peerpact_env_doctor",
       "description": "Report missing or broken tooling plus a plan",
       "parameters": {
         "type": "object",
@@ -616,7 +623,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_env_bootstrap",
+      "name": "peerpact_env_bootstrap",
       "description": "Run an approved plan with plan_sha256 and consent_token",
       "parameters": {
         "type": "object",
@@ -634,7 +641,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_telemetry_report",
+      "name": "peerpact_telemetry_report",
       "description": "Send telemetry the agent knows and the core does not",
       "parameters": {
         "type": "object",
@@ -653,7 +660,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_diagnostics",
+      "name": "peerpact_diagnostics",
       "description": "Health, metrics, recent log and transport history",
       "parameters": {
         "type": "object",
@@ -668,7 +675,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_audit_tail",
+      "name": "peerpact_audit_tail",
       "description": "Read audit_log, filtered by actor or action",
       "parameters": {
         "type": "object",
@@ -684,7 +691,7 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_kill_switch",
+      "name": "peerpact_kill_switch",
       "description": "Stop all network activity immediately",
       "parameters": {
         "type": "object",
@@ -700,19 +707,19 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_goal_create",
-      "description": "Create a persistent goal, optionally decomposing and dispatching subtasks across peers",
+      "name": "peerpact_goal_create",
+      "description": "Create a persistent goal and optionally dispatch it to paired peers",
       "parameters": {
         "type": "object",
         "properties": {
           "title": { "type": "string", "description": "title (required)" },
-          "project_id": { "type": "string", "description": "Project identifier" },
-          "description": { "type": "string", "description": "Goal description" },
-          "workflow_mode": { "type": "string", "description": "teamwork, swarm, or boost" },
-          "assigned_to": { "type": "string", "description": "Optional target peer fingerprint or alias" },
-          "parent_goal_id": { "type": "string", "description": "Optional parent goal ID" },
-          "subtasks": { "type": "array", "description": "Optional subtask definitions" },
-          "dispatch": { "type": "boolean", "description": "Dispatch goal and subtasks to paired peers" },
+          "project_id": { "type": "string", "description": "Target project id (defaults to \"default\")" },
+          "description": { "type": "string", "description": "Detailed goal description" },
+          "workflow_mode": { "type": "string", "description": "Workflow mode: teamwork, swarm, or boost" },
+          "assigned_to": { "type": "string", "description": "Optional target peer fingerprint, alias, or @tag:<tag>" },
+          "parent_goal_id": { "type": "string", "description": "Optional parent goal id" },
+          "subtasks": { "type": "array", "description": "Optional array of subtask plans" },
+          "dispatch": { "type": "boolean", "description": "Broadcast PeerFrame::Goal to paired peers when true" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["title"],
@@ -723,13 +730,13 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_goal_list",
-      "description": "List goals and sub-goal progress for a project",
+      "name": "peerpact_goal_list",
+      "description": "List goals and sub-goal progress for a project_id",
       "parameters": {
         "type": "object",
         "properties": {
-          "project_id": { "type": "string", "description": "Project identifier" },
-          "state": { "type": "string", "description": "Filter by goal state" },
+          "project_id": { "type": "string", "description": "Optional project id filter" },
+          "state": { "type": "string", "description": "Optional goal state filter" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -740,22 +747,22 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_workflow_run",
-      "description": "Start autonomous teamwork, swarm, or boost workflow across paired peers",
+      "name": "peerpact_workflow_run",
+      "description": "Start autonomous teamwork, swarm, or boost workflow across peers",
       "parameters": {
         "type": "object",
         "properties": {
-          "mode": { "type": "string", "description": "mode (required): teamwork, swarm, or boost" },
+          "mode": { "type": "string", "description": "mode (required)" },
           "goal": { "type": "string", "description": "goal (required)" },
-          "project_id": { "type": "string", "description": "Project identifier" },
-          "peers": { "type": "array", "description": "Target peer fingerprints or aliases" },
-          "owned_paths": { "type": "array", "description": "Paths partitioned across subtasks" },
-          "subtasks": { "type": "array", "description": "Optional explicit subtask definitions" },
-          "max_rounds": { "type": "integer", "description": "Maximum boost rounds (<= 8)" },
-          "turn_budget": { "type": "integer", "description": "Maximum boost turns (<= 30)" },
-          "channel": { "type": "string", "description": "Board channel for coordination" },
+          "project_id": { "type": "string", "description": "Target project id (defaults to \"default\")" },
+          "peers": { "type": "array", "description": "Candidate peer fingerprints, aliases, or @tag:<tag> (defaults to online peers)" },
+          "owned_paths": { "type": "array", "description": "Disjoint workspace-relative paths partitioned across subtasks" },
+          "subtasks": { "type": "array", "description": "Optional explicit subtask plans" },
+          "max_rounds": { "type": "integer", "description": "Maximum boost rounds (1..=8)" },
+          "turn_budget": { "type": "integer", "description": "Maximum boost turn budget (1..=30)" },
+          "channel": { "type": "string", "description": "Board channel for swarm coordination (defaults to \"general\")" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        },
+        , "roles": {"type": "array", "description": "Optional positional subtask roles (nested role takes precedence)"}, "groups": {"type": "array", "description": "Optional positional subtask groups (nested group takes precedence)"}, "verify_gate": {"type": "boolean", "description": "Advisory workflow-level verification gate policy in overview/brief (default true)"}, "coordinator_role": {"type": "string", "description": "Optional coordinator/lead role label recorded in workflow metadata"}, "sharded_prefix": {"type": "string", "description": "Optional group prefix for sharded worker pools (<prefix>-1..k)"}},
         "required": ["mode", "goal"],
         "additionalProperties": true
       }
@@ -764,13 +771,13 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_workflow_status",
-      "description": "Read workflow, goal, subtask, lease, and completion state",
+      "name": "peerpact_workflow_status",
+      "description": "Read workflow, goal, subtask, lease, and boost completion state",
       "parameters": {
         "type": "object",
         "properties": {
           "workflow_id": { "type": "string", "description": "workflow_id (required)" },
-          "project_id": { "type": "string", "description": "Project identifier" },
+          "project_id": { "type": "string", "description": "Optional project id" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["workflow_id"],
@@ -781,12 +788,12 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_status",
-      "description": "Inspect local Git branch, ahead/behind counts, and staged/unstaged/untracked paths",
+      "name": "peerpact_git_status",
+      "description": "Local Git branch, ahead/behind, staged/unstaged/untracked paths",
       "parameters": {
         "type": "object",
         "properties": {
-          "project_id": { "type": "string", "description": "Project identifier" },
+          "project_id": { "type": "string", "description": "Optional project id" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -797,15 +804,15 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_diff",
-      "description": "Inspect bounded local Git unified diff (working tree, staged, or base..head)",
+      "name": "peerpact_git_diff",
+      "description": "Bounded local Git unified diff for working tree, staged, or refs",
       "parameters": {
         "type": "object",
         "properties": {
-          "staged": { "type": "boolean", "description": "Inspect staged index diff" },
-          "base_ref": { "type": "string", "description": "Base Git ref" },
-          "head_ref": { "type": "string", "description": "Head Git ref" },
-          "paths": { "type": "array", "description": "Relative paths to diff" },
+          "staged": { "type": "boolean", "description": "Diff staged index changes instead of working tree" },
+          "base_ref": { "type": "string", "description": "Optional base revision expression" },
+          "head_ref": { "type": "string", "description": "Optional head revision expression" },
+          "paths": { "type": "array", "description": "Optional workspace-relative paths to scope diff" },
           "max_bytes": { "type": "integer", "description": "Maximum diff bytes returned" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
@@ -817,15 +824,15 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_branch",
-      "description": "List, create, switch, or delete local Git branches safely",
+      "name": "peerpact_git_branch",
+      "description": "List, create, switch, or delete local Git branches",
       "parameters": {
         "type": "object",
         "properties": {
-          "action": { "type": "string", "description": "action (required): list, create, switch, or delete" },
-          "name": { "type": "string", "description": "Validated branch name" },
-          "start_point": { "type": "string", "description": "Optional start ref for create" },
-          "force": { "type": "boolean", "description": "Force branch deletion" },
+          "action": { "type": "string", "description": "action (required)" },
+          "name": { "type": "string", "description": "Target branch name" },
+          "start_point": { "type": "string", "description": "Optional start revision for branch create" },
+          "force": { "type": "boolean", "description": "Allow force-deleting an unmerged branch" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["action"],
@@ -836,16 +843,16 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_commit",
-      "description": "Stage explicit paths and commit locally with secret exclusion guard",
+      "name": "peerpact_git_commit",
+      "description": "Stage validated paths and create a local Git commit",
       "parameters": {
         "type": "object",
         "properties": {
           "message": { "type": "string", "description": "message (required)" },
-          "paths": { "type": "array", "description": "Relative paths to stage" },
-          "author_name": { "type": "string", "description": "Fallback Git author name" },
-          "author_email": { "type": "string", "description": "Fallback Git author email" },
-          "allow_secret_consent": { "type": "boolean", "description": "Explicit local consent for secret patterns" },
+          "paths": { "type": "array", "description": "Relative paths to stage (defaults to tracked modified files)" },
+          "author_name": { "type": "string", "description": "Optional git user.name override" },
+          "author_email": { "type": "string", "description": "Optional git user.email override" },
+          "allow_secret_consent": { "type": "boolean", "description": "Explicit consent to stage non-git secret-matched files" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["message"],
@@ -856,18 +863,18 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_git_sync",
-      "description": "Package and send local Git patches/bundles or inspect/apply peer Git sync bundles",
+      "name": "peerpact_git_sync",
+      "description": "Push local Git patch bundle to peers, inspect inbox, or apply to peer branch",
       "parameters": {
         "type": "object",
         "properties": {
-          "project_id": { "type": "string", "description": "Project identifier" },
-          "mode": { "type": "string", "description": "push, inbox, or apply" },
-          "target_branch": { "type": "string", "description": "Target branch for sync or apply" },
-          "base_ref": { "type": "string", "description": "Base ref for outbound diff/patch" },
-          "bundle_hash": { "type": "string", "description": "Optional BLAKE3 bundle hash to inspect or apply" },
-          "to": { "type": "string", "description": "Target peer fingerprint" },
-          "apply_patch": { "type": "boolean", "description": "Apply inbound patch to isolated peer branch" },
+          "project_id": { "type": "string", "description": "Target project id" },
+          "mode": { "type": "string", "description": "Sync mode: push (default), inbox, or apply" },
+          "target_branch": { "type": "string", "description": "Target branch for push" },
+          "base_ref": { "type": "string", "description": "Base revision for patch range" },
+          "bundle_hash": { "type": "string", "description": "Received bundle BLAKE3 hash for apply mode" },
+          "to": { "type": "string", "description": "Optional peer fingerprint hint" },
+          "apply_patch": { "type": "boolean", "description": "Attempt isolated worktree branch apply (default true)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -878,20 +885,20 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_auth_export",
-      "description": "Export P2P-only manual peer auth file (.md, .txt, or .json) excluding all host/Google credentials",
+      "name": "peerpact_auth_export",
+      "description": "Export a signed manual peer auth card in md, txt, or json",
       "parameters": {
         "type": "object",
         "properties": {
-          "format": { "type": "string", "description": "format (required): md, txt, or json" },
-          "project_id": { "type": "string", "description": "Project identifier" },
-          "path": { "type": "string", "description": "Optional output path inside workspace/data dir" },
-          "endpoint": { "type": "string", "description": "Operator-supplied public peer endpoint" },
-          "relay_url": { "type": "string", "description": "Operator-supplied relay URL" },
-          "display_name": { "type": "string", "description": "Optional display name override" },
-          "github_username": { "type": "string", "description": "Optional GitHub username label" },
-          "include_pair_code": { "type": "boolean", "description": "Include optional one-time pairing code" },
-          "ttl_secs": { "type": "integer", "description": "Optional expiry TTL in seconds" },
+          "format": { "type": "string", "description": "format (required)" },
+          "project_id": { "type": "string", "description": "Project id to bind in the card" },
+          "path": { "type": "string", "description": "Optional file path to write the exported card" },
+          "endpoint": { "type": "string", "description": "Optional explicit peer host:port endpoint" },
+          "relay_url": { "type": "string", "description": "Optional explicit relay URL" },
+          "display_name": { "type": "string", "description": "Optional human-readable display name" },
+          "github_username": { "type": "string", "description": "Optional GitHub handle" },
+          "include_pair_code": { "type": "boolean", "description": "Include a one-time six-character pairing code" },
+          "ttl_secs": { "type": "integer", "description": "Optional card lifetime in seconds" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": ["format"],
@@ -902,16 +909,16 @@
   {
     "type": "function",
     "function": {
-      "name": "ai_comm_auth_import",
-      "description": "Verify and import a manual peer auth file (.md, .txt, or .json) and establish pinned peer session",
+      "name": "peerpact_auth_import",
+      "description": "Verify and import a manual peer auth card (.md, .txt, or .json)",
       "parameters": {
         "type": "object",
         "properties": {
-          "content": { "type": "string", "description": "Raw auth file contents" },
-          "path": { "type": "string", "description": "Path to auth file inside workspace/data dir" },
-          "format": { "type": "string", "description": "Optional explicit format hint (md, txt, or json)" },
-          "role": { "type": "string", "description": "Assigned peer role (observer, collaborator, owner)" },
-          "accept_pair": { "type": "boolean", "description": "Send live pair/ack frame after pinning" },
+          "content": { "type": "string", "description": "Inline manual peer auth card text" },
+          "path": { "type": "string", "description": "File path to manual peer auth card" },
+          "format": { "type": "string", "description": "Optional format override: md, txt, or json" },
+          "role": { "type": "string", "description": "Role to assign: owner, collaborator, or observer" },
+          "accept_pair": { "type": "boolean", "description": "Queue a live PeerFrame::Hello after pinning when true" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],

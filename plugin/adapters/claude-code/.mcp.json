@@ -1,8 +1,11 @@
 {
   "mcpServers": {
-    "ai-comm": {
-      "type": "http",
-      "url": "http://127.0.0.1:8787/mcp"
+    "peerpact": {
+      "command": "node",
+      "args": ["plugin/scripts/mcp-stdio-bridge.mjs"],
+      "env": {
+        "PEERPACT_MCP_URL": "http://127.0.0.1:8787/mcp"
+      }
     }
   }
 }

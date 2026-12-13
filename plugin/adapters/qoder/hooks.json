@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./plugin/scripts/wait-event.mjs --arm",
+            "command": "node ./plugin/scripts/wait-event.mjs --arm --format qoder --event SessionStart --consumer qoder",
             "timeout": 10
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./plugin/scripts/wait-event.mjs --drain",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain --format qoder --event UserPromptSubmit --consumer qoder",
             "timeout": 10
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./plugin/scripts/wait-event.mjs --drain",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain --format qoder --event PreToolUse --consumer qoder",
             "timeout": 10
           }
         ]
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./plugin/scripts/wait-event.mjs --drain",
+            "command": "node ./plugin/scripts/wait-event.mjs --drain --format qoder --event Stop --consumer qoder",
             "timeout": 10
           }
         ]

@@ -1,10 +1,10 @@
 # Codex MCP configuration snippet (~/.codex/config.toml)
 # Windows default: stdio bridge -> http://127.0.0.1:8787/mcp
-# WSL/Linux alternative: command = "aicomm-node", args = ["mcp-stdio"]
+# WSL/Linux alternative: command = "peerpact-node", args = ["mcp-stdio"]
 
-[mcp_servers.ai_comm]
+[mcp_servers.peerpact]
 command = "node"
 args = ["plugin/scripts/mcp-stdio-bridge.mjs"]
 
-[mcp_servers.ai_comm.env]
-AI_COMM_MCP_URL = "http://127.0.0.1:8787/mcp"
+[mcp_servers.peerpact.env]
+PEERPACT_MCP_URL = "http://127.0.0.1:8787/mcp"

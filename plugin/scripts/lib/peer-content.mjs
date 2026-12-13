@@ -17,7 +17,7 @@
 // sequence is escaped before it is ever placed inside the frame.
 
 export const MAX_PEER_CONTENT_BYTES = 64 * 1024;
-export const TRUNCATION_MARKER = '\n[...truncated by ai-comm]';
+export const TRUNCATION_MARKER = '\n[...truncated by peerpact]';
 
 // Attributes are short by construction (a hostname, a fingerprint, a role). The
 // cap exists only so a hostile event cannot hand `escapeAttr` a megabyte string
@@ -228,9 +228,10 @@ export function wrapPeerContent(event, options = {}) {
   const escaped = escapeText(stripControl(raw.text));
   const rendered = clampWithMarker(escaped, budget, { force: raw.truncated });
 
-  const attrs = `from="${escapeAttr(clampBytesTo(name, MAX_ATTR_BYTES).text)}" `
-    + `fp="${escapeAttr(clampBytesTo(fp, MAX_ATTR_BYTES).text)}" `
-    + `trust="${escapeAttr(clampBytesTo(trust, MAX_ATTR_BYTES).text)}"`;
+  const cleanAttr = (value) => stripControl(value).replace(/[\t\n]/g, ' ');
+  const attrs = `from="${escapeAttr(clampBytesTo(cleanAttr(name), MAX_ATTR_BYTES).text)}" `
+    + `fp="${escapeAttr(clampBytesTo(cleanAttr(fp), MAX_ATTR_BYTES).text)}" `
+    + `trust="${escapeAttr(clampBytesTo(cleanAttr(trust), MAX_ATTR_BYTES).text)}"`;
   return `<peer-content ${attrs}>${rendered}</peer-content>`;
 }
 

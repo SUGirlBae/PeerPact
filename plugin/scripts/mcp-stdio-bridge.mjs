@@ -8,11 +8,12 @@
 import http from 'node:http';
 import https from 'node:https';
 import readline from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { isMainModule } from './lib/is-main.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
 
 export const DEFAULT_MCP_URL = 'http://127.0.0.1:8787/mcp';
 export const DEFAULT_TIMEOUT_MS = 250_000;
+export const MAX_RESPONSE_BYTES = 1024 * 1024;
 
 /**
  * Resolve the target MCP HTTP URL from CLI args, environment, or default.
@@ -32,13 +33,13 @@ export function resolveMcpUrl(argv = [], env = process.env) {
       if (value !== '') return value;
     }
   }
-  if (env && typeof env.AI_COMM_MCP_URL === 'string' && env.AI_COMM_MCP_URL.trim() !== '') {
-    return env.AI_COMM_MCP_URL.trim();
+  if (env && typeof env.PEERPACT_MCP_URL === 'string' && env.PEERPACT_MCP_URL.trim() !== '') {
+    return env.PEERPACT_MCP_URL.trim();
   }
-  const host = env && typeof env.AI_COMM_HOST === 'string' && env.AI_COMM_HOST.trim() !== ''
-    ? env.AI_COMM_HOST.trim()
+  const host = env && typeof env.PEERPACT_HOST === 'string' && env.PEERPACT_HOST.trim() !== ''
+    ? env.PEERPACT_HOST.trim()
     : '127.0.0.1';
-  const portRaw = Number(env && env.AI_COMM_PORT_MCP);
+  const portRaw = Number(env && env.PEERPACT_PORT_MCP);
   const port = Number.isInteger(portRaw) && portRaw > 0 && portRaw <= 65535 ? portRaw : 8787;
   return `http://${host}:${port}/mcp`;
 }
@@ -79,11 +80,17 @@ export function postJsonRpc(url, payload, options = {}) {
     ? options.timeoutMs
     : DEFAULT_TIMEOUT_MS;
 
+  const maxBytes = MAX_RESPONSE_BYTES;
+
   return new Promise((resolve, reject) => {
     let settled = false;
+    let deadline = null;
+    let req = null;
+    // Single completion path: settle once and clear the wall-clock timer.
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
+      if (deadline) clearTimeout(deadline);
       fn(value);
     };
 
@@ -101,7 +108,7 @@ export function postJsonRpc(url, payload, options = {}) {
       ? Number(target.port)
       : (target.protocol === 'https:' ? 443 : 80);
 
-    const req = transport.request(
+    req = transport.request(
       {
         host: target.hostname,
         port,
@@ -115,13 +122,23 @@ export function postJsonRpc(url, payload, options = {}) {
             token: options.token,
             env: options.env ?? process.env,
             dataDir: options.dataDir,
+            url: target.href,
+            allowNonLoopback: options.allowNonLoopback,
           }),
         },
       },
       (res) => {
         let raw = '';
+        let bytes = 0;
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
+          bytes += Buffer.byteLength(chunk, 'utf8');
+          if (bytes > maxBytes) {
+            finish(reject, new Error('response_too_large'));
+            res.destroy();
+            req.destroy();
+            return;
+          }
           raw += chunk;
         });
         res.on('error', (err) => finish(reject, err));
@@ -129,10 +146,10 @@ export function postJsonRpc(url, payload, options = {}) {
       },
     );
 
-    req.setTimeout(timeoutMs, () => {
+    deadline = setTimeout(() => {
       finish(reject, new Error(`timeout after ${timeoutMs}ms`));
       req.destroy();
-    });
+    }, timeoutMs);
     req.on('error', (err) => finish(reject, err));
     req.write(body);
     req.end();
@@ -206,23 +223,24 @@ export async function handleJsonRpcLine(line, options = {}) {
     if (options.token !== undefined) postOpts.token = options.token;
     if (options.env !== undefined) postOpts.env = options.env;
     if (options.dataDir !== undefined) postOpts.dataDir = options.dataDir;
+    if (options.allowNonLoopback !== undefined) postOpts.allowNonLoopback = options.allowNonLoopback;
     const res = await post(url, req, postOpts);
     if (res.status < 200 || res.status > 299) {
-      return jsonRpcError(req.id, -32000, `ai-comm MCP endpoint returned HTTP ${res.status}`, {
+      return jsonRpcError(req.id, -32000, `PeerPact MCP endpoint returned HTTP ${res.status}`, {
         url,
         status: res.status,
       });
     }
     const parsed = parseMaybeSseJson(res.body);
     if (!parsed || typeof parsed !== 'object') {
-      return jsonRpcError(req.id, -32000, 'ai-comm MCP endpoint returned empty response', { url });
+      return jsonRpcError(req.id, -32000, 'PeerPact MCP endpoint returned empty response', { url });
     }
     return parsed;
   } catch (err) {
     return jsonRpcError(
       req.id,
       -32000,
-      `ai-comm node unreachable: ${err instanceof Error ? err.message : String(err)}`,
+      `PeerPact node unreachable: ${err instanceof Error ? err.message : String(err)}`,
       { url },
     );
   }
@@ -290,7 +308,7 @@ async function main() {
   await bridge.closed;
 }
 
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedDirectly = isMainModule(import.meta.url);
 if (invokedDirectly) {
   main().catch((err) => {
     process.stderr.write(

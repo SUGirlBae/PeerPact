@@ -49,6 +49,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - run: cargo test --workspace --all-features --locked
 
   e2e:
@@ -62,7 +65,7 @@ jobs:
         with:
           node-version: '22'
       - run: cargo build --workspace --bins --locked
-      - run: cargo test -p aicomm-node --test two_node_e2e --test p0_hardening --test p1_orchestration --test p1_5_hardening --test dogfood_two_node --locked
+      - run: cargo test -p peerpact-node --test two_node_e2e --test p0_hardening --test p1_orchestration --test p1_5_hardening --test dogfood_two_node --locked
 
   tos-guard:
     name: tos-guard
@@ -71,7 +74,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p aicomm-node --test tos_guard --locked
+      - run: cargo test -p peerpact-node --test tos_guard --locked
 
   mcp-contract:
     name: mcp-contract
@@ -80,7 +83,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p aicomm-node --test mcp_contract --locked
+      - run: cargo test -p peerpact-node --test mcp_contract --locked
 
   rustdoc:
     name: rustdoc
@@ -175,7 +178,7 @@ jobs:
           ]
 
           def is_tos_exempt(path: str) -> bool:
-              return path.startswith("docs/") or path == "crates/aicomm-node/tests/tos_guard.rs"
+              return path.startswith("docs/") or path.endswith("/tests/tos_guard.rs")
 
           commits = subprocess.check_output(["git", "rev-list", "--all"], text=True).splitlines()
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
@@ -188,7 +191,7 @@ jobs:
                   if res.returncode == 0 and res.stdout.strip():
                       for hit in res.stdout.strip().splitlines():
                           rel = hit.split(":", 1)[1] if ":" in hit else hit
-                          if rel == "crates/aicomm-node/tests/tos_guard.rs" or rel.startswith("docs/"):
+                          if is_tos_exempt(rel):
                               continue
                           findings.append(f"history:{c[:8]}:{name}:{rel}")
 
