@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: tag
+        name: Resolve release tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          TAG="$GITHUB_REF_NAME"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then TAG="$INPUT_TAG"; fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.platform }}
+    needs: metadata
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, extension: '' }
+          - { platform: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, extension: '' }
+          - { platform: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin, extension: '' }
+          - { platform: darwin-x86_64, os: macos-latest, target: x86_64-apple-darwin, extension: '' }
+          - { platform: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc, extension: '.exe' }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.metadata.outputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binaries
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p peerpact-node -p peerpact-relay
+      - name: Package Unix release
+        if: runner.os != 'Windows'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          PACKAGE="release/${PLATFORM}"
+          mkdir -p "$PACKAGE/bin"
+          cp "target/${TARGET}/release/peerpact-node" "$PACKAGE/bin/"
+          cp "target/${TARGET}/release/peerpact-relay" "$PACKAGE/bin/"
+          COPYFILE_DISABLE=1 tar -C "$PACKAGE" -czf "$GITHUB_WORKSPACE/release/peerpact-${PLATFORM}.tar.gz" bin
+      - name: Package Windows release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+          EXTENSION: ${{ matrix.extension }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $Package = "release/$env:PLATFORM"
+          New-Item -ItemType Directory -Force -Path "$Package/bin" | Out-Null
+          Copy-Item "target/$env:TARGET/release/peerpact-node$env:EXTENSION" "$Package/bin/peerpact-node$env:EXTENSION"
+          Copy-Item "target/$env:TARGET/release/peerpact-relay$env:EXTENSION" "$Package/bin/peerpact-relay$env:EXTENSION"
+          Compress-Archive -LiteralPath "$Package/bin" -DestinationPath "release/peerpact-$env:PLATFORM.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: release/peerpact-${{ matrix.platform }}.*
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Plugin and checksums
+    needs: [metadata, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.metadata.outputs.tag }}
+          persist-credentials: false
+      - name: Package Antigravity plugin
+        run: |
+          set -eu
+          test -f plugin/scripts/install-antigravity.mjs
+          test -f plugin/plugin.json
+          test -z "$(find plugin -type l -print -quit)" || { echo 'Plugin contains a symbolic link' >&2; exit 1; }
+          mkdir -p release/assets
+          tar --exclude='*.test.mjs' -czf release/assets/peerpact-plugin.tar.gz plugin
+      - name: Validate installer syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path get.ps1), [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+      - run: sh -n get.sh && bash -n get.sh && ! grep -q $'\r' get.sh
+      - name: Check source version
+        env:
+          TAG: ${{ needs.metadata.outputs.tag }}
+        run: |
+          set -eu
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          [ "$TAG" = "v$VERSION" ] || { echo "Tag $TAG does not match Cargo workspace version $VERSION" >&2; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{linux-*,darwin-*,windows-*}'
+          path: release/assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release/assets
+        run: |
+          set -eu
+          sha256sum peerpact-{darwin-arm64,darwin-x86_64,linux-aarch64,linux-x86_64,plugin}.tar.gz \
+            peerpact-windows-x86_64.zip > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 6
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release/assets/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [metadata, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.metadata.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release
+      - name: Verify release artifacts
+        working-directory: release
+        run: |
+          test "$(wc -l < SHA256SUMS)" -eq 6
+          sha256sum -c SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.metadata.outputs.tag }}
+          name: PeerPact ${{ needs.metadata.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(needs.metadata.outputs.tag, '-') }}
+          files: |
+            release/*.tar.gz
+            release/*.zip
+            release/SHA256SUMS
+            get.sh
+            get.ps1

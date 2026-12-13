@@ -923,6 +923,7 @@ fn status_for_tunnel_error(err: &crate::tunnel::TunnelError) -> StatusCode {
         crate::tunnel::TunnelError::InvalidInput(_)
         | crate::tunnel::TunnelError::PortRejected(_) => StatusCode::BAD_REQUEST,
         crate::tunnel::TunnelError::NeedsLogin { .. } => StatusCode::CONFLICT,
+        crate::tunnel::TunnelError::Offline(_) => StatusCode::SERVICE_UNAVAILABLE,
         crate::tunnel::TunnelError::Unavailable(_)
         | crate::tunnel::TunnelError::ProcessFailed(_) => StatusCode::BAD_GATEWAY,
     }

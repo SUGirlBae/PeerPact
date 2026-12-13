@@ -273,6 +273,18 @@ pub enum PeerFrame {
         adapter: Option<String>,
         /// Sender-monotonic update timestamp, milliseconds since Unix epoch.
         updated_at_ms: i64,
+        /// Protocol extensions understood by the sender (for example `v0.2`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proto_caps: Vec<String>,
+        /// Optional dynamic `@role(Agent)` identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_callsign: Option<String>,
+        /// Verified, transitive same-project mesh introductions.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mesh_vouchers: Vec<crate::mesh::MeshPeerVoucher>,
+        /// Optional opaque continuation capsule for v0.2-capable peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_capsule: Option<crate::mesh::MeshSessionCapsule>,
     },
 }
 

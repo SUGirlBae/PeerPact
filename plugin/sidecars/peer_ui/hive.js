@@ -500,6 +500,7 @@
         display_name: str(local.display_name) || shortFp(selfFp),
         is_self: true,
         role: local.role || null,
+        role_callsign: local.role_callsign || null,
         trust_state: 'self',
         online: !deck?.killed,
         activity_state: str(local.activity_state) || 'waiting',
@@ -521,6 +522,7 @@
         display_name: str(p.display_name) || shortFp(id),
         is_self: false,
         role: p.role || null,
+        role_callsign: p.role_callsign || null,
         trust_state: str(p.trust_state),
         online: Boolean(p.online),
         activity_state: str(p.activity_state) || (p.online ? 'waiting' : 'offline'),
@@ -614,6 +616,7 @@
         display_name: str(m.display_name) || shortFp(m.fingerprint || m.id) || 'node',
         is_self: Boolean(m.is_self) || str(m.fingerprint || m.id) === str(graph?.self_fp || deck?.device_fp),
         role: str(m.role),
+        role_callsign: str(m.role_callsign),
         group: str(m.group),
         tags: arr(m.tags).map(str).filter(Boolean),
         online_state: str(m.online_state || (m.online ? 'online' : 'offline')),
@@ -629,6 +632,7 @@
       display_name: nodeLabel(n),
       is_self: Boolean(n.is_self),
       role: str(n.role),
+        role_callsign: str(n.role_callsign),
       group: '',
       tags: arr(n.tags).map(str).filter(Boolean),
       online_state: n.online ? (str(n.activity_state) || 'online') : 'offline',
@@ -1184,6 +1188,9 @@
       const head = el('div', 'org-node-head');
       head.appendChild(el('span', `status-dot act-${str(node.activity_state) || 'waiting'}`));
       head.appendChild(el('span', 'org-node-name', name));
+      const selfCallsign = node.is_self && document.getElementById('role-callsign-btn')?.textContent;
+      const callsign = selfCallsign || globalThis.__PEER_UI_LOGIC__?.displayCallsign?.(node) || '@role(Agent)';
+      head.appendChild(el('span', 'badge callsign-badge', callsign));
       if (node.is_self) head.appendChild(el('span', 'badge', 'local'));
       wrap.appendChild(head);
       const meta = el('div', 'org-node-meta');

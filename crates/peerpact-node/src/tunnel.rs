@@ -6,10 +6,10 @@
 //! [`validate_publish_port`].
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use peerpact_proto::ErrorCode;
 use peerpact_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use subtle::ConstantTimeEq;
 
 use crate::manual_auth::scan_secrets;
 use crate::tools::Ports;
@@ -38,6 +39,10 @@ const TUNNEL_SUBDIR: &str = "tunnel";
 const CF_TOKEN_FILE: &str = "cf_token";
 const CF_PID_FILE: &str = "cloudflared.pid";
 const MAX_CAPTURED_LINES: usize = 64;
+static DOWNLOAD_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const MAX_CLOUDFLARED_BYTES: usize = 100 * 1024 * 1024;
+const CLOUDFLARED_RELEASE_URL: &str =
+    "https://api.github.com/repos/cloudflare/cloudflared/releases/latest";
 
 /// Errors returned by tunnel lifecycle, validation, and subprocess operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -56,6 +61,9 @@ pub enum TunnelError {
         /// Diagnostic message including login instructions.
         message: String,
     },
+    /// Network access is unavailable while provisioning Cloudflare Tunnel.
+    #[error("{0}")]
+    Offline(String),
     /// Required tunnel binary (`cloudflared` or `tailscale`) is missing or unreachable.
     #[error("{0}")]
     Unavailable(String),
@@ -72,7 +80,9 @@ impl TunnelError {
             Self::InvalidInput(_) | Self::PortRejected(_) | Self::NeedsLogin { .. } => {
                 ErrorCode::ConsentRequired
             }
-            Self::Unavailable(_) | Self::ProcessFailed(_) => ErrorCode::NotPaired,
+            Self::Offline(_) | Self::Unavailable(_) | Self::ProcessFailed(_) => {
+                ErrorCode::NotPaired
+            }
         }
     }
 }
@@ -448,6 +458,9 @@ impl TunnelManager {
 
     /// Enable Cloudflare Tunnel (`"quick"` or `"named"` mode).
     ///
+    /// An explicit absolute quick-mode proxy URL must be an origin: silently
+    /// dropping a subpath could point the client at a different service.
+    ///
     /// # Errors
     ///
     /// Returns [`TunnelError`] on invalid mode/URL, missing named token, port
@@ -459,44 +472,21 @@ impl TunnelManager {
         let port = self.ingress_port();
         validate_publish_port(port, &self.ports)?;
 
-        let mode = req
-            .mode
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("quick")
-            .to_ascii_lowercase();
-        if !matches!(mode.as_str(), "quick" | "named") {
-            return Err(TunnelError::InvalidInput(format!(
-                "unsupported cloudflare tunnel mode '{mode}'; expected 'quick' or 'named'"
-            )));
-        }
-
-        let static_url = resolve_and_validate_static_url(req.static_url.as_deref())?;
+        let req = normalize_cloudflare_fields(
+            req,
+            has_persisted_or_env_token(&self.data_dir),
+            QuickProxyPolicy::RequireOrigin,
+        )?;
+        let mode = req.mode.as_deref().unwrap_or("quick");
+        let static_url = req.static_url.clone();
         let auto_restart = req.auto_restart.unwrap_or(false);
 
         let token_opt = if mode == "named" {
-            if static_url.is_none() {
-                return Err(TunnelError::InvalidInput(
-                    "named cloudflare tunnel requires a non-empty https:// static_url".to_owned(),
-                ));
-            }
-            let tok = resolve_or_persist_cf_token(&self.data_dir, req.token.as_deref())?;
-            Some(tok)
+            Some(resolve_or_persist_cf_token(
+                &self.data_dir,
+                req.token.as_deref(),
+            )?)
         } else {
-            if let Some(raw_tok) = req
-                .token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if raw_tok.chars().any(char::is_control) {
-                    return Err(TunnelError::InvalidInput(
-                        "cloudflare tunnel token contains control characters".to_owned(),
-                    ));
-                }
-                write_cf_token_file(&self.data_dir, raw_tok)?;
-            }
             None
         };
 
@@ -508,7 +498,23 @@ impl TunnelManager {
             .await
             .map_err(|e| TunnelError::ProcessFailed(format!("pid cleanup failed: {e}")))?;
 
-        let bin = resolve_cloudflared_bin();
+        let bin = match ensure_cloudflared_bin(&self.data_dir).await {
+            Ok(bin) => bin,
+            Err(cloudflare_error @ TunnelError::Offline(_)) => {
+                let fallback = self
+                    .enable_tailscale(TailscaleEnableRequest {
+                        tailscale_mode: Some("funnel".to_owned()),
+                        auto_restart: Some(auto_restart),
+                    })
+                    .await;
+                return fallback.map_err(|tailscale_error| {
+                    TunnelError::Unavailable(format!(
+                        "cloudflared is offline ({cloudflare_error}); tailscale fallback failed ({tailscale_error})"
+                    ))
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let started_at_ms = peerpact_store::now_ms();
 
         if mode == "quick" {
@@ -899,18 +905,88 @@ pub fn extract_trycloudflare_url(line: &str) -> Option<String> {
     Some(lower[start..end_host].to_owned())
 }
 
-fn resolve_and_validate_static_url(explicit: Option<&str>) -> Result<Option<String>, TunnelError> {
+/// Normalize Cloudflare fields and select safe quick-mode defaults.
+///
+/// Bare hostnames become HTTPS origins and accidental paths are removed.
+/// Unlike [`TunnelManager::enable_cloudflare`], this field-cleanup helper also
+/// strips paths from absolute quick-mode URLs. An explicit token implies
+/// named-tunnel validation; blank token/URL combinations default to quick mode.
+///
+/// # Errors
+///
+/// Returns [`TunnelError::InvalidInput`] for unsupported modes, malformed URLs,
+/// or an explicit named token without a static URL.
+pub fn normalize_cloudflare_request(
+    req: CloudflareEnableRequest,
+    has_saved_token: bool,
+) -> Result<CloudflareEnableRequest, TunnelError> {
+    normalize_cloudflare_fields(req, has_saved_token, QuickProxyPolicy::StripPath)
+}
+
+enum QuickProxyPolicy {
+    StripPath,
+    RequireOrigin,
+}
+
+fn normalize_cloudflare_fields(
+    mut req: CloudflareEnableRequest,
+    has_saved_token: bool,
+    proxy_policy: QuickProxyPolicy,
+) -> Result<CloudflareEnableRequest, TunnelError> {
+    let requested_mode = req
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("quick")
+        .to_ascii_lowercase();
+    if !matches!(requested_mode.as_str(), "quick" | "named") {
+        return Err(TunnelError::InvalidInput(format!(
+            "unsupported cloudflare tunnel mode '{requested_mode}'; expected 'quick' or 'named'"
+        )));
+    }
+    req.token = req
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let require_origin = matches!(proxy_policy, QuickProxyPolicy::RequireOrigin)
+        && requested_mode == "quick"
+        && req.token.is_none();
+    req.static_url = resolve_and_validate_static_url(req.static_url.as_deref(), require_origin)?;
+    if let Some(token) = req.token.as_deref() {
+        if token.chars().any(char::is_control) {
+            return Err(TunnelError::InvalidInput(
+                "cloudflare tunnel token contains control characters".to_owned(),
+            ));
+        }
+        if req.static_url.is_none() {
+            return Err(TunnelError::InvalidInput(
+                "an explicit named tunnel token requires a non-empty static_url".to_owned(),
+            ));
+        }
+        req.mode = Some("named".to_owned());
+    } else if requested_mode == "named" && has_saved_token && req.static_url.is_some() {
+        req.mode = Some("named".to_owned());
+    } else {
+        req.mode = Some("quick".to_owned());
+    }
+    Ok(req)
+}
+
+fn resolve_and_validate_static_url(
+    explicit: Option<&str>,
+    require_origin: bool,
+) -> Result<Option<String>, TunnelError> {
     let candidate = explicit
+        .map(str::to_owned)
+        .or_else(|| std::env::var("PEERPACT_TUNNEL_STATIC_URL").ok());
+    let Some(raw) = candidate
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            std::env::var("PEERPACT_TUNNEL_STATIC_URL")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        });
-    let Some(raw) = candidate else {
+    else {
         return Ok(None);
     };
     if raw.chars().any(char::is_control) {
@@ -918,19 +994,25 @@ fn resolve_and_validate_static_url(explicit: Option<&str>) -> Result<Option<Stri
             "static_url contains control characters".to_owned(),
         ));
     }
-    if let Err(err) = scan_secrets(&raw) {
+    if let Err(err) = scan_secrets(raw) {
         return Err(TunnelError::InvalidInput(format!(
             "static_url rejected by secret scanner: {err}"
         )));
     }
-    let parsed = reqwest::Url::parse(&raw)
+    let absolute = raw.contains("://");
+    let normalized = if absolute {
+        raw.to_owned()
+    } else {
+        format!("https://{}", raw.trim_start_matches('/'))
+    };
+    let mut parsed = reqwest::Url::parse(&normalized)
         .map_err(|e| TunnelError::InvalidInput(format!("invalid static_url: {e}")))?;
     if parsed.scheme() != "https" || parsed.host_str().is_none() {
         return Err(TunnelError::InvalidInput(
             "static_url must be a valid https:// URL".to_owned(),
         ));
     }
-    let authority = raw
+    let authority = normalized
         .split("://")
         .nth(1)
         .and_then(|rest| rest.split(['/', '?', '#']).next())
@@ -950,12 +1032,16 @@ fn resolve_and_validate_static_url(explicit: Option<&str>) -> Result<Option<Stri
             "static_url must not contain a fragment".to_owned(),
         ));
     }
-    if !matches!(parsed.path(), "" | "/") {
-        return Err(TunnelError::InvalidInput(
-            "static_url must be a clean https://host[:port] origin without a path".to_owned(),
-        ));
+    if !parsed.path().trim_matches('/').is_empty() {
+        if require_origin && explicit.is_some() && absolute {
+            return Err(TunnelError::InvalidInput(
+                "quick-mode proxy overrides must be origins without a path".to_owned(),
+            ));
+        }
+        tracing::warn!("stripping accidental path from tunnel static_url");
     }
-    Ok(Some(raw.trim_end_matches('/').to_owned()))
+    parsed.set_path("");
+    Ok(Some(parsed.as_str().trim_end_matches('/').to_owned()))
 }
 
 fn tunnel_dir(data_dir: &Path) -> PathBuf {
@@ -1123,6 +1209,335 @@ fn reap_stale_pid(data_dir: &Path) {
     }
 
     remove_pid_file(data_dir);
+}
+
+/// Find a usable managed `cloudflared`, downloading and verifying it when absent.
+///
+/// # Errors
+///
+/// Returns [`TunnelError::Offline`] only for connection/time-out/server failures;
+/// all checksum, HTTP client, or installation failures remain hard errors.
+pub async fn ensure_cloudflared_bin(data_dir: &Path) -> Result<String, TunnelError> {
+    let configured = resolve_cloudflared_bin();
+    let managed = managed_cloudflared_path(data_dir);
+    // Explicit operator-provided executables can be wrappers that implement
+    // only the tunnel subcommand. Never replace one with a network download.
+    let configured_path = Path::new(&configured);
+    if configured_path != managed
+        && (configured_path.is_absolute() && configured_path.is_file()
+            || command_available(&configured).await)
+    {
+        return Ok(configured);
+    }
+    // Only one in-process installer may replace the executable and its
+    // checksum. A concurrent request reuses the first verified installation.
+    static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _install = INSTALL_LOCK.lock().await;
+    if managed.is_file() && verify_managed_cloudflared(&managed).await {
+        return Ok(managed.to_string_lossy().into_owned());
+    }
+
+    let asset = cloudflared_asset_name()?;
+    let default_url =
+        format!("https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}");
+    let download_url = std::env::var("PEERPACT_CLOUDFLARED_DOWNLOAD_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default_url.clone());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .user_agent(format!(
+            "PeerPact/{}",
+            crate::version_check::CURRENT_VERSION
+        ))
+        .build()
+        .map_err(|error| TunnelError::Unavailable(format!("HTTP client setup failed: {error}")))?;
+
+    let expected_digest = match std::env::var("PEERPACT_CLOUDFLARED_SHA256") {
+        Ok(value) => hex_digest(value.trim()).ok_or_else(|| {
+            TunnelError::Unavailable(
+                "PEERPACT_CLOUDFLARED_SHA256 must contain a 64-character hex digest".to_owned(),
+            )
+        })?,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(TunnelError::Unavailable(
+                "invalid PEERPACT_CLOUDFLARED_SHA256".to_owned(),
+            ))
+        }
+        Err(_) if download_url == default_url => {
+            // GitHub publishes per-asset digests even without a .sha256 file.
+            let body = download_bounded(&client, CLOUDFLARED_RELEASE_URL, 1024 * 1024).await?;
+            let release: Value = serde_json::from_slice(&body).map_err(|_| {
+                TunnelError::Unavailable("invalid cloudflared release metadata".to_owned())
+            })?;
+            release_digest(&release, asset).ok_or_else(|| {
+                TunnelError::Unavailable("missing cloudflared release SHA-256".to_owned())
+            })?
+        }
+        Err(_) => {
+            let checksum =
+                download_bounded(&client, &format!("{download_url}.sha256"), 64 * 1024).await?;
+            let text = String::from_utf8(checksum).map_err(|_| {
+                TunnelError::Unavailable("cloudflared checksum was not valid UTF-8".to_owned())
+            })?;
+            parse_sha256_digest(&text).ok_or_else(|| {
+                TunnelError::Unavailable(
+                    "cloudflared checksum did not contain a SHA-256 digest".to_owned(),
+                )
+            })?
+        }
+    };
+    let downloaded = download_bounded(&client, &download_url, MAX_CLOUDFLARED_BYTES).await?;
+    let path = managed.clone();
+    tokio::task::spawn_blocking(move || {
+        install_cloudflared(&path, downloaded, &expected_digest, asset.ends_with(".tgz"))
+    })
+    .await
+    .map_err(|e| TunnelError::Unavailable(format!("cloudflared install worker: {e}")))??;
+    Ok(managed.to_string_lossy().into_owned())
+}
+
+fn release_digest(release: &Value, asset: &str) -> Option<String> {
+    let file = release
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(asset))?;
+    let digest = file.get("digest")?.as_str()?.strip_prefix("sha256:")?;
+    hex_digest(digest)
+}
+
+fn install_cloudflared(
+    managed: &Path,
+    downloaded: Vec<u8>,
+    expected_digest: &str,
+    archive: bool,
+) -> Result<(), TunnelError> {
+    let actual_digest = sha256_hex(&downloaded);
+    if !bool::from(actual_digest.as_bytes().ct_eq(expected_digest.as_bytes())) {
+        return Err(TunnelError::Unavailable(format!(
+            "cloudflared SHA-256 mismatch: expected {expected_digest}, got {actual_digest}"
+        )));
+    }
+    let bin_dir = managed
+        .parent()
+        .ok_or_else(|| TunnelError::Unavailable("missing bin directory".to_owned()))?;
+    let sequence = DOWNLOAD_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stage = bin_dir.join(format!(".cloudflared.{}.{sequence}", std::process::id()));
+    let failure =
+        |error: std::io::Error| TunnelError::Unavailable(format!("install cloudflared: {error}"));
+    std::fs::create_dir_all(bin_dir).map_err(failure)?;
+    std::fs::create_dir(&stage).map_err(failure)?;
+    let result = (|| -> std::io::Result<()> {
+        let (executable, digest) = if archive {
+            // Authenticate the archive first, then cache the digest of the
+            // extracted executable: it is the only file retained for reuse.
+            let tgz = stage.join("download.tgz");
+            std::fs::write(&tgz, downloaded)?;
+            let executable = extract_cloudflared_tgz(&tgz)?;
+            let digest = sha256_hex(&executable);
+            (executable, digest)
+        } else {
+            (downloaded, actual_digest)
+        };
+        let temporary = stage.join(if cfg!(windows) {
+            "cloudflared.exe"
+        } else {
+            "cloudflared"
+        });
+        let checksum = stage.join("cloudflared.sha256");
+        std::fs::write(&temporary, executable)?;
+        std::fs::write(&checksum, digest)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if !check_version(&temporary) {
+            return Err(std::io::Error::other(
+                "downloaded cloudflared could not be executed",
+            ));
+        }
+        std::fs::rename(temporary, managed)?;
+        std::fs::rename(checksum, managed.with_file_name("cloudflared.sha256"))
+    })();
+    if let Err(error) = std::fs::remove_dir_all(stage) {
+        tracing::warn!(%error, "could not remove cloudflared staging directory");
+    }
+    result.map_err(failure)
+}
+
+fn extract_cloudflared_tgz(archive: &Path) -> std::io::Result<Vec<u8>> {
+    // Read a single member to stdout. Using the archive file as stdin avoids
+    // deadlocking on two full pipes when tar starts emitting a large binary.
+    let mut child = Command::new("tar")
+        .args(["-xOzf", "-", "cloudflared"])
+        .stdin(std::fs::File::open(archive)?)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing tar stdout"))
+        .and_then(|stdout| {
+            stdout
+                .take(MAX_CLOUDFLARED_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        });
+    let status = child.wait()?;
+    read?;
+    if !status.success() || bytes.is_empty() || bytes.len() > MAX_CLOUDFLARED_BYTES {
+        return Err(std::io::Error::other(
+            "invalid or oversized cloudflared archive",
+        ));
+    }
+    Ok(bytes)
+}
+
+async fn verify_managed_cloudflared(path: &Path) -> bool {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let checksum = path.with_file_name("cloudflared.sha256");
+        if !std::fs::symlink_metadata(&checksum).is_ok_and(|m| m.is_file() && m.len() == 64)
+            || !std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_CLOUDFLARED_BYTES as u64)
+        {
+            return false;
+        }
+        let Ok(recorded) = std::fs::read_to_string(checksum) else {
+            return false;
+        };
+        std::fs::read(&path)
+            .is_ok_and(|bytes| bool::from(sha256_hex(&bytes).as_bytes().ct_eq(recorded.as_bytes())))
+            && check_version(&path)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn command_available(bin: &str) -> bool {
+    let bin = bin.to_owned();
+    tokio::task::spawn_blocking(move || check_version(Path::new(&bin)))
+        .await
+        .unwrap_or(false)
+}
+
+fn check_version(bin: &Path) -> bool {
+    let Ok(child) = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let mut guard = ChildGuard::new(child);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match guard.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn managed_cloudflared_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("bin").join(if cfg!(windows) {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    })
+}
+
+fn cloudflared_asset_name() -> Result<&'static str, TunnelError> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Ok("cloudflared-windows-amd64.exe"),
+        ("windows", "x86") => Ok("cloudflared-windows-386.exe"),
+        ("linux", "x86_64") => Ok("cloudflared-linux-amd64"),
+        ("linux", "aarch64") => Ok("cloudflared-linux-arm64"),
+        ("linux", "arm") => Ok("cloudflared-linux-arm"),
+        ("macos", "x86_64") => Ok("cloudflared-darwin-amd64.tgz"),
+        ("macos", "aarch64") => Ok("cloudflared-darwin-arm64.tgz"),
+        (os, arch) => Err(TunnelError::Unavailable(format!(
+            "no official cloudflared binary is configured for {os}/{arch}"
+        ))),
+    }
+}
+
+async fn download_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, TunnelError> {
+    let failure = |error: reqwest::Error| {
+        let error = error.without_url();
+        if error.is_connect() || error.is_timeout() {
+            TunnelError::Offline(format!("cloudflared download unavailable: {error}"))
+        } else {
+            TunnelError::Unavailable(format!("cloudflared download failed: {error}"))
+        }
+    };
+    let mut response = client.get(url).send().await.map_err(failure)?;
+    if !response.status().is_success() {
+        let status = response.status();
+        return if status.is_server_error() || status.as_u16() == 429 {
+            Err(TunnelError::Offline(format!(
+                "cloudflared download returned HTTP {status}"
+            )))
+        } else {
+            Err(TunnelError::Unavailable(format!(
+                "cloudflared download returned HTTP {status}"
+            )))
+        };
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(TunnelError::Unavailable(
+            "cloudflared download exceeded the size limit".to_owned(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(failure)? {
+        if chunk.len() > max_bytes - bytes.len() {
+            return Err(TunnelError::Unavailable(
+                "cloudflared download exceeded the size limit".to_owned(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn hex_digest(text: &str) -> Option<String> {
+    (text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| text.to_ascii_lowercase())
+}
+
+fn parse_sha256_digest(text: &str) -> Option<String> {
+    let line = text.trim();
+    if line.contains(['\n', '\r']) {
+        return None;
+    }
+    if let Some(digest) = line.strip_prefix("sha256:") {
+        return hex_digest(digest);
+    }
+    if let Some(bsd) = line.strip_prefix("SHA256 (") {
+        return hex_digest(bsd.rsplit_once(") = ")?.1);
+    }
+    hex_digest(line.split_whitespace().next()?)
 }
 
 fn resolve_cloudflared_bin() -> String {
@@ -1622,5 +2037,158 @@ mod tests {
             None
         );
         assert_eq!(extract_trycloudflare_url("no url here"), None);
+    }
+
+    #[test]
+    fn cloudflare_rejects_unsafe_origins_and_accepts_blank_fields() {
+        let mut request = CloudflareEnableRequest {
+            mode: Some("named".to_string()),
+            static_url: Some(" ".to_string()),
+            token: Some(" ".to_string()),
+            auto_restart: None,
+        };
+        let blank = normalize_cloudflare_request(request.clone(), true).unwrap();
+        assert_eq!(blank.mode.as_deref(), Some("quick"));
+        assert_eq!(blank.static_url, None);
+        for invalid in [
+            "http://example.org",
+            "ftp://example.org",
+            "https://@example.org",
+            "https://example.org?",
+            "https://example.org#",
+        ] {
+            request.static_url = Some(invalid.to_string());
+            assert!(normalize_cloudflare_request(request.clone(), true).is_err());
+        }
+        request.static_url = Some("relay.example.org/".to_string());
+        assert_eq!(
+            normalize_cloudflare_request(request, true)
+                .unwrap()
+                .mode
+                .as_deref(),
+            Some("named")
+        );
+    }
+
+    #[test]
+    fn smart_normalization_strips_paths_even_for_explicit_quick_mode() {
+        let request = |url: &str| CloudflareEnableRequest {
+            mode: Some("quick".to_owned()),
+            static_url: Some(url.to_owned()),
+            ..Default::default()
+        };
+        let for_activation =
+            |url| normalize_cloudflare_fields(request(url), false, QuickProxyPolicy::RequireOrigin);
+        let origin = Some("https://relay.example.org:8443");
+        for url in [
+            "relay.example.org:8443/path/",
+            "https://relay.example.org:8443///",
+        ] {
+            let normalized = for_activation(url).unwrap();
+            assert_eq!(normalized.mode.as_deref(), Some("quick"));
+            assert_eq!(normalized.static_url.as_deref(), origin);
+        }
+        let absolute = " https://relay.example.org:8443/path/ ";
+        assert!(matches!(
+            for_activation(absolute),
+            Err(TunnelError::InvalidInput(_))
+        ));
+        let cleaned = normalize_cloudflare_request(request(absolute), false).unwrap();
+        assert_eq!(cleaned.static_url.as_deref(), origin);
+        let insecure = "http://relay.example.org";
+        assert!(for_activation(insecure).is_err());
+        assert!(normalize_cloudflare_request(request(insecure), false).is_err());
+    }
+
+    #[test]
+    fn cloudflare_fields_are_normalized_without_weakening_named_validation() {
+        let req = CloudflareEnableRequest {
+            mode: Some("named".to_owned()),
+            token: None,
+            static_url: Some("  relay.example.com/some/accidental/path/  ".to_owned()),
+            auto_restart: None,
+        };
+        let normalized = normalize_cloudflare_request(req, false).unwrap();
+        assert_eq!(normalized.mode.as_deref(), Some("quick"));
+        assert_eq!(
+            normalized.static_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+
+        let named = CloudflareEnableRequest {
+            mode: Some("quick".to_owned()),
+            token: Some(" explicit-token ".to_owned()),
+            static_url: Some("relay.example.com".to_owned()),
+            auto_restart: None,
+        };
+        let normalized = normalize_cloudflare_request(named, false).unwrap();
+        assert_eq!(normalized.mode.as_deref(), Some("named"));
+        assert_eq!(normalized.token.as_deref(), Some("explicit-token"));
+
+        let missing_url = CloudflareEnableRequest {
+            mode: Some("named".to_owned()),
+            token: Some("explicit-token".to_owned()),
+            static_url: Some("  ".to_owned()),
+            auto_restart: None,
+        };
+        assert!(normalize_cloudflare_request(missing_url, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verified_archive_caches_the_executable_digest_not_the_archive_digest() {
+        let fixture = tempfile::tempdir().unwrap();
+        let script = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(fixture.path().join("cloudflared"), script).unwrap();
+        let tgz = Command::new("tar")
+            .current_dir(fixture.path())
+            .args(["-czf", "-", "cloudflared"])
+            .output()
+            .unwrap();
+        assert!(tgz.status.success());
+        let path = managed_cloudflared_path(fixture.path());
+        let digest = sha256_hex(&tgz.stdout);
+        assert!(install_cloudflared(&path, tgz.stdout.clone(), &sha256_hex(script), true).is_err());
+        assert!(!path.exists());
+        install_cloudflared(&path, tgz.stdout, &digest, true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), script);
+        assert!(verify_managed_cloudflared(&path).await);
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n# modified").unwrap();
+        assert!(!verify_managed_cloudflared(&path).await);
+    }
+
+    #[test]
+    fn release_checksum_requires_matching_asset() {
+        let digest = sha256_hex(b"sample");
+        let release = serde_json::json!({"assets": [
+            {"name":"other", "digest":format!("sha256:{}", "0".repeat(64))},
+            {"name":"wanted", "digest":format!("sha256:{digest}")}
+        ]});
+        assert_eq!(release_digest(&release, "wanted"), Some(digest));
+        assert_eq!(release_digest(&release, "missing"), None);
+    }
+
+    #[test]
+    fn github_and_override_digests_are_strict() {
+        let digest = sha256_hex(b"sample");
+        assert_eq!(
+            parse_sha256_digest(&format!("sha256:{digest}")),
+            Some(digest.clone())
+        );
+        assert!(parse_sha256_digest(&format!("sha256:{digest}\n{}", "0".repeat(64))).is_none());
+        assert!(parse_sha256_digest(&format!("sha512:{digest}")).is_none());
+    }
+
+    #[test]
+    fn sha256_and_release_digests_are_verified() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let digest = "SHA256 (cloudflared) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(
+            parse_sha256_digest(digest).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
     }
 }

@@ -74,6 +74,15 @@ export function resolveMcpPort(value) {
     : DEFAULT_MCP_PORT;
 }
 
+/** Map only explicitly allowed PeerUI proxy paths; reject traversal and path normalization tricks. */
+export function mapPeerUiProxyPath(value) {
+  if (typeof value !== 'string' || !value.startsWith('/api/')) return null;
+  const pathOnly = value.split(/[?#]/, 1)[0];
+  const match = /^\/api\/(ops|mesh|sessions|harness)\/([A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*)$/.exec(pathOnly);
+  if (!match) return null;
+  return `/v1/${match[1]}/${match[2]}${value.slice(pathOnly.length)}`;
+}
+
 function parseBaseTarget(options = {}, env = process.env) {
   if (typeof options.baseUrl === 'string' && options.baseUrl.trim() !== '') {
     const parsed = new URL(options.baseUrl);
@@ -273,6 +282,13 @@ export function createNodeClient(options = {}) {
   }
 
   return {
+    /** Proxy the PeerUI namespace routes to the loopback daemon without changing query/body fields. */
+    proxy(method, route, payload = undefined) {
+      const safeRoute = mapPeerUiProxyPath(route);
+      if (!safeRoute) return Promise.resolve({ ok: false, status: 404, body: { ok: false, error: 'not_found' } });
+      const body = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+      return requestJson(method, safeRoute, method.toUpperCase() === 'POST' ? body : undefined);
+    },
     /**
      * Fetch the consolidated control-deck state from `GET /v1/deck`.
      *
@@ -721,9 +737,23 @@ export function createNodeClient(options = {}) {
       return requestJson('POST', '/v1/auth/import', body);
     },
 
-    /**
-     * Fetch cached version & changelog info from `GET /v1/version`.
-     */
+    /** The daemon selects the staged files and rechecks that work has drained. */
+    applyPendingUpdate(params = {}) {
+      if (!params || typeof params !== 'object' || Array.isArray(params)) {
+        return Promise.resolve({ ok: false, status: 400, body: { ok: false, error: 'invalid_params' } });
+      }
+      if (['source_dir', 'sourceDir', 'target_dir', 'targetDir'].some((key) => params[key] != null)) {
+        return Promise.resolve({ ok: false, status: 403, body: { ok: false, error: 'forbidden' } });
+      }
+      return requestJson('POST', '/v1/version/apply', params, 30_000);
+    },
+
+    /** Request a single-use browser launch URL, never a permanent credential. */
+    createUiLaunchTicket() {
+      return requestJson('POST', '/v1/ui/ticket', {});
+    },
+
+    /** Fetch cached version & changelog info from `GET /v1/version`. */
     getVersion() {
       return requestJson('GET', '/v1/version');
     },

@@ -137,6 +137,22 @@
     return { tags, invalid };
   }
 
+  function normalizeCallsign(value) {
+    const parts = /^@?([^()]+)\(([^()]+)\)$/.exec(String(value || '').trim());
+    if (!parts) return '';
+    const role = parts[1].trim().toLowerCase();
+    const agent = parts[2].trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(role) || !agent || [...agent].length > 128 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}@()\[\]{}<>]/u.test(agent)) return '';
+    return `@${role}(${agent})`;
+  }
+
+  function displayCallsign(row) {
+    const role = row?.role || (row?.is_self ? 'coordinator' : row?.kind || 'role');
+    const label = row?.agent || row?.agent_name || row?.display_name || (row?.kind === 'worker' ? 'Worker' : 'Agent');
+    return normalizeCallsign(row?.role_callsign || row?.callsign) || normalizeCallsign(role)
+      || normalizeCallsign(`@${role}(${label})`) || '@role(Agent)';
+  }
+
   function cleanTagList(list) {
     return (Array.isArray(list) ? list : []).map((t) => String(t ?? '').trim()).filter(Boolean);
   }
@@ -160,6 +176,7 @@
       github_username: s.github_username ? String(s.github_username) : '',
       os_arch: s.os_arch ? String(s.os_arch) : '',
       role: s.role ? String(s.role) : '',
+      role_callsign: normalizeCallsign(s.role_callsign || s.callsign),
       trust_state: isSelf ? 'self' : String(s.trust_state || ''),
       activity_state: String(s.activity_state || (s.online ? 'online' : (isSelf ? 'waiting' : 'offline'))),
       transport_path: s.transport_path ? String(s.transport_path) : '',
@@ -495,6 +512,8 @@
     extractWorkflowOverview,
     classifyBoardMarkers,
     normalizeAuthRole,
+    normalizeCallsign,
+    displayCallsign,
     parseChangelogMarkdown,
   };
   if (typeof globalThis !== 'undefined') {
@@ -519,6 +538,7 @@
     graph: null,
     tunnel: null,
     tunnelProvider: 'cloudflare',
+    tunnelRevision: 0,
     tailscaleCheck: null,
     versionInfo: null,
     pollTimer: 0,
@@ -528,6 +548,15 @@
     membersSig: '',
     hive: null,
     settingsInFlight: false,
+    sessions: [],
+    language: 'en',
+    callsign: '',
+    meshRevision: 0,
+    sessionRevision: 0,
+    opsRevision: 0,
+    harnessRevision: 0,
+    permissionDirty: false,
+    refreshInFlight: false,
   };
 
   function syncScheme() {
@@ -854,6 +883,7 @@
             const node = el('div', 'dag-node');
             const row = el('div', 'dag-row');
             row.appendChild(el('span', 'card-title', item.title || item.task_id || 'Subtask'));
+            row.appendChild(el('span', 'badge callsign-badge', displayCallsign(item)));
             row.appendChild(el('span', `badge ${String(item.state || '')}`, item.state || 'proposed'));
             node.appendChild(row);
             if (deps.length > 0) {
@@ -894,7 +924,7 @@
   }
 
   function currentProjectId() {
-    return uiState.projectFilter.trim() || String(uiState.deck?.project_id || '');
+    return uiState.projectFilter.trim() || String(uiState.deck?.project_id || uiState.deck?.local_node?.project_id || '').trim();
   }
 
   async function submitTagEdit(member, mode, input) {
@@ -994,6 +1024,7 @@
 
     const head = el('div', 'card-head');
     head.appendChild(el('div', 'card-title', member.display_name));
+    head.appendChild(el('span', 'badge callsign-badge', member.is_self ? uiState.callsign || displayCallsign(member) : displayCallsign(member)));
     head.appendChild(el('span', `badge ${member.activity_state}`, member.activity_state));
     card.appendChild(head);
 
@@ -1150,7 +1181,14 @@
   }
 
   function renderDeck(deck, graphSnapshot = null) {
+    const previousProject = currentProjectId();
     uiState.deck = deck;
+    if (!uiState.callsign) setCallsign(deck?.local_node?.role_callsign);
+    if (previousProject !== currentProjectId()) {
+      void refreshMeshStatus();
+      if (uiState.tab === 'sessions') void refreshSessions();
+      if (uiState.tab === 'workflow') void refreshHarnessState();
+    }
     $('device-fp').textContent = deck?.device_fp || '---';
     const transportEl = $('transport-state');
     transportEl.textContent = deck?.transport_state || 'unknown';
@@ -1177,6 +1215,7 @@
     renderWorkflowsAndGoals(deck);
     renderPeersAndLeases(deck);
     renderBoardAndAudit(deck);
+    renderProjectGoalPlan(deck);
     syncNodeProfileInputs(deck);
     if (graphSnapshot?.tunnel || deck?.tunnel) {
       renderTunnelCard(graphSnapshot?.tunnel || deck?.tunnel);
@@ -1228,10 +1267,11 @@
   async function refreshDeck() {
     if (uiState.inFlight) return;
     uiState.inFlight = true;
+    const pid = uiState.projectFilter.trim();
     try {
-      const pid = uiState.projectFilter.trim();
       const query = pid ? `?project_id=${encodeURIComponent(pid)}` : '';
       const reply = await apiGet(`/api/state${query}`);
+      if (pid !== uiState.projectFilter.trim()) return;
       if (!reply.ok) {
         if (reply.status === 401 || reply.status === 403) {
           setLiveStatus('error', `Auth ${reply.status}`);
@@ -1247,6 +1287,7 @@
       const deck = unwrapDeck(reply.body);
       if (deck) {
         const graphSnapshot = uiState.tab === 'graph' ? await fetchGraphSnapshot() : null;
+        if (pid !== uiState.projectFilter.trim()) return;
         uiState.graph = graphSnapshot;
         renderDeck(deck, graphSnapshot);
       }
@@ -1255,11 +1296,13 @@
       setErrorBanner(`Deck refresh failed: ${err?.message || err}`);
     } finally {
       uiState.inFlight = false;
+      if (pid !== uiState.projectFilter.trim()) void refreshDeck();
     }
   }
 
   function switchTab(tabName) {
     uiState.tab = tabName;
+    try { if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('peerpact-active-tab', tabName); } catch { /* Storage can be disabled in embedded contexts. */ }
     for (const btn of document.querySelectorAll('.tab')) {
       const active = btn.dataset.tab === tabName;
       btn.classList.toggle('active', active);
@@ -1275,28 +1318,72 @@
         console.error('[peer_ui] graph refresh failed:', err);
       }
       void refreshDeck();
-    } else if (tabName === 'connect') {
-      void refreshTunnelStatus();
     } else if (tabName === 'updates') {
       void refreshVersionInfo(false);
-    }
+    } else void refreshActivePanel();
+  }
+
+  async function refreshActivePanel() {
+    if (uiState.tab === 'sessions') await refreshSessions();
+    if (uiState.tab === 'logs') await refreshOps();
+    if (uiState.tab === 'connect') await Promise.all([refreshTunnelStatus(), refreshMeshStatus()]);
+    if (uiState.tab === 'workflow') await refreshHarnessState();
   }
 
   // ---- R2 + R4: Tunnel & Quick Connect (peerpact-auth) --------------------
 
-  async function copyTextWithFallback(text, label) {
-    const val = String(text || '');
-    if (!val) return;
+  const tr = (en, vi) => uiState.language === 'vi' ? vi : en;
+
+  async function copyViaSidecar(text) {
     try {
-      if (typeof navigator !== 'undefined' && navigator?.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      const reply = await apiPost('/api/actions/clipboard-copy', { text });
+      return reply.ok && reply.body?.data?.copied === true;
+    } catch { return false; }
+  }
+
+  async function copyTextWithFallback(text, label, sidecarFirst = false) {
+    const val = String(text ?? '');
+    if (!val) {
+      showToast(tr(`Nothing to copy for ${label}`, `Không có nội dung để sao chép: ${label}`));
+      return false;
+    }
+    const success = () => {
+      showToast(tr(`${label} copied to clipboard`, `Đã sao chép ${label} vào bộ nhớ tạm`));
+      return true;
+    };
+    if (sidecarFirst && await copyViaSidecar(val)) return success();
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator?.clipboard?.writeText === 'function') {
         await navigator.clipboard.writeText(val);
-        showToast(`${label} copied to clipboard`);
-        return;
+        return success();
       }
     } catch {
-      // Fall through to manual copy guidance.
+      // Clipboard API may be unavailable in embedded sidecar contexts.
     }
-    showToast(`Clipboard unavailable: select and copy ${label} manually`);
+    const previous = document.activeElement;
+    let textarea;
+    try {
+      if (typeof document.execCommand === 'function' && document.body) {
+        textarea = document.createElement('textarea');
+        textarea.value = val;
+        textarea.setAttribute('readonly', '');
+        textarea.setAttribute('aria-hidden', 'true');
+        textarea.style.cssText = 'position:fixed;left:-10000px;top:0;opacity:0';
+        document.body.appendChild(textarea);
+        textarea.focus?.();
+        textarea.select?.();
+        if (document.execCommand('copy')) return success();
+      }
+    } catch { /* Continue to native clipboard if not tried already. */ }
+    finally {
+      if (textarea) {
+        textarea.parentNode?.removeChild(textarea);
+        previous?.focus?.();
+      }
+    }
+    if (!sidecarFirst && await copyViaSidecar(val)) return success();
+    showToast(tr(`Could not copy ${label}. Copy it manually.`, `Không thể sao chép ${label}. Vui lòng sao chép thủ công.`));
+    return false;
   }
 
   function setTunnelProviderView(provider) {
@@ -1315,18 +1402,38 @@
     $('tunnel-cf-token-row')?.classList.toggle('hidden', mode !== 'named');
   }
 
+  function tunnelUrl(value, configMode = '') {
+    let raw = String(value || '').trim();
+    if (configMode) {
+      if (/^http\s*:/i.test(raw)) return '';
+      if (configMode === 'quick' && /^https:\/\/[^/]+\/+[^/]/i.test(raw)) return '';
+      raw = raw.replace(/^https\s*:\/*/i, 'https://');
+      if (!raw.includes('://')) raw = `https://${raw}`;
+    }
+    if (!/^https:\/\//i.test(raw) || /[\s\\?#@]/.test(raw)) return '';
+    try {
+      const url = new URL(raw);
+      if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(url.hostname) || url.hostname.endsWith('.localhost')) return '';
+      return configMode ? url.origin : url.href.replace(/\/$/, '');
+    } catch { return ''; }
+  }
+
+  function activeUrl(status) {
+    if (!status?.enabled || status.healthy !== true || status.status !== 'active' || (status.provider === 'tailscale' && (status.tailscale_mode || status.mode) === 'serve')) return '';
+    return tunnelUrl(status.effective_url || status.public_url || status.static_url);
+  }
+
   function renderTunnelCard(status) {
     if (!status || typeof status !== 'object') return;
     uiState.tunnel = status;
     const pill = $('tunnel-status-pill');
-    const st = String(status.status || (status.enabled ? 'active' : 'stopped'));
+    const effective = activeUrl(status);
+    const isTunnelActive = Boolean(effective);
+    const st = String(status.status || (status.enabled ? 'starting' : 'stopped'));
     if (pill) {
-      pill.textContent = st;
-      pill.className = `badge ${st === 'active' || status.healthy ? 'ok' : (st === 'error' ? 'error' : '')}`;
+      pill.textContent = st === 'active' && !isTunnelActive ? (status.tailscale_mode === 'serve' ? 'Tailnet only' : 'unavailable') : st;
+      pill.className = `badge ${isTunnelActive ? 'ok' : (st === 'error' ? 'error' : '')}`;
     }
-
-    const effective = String(status.effective_url || status.public_url || status.static_url || '').trim();
-    const isTunnelActive = Boolean(status.enabled && (st === 'active' || st === 'degraded') && effective);
     const urlEl = $('tunnel-effective-url');
     if (urlEl) urlEl.textContent = effective || 'Not active';
     const copyBtn = $('tunnel-copy-url-btn');
@@ -1347,7 +1454,7 @@
     const errBanner = $('tunnel-error-banner');
     if (errBanner) {
       if (status.last_error) {
-        errBanner.textContent = String(status.last_error);
+        errBanner.textContent = status.mode === 'named' || status.has_token ? tr('Tunnel failed. Check the named tunnel configuration.', 'Lỗi đường hầm. Hãy kiểm tra cấu hình.') : String(status.last_error);
         errBanner.classList.remove('hidden');
       } else {
         errBanner.textContent = '';
@@ -1363,7 +1470,7 @@
 
     const exportBadge = $('auth-export-tunnel-badge');
     if (exportBadge) {
-      if (isTunnelActive) {
+      if (isTunnelActive && exportBadge.dataset.source !== 'export-relay') {
         exportBadge.textContent = `Will embed active tunnel URL: ${effective}`;
         exportBadge.className = 'badge ok';
         exportBadge.dataset.source = 'tunnel';
@@ -1410,12 +1517,572 @@
   async function refreshTunnelStatus() {
     try {
       const reply = await apiGet('/api/tunnel/status');
-      if (!reply.ok) return;
-      const status = unwrapDeck(reply.body);
-      if (status) renderTunnelCard(status);
-    } catch {
-      // Ignore silent background tunnel poll errors when offline or unconfigured.
+      if (reply.ok) {
+        const status = unwrapDeck(reply.body);
+        if (status && typeof status === 'object') { renderTunnelCard(status); return status; }
+      }
+    } catch { /* Offline: clear stale public URLs. */ }
+    renderTunnelCard({ status: 'unavailable' });
+    return null;
+  }
+
+  // ---- Header, mesh, sessions, operations, and harness panels ---------------
+
+  function safeStorage(kind) {
+    try { return typeof globalThis[kind] !== 'undefined' ? globalThis[kind] : null; } catch { return null; }
+  }
+
+  function setLanguage(language) {
+    const lang = language === 'vi' ? 'vi' : 'en';
+    uiState.language = lang;
+    document.documentElement?.setAttribute('lang', lang);
+    const storage = safeStorage('localStorage');
+    try { storage?.setItem('peerpact-language', lang); } catch { /* Storage is optional. */ }
+    for (const btn of document.querySelectorAll('[data-lang]')) {
+      const active = btn.getAttribute('data-lang') === lang;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
+    for (const node of document.querySelectorAll('[data-vi]')) {
+      if (!node.dataset.en) node.dataset.en = node.textContent;
+      node.textContent = tr(node.dataset.en, node.getAttribute('data-vi'));
+    }
+  }
+
+  function setCallsign(value) {
+    const callsign = normalizeCallsign(value);
+    if (!callsign || callsign === uiState.callsign) return;
+    uiState.callsign = callsign;
+    $('role-callsign-btn').textContent = callsign;
+    if ($('role-callsign-popover').classList.contains('hidden')) $('role-callsign-input').value = callsign;
+    uiState.membersSig = '';
+  }
+
+  async function openInBrowser(event) {
+    event.preventDefault();
+    // Reserve a tab during the gesture. Never put the one-use URL in the DOM or diagnostics.
+    const tab = window.open?.('about:blank', '_blank');
+    if (!tab) { showToast(tr('Allow pop-ups to open PeerUI.', 'Cho phép cửa sổ bật lên để mở PeerUI.')); return; }
+    try {
+      tab.opener = null;
+      const reply = await apiPost('/api/actions/browser-launch', {});
+      const raw = reply.body?.data?.url;
+      if (typeof raw !== 'string' || !/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:[/?#]|$)/i.test(raw) || /[\\\s\p{Cc}]/u.test(raw)) throw new Error();
+      const url = new URL(raw);
+      if (!reply.ok || !['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', 'localhost'].includes(url.hostname) || url.username || url.password) throw new Error();
+      tab.location.replace(url.href);
+    } catch {
+      tab.close?.();
+      showToast(tr('Browser launch unavailable. Check the local node.', 'Không thể mở trình duyệt. Hãy kiểm tra nút cục bộ.'));
+    }
+  }
+
+  function initHeaderControls() {
+    const storage = safeStorage('localStorage');
+    let language = 'en';
+    try { language = storage?.getItem('peerpact-language') || 'en'; } catch { /* Ignore blocked storage. */ }
+    setLanguage(language);
+    for (const btn of document.querySelectorAll('[data-lang]')) btn.addEventListener('click', () => setLanguage(btn.getAttribute('data-lang')));
+
+    const roleBtn = $('role-callsign-btn');
+    const popover = $('role-callsign-popover');
+    const roleInput = $('role-callsign-input');
+    const edit = (opening) => {
+      popover.classList.toggle('hidden', !opening);
+      roleBtn.setAttribute('aria-expanded', String(opening));
+      roleInput.value = roleBtn.textContent;
+      (opening ? roleInput : roleBtn).focus?.();
+    };
+    roleBtn.addEventListener('click', () => edit(popover.classList.contains('hidden')));
+    popover.addEventListener('keydown', (event) => { if (event.key === 'Escape') edit(false); });
+    popover.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const role_callsign = normalizeCallsign(roleInput.value);
+      if (!role_callsign) { showToast(tr('Use @role(Agent), e.g. @reviewer(Lan).', 'Nhập @vai_tro(Tên), ví dụ @reviewer(Lan).')); return; }
+      const project_id = currentProjectId();
+      const save = $('role-callsign-save');
+      if (save.disabled) return;
+      save.disabled = roleInput.disabled = true;
+      ++uiState.meshRevision;
+      try {
+        const reply = await apiPost('/api/mesh/settings', { project_id, role_callsign });
+        if (!reply.ok) throw new Error();
+        if (project_id !== currentProjectId()) return;
+        setCallsign(role_callsign);
+        edit(false);
+        if (uiState.deck) renderPeersAndLeases(uiState.deck);
+        showToast(tr('Callsign saved', 'Đã lưu tên định danh'));
+      } catch { showToast(tr('Callsign not saved. Check mesh settings.', 'Chưa lưu tên định danh. Hãy kiểm tra cấu hình mạng.')); }
+      finally { save.disabled = roleInput.disabled = false; }
+    });
+    $('open-browser-link').addEventListener('click', openInBrowser);
+
+    let savedTab = '';
+    try { savedTab = safeStorage('sessionStorage')?.getItem('peerpact-active-tab') || ''; } catch { /* Storage is optional. */ }
+    if (savedTab && $(`tabbtn-${savedTab}`)) switchTab(savedTab);
+  }
+
+  async function checkForHotReload() {
+    const pill = $('hot-reload-pill');
+    const reply = await apiGet('/api/hot-reload/check');
+    if (!reply.ok) throw new Error(formatErrorReply(reply));
+    const info = unwrapDeck(reply.body) || {};
+    const queued = Boolean(info.queued || info.queuedUntilIdle || info.daemon_update_pending || info.readyToApply);
+    pill?.classList.toggle('hidden', !queued);
+    return { changed: Boolean(info.ui_changed || info.sidecar_changed), queued };
+  }
+
+  async function smartRefresh() {
+    const button = $('refresh-btn');
+    if (uiState.refreshInFlight) return;
+    uiState.refreshInFlight = true;
+    if (button) button.disabled = true;
+    try {
+      const check = await checkForHotReload();
+      if (check.changed) {
+        try { safeStorage('sessionStorage')?.setItem('peerpact-active-tab', uiState.tab); } catch { /* Storage is optional. */ }
+        const applied = await apiPost('/api/actions/hot-reload', {});
+        if (!applied.ok) throw new Error(formatErrorReply(applied));
+        const result = unwrapDeck(applied.body) || {};
+        if (result.queued || result.queuedUntilIdle) $('hot-reload-pill')?.classList.remove('hidden');
+        if (typeof window.location?.reload === 'function') {
+          window.location.reload();
+          return;
+        }
+      }
+      await Promise.all([refreshDeck(), refreshVersionInfo(false)]);
+      await refreshActivePanel();
+      if (check.queued) showToast(tr('Daemon update pending. Refresh does not install it.', 'Có bản cập nhật đang chờ. Làm mới không cài đặt bản cập nhật.'));
+      else if (!$('error-banner').textContent) showToast(tr('Data refreshed', 'Đã làm mới dữ liệu'));
+    } catch (error) {
+      showToast(`Refresh failed: ${error?.message || error}`);
+      await refreshDeck();
+    } finally {
+      uiState.refreshInFlight = false;
+      if (button) button.disabled = false;
+    }
+  }
+
+  function renderMeshStatus(raw) {
+    const data = raw && typeof raw === 'object' ? raw : {};
+    const settings = data.settings || data.config || data;
+    const toggle = $('auto-mesh-toggle');
+    if (toggle && !toggle.disabled && typeof settings.auto_mesh === 'boolean') toggle.checked = settings.auto_mesh;
+    if (!$('role-callsign-save').disabled) setCallsign(settings.role_callsign || data.role_callsign);
+    const peers = (Array.isArray(data.transitive_peers) ? data.transitive_peers : (Array.isArray(data.peers) ? data.peers : []))
+      .filter((peer) => peer && (!peer.project_id || !currentProjectId() || peer.project_id === currentProjectId()));
+    const status = $('mesh-discovery-status');
+    if (status) status.textContent = data.error ? `Discovery unavailable: ${data.error}` : `${data.discovery_state || (settings.auto_mesh === false ? 'Auto-Mesh disabled' : 'Discovery active')} · ${peers.length} transitive peer${peers.length === 1 ? '' : 's'}${currentProjectId() ? ` · project ${currentProjectId()}` : ''}`;
+    const host = $('mesh-peer-list');
+    if (!host) return;
+    if (!peers.length) { renderEmpty(host, 'No transitive peers discovered in this project.'); return; }
+    const fragment = document.createDocumentFragment();
+    for (const peer of peers) {
+      const row = el('div', 'card');
+      const name = String(peer.display_name || peer.name || peer.fingerprint || peer.peer_fp || 'Peer');
+      const head = el('div', 'card-head');
+      head.appendChild(el('strong', 'card-title', name));
+      head.appendChild(el('span', 'badge callsign-badge', displayCallsign(peer)));
+      row.appendChild(head);
+      row.appendChild(el('div', 'card-meta mono', [peer.fingerprint || peer.peer_fp, peer.via ? `via ${peer.via}` : '', peer.project_id ? `project:${peer.project_id}` : ''].filter(Boolean).join(' · ')));
+      fragment.appendChild(row);
+    }
+    host.replaceChildren(fragment);
+  }
+
+  async function refreshMeshStatus() {
+    const revision = ++uiState.meshRevision;
+    const project = currentProjectId();
+    try {
+      const reply = await apiGet(`/api/mesh/status${project ? `?project_id=${encodeURIComponent(project)}` : ''}`);
+      if (!reply.ok) throw new Error();
+      if (revision === uiState.meshRevision && project === currentProjectId()) renderMeshStatus(unwrapDeck(reply.body));
+    } catch {
+      if (revision !== uiState.meshRevision || project !== currentProjectId()) return;
+      $('mesh-discovery-status').textContent = tr('Discovery unavailable', 'Không thể tìm nút');
+      $('mesh-peer-list').replaceChildren();
+    }
+  }
+
+  function projectScope() {
+    const project_id = currentProjectId();
+    const local = uiState.deck?.local_node;
+    const workspace = (local?.project_id || uiState.deck?.project_id) === project_id ? local?.workspace_root : '';
+    return { project_id, ...(workspace ? { workspace } : {}) };
+  }
+
+  function clearSessions() {
+    ++uiState.sessionRevision;
+    uiState.sessions = [];
+    uiState.sessionScope = '';
+    $('session-selected-id').value = '';
+    $('session-fork-result').textContent = '';
+    $('count-sessions').textContent = '0';
+    $('sessions-tree').replaceChildren();
+  }
+
+  function inSessionScope(item, scope) {
+    if (!item?.id || (item.project_id && item.project_id !== scope.project_id)) return false;
+    if (!scope.workspace || !item.workspace) return true;
+    const normalize = (path) => String(path).replace(/\\/g, '/').replace(/\/+$/, '');
+    const root = normalize(scope.workspace);
+    const path = normalize(item.workspace);
+    return Boolean(root && !path.split('/').includes('..') && (path === root || path.startsWith(`${root}/`)));
+  }
+
+  function renderSessionTree(raw) {
+    const data = raw && typeof raw === 'object' ? raw : {};
+    const rows = Array.isArray(data.sessions) ? data.sessions : [];
+    const scope = projectScope();
+    const sessions = rows.filter((item) => inSessionScope(item, scope));
+    const byId = new Map(sessions.map((item) => [String(item.id), item]));
+    if (!byId.has($('session-selected-id').value)) $('session-selected-id').value = '';
+    uiState.sessions = sessions;
+    $('count-sessions').textContent = String(sessions.length);
+    const host = $('sessions-tree');
+    if (!host) return;
+    const query = String($('sessions-search')?.value || '').trim().toLowerCase();
+    const matches = new Set();
+    for (let item of sessions) {
+      if (query && ![item.id, item.title, item.name, item.source, item.kind, item.engine, item.role_callsign, item.summary, item.parentId, item.parent_id].some((value) => String(value || '').toLowerCase().includes(query))) continue;
+      while (item && !matches.has(item)) {
+        matches.add(item);
+        item = byId.get(String(item.parentId || item.parent_id || ''));
+      }
+    }
+    const filtered = sessions.filter((item) => matches.has(item));
+    if (!filtered.length) { renderEmpty(host, query ? 'No matching sessions.' : 'No project-scoped sessions found.'); return; }
+    const included = new Set(filtered.map((item) => String(item.id || '')));
+    const children = new Map();
+    for (const item of filtered) {
+      const parent = String(item.parentId || item.parent_id || '');
+      if (parent && included.has(parent)) {
+        const rows = children.get(parent) || [];
+        rows.push(item);
+        children.set(parent, rows);
+      }
+    }
+    const selectedId = $('session-selected-id');
+    const rendered = new Set();
+    const renderNode = (item, depth = 0) => {
+      const id = String(item.id || '');
+      if (!id || rendered.has(id) || depth > 12) return null;
+      rendered.add(id);
+      const card = el('article', `session-node${depth ? ' session-child' : ''}`);
+      const title = String(item.title || item.name || id);
+      const head = el('div', 'card-head');
+      const select = el('button', 'session-select-btn', title);
+      select.type = 'button';
+      select.setAttribute('aria-pressed', String(selectedId.value === id));
+      select.addEventListener('click', () => {
+        selectedId.value = id;
+        $('session-fork-result').textContent = '';
+        for (const button of host.querySelectorAll('.session-select-btn')) button.setAttribute('aria-pressed', String(button === select));
+      });
+      head.appendChild(select);
+      head.appendChild(el('span', 'badge callsign-badge', displayCallsign(item)));
+      card.appendChild(head);
+      const parent = String(item.parentId || item.parent_id || '');
+      card.appendChild(el('div', 'card-meta mono', [id, item.kind, item.source || item.engine, included.has(parent) ? `parent:${parent}` : 'root'].filter(Boolean).join(' · ')));
+      if (item.summary) card.appendChild(el('div', 'card-body', item.summary));
+      for (const child of children.get(id) || []) { const childNode = renderNode(child, depth + 1); if (childNode) card.appendChild(childNode); }
+      return card;
+    };
+    const fragment = document.createDocumentFragment();
+    for (const item of filtered) {
+      const parent = String(item.parentId || item.parent_id || '');
+      if (!parent || !included.has(parent)) { const node = renderNode(item); if (node) fragment.appendChild(node); }
+    }
+    for (const item of filtered) { const node = renderNode(item); if (node) fragment.appendChild(node); }
+    host.replaceChildren(fragment);
+  }
+
+  async function refreshSessions() {
+    const scope = projectScope();
+    const query = new URLSearchParams(scope).toString();
+    if (query !== uiState.sessionScope) clearSessions();
+    const revision = ++uiState.sessionRevision;
+    const prompt = tr('Select a project', 'Chọn dự án');
+    $('sessions-project-pill').textContent = scope.project_id || prompt;
+    if (!scope.project_id) { renderEmpty($('sessions-tree'), prompt); return; }
+    try {
+      const reply = await apiGet(`/api/sessions/tree?${query}`);
+      if (revision !== uiState.sessionRevision || query !== new URLSearchParams(projectScope()).toString()) return;
+      const data = unwrapDeck(reply.body);
+      if (!reply.ok || !Array.isArray(data?.sessions) || (data.project_id && data.project_id !== scope.project_id)) throw new Error();
+      uiState.sessionScope = query;
+      renderSessionTree(data);
+    } catch {
+      if (revision !== uiState.sessionRevision) return;
+      clearSessions();
+      renderEmpty($('sessions-tree'), tr('Project sessions unavailable.', 'Không thể tải phiên của dự án.'));
+    }
+  }
+
+  async function refreshOps() {
+    const revision = ++uiState.opsRevision;
+    const level = String($('log-level-filter').value || 'ALL').toUpperCase();
+    const subsystem = String($('log-subsystem-filter').value || '').trim().toLowerCase();
+    const query = new URLSearchParams();
+    if (level !== 'ALL') query.set('level', level);
+    if (subsystem) query.set('subsystem', subsystem);
+    const [logs, stats] = await Promise.allSettled([apiGet(`/api/ops/logs${query.toString() ? `?${query}` : ''}`), apiGet('/api/ops/stats')]);
+    if (revision !== uiState.opsRevision) return;
+    const data = logs.value?.ok ? unwrapDeck(logs.value.body) : null;
+    const entries = Array.isArray(data) ? data : data?.logs || data?.entries;
+    const live = Array.isArray(entries);
+    const pill = $('logs-live-pill');
+    pill.textContent = live ? tr('Live', 'Trực tiếp') : tr('Offline', 'Ngoại tuyến');
+    pill.className = `badge ${live ? 'ok' : 'warning'}`;
+    renderOpsLogs(live ? entries.filter((log) => log && (level === 'ALL' || String(log.level || log.severity).toUpperCase() === level)
+      && (!subsystem || subsystem === String(log.subsystem || log.target).toLowerCase())) : []);
+    renderOpsStats(stats.value?.ok ? unwrapDeck(stats.value.body) : null);
+  }
+
+  function renderOpsLogs(logs) {
+    const body = $('logs-table-body');
+    if (!body) return;
+    if (!logs.length) { body.replaceChildren(); const row = el('tr'); const cell = el('td', 'meta-text', 'No operational logs available.'); cell.setAttribute('colspan', '4'); row.appendChild(cell); body.appendChild(row); return; }
+    const fragment = document.createDocumentFragment();
+    for (const log of logs.slice(0, 300)) {
+      const row = el('tr');
+      const timestamp = log.timestamp_ms || log.timestamp || log.ts || log.time || log.created_at || '';
+      const time = Number(timestamp) > 0 ? new Date(Number(timestamp)).toLocaleTimeString() : String(timestamp || '—');
+      const severity = String(log.level || log.severity || 'INFO').toUpperCase();
+      row.appendChild(el('td', 'mono', time));
+      const level = el('td');
+      level.appendChild(el('span', `badge ${severity === 'WARN' ? 'warning' : severity === 'ERROR' ? 'error' : ''}`, severity));
+      row.appendChild(level);
+      row.appendChild(el('td', 'mono', log.subsystem || log.target || 'node'));
+      row.appendChild(el('td', '', log.message || log.text || log.event || '—'));
+      fragment.appendChild(row);
+    }
+    body.replaceChildren(fragment);
+  }
+
+  function renderOpsStats(raw) {
+    const data = raw && typeof raw === 'object' ? raw : {};
+    const stats = data.stats || data;
+    const systems = stats.subsystems || stats;
+    const setStat = (id, metaId, value, meta, fallback) => {
+      if ($(id)) $(id).textContent = value === undefined || value === null ? fallback : String(value);
+      if ($(metaId)) $(metaId).textContent = String(meta || fallback);
+    };
+    const p2p = systems.p2p || systems.mesh || {};
+    const mcp = systems.mcp || {};
+    const hooks = systems.hooks || systems.hook || {};
+    const agents = systems['sub-agents'] || systems.subagents || systems.sub_agents || systems.workers || {};
+    const quota = data.quota || stats.quota || {};
+    const latency = mcp.average_latency_ms ?? mcp.avg_latency_ms;
+    const events = tr('Events', 'Sự kiện');
+    const traffic = [systems.transport?.events, systems.mesh?.events].filter(Number.isFinite);
+    setStat('stats-p2p', 'stats-p2p-meta', traffic.length ? traffic.reduce((a, b) => a + b, 0) : p2p.messages ?? p2p.frames ?? p2p.total,
+      traffic.length ? `${events} · transport + mesh` : tr('Peer traffic', 'Lưu lượng mạng'), '—');
+    setStat('stats-mcp', 'stats-mcp-meta', mcp.events ?? mcp.requests ?? mcp.total, Number.isFinite(latency) ? `avg ${latency.toFixed(1)} ms` : events, '—');
+    setStat('stats-hooks', 'stats-hooks-meta', hooks.events ?? hooks.handled ?? hooks.total, hooks.errors !== undefined ? `${hooks.errors} ${tr('errors', 'lỗi')}` : events, '—');
+    setStat('stats-subagents', 'stats-subagents-meta', agents.active ?? agents.running ?? agents.events ?? agents.total,
+      agents.completed !== undefined ? `${agents.completed} completed` : agents.events !== undefined ? events : tr('Active workers', 'Tác nhân đang chạy'), '—');
+    setStat('stats-quota', 'stats-quota-meta', quota.used_percent != null ? `${quota.used_percent}%` : quota.remaining ?? quota.used, quota.reset_at ? `resets ${quota.reset_at}` : (quota.provider || tr('Usage unavailable', 'Chưa có dữ liệu')), '—');
+    renderHealthChecklist(data);
+  }
+
+  function renderHealthChecklist(statsData = {}) {
+    const host = $('health-checklist');
+    if (!host) return;
+    const deck = uiState.deck || {};
+    const tunnel = uiState.tunnel || deck.tunnel || {};
+    const rows = [
+      [tr('Local node', 'Nút cục bộ'), $('live-label')?.textContent === 'Live', $('live-label')?.textContent || 'Waiting for node'],
+      [tr('Peer transport', 'Kết nối ngang hàng'), String(deck.transport_state || '').toLowerCase() === 'online', deck.transport_state || 'unknown'],
+      [tr('Public tunnel', 'Đường hầm công khai'), Boolean(activeUrl(tunnel)), tunnel.enabled ? String(tunnel.status || 'checking') : tr('not enabled', 'chưa bật')],
+      [tr('Operational telemetry', 'Dữ liệu hoạt động'), Boolean(Object.keys(statsData).length), Object.keys(statsData).length ? tr('available', 'có sẵn') : tr('unavailable', 'không có')],
+    ];
+    const fragment = document.createDocumentFragment();
+    for (const [label, healthy, detail] of rows) {
+      const item = el('div', `health-item ${healthy ? 'healthy' : 'health-warn'}`);
+      item.appendChild(el('span', `badge ${healthy ? 'ok' : 'warning'}`, healthy ? 'OK' : 'Check'));
+      item.appendChild(el('strong', '', label));
+      item.appendChild(el('span', 'meta-text', detail));
+      fragment.appendChild(item);
+    }
+    host.replaceChildren(fragment);
+    const pill = $('health-summary-pill');
+    const failed = rows.filter((row) => !row[1]).length;
+    if (pill) {
+      pill.textContent = failed ? tr(`${failed} need attention`, `Cần kiểm tra ${failed} mục`) : tr('All checks healthy', 'Mọi mục đều ổn');
+      pill.className = `badge ${failed ? 'warning' : 'ok'}`;
+    }
+  }
+
+  async function refreshHarnessState() {
+    const scope = projectScope();
+    const revision = ++uiState.harnessRevision;
+    try {
+      const reply = await apiGet(`/api/harness/state${scope.project_id ? `?${new URLSearchParams(scope)}` : ''}`);
+      if (revision !== uiState.harnessRevision || scope.project_id !== currentProjectId()) return;
+      if (!reply.ok) throw new Error();
+      const state = unwrapDeck(reply.body) || {};
+      const worktrees = Array.isArray(state.worktrees) ? state.worktrees : (Array.isArray(state.data?.worktrees) ? state.data.worktrees : []);
+      const host = $('worktree-list');
+      if (host) {
+        if (!worktrees.length) renderEmpty(host, 'No isolated worktrees recorded.');
+        else host.replaceChildren(...worktrees.filter(Boolean).map((worktree) => {
+          const card = el('div', 'card');
+          card.appendChild(el('strong', '', worktree.branch || worktree.name || worktree.path || 'Worktree'));
+          card.appendChild(el('div', 'card-meta mono', [worktree.path, worktree.status].filter(Boolean).join(' · ')));
+          return card;
+        }));
+      }
+      if (uiState.permissionDirty || $('permission-save-btn').disabled) return;
+      const mode = state.permission_mode || state.permissionMode || state.permissions?.mode;
+      if (mode && $('permission-mode')) $('permission-mode').value = mode;
+      const enabled = state.hooks_enabled ?? state.hooksEnabled ?? state.permissions?.hooks_enabled;
+      if (typeof enabled === 'boolean') $('hooks-enabled-toggle').checked = enabled;
+      $('permission-status-pill').textContent = mode || '—';
+    } catch {
+      if (revision !== uiState.harnessRevision || scope.project_id !== currentProjectId()) return;
+      renderEmpty($('worktree-list'), tr('Worktree status unavailable.', 'Không thể tải trạng thái worktree.'));
+      if (!uiState.permissionDirty) $('permission-status-pill').textContent = '—';
+    }
+  }
+
+  function renderProjectGoalPlan(deck) {
+    const host = $('project-goal-plan-tree');
+    if (!host) return;
+    const project = currentProjectId() || deck.project_id || $('project-filter')?.value.trim() || 'default';
+    const goals = Array.isArray(deck.goals) ? deck.goals.filter(Boolean) : [];
+    const workflows = Array.isArray(deck.workflows) ? deck.workflows.filter(Boolean) : [];
+    const threads = new Map(goals.map((goal) => [goal, []]));
+    for (const workflow of workflows) {
+      const goal = goals.find((item) => (workflow.goal_id && item.goal_id === workflow.goal_id) || (workflow.goal_title && item.title === workflow.goal_title));
+      if (goal) threads.get(goal).push(workflow);
+      else threads.set(workflow, [workflow]);
+    }
+    const fragment = document.createDocumentFragment();
+    const root = el('div', 'session-node');
+    root.appendChild(el('strong', 'card-title', `Project: ${project}`));
+    for (const [goal, matched] of threads) {
+      const goalNode = el('div', 'session-node session-child');
+      goalNode.appendChild(el('strong', 'card-title', `Goal: ${goal.title || goal.goal_title || goal.goal_id || 'Untitled'}`));
+      for (const workflow of matched) {
+        const plan = el('div', 'session-node session-child');
+        plan.appendChild(el('span', 'badge', `Plan / threads · ${workflow.workflow_id || workflow.mode || 'workflow'}`));
+        for (const task of Array.isArray(workflow.subtasks) ? workflow.subtasks.filter(Boolean) : []) plan.appendChild(el('div', 'dag-row', `${task.title || task.task_id || 'Thread'} · ${displayCallsign(task)} · ${task.state || 'open'}`));
+        goalNode.appendChild(plan);
+      }
+      root.appendChild(goalNode);
+    }
+    if (!goals.length && !workflows.length) root.appendChild(el('div', 'meta-text', 'No goals or workflow threads recorded yet.'));
+    fragment.appendChild(root);
+    host.replaceChildren(fragment);
+  }
+
+  async function startTunnel(provider, publicOnly = false) {
+    const ts = provider === 'tailscale';
+    const payload = { auto_restart: Boolean($(ts ? 'tunnel-ts-autorestart' : 'tunnel-cf-autorestart').checked) };
+    if (ts) {
+      payload.tailscale_mode = $('tunnel-ts-mode').value === 'serve' ? 'serve' : 'funnel';
+      if (publicOnly && payload.tailscale_mode !== 'funnel') { showToast(tr('Choose Funnel for public links.', 'Chọn Funnel để tạo liên kết công khai.')); return null; }
+    } else {
+      payload.mode = $('tunnel-cf-mode').value === 'named' ? 'named' : 'quick';
+      const field = $('tunnel-cf-static-url');
+      if (field.value.trim() || payload.mode === 'named') {
+        const url = tunnelUrl(field.value, payload.mode);
+        if (!url) { showToast(tr('Enter a public HTTPS address without a path, query or fragment.', 'Nhập địa chỉ HTTPS công khai không kèm đường dẫn, truy vấn hoặc đoạn neo.')); return null; }
+        payload.static_url = field.value = url;
+      }
+      if (payload.mode === 'named') {
+        payload.token = $('tunnel-cf-token').value.trim();
+        if (!payload.token) { showToast(tr('Named tunnels require a token.', 'Đường hầm có tên cần mã thông báo.')); return null; }
+      }
+      $('tunnel-cf-token').value = '';
+    }
+    const reply = await apiPost(ts ? '/api/actions/tunnel-tailscale' : '/api/actions/tunnel-cloudflare', payload);
+    if (!reply.ok) { showToast(tr('Tunnel start failed. Check provider settings.', 'Không thể bật đường hầm. Kiểm tra cấu hình.')); return null; }
+    const status = unwrapDeck(reply.body) || {};
+    renderTunnelCard(status);
+    return status;
+  }
+
+  async function enablePublicLink() {
+    const revision = ++uiState.tunnelRevision;
+    const provider = uiState.tunnelProvider;
+    const project = currentProjectId();
+    const cancelled = () => revision !== uiState.tunnelRevision || project !== currentProjectId() || uiState.tab !== 'connect';
+    let status = await refreshTunnelStatus();
+    if (cancelled()) return;
+    if (!activeUrl(status) && status?.status !== 'starting') {
+      status = await startTunnel(provider, true);
+      if (!status) return;
+    }
+    for (let i = 0; i < 10 && !activeUrl(status) && status?.status !== 'error'; i++) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, 700));
+      if (cancelled()) return;
+      status = await refreshTunnelStatus();
+    }
+    const url = activeUrl(status);
+    if (!url) { showToast(tr('Public URL is not ready. Check tunnel status and retry.', 'URL công khai chưa sẵn sàng. Kiểm tra đường hầm rồi thử lại.')); return; }
+    if (cancelled()) return;
+    await runAction($('auth-export-btn'), () => generateCard(url));
+  }
+
+  function worktreeTarget() {
+    const scope = projectScope();
+    const branch = $('worktree-branch').value.trim();
+    const path = $('worktree-path').value.trim().replace(/\\/g, '/');
+    if (!scope.project_id || !/^[a-z0-9_][a-z0-9._/-]{0,254}$/i.test(branch) || branch.includes('..')
+        || branch.split('/').some((part) => !part || part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock'))
+        || !path || path.length > 4096 || /[\p{Cc}:<>"|?*%]/u.test(path)
+        || path.split('/').some((part) => !part || part.endsWith('.') || part.trim() !== part || /^\.git$/i.test(part))) {
+      showToast(tr('Choose a project, branch and a path relative to the workspace.', 'Chọn dự án, nhánh và đường dẫn tương đối trong thư mục làm việc.'));
+      return null;
+    }
+    return { ...scope, branch, path };
+  }
+
+  async function createWorktree() {
+    const target = worktreeTarget();
+    if (!target) return;
+    const reply = await apiPost('/api/harness/worktree', { action: 'create', ...target });
+    if (target.project_id !== currentProjectId()) return;
+    if (!reply.ok) { showToast(`Worktree creation failed: ${formatErrorReply(reply)}`); return; }
+    showToast('Isolated worktree created');
+    await refreshHarnessState();
+  }
+
+  async function integrateWorktree() {
+    const target = worktreeTarget();
+    if (!target) return;
+    const { path: worktree_path, ...scope } = target;
+    const reply = await apiPost('/api/harness/integrate', { action: 'review', worktree_path, ...scope });
+    if (target.project_id !== currentProjectId()) return;
+    const host = $('worktree-review-result');
+    if (!reply.ok) { if (host) host.textContent = `Review/integration failed: ${formatErrorReply(reply)}`; showToast(`Review & Integrate failed: ${formatErrorReply(reply)}`); return; }
+    const data = unwrapDeck(reply.body) || {};
+    const result = String(data.message || data.summary || data.diff || tr('Review received.', 'Đã nhận kết quả xem xét.'));
+    host.textContent = result;
+    showToast(tr('Review received. No merge requested.', 'Đã xem xét. Chưa yêu cầu hợp nhất.'));
+    if (data.can_integrate === true && window.confirm?.(tr(`Integrate ${target.branch} from ${worktree_path}?`, `Hợp nhất ${target.branch} từ ${worktree_path}?`))) {
+      const merged = await apiPost('/api/harness/integrate', { action: 'integrate', worktree_path, ...scope });
+      if (target.project_id !== currentProjectId()) return;
+      host.textContent = merged.ok ? String(merged.body?.data?.message || tr('Integration requested.', 'Đã yêu cầu hợp nhất.')) : formatErrorReply(merged);
+      showToast(host.textContent);
+      await refreshHarnessState();
+    }
+  }
+
+  async function savePermissions() {
+    const mode = String($('permission-mode')?.value || 'auto');
+    const hooks_enabled = Boolean($('hooks-enabled-toggle')?.checked);
+    const scope = projectScope();
+    if (!scope.project_id) { showToast(tr('Select a project', 'Chọn dự án')); return; }
+    ++uiState.harnessRevision;
+    const reply = await apiPost('/api/harness/permissions', { mode, hooks_enabled, ...scope });
+    if (scope.project_id !== currentProjectId() || mode !== $('permission-mode').value || hooks_enabled !== $('hooks-enabled-toggle').checked) return;
+    if (!reply.ok) { showToast(`Permission update failed: ${formatErrorReply(reply)}`); return; }
+    uiState.permissionDirty = false;
+    $('permission-status-pill').textContent = mode;
+    showToast(`Permission mode set to ${mode}; hooks ${hooks_enabled ? 'enabled' : 'disabled'}`);
   }
 
   // ---- R5: Version & Update Management ------------------------------------
@@ -1485,6 +2152,7 @@
   function renderVersionInfo(info) {
     if (!info || typeof info !== 'object') return;
     uiState.versionInfo = info;
+    if (info.daemon_update_pending || info.update_coordinator?.pending_update) $('hot-reload-pill')?.classList.remove('hidden');
     const hasUpdate = Boolean(info.has_update);
     const badge = $('updates-badge');
     if (badge) {
@@ -1613,13 +2281,106 @@
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   }
 
-  $('refresh-btn').addEventListener('click', () => {
-    void refreshDeck();
+  $('refresh-btn').addEventListener('click', () => { void smartRefresh(); });
+  async function runAction(button, action) {
+    if (button.disabled) return;
+    button.disabled = true;
+    try { await action(); }
+    catch { showToast(tr('Request failed. Check the local node and retry.', 'Yêu cầu thất bại. Hãy kiểm tra nút cục bộ rồi thử lại.')); }
+    finally { button.disabled = false; }
+  }
+
+  function onAction(id, action) {
+    const button = $(id);
+    button.addEventListener('click', () => runAction(button, action));
+  }
+
+  onAction('tunnel-enable-public-btn', enablePublicLink);
+  $('sessions-search')?.addEventListener('input', () => renderSessionTree({ sessions: uiState.sessions }));
+  onAction('sessions-sync-btn', async () => {
+    const scope = projectScope();
+    if (!scope.project_id) { showToast(tr('Choose a project before syncing sessions', 'Chọn dự án trước khi đồng bộ phiên')); return; }
+    const reply = await apiPost('/api/sessions/sync', scope);
+    if (scope.project_id !== currentProjectId()) return;
+    if (!reply.ok) { showToast(`Session sync failed: ${formatErrorReply(reply)}`); return; }
+    showToast(tr('Project session sync requested', 'Đã gửi yêu cầu đồng bộ phiên dự án'));
+    await refreshSessions();
+  });
+  onAction('session-fork-btn', async () => {
+    const sessionId = $('session-selected-id').value;
+    const scope = projectScope();
+    if (!scope.project_id || new URLSearchParams(scope).toString() !== uiState.sessionScope || !uiState.sessions.some((item) => String(item.id) === sessionId)) {
+      showToast(tr('Select a session in this project first', 'Chọn một phiên trong dự án này trước'));
+      return;
+    }
+    const peerFp = String($('session-fork-peer')?.value || '').trim();
+    const engine = String($('session-fork-engine')?.value || '').trim();
+    const payload = { ...scope, session_id: sessionId };
+    if (peerFp) payload.peer_fp = peerFp;
+    if (engine) payload.engine = engine;
+    const reply = await apiPost('/api/sessions/fork', payload);
+    if (scope.project_id !== currentProjectId() || $('session-selected-id').value !== sessionId) return;
+    const host = $('session-fork-result');
+    if (!reply.ok) { if (host) host.textContent = `Fork failed: ${formatErrorReply(reply)}`; showToast(`Session fork failed: ${formatErrorReply(reply)}`); return; }
+    const data = unwrapDeck(reply.body) || {};
+    if (host) host.textContent = String(data.message || data.session_id || 'Fork / Continue request completed.');
+    showToast('Session fork request completed');
+  });
+  $('log-level-filter')?.addEventListener('change', () => { void refreshOps(); });
+  $('log-subsystem-filter')?.addEventListener('change', () => { void refreshOps(); });
+  onAction('copy-debug-bundle-btn', async () => {
+    const reply = await apiGet('/api/ops/debug-bundle');
+    const data = reply.body?.data;
+    const bundle = data?.bundle ?? data;
+    if (!reply.ok || !bundle || data.redacted === false || bundle.redacted === false) {
+      showToast(tr('Redacted debug bundle unavailable', 'Không có gói gỡ lỗi đã ẩn thông tin nhạy cảm'));
+      return;
+    }
+    await copyTextWithFallback(typeof bundle === 'string' ? bundle : JSON.stringify(bundle), tr('Debug bundle', 'Gói gỡ lỗi'));
+  });
+  $('auto-mesh-toggle')?.addEventListener('change', async (event) => {
+    const toggle = event.target;
+    const requested = Boolean(toggle.checked);
+    const previous = !requested;
+    if (toggle.disabled) return;
+    toggle.disabled = true;
+    ++uiState.meshRevision;
+    const project_id = currentProjectId();
+    try {
+      const reply = await apiPost('/api/mesh/settings', { auto_mesh: requested, project_id });
+      if (project_id !== currentProjectId()) return;
+      if (!reply.ok) throw new Error(formatErrorReply(reply));
+      showToast(tr(`Auto-Mesh ${requested ? 'enabled' : 'disabled'}`, requested ? 'Đã bật Auto-Mesh' : 'Đã tắt Auto-Mesh'));
+    } catch (error) {
+      toggle.checked = previous;
+      showToast(`Auto-Mesh update failed: ${error?.message || error}`);
+    } finally {
+      toggle.disabled = false;
+      await refreshMeshStatus();
+    }
+  });
+  onAction('worktree-create-btn', createWorktree);
+  onAction('worktree-review-btn', integrateWorktree);
+  onAction('permission-save-btn', savePermissions);
+  for (const input of [$('permission-mode'), $('hooks-enabled-toggle')]) input.addEventListener('change', () => {
+    uiState.permissionDirty = true;
+    $('permission-status-pill').textContent = tr('Unsaved', 'Chưa lưu');
   });
 
   $('project-filter').addEventListener('change', (ev) => {
+    clearSessions();
     uiState.projectFilter = String(ev.target.value || '');
+    uiState.permissionDirty = false;
+    $('auth-export-output').value = '';
+    $('auth-export-copy-btn').disabled = true;
+    $('auth-export-project').value = '';
+    $('session-fork-peer').value = '';
+    $('worktree-review-result').textContent = '';
+    $('worktree-path').value = $('worktree-branch').value = '';
+    setCallsign('@coordinator(Local)');
     void refreshDeck();
+    if (uiState.tab !== 'connect') void refreshMeshStatus();
+    void refreshActivePanel();
   });
 
   $('kill-switch-btn').addEventListener('click', async () => {
@@ -1743,35 +2504,24 @@
   $('tunnel-cf-mode')?.addEventListener('change', () => syncCloudflareModeFields());
 
   $('tunnel-copy-url-btn')?.addEventListener('click', () => {
-    const url = $('tunnel-effective-url')?.textContent || '';
-    if (url && url !== 'Not active') void copyTextWithFallback(url, 'Tunnel URL');
+    const url = activeUrl(uiState.tunnel);
+    if (url) void copyTextWithFallback(url, 'Tunnel URL');
   });
 
-  $('tunnel-cf-panel')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const mode = $('tunnel-cf-mode')?.value || 'quick';
-    const static_url = $('tunnel-cf-static-url')?.value.trim() || '';
-    const token = $('tunnel-cf-token')?.value.trim() || '';
-    const auto_restart = Boolean($('tunnel-cf-autorestart')?.checked);
-    const payload = { mode, auto_restart };
-    if (static_url) payload.static_url = static_url;
-    if (token) payload.token = token;
-    const btn = $('tunnel-cf-start-btn');
-    if (btn) btn.disabled = true;
-    const res = await apiPost('/api/actions/tunnel-cloudflare', payload);
-    if (btn) btn.disabled = false;
-    if (!res.ok) {
-      showToast(`Cloudflare tunnel failed: ${formatErrorReply(res)}`);
-      return;
-    }
-    if ($('tunnel-cf-token')) $('tunnel-cf-token').value = '';
-    const status = unwrapDeck(res.body);
-    if (status) renderTunnelCard(status);
-    showToast('Cloudflare tunnel started');
-    await refreshDeck();
-  });
+  for (const [key, provider] of [['cf', 'cloudflare'], ['ts', 'tailscale']]) {
+    $(`tunnel-${key}-panel`).addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      return runAction($(`tunnel-${key}-start-btn`), async () => {
+        const status = await startTunnel(provider);
+        if (!status) return;
+        showToast(tr('Tunnel status', 'Trạng thái đường hầm') + `: ${status.status || 'starting'}`);
+        await refreshDeck();
+      });
+    });
+  }
 
   async function stopActiveTunnel() {
+    ++uiState.tunnelRevision;
     const res = await apiPost('/api/actions/tunnel-disable', {});
     if (!res.ok) {
       showToast(`Stop tunnel failed: ${formatErrorReply(res)}`);
@@ -1783,14 +2533,11 @@
     await refreshDeck();
   }
 
-  $('tunnel-stop-btn')?.addEventListener('click', () => { void stopActiveTunnel(); });
-  $('tunnel-ts-stop-btn')?.addEventListener('click', () => { void stopActiveTunnel(); });
+  onAction('tunnel-stop-btn', stopActiveTunnel);
+  onAction('tunnel-ts-stop-btn', stopActiveTunnel);
 
-  $('tunnel-ts-check-btn')?.addEventListener('click', async () => {
-    const btn = $('tunnel-ts-check-btn');
-    if (btn) btn.disabled = true;
+  onAction('tunnel-ts-check-btn', async () => {
     const res = await apiGet('/api/tunnel/tailscale-check');
-    if (btn) btn.disabled = false;
     if (!res.ok) {
       showToast(`Tailscale check failed: ${formatErrorReply(res)}`);
       return;
@@ -1799,48 +2546,31 @@
     if (info) renderTailscaleCheck(info);
   });
 
-  $('tunnel-ts-panel')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const tailscale_mode = $('tunnel-ts-mode')?.value || 'funnel';
-    const auto_restart = Boolean($('tunnel-ts-autorestart')?.checked);
-    const btn = $('tunnel-ts-start-btn');
-    if (btn) btn.disabled = true;
-    const res = await apiPost('/api/actions/tunnel-tailscale', { tailscale_mode, auto_restart });
-    if (btn) btn.disabled = false;
-    if (!res.ok) {
-      showToast(`Tailscale start failed: ${formatErrorReply(res)}`);
-      return;
-    }
-    const status = unwrapDeck(res.body);
-    if (status) renderTunnelCard(status);
-    showToast(`Tailscale ${tailscale_mode} started`);
-    await refreshDeck();
-  });
-
-  $('auth-export-form')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const format = $('auth-export-format')?.value || 'md';
-    const ttl_secs = Number($('auth-export-ttl')?.value || 86400);
+  async function generateCard(relayUrl = '') {
+    const format = ['md', 'txt', 'json'].includes($('auth-export-format').value) ? $('auth-export-format').value : 'md';
+    const ttl = Number($('auth-export-ttl').value);
+    const ttl_secs = [3600, 86400, 604800].includes(ttl) ? ttl : 86400;
     const display_name = $('auth-export-name')?.value.trim() || '';
     const endpoint = $('auth-export-endpoint')?.value.trim() || '';
-    const project_id = $('auth-export-project')?.value.trim() || '';
+    const project = currentProjectId();
+    const project_id = $('auth-export-project')?.value.trim() || project;
     const payload = { format, ttl_secs };
+    if (relayUrl) payload.relay_url = relayUrl;
     if (display_name) payload.display_name = display_name;
     if (endpoint) payload.endpoint = endpoint;
     if (project_id) payload.project_id = project_id;
-    const btn = $('auth-export-btn');
-    if (btn) btn.disabled = true;
+    const out = $('auth-export-output');
+    out.value = '';
+    $('auth-export-copy-btn').disabled = true;
     const res = await apiPost('/api/actions/auth-export', payload);
-    if (btn) btn.disabled = false;
-    if (!res.ok) {
-      showToast(`Export failed: ${formatErrorReply(res)}`);
+    const data = unwrapDeck(res.body) || {};
+    if (project !== currentProjectId()) return;
+    if (!res.ok || typeof data.card_text !== 'string' || !data.card_text.trim()) {
+      showToast(tr('Could not generate a signed card.', 'Không thể tạo thẻ đã ký.'));
       return;
     }
-    const data = unwrapDeck(res.body) || {};
-    const out = $('auth-export-output');
-    if (out) out.value = String(data.card_text || '');
-    const copyBtn = $('auth-export-copy-btn');
-    if (copyBtn) copyBtn.disabled = !out?.value;
+    out.value = data.card_text;
+    $('auth-export-copy-btn').disabled = false;
     const badge = $('auth-export-tunnel-badge');
     if (badge && (data.tunnel_injected || data.relay_url)) {
       badge.textContent = data.tunnel_injected
@@ -1849,13 +2579,15 @@
       badge.className = 'badge ok';
       badge.dataset.source = data.tunnel_injected ? 'tunnel' : 'export-relay';
     }
-    showToast('Signed peerpact-auth card generated');
+    await copyTextWithFallback(out.value, tr('peerpact-auth card', 'thẻ peerpact-auth'), true);
+  }
+
+  $('auth-export-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    return runAction($('auth-export-btn'), () => generateCard());
   });
 
-  $('auth-export-copy-btn')?.addEventListener('click', () => {
-    const val = $('auth-export-output')?.value || '';
-    if (val) void copyTextWithFallback(val, 'peerpact-auth card');
-  });
+  onAction('auth-export-copy-btn', () => copyTextWithFallback($('auth-export-output').value, tr('peerpact-auth card', 'thẻ peerpact-auth'), true));
 
   $('auth-import-form')?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -1924,10 +2656,17 @@
   function schedulePoll() {
     clearTimeout(uiState.pollTimer);
     uiState.pollTimer = setTimeout(async () => {
-      if (!document.hidden) await refreshDeck();
-      schedulePoll();
+      try {
+        if (!document.hidden) {
+          await refreshDeck();
+          await refreshActivePanel();
+        }
+      } catch { setLiveStatus('stale', 'Offline'); }
+      finally { schedulePoll(); }
     }, POLL_MS);
   }
+
+  initHeaderControls();
 
   if (globalThis.PeerHive && typeof globalThis.PeerHive.mount === 'function') {
     uiState.hive = globalThis.PeerHive.mount({ isActive: () => uiState.tab === 'graph' });
@@ -1936,5 +2675,7 @@
   syncCloudflareModeFields();
   void refreshDeck();
   void refreshVersionInfo(false);
+  void refreshHarnessState();
+  void refreshMeshStatus();
   schedulePoll();
 })();
