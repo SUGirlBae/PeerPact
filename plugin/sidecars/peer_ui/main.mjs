@@ -37,6 +37,13 @@ export function startPeerUiSidecar(options = {}) {
     '/api/tunnel/tailscale-check',
     '/api/node/profile',
     '/api/version',
+    '/api/hot-reload/check',
+    '/api/ops/logs',
+    '/api/ops/debug-bundle',
+    '/api/ops/stats',
+    '/api/mesh/status',
+    '/api/sessions/tree',
+    '/api/harness/state',
   ]) {
     app.api(
       apiPath,
@@ -61,6 +68,15 @@ export function startPeerUiSidecar(options = {}) {
     '/api/actions/auth-import',
     '/api/actions/version-check',
     '/api/actions/update-apply',
+    '/api/actions/clipboard-copy',
+    '/api/actions/browser-launch',
+    '/api/actions/hot-reload',
+    '/api/mesh/settings',
+    '/api/sessions/sync',
+    '/api/sessions/fork',
+    '/api/harness/worktree',
+    '/api/harness/integrate',
+    '/api/harness/permissions',
   ]) {
     app.api(
       apiPath,

@@ -17,6 +17,36 @@ function list(value) {
   return Array.isArray(value) ? value.filter((entry) => entry !== null && entry !== undefined) : [];
 }
 
+function anchorField(value, max = 160) {
+  return typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>]+/gu, ' ').trim().slice(0, max) : '';
+}
+
+/** Build a trusted local role anchor, or null when no valid callsign is configured. */
+export function buildRoleAnchor(env = {}) {
+  const callsign = env?.PEERPACT_ROLE_CALLSIGN;
+  if (typeof callsign !== 'string') return null;
+  const match = /^@[a-z0-9][a-z0-9_-]{0,31}\(([^\p{Cc}\p{Cf}\p{Zl}\p{Zp}@()\[\]{}<>]{1,128})\)$/u.exec(callsign);
+  if (!match || !match[1].trim()) return null;
+  const project = anchorField(env?.PEERPACT_PROJECT_ID, 256) || 'default';
+  const rawPaths = anchorField(env?.PEERPACT_OWNED_PATHS, 4096);
+  let paths = [];
+  if (rawPaths.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(rawPaths);
+      if (Array.isArray(parsed)) paths = parsed;
+    } catch { /* A malformed optional path list must not break a hook. */ }
+  } else if (rawPaths) {
+    paths = rawPaths.split(',');
+  }
+  const owned = paths.map((entry) => anchorField(entry)).filter(Boolean).slice(0, 16).join(', ') || 'none declared';
+  return `[PeerPact Role Anchor] Active Callsign: ${callsign} | Project: ${project} | Owned Paths: ${owned}`;
+}
+
+export function roleAnchorEvent(env = {}) {
+  const anchor = buildRoleAnchor(env);
+  return anchor ? { kind: 'peerpact.role_anchor', text: anchor } : null;
+}
+
 export function buildSessionDigestEvent(payload) {
   const deck = objectOf(objectOf(payload).data ?? payload);
   const overview = objectOf(deck.overview);

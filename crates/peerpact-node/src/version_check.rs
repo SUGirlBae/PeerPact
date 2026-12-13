@@ -447,6 +447,217 @@ impl VersionChecker {
     }
 }
 
+/// State of an update awaiting application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PendingUpdateState {
+    /// No active tasks, leases, or outbound events remain; apply may proceed.
+    ReadyToApply,
+    /// Work is still active, so defer replacement until all counters drain.
+    QueuedUntilIdle,
+}
+
+/// One update candidate coordinated with active node workloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUpdate {
+    /// Version requested for installation.
+    pub version: String,
+    /// Whether the update is safe to apply now.
+    pub state: PendingUpdateState,
+}
+
+/// Snapshot of pending update and workload-drain counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSnapshot {
+    /// Update candidate, if one has been queued.
+    pub pending_update: Option<PendingUpdate>,
+    /// Number of currently executing tasks.
+    pub active_tasks: usize,
+    /// Number of active mutation leases.
+    pub active_leases: usize,
+    /// Number of outbound events awaiting delivery.
+    pub outbox_pending: usize,
+}
+
+/// Task-safe update queue that makes an update ready only after all work drains.
+#[derive(Debug, Default)]
+pub struct UpdateCoordinator {
+    state: std::sync::Mutex<UpdateSnapshot>,
+}
+
+impl UpdateCoordinator {
+    /// Create an empty update coordinator.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue `version`, immediately marking it ready if the node is idle.
+    pub fn queue_update(&self, version: impl Into<String>) -> UpdateSnapshot {
+        let version = version.into();
+        let mut state = self.lock_state();
+        state.pending_update = Some(PendingUpdate {
+            version,
+            state: if is_idle(&state) {
+                PendingUpdateState::ReadyToApply
+            } else {
+                PendingUpdateState::QueuedUntilIdle
+            },
+        });
+        state.clone()
+    }
+
+    /// Replace active workload counters and transition a queued update as needed.
+    pub fn update_activity(
+        &self,
+        active_tasks: usize,
+        active_leases: usize,
+        outbox_pending: usize,
+    ) -> UpdateSnapshot {
+        let mut state = self.lock_state();
+        state.active_tasks = active_tasks;
+        state.active_leases = active_leases;
+        state.outbox_pending = outbox_pending;
+        let idle = is_idle(&state);
+        if let Some(pending) = state.pending_update.as_mut() {
+            pending.state = if idle {
+                PendingUpdateState::ReadyToApply
+            } else {
+                PendingUpdateState::QueuedUntilIdle
+            };
+        }
+        state.clone()
+    }
+
+    /// Return a consistent snapshot of update and workload state.
+    #[must_use]
+    pub fn snapshot(&self) -> UpdateSnapshot {
+        self.lock_state().clone()
+    }
+
+    /// Install an already verified, locally staged binary for `version`.
+    ///
+    /// The caller supplies trusted paths and refreshes activity before calling.
+    /// The lock covers both the final drain check and the swap. A changed or
+    /// busy candidate returns `None`; on success the backup path is returned.
+    ///
+    /// # Errors
+    /// Returns the swap error without consuming the pending update.
+    pub fn apply_ready_update(
+        &self,
+        version: &str,
+        current: &Path,
+        staged: &Path,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let mut state = self.lock_state();
+        if !is_idle(&state)
+            || !state.pending_update.as_ref().is_some_and(|pending| {
+                pending.state == PendingUpdateState::ReadyToApply && pending.version == version
+            })
+        {
+            return Ok(None);
+        }
+        let old = swap_executable_with_old(current, staged)?;
+        state.pending_update = None;
+        Ok(Some(old))
+    }
+
+    /// Take and clear a ready update; queued updates remain untouched.
+    /// Prefer [`Self::apply_ready_update`] for a local binary swap.
+    pub fn take_ready_update(&self) -> Option<PendingUpdate> {
+        let mut state = self.lock_state();
+        if !is_idle(&state) {
+            if let Some(pending) = state.pending_update.as_mut() {
+                pending.state = PendingUpdateState::QueuedUntilIdle;
+            }
+            return None;
+        }
+        if state
+            .pending_update
+            .as_ref()
+            .is_some_and(|pending| pending.state == PendingUpdateState::ReadyToApply)
+        {
+            state.pending_update.take()
+        } else {
+            None
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, UpdateSnapshot> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+fn is_idle(state: &UpdateSnapshot) -> bool {
+    state.active_tasks == 0 && state.active_leases == 0 && state.outbox_pending == 0
+}
+
+/// Replace a running executable while preserving the prior binary as `.old`.
+///
+/// Caller must verify the staged release before invoking this helper. Windows
+/// moves the running executable aside first and restores it on failure. Unix
+/// links the backup and replaces the current name atomically.
+///
+/// # Errors
+///
+/// Fails on invalid input, a pre-existing backup, or a filesystem error.
+pub fn swap_executable_with_old(current: &Path, staged: &Path) -> std::io::Result<PathBuf> {
+    use std::fs;
+    let current_meta = fs::symlink_metadata(current)?;
+    let staged_meta = fs::symlink_metadata(staged)?;
+    #[cfg(unix)]
+    let same_file = {
+        use std::os::unix::fs::MetadataExt;
+        current_meta.dev() == staged_meta.dev() && current_meta.ino() == staged_meta.ino()
+    };
+    #[cfg(not(unix))]
+    let same_file = current.canonicalize()? == staged.canonicalize()?;
+    if !current_meta.is_file() || !staged_meta.is_file() || staged_meta.len() == 0 || same_file {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "update requires distinct regular files and a nonempty staged executable",
+        ));
+    }
+    let mut old_name = current.as_os_str().to_os_string();
+    old_name.push(".old");
+    let old = PathBuf::from(old_name);
+    #[cfg(unix)]
+    fs::hard_link(current, &old)?;
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(&old) {
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "refusing to overwrite existing executable backup",
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(current, &old)?;
+    }
+    if let Err(install_error) = fs::rename(staged, current) {
+        #[cfg(unix)]
+        let restored = fs::remove_file(&old);
+        #[cfg(not(unix))]
+        let restored = fs::rename(&old, current);
+        if let Err(restore_error) = restored {
+            return Err(std::io::Error::new(
+                restore_error.kind(),
+                format!(
+                    "install staged executable failed ({install_error}); restoring backup failed ({restore_error})"
+                ),
+            ));
+        }
+        return Err(install_error);
+    }
+    Ok(old)
+}
+
 async fn fetch_remote_manifest(
     url: &str,
 ) -> Result<
@@ -564,5 +775,102 @@ mod tests {
             releases[1].sections[0].items,
             vec!["Initial PeerPact release"]
         );
+    }
+
+    #[test]
+    fn update_waits_for_every_workload_counter_to_drain() {
+        let coordinator = UpdateCoordinator::new();
+        let queued = coordinator.queue_update("0.2.0");
+        assert_eq!(
+            queued.pending_update.as_ref().map(|u| &u.state),
+            Some(&PendingUpdateState::ReadyToApply)
+        );
+
+        let queued = coordinator.update_activity(2, 1, 3);
+        assert_eq!(
+            queued.pending_update.as_ref().map(|u| &u.state),
+            Some(&PendingUpdateState::QueuedUntilIdle)
+        );
+        assert!(coordinator.take_ready_update().is_none());
+
+        let ready = coordinator.update_activity(0, 0, 0);
+        assert_eq!(
+            ready.pending_update.as_ref().map(|u| &u.state),
+            Some(&PendingUpdateState::ReadyToApply)
+        );
+        assert_eq!(
+            coordinator.take_ready_update().map(|u| u.version),
+            Some("0.2.0".to_owned())
+        );
+        assert!(coordinator.snapshot().pending_update.is_none());
+    }
+
+    #[test]
+    fn drain_then_swap_rechecks_work_and_retains_failed_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("peerpact-node.exe");
+        let staged = dir.path().join("staged.exe");
+        let backup = dir.path().join("peerpact-node.exe.old");
+        std::fs::write(&current, b"current").unwrap();
+        std::fs::write(&staged, b"next").unwrap();
+        let coordinator = UpdateCoordinator::new();
+        let apply = || coordinator.apply_ready_update("0.2.0", &current, &staged);
+        assert!(apply().unwrap().is_none());
+        coordinator.update_activity(1, 1, 1);
+        coordinator.queue_update("0.2.0");
+        for (tasks, leases, pending) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            coordinator.update_activity(0, 0, 0);
+            coordinator.update_activity(tasks, leases, pending);
+            assert!(apply().unwrap().is_none());
+            assert_eq!(std::fs::read(&current).unwrap(), b"current");
+            assert!(!backup.exists());
+        }
+        coordinator.update_activity(0, 0, 0);
+        assert!(coordinator
+            .apply_ready_update("0.1.9", &current, &staged)
+            .unwrap()
+            .is_none());
+        std::fs::write(&backup, b"previous").unwrap();
+        assert_eq!(
+            apply().unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
+        assert!(coordinator.snapshot().pending_update.is_some());
+        std::fs::remove_file(&backup).unwrap();
+        assert_eq!(apply().unwrap(), Some(backup.clone()));
+        assert_eq!(std::fs::read(&current).unwrap(), b"next");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"current");
+        assert!(coordinator.snapshot().pending_update.is_none());
+        assert!(apply().unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_staging_must_not_replace_the_current_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("peerpact-node.exe");
+        let staged = dir.path().join("staged.exe");
+        std::fs::write(&current, b"current").unwrap();
+        std::fs::create_dir(&staged).unwrap();
+        assert!(swap_executable_with_old(&current, &staged).is_err());
+        assert_eq!(std::fs::read(&current).unwrap(), b"current");
+        assert!(swap_executable_with_old(&current, &current).is_err());
+        assert!(!dir.path().join("peerpact-node.exe.old").exists());
+    }
+
+    #[test]
+    fn executable_swap_preserves_old_binary_and_restores_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("peerpact-node.exe");
+        let staged = dir.path().join("staged.exe");
+        std::fs::write(&current, b"current").unwrap();
+        std::fs::write(&staged, b"next").unwrap();
+        let old = swap_executable_with_old(&current, &staged).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"next");
+        assert_eq!(std::fs::read(&old).unwrap(), b"current");
+
+        std::fs::write(&staged, b"third").unwrap();
+        let missing_current = dir.path().join("missing.exe");
+        assert!(swap_executable_with_old(&missing_current, &staged).is_err());
     }
 }

@@ -41,6 +41,22 @@ pub struct NodeProfile {
     /// Monotonic update timestamp (milliseconds since Unix epoch).
     #[serde(default)]
     pub updated_at_ms: i64,
+    /// Protocol capabilities advertised by this node.
+    #[serde(default)]
+    pub proto_caps: Vec<String>,
+    /// Optional dynamic `@role(Agent)` callsign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_callsign: Option<String>,
+    /// Signed introductions carried in the NodeProfile extension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mesh_vouchers: Vec<crate::mesh::MeshPeerVoucher>,
+    /// Optional handoff/continuation capsule for capable peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_capsule: Option<crate::mesh::MeshSessionCapsule>,
+}
+
+fn default_proto_caps() -> Vec<String> {
+    vec![crate::mesh::PROTO_CAP_V02.to_owned()]
 }
 
 /// Request payload for `POST /v1/node/profile`.
@@ -152,6 +168,10 @@ pub fn env_default_profile(local_fp: &str) -> Option<NodeProfile> {
         ai_provider: provider,
         adapter,
         updated_at_ms: 1,
+        proto_caps: default_proto_caps(),
+        role_callsign: None,
+        mesh_vouchers: Vec::new(),
+        session_capsule: None,
     })
 }
 
@@ -167,6 +187,9 @@ pub async fn load_local_node_profile(
     if let Some(raw) = store.get_local(LOCAL_NODE_PROFILE_KEY).await? {
         if let Ok(mut parsed) = serde_json::from_str::<NodeProfile>(&raw) {
             parsed.fingerprint = local_fp.to_owned();
+            if parsed.proto_caps.is_empty() {
+                parsed.proto_caps = default_proto_caps();
+            }
             return Ok(parsed);
         }
     }
@@ -177,6 +200,10 @@ pub async fn load_local_node_profile(
             ai_provider: None,
             adapter: None,
             updated_at_ms: 0,
+            proto_caps: default_proto_caps(),
+            role_callsign: None,
+            mesh_vouchers: Vec::new(),
+            session_capsule: None,
         }),
     )
 }
@@ -237,6 +264,10 @@ impl Node {
                     ai_provider: None,
                     adapter: None,
                     updated_at_ms: 0,
+                    proto_caps: default_proto_caps(),
+                    role_callsign: None,
+                    mesh_vouchers: Vec::new(),
+                    session_capsule: None,
                 })
             })
     }
@@ -276,10 +307,10 @@ impl Node {
                     .fetch_optional(&mut *conn)
                     .await
                     .map_err(|e| store_to_proto(StoreError::Sqlx(e)))?;
-            let prev_ts = existing_raw
+            let previous = existing_raw
                 .as_deref()
-                .and_then(|s| serde_json::from_str::<NodeProfile>(s).ok())
-                .map_or(0, |p| p.updated_at_ms);
+                .and_then(|raw| serde_json::from_str::<NodeProfile>(raw).ok());
+            let prev_ts = previous.as_ref().map_or(0, |profile| profile.updated_at_ms);
             let updated_at_ms = peerpact_store::now_ms()
                 .max(prev_ts.saturating_add(1))
                 .max(1);
@@ -289,6 +320,18 @@ impl Node {
                 ai_provider,
                 adapter,
                 updated_at_ms,
+                proto_caps: previous
+                    .as_ref()
+                    .map(|profile| profile.proto_caps.clone())
+                    .filter(|caps| !caps.is_empty())
+                    .unwrap_or_else(default_proto_caps),
+                role_callsign: previous
+                    .as_ref()
+                    .and_then(|profile| profile.role_callsign.clone()),
+                mesh_vouchers: previous
+                    .as_ref()
+                    .map_or_else(Vec::new, |profile| profile.mesh_vouchers.clone()),
+                session_capsule: previous.and_then(|profile| profile.session_capsule),
             };
             let encoded = serde_json::to_string(&profile)
                 .map_err(|e| ProtoError::new(ErrorCode::HashMismatch, e.to_string()))?;
@@ -342,6 +385,10 @@ impl Node {
                     ai_provider: profile.ai_provider.clone(),
                     adapter: profile.adapter.clone(),
                     updated_at_ms: profile.updated_at_ms,
+                    proto_caps: profile.proto_caps.clone(),
+                    role_callsign: profile.role_callsign.clone(),
+                    mesh_vouchers: profile.mesh_vouchers.clone(),
+                    session_capsule: profile.session_capsule.clone(),
                 };
                 if let Ok(true) = self.enqueue_frame_to(&project_id, &peer_fp, &frame).await {
                     any_queued = true;
@@ -375,6 +422,10 @@ impl Node {
             ai_provider: profile.ai_provider,
             adapter: profile.adapter,
             updated_at_ms: profile.updated_at_ms.max(1),
+            proto_caps: profile.proto_caps,
+            role_callsign: profile.role_callsign,
+            mesh_vouchers: profile.mesh_vouchers,
+            session_capsule: profile.session_capsule,
         };
         self.enqueue_frame_to_locked(enqueue_guard, project_id, peer_fp, &frame)
             .await
@@ -407,6 +458,10 @@ impl Node {
             ai_provider: profile.ai_provider,
             adapter: profile.adapter,
             updated_at_ms: profile.updated_at_ms.max(1),
+            proto_caps: profile.proto_caps,
+            role_callsign: profile.role_callsign,
+            mesh_vouchers: profile.mesh_vouchers,
+            session_capsule: profile.session_capsule,
         };
         self.enqueue_frame_to(project_id, peer_fp, &frame).await
     }

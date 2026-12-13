@@ -17,11 +17,24 @@
           <span id="transport-state" class="badge" title="Transport state">offline</span>
         </div>
         <div class="header-actions">
+          <div class="seg language-switch" role="group" aria-label="Language">
+            <button id="lang-en-btn" type="button" class="seg-btn active" data-lang="en" aria-pressed="true">EN</button>
+            <button id="lang-vi-btn" type="button" class="seg-btn" data-lang="vi" aria-pressed="false">VI</button>
+          </div>
+          <div class="callsign-control">
+            <button id="role-callsign-btn" type="button" class="badge callsign-pill" aria-expanded="false" aria-controls="role-callsign-popover">@coordinator(Local)</button>
+            <form id="role-callsign-popover" class="callsign-popover hidden" aria-label="Edit active agent callsign">
+              <label class="field"><span class="field-label">@role(Agent)</span><input id="role-callsign-input" class="input sm mono" maxlength="163" required placeholder="@coordinator(Antigravity-Host)" autocomplete="off"></label>
+              <button id="role-callsign-save" type="submit" class="primary-btn sm" data-vi="Lưu tên định danh">Save callsign</button>
+            </form>
+          </div>
           <span id="live-status" class="live" role="status" title="Auto-refresh status">
             <span class="live-dot" aria-hidden="true"></span>
             <span id="live-label">Connecting</span>
           </span>
-          <button id="refresh-btn" type="button" class="ghost-btn sm" title="Refresh control deck">Refresh</button>
+          <span id="hot-reload-pill" class="badge warning hidden" role="status" data-vi="Bản cập nhật đang chờ">Update queued</span>
+          <button id="refresh-btn" type="button" class="ghost-btn sm" title="Refresh data and check for UI updates" data-vi="Làm mới">Refresh</button>
+          <a id="open-browser-link" class="ghost-btn sm" href="http://127.0.0.1:8787/ui" target="_blank" rel="noopener noreferrer" data-vi="Mở trong trình duyệt">Open in Browser</a>
           <button id="kill-switch-btn" type="button" class="danger-btn sm" aria-pressed="false">Engage Kill-Switch</button>
         </div>
       </div>
@@ -45,25 +58,31 @@
 
       <nav class="tabs" role="tablist" aria-label="PeerPact deck sections">
         <button type="button" role="tab" id="tabbtn-tasks" class="tab active" data-tab="tasks" aria-selected="true">
-          Tasks <span id="count-tasks" class="tab-count">0</span>
+          <span data-vi="Nhiệm vụ">Tasks</span> <span id="count-tasks" class="tab-count">0</span>
         </button>
         <button type="button" role="tab" id="tabbtn-workflow" class="tab" data-tab="workflow" aria-selected="false">
-          Workflow <span id="count-workflows" class="tab-count">0</span>
+          <span data-vi="Quy trình">Workflow</span> <span id="count-workflows" class="tab-count">0</span>
         </button>
         <button type="button" role="tab" id="tabbtn-peers" class="tab" data-tab="peers" aria-selected="false">
-          Peers &amp; Leases <span id="count-peers" class="tab-count">0</span>
+          <span data-vi="Nút và quyền giữ chỗ">Peers &amp; Leases</span> <span id="count-peers" class="tab-count">0</span>
         </button>
         <button type="button" role="tab" id="tabbtn-graph" class="tab" data-tab="graph" aria-selected="false">
-          Graph <span id="count-graph" class="tab-count">0</span>
+          <span data-vi="Đồ thị">Graph</span> <span id="count-graph" class="tab-count">0</span>
         </button>
         <button type="button" role="tab" id="tabbtn-board" class="tab" data-tab="board" aria-selected="false">
-          Board <span id="count-board" class="tab-count">0</span>
+          <span data-vi="Bảng tin">Board</span> <span id="count-board" class="tab-count">0</span>
         </button>
         <button type="button" role="tab" id="tabbtn-connect" class="tab" data-tab="connect" aria-selected="false">
-          Connect <span id="connect-tunnel-badge" class="tab-count hidden">live</span>
+          <span data-vi="Kết nối">Connect</span> <span id="connect-tunnel-badge" class="tab-count hidden">live</span>
+        </button>
+        <button type="button" role="tab" id="tabbtn-sessions" class="tab" data-tab="sessions" aria-selected="false">
+          <span data-vi="Phiên">Sessions</span> <span id="count-sessions" class="tab-count">0</span>
+        </button>
+        <button type="button" role="tab" id="tabbtn-logs" class="tab" data-tab="logs" aria-selected="false">
+          <span data-vi="Nhật ký và thống kê">Logs &amp; Stats</span>
         </button>
         <button type="button" role="tab" id="tabbtn-updates" class="tab" data-tab="updates" aria-selected="false">
-          Updates <span id="updates-badge" class="tab-badge hidden" aria-label="Update available">1</span>
+          <span data-vi="Cập nhật">Updates</span> <span id="updates-badge" class="tab-badge hidden" aria-label="Update available">1</span>
         </button>
       </nav>
     </header>
@@ -75,6 +94,31 @@
 
       <section id="tab-workflow" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-workflow">
         <div id="workflow-overview" aria-live="polite"></div>
+        <article class="panel" id="project-goal-plan-card">
+          <div class="card-head"><h2 class="section-title" data-vi="Dự án → Mục tiêu → Kế hoạch (luồng)">Project → Goal → Plan (threads)</h2><span class="badge">Outcome map</span></div>
+          <div id="project-goal-plan-tree" class="session-tree"></div>
+        </article>
+        <article class="panel" id="worktree-isolation-card">
+          <div class="card-head"><h2 class="section-title" data-vi="Tách biệt Git Worktree">Git Worktree Isolation</h2><span class="badge">Safe parallel work</span></div>
+          <div id="worktree-list" class="stack"></div>
+          <div class="form-row">
+            <label class="field"><span class="field-label">Branch</span><input id="worktree-branch" class="input mono" placeholder="feat/isolated-task"></label>
+            <label class="field"><span class="field-label">Path</span><input id="worktree-path" class="input mono" placeholder=".worktrees/peerpact-task"></label>
+          </div>
+          <div class="card-actions">
+            <button id="worktree-create-btn" type="button" class="ghost-btn" data-vi="Tạo worktree riêng">Create Isolated Worktree</button>
+            <button id="worktree-review-btn" type="button" class="primary-btn" data-vi="Xem xét và tích hợp">Review &amp; Integrate</button>
+          </div>
+          <div id="worktree-review-result" class="card-body"></div>
+        </article>
+        <article class="panel" id="hook-permission-card">
+          <div class="card-head"><h2 class="section-title" data-vi="Hook và chế độ phân quyền">Hook &amp; Permission Mode</h2><span id="permission-status-pill" class="badge">auto</span></div>
+          <div class="form-row">
+            <label class="field"><span class="field-label">Permission mode</span><select id="permission-mode" class="input"><option value="auto">auto</option><option value="accept_edits">accept_edits</option><option value="read_only">read_only</option><option value="strict_lease">strict_lease</option></select></label>
+            <label class="toggle"><input id="hooks-enabled-toggle" type="checkbox" checked><span>Peer event hooks enabled</span></label>
+          </div>
+          <div class="card-actions"><button id="permission-save-btn" type="button" class="ghost-btn" data-vi="Áp dụng phân quyền">Apply Permission Mode</button></div>
+        </article>
         <div class="panel">
           <h2 class="section-title">Run Workflow</h2>
           <form id="workflow-form" class="form-grid">
@@ -295,19 +339,26 @@
       <section id="tab-connect" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-connect">
         <article class="panel" id="tunnel-card">
           <div class="card-head">
-            <h2 class="section-title">External Tunnel Publishing</h2>
+            <h2 class="section-title" data-vi="Liên kết công khai">External Tunnel Publishing</h2>
             <span id="tunnel-status-pill" class="badge">stopped</span>
+          </div>
+          <div class="public-link-hero">
+            <div><strong data-vi="Chia sẻ nút này an toàn">Share this node securely</strong><p class="hint" data-vi="Bật đường hầm công khai, tạo và sao chép thẻ peerpact-auth trong một bước.">Start a public tunnel, generate its peerpact-auth card, and copy the connection details in one step.</p></div>
+            <button type="button" id="tunnel-enable-public-btn" class="primary-btn hero-btn" data-vi="Bật liên kết công khai">Enable Public Link</button>
           </div>
           <div class="tunnel-url-row">
             <span class="field-label">Public URL</span>
             <code id="tunnel-effective-url" class="mono tunnel-url-text">Not active</code>
-            <button type="button" id="tunnel-copy-url-btn" class="ghost-btn sm" disabled>Copy URL</button>
+            <button type="button" id="tunnel-copy-url-btn" class="ghost-btn sm" disabled data-vi="Sao chép URL">Copy URL</button>
+            <button type="button" id="tunnel-stop-btn" class="danger-btn sm" data-vi="Dừng đường hầm">Stop Tunnel</button>
           </div>
           <div id="tunnel-meta" class="card-meta"></div>
           <div id="tunnel-error-banner" class="banner warning hidden" role="alert"></div>
 
-          <div class="graph-filters">
-            <span class="field-label">Provider</span>
+          <details id="tunnel-pro-config" class="pro-config">
+            <summary data-vi="Cấu hình đường hầm nâng cao">Pro Tunnel Config</summary>
+          <div class="graph-filters pro-config-body">
+            <span class="field-label" data-vi="Nhà cung cấp">Provider</span>
             <div class="seg" role="group" aria-label="Tunnel provider">
               <button type="button" id="tunnel-provider-cf" class="seg-btn active" data-tunnel-provider="cloudflare" aria-pressed="true">Cloudflare Tunnel</button>
               <button type="button" id="tunnel-provider-ts" class="seg-btn" data-tunnel-provider="tailscale" aria-pressed="false">Tailscale</button>
@@ -325,7 +376,7 @@
               </label>
               <label class="field">
                 <span class="field-label">Static URL (optional in quick, required in named)</span>
-                <input id="tunnel-cf-static-url" type="url" class="input mono" placeholder="https://peerpact.example.com" autocomplete="off">
+                <input id="tunnel-cf-static-url" type="text" inputmode="url" class="input mono" placeholder="https://peerpact.example.com" autocomplete="off">
               </label>
             </div>
             <div id="tunnel-cf-token-row" class="form-row hidden">
@@ -340,7 +391,6 @@
             </label>
             <div class="card-actions">
               <button type="submit" id="tunnel-cf-start-btn" class="primary-btn">Start Cloudflare</button>
-              <button type="button" id="tunnel-stop-btn" class="danger-btn">Stop Tunnel</button>
             </div>
           </form>
 
@@ -365,11 +415,22 @@
               <button type="button" id="tunnel-ts-stop-btn" class="danger-btn">Stop Tunnel</button>
             </div>
           </form>
+          </details>
+        </article>
+
+        <article class="panel" id="auto-mesh-card">
+          <div class="card-head">
+            <h2 class="section-title" data-vi="Auto-Mesh và khám phá qua nút trung gian">Auto-Mesh &amp; Transitive Discovery</h2>
+            <label class="toggle"><input id="auto-mesh-toggle" type="checkbox" checked><span>Auto-Mesh</span></label>
+          </div>
+          <p class="hint">Discover same-project peers introduced by trusted connections. Observers can discover; write permissions stay scoped.</p>
+          <div id="mesh-discovery-status" class="card-body">Checking transitive peers…</div>
+          <div id="mesh-peer-list" class="stack"></div>
         </article>
 
         <article class="panel" id="auth-export-card">
           <div class="card-head">
-            <h2 class="section-title">Generate &amp; Copy peerpact-auth</h2>
+            <h2 class="section-title" data-vi="Tạo và sao chép peerpact-auth">Generate &amp; Copy peerpact-auth</h2>
             <span id="auth-export-tunnel-badge" class="badge hidden"></span>
           </div>
           <form id="auth-export-form" class="form-grid">
@@ -406,8 +467,8 @@
               </label>
             </div>
             <div class="card-actions">
-              <button type="submit" id="auth-export-btn" class="primary-btn">Generate peerpact-auth</button>
-              <button type="button" id="auth-export-copy-btn" class="ghost-btn" disabled>Copy to Clipboard</button>
+              <button type="submit" id="auth-export-btn" class="primary-btn" data-vi="Tạo và sao chép peerpact-auth">Generate &amp; Copy peerpact-auth</button>
+              <button type="button" id="auth-export-copy-btn" class="ghost-btn" disabled data-vi="Sao chép vào bộ nhớ tạm">Copy to Clipboard</button>
             </div>
             <label class="field">
               <span class="field-label">Signed peerpact-auth Card</span>
@@ -438,10 +499,59 @@
               </label>
             </div>
             <div class="card-actions">
-              <button type="submit" id="auth-import-btn" class="primary-btn">Connect &amp; Pair</button>
+              <button type="submit" id="auth-import-btn" class="primary-btn" data-vi="Kết nối và ghép đôi">Connect &amp; Pair</button>
             </div>
           </form>
           <div id="auth-import-result" class="card-body hidden"></div>
+        </article>
+      </section>
+
+      <section id="tab-sessions" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-sessions">
+        <article class="panel">
+          <div class="card-head">
+            <h2 class="section-title" data-vi="Cây hội thoại">Conversation Lineage</h2>
+            <span id="sessions-project-pill" class="badge">Project scoped</span>
+          </div>
+          <div class="sessions-toolbar">
+            <label class="field"><span class="field-label" data-vi="Tìm phiên và tác nhân">Search sessions and agents</span><input id="sessions-search" type="search" class="input" placeholder="Parent, sub-agent, swarm worker, engine…"></label>
+            <button id="sessions-sync-btn" type="button" class="primary-btn" data-vi="Đồng bộ phiên dự án qua P2P">Sync Project Sessions via P2P</button>
+          </div>
+          <div id="sessions-tree" class="session-tree" aria-live="polite"></div>
+        </article>
+        <article class="panel" id="session-fork-card">
+          <h2 class="section-title" data-vi="Tách / Tiếp tục trên nút hoặc công cụ khác">Fork / Continue on Peer or Engine</h2>
+          <div class="form-row">
+            <label class="field"><span class="field-label">Selected session</span><input id="session-selected-id" class="input mono" placeholder="Select a conversation above" readonly></label>
+            <label class="field"><span class="field-label">Target peer fingerprint (optional)</span><input id="session-fork-peer" class="input mono" placeholder="Peer fingerprint"></label>
+            <label class="field"><span class="field-label">Target engine</span><select id="session-fork-engine" class="input"><option value="">Keep current engine</option><option value="antigravity">Antigravity</option><option value="claude">Claude</option><option value="codex">Codex</option><option value="qoder">Qoder</option><option value="qwen">Qwen</option><option value="hermes">Hermes</option></select></label>
+          </div>
+          <div class="card-actions"><button id="session-fork-btn" type="button" class="primary-btn" data-vi="Tách / Tiếp tục trên nút hoặc công cụ khác">Fork / Continue on Peer or Engine</button></div>
+          <div id="session-fork-result" class="card-body"></div>
+        </article>
+      </section>
+
+      <section id="tab-logs" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-logs">
+        <div class="stat-grid ops-stat-grid">
+          <article class="stat-card"><span class="field-label">P2P / Mesh</span><div id="stats-p2p" class="stat-value">0</div><div id="stats-p2p-meta" class="meta-text">No peer traffic</div></article>
+          <article class="stat-card"><span class="field-label">MCP</span><div id="stats-mcp" class="stat-value">0</div><div id="stats-mcp-meta" class="meta-text">Requests / latency</div></article>
+          <article class="stat-card"><span class="field-label">Hooks</span><div id="stats-hooks" class="stat-value">0</div><div id="stats-hooks-meta" class="meta-text">Events handled</div></article>
+          <article class="stat-card"><span class="field-label">Sub-Agents</span><div id="stats-subagents" class="stat-value">0</div><div id="stats-subagents-meta" class="meta-text">Active workers</div></article>
+          <article class="stat-card"><span class="field-label">Quota</span><div id="stats-quota" class="stat-value">—</div><div id="stats-quota-meta" class="meta-text">Usage unavailable</div></article>
+        </div>
+        <article class="panel">
+          <div class="card-head"><h2 class="section-title" data-vi="Kiểm tra tình trạng">Health Checklist</h2><span id="health-summary-pill" class="badge">checking</span></div>
+          <div id="health-checklist" class="health-grid"></div>
+          <div class="card-actions"><button id="copy-debug-bundle-btn" type="button" class="primary-btn" data-vi="Sao chép gói gỡ lỗi">Copy Debug Bundle</button></div>
+        </article>
+        <article class="panel">
+          <div class="card-head"><h2 class="section-title" data-vi="Nhật ký hoạt động">Live Operational Logs</h2><span id="logs-live-pill" class="badge">…</span></div>
+          <div class="logs-filters">
+            <label class="field-inline"><span class="field-label">Severity</span><select id="log-level-filter" class="input sm"><option value="ALL">ALL</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option></select></label>
+            <label class="field-inline"><span class="field-label">Subsystem</span><select id="log-subsystem-filter" class="input sm"><option value="">ALL</option><option>transport</option><option>mesh</option><option>tunnel</option><option>mcp</option><option>hooks</option><option>sub-agents</option><option>git-sync</option><option>updater</option></select></label>
+          </div>
+          <div class="logs-table-wrap">
+            <table class="logs-table"><thead><tr><th scope="col" data-vi="Thời gian">Time</th><th scope="col" data-vi="Mức độ">Severity</th><th scope="col" data-vi="Phân hệ">Subsystem</th><th scope="col" data-vi="Nội dung">Message</th></tr></thead><tbody id="logs-table-body"></tbody></table>
+          </div>
         </article>
       </section>
 

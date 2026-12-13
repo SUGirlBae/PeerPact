@@ -647,6 +647,10 @@ async fn node_profile_validation_sync_and_extended_graph_deck_contract() {
         ai_provider: None,
         adapter: None,
         updated_at_ms: 9_999_999_999_999,
+        proto_caps: Vec::new(),
+        role_callsign: None,
+        mesh_vouchers: Vec::new(),
+        session_capsule: None,
     };
     let err = peerpact_node::peer::sync::apply(&node_a, &node_b.device_fp, &spoof)
         .await
@@ -661,6 +665,10 @@ async fn node_profile_validation_sync_and_extended_graph_deck_contract() {
         ai_provider: None,
         adapter: None,
         updated_at_ms: 1,
+        proto_caps: Vec::new(),
+        role_callsign: None,
+        mesh_vouchers: Vec::new(),
+        session_capsule: None,
     };
     let stale_out = peerpact_node::peer::sync::apply(&node_a, &node_b.device_fp, &stale)
         .await

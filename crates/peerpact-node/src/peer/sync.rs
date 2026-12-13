@@ -279,6 +279,10 @@ pub(crate) async fn apply_with_prev_hello_locked(
             ai_provider,
             adapter,
             updated_at_ms,
+            proto_caps,
+            role_callsign,
+            mesh_vouchers,
+            session_capsule,
         } => {
             apply_node_profile(
                 node,
@@ -289,6 +293,10 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 ai_provider.as_deref(),
                 adapter.as_deref(),
                 *updated_at_ms,
+                proto_caps,
+                role_callsign.as_deref(),
+                mesh_vouchers,
+                session_capsule.as_ref(),
             )
             .await
         }
@@ -2113,6 +2121,10 @@ async fn apply_node_profile(
     ai_provider: Option<&str>,
     adapter: Option<&str>,
     updated_at_ms: i64,
+    proto_caps: &[String],
+    role_callsign: Option<&str>,
+    mesh_vouchers: &[crate::mesh::MeshPeerVoucher],
+    session_capsule: Option<&crate::mesh::MeshSessionCapsule>,
 ) -> Result<InboundOutcome, ErrorCode> {
     if !author_fp.eq_ignore_ascii_case(fingerprint.trim()) {
         let detail = serde_json::json!({
@@ -2160,6 +2172,53 @@ async fn apply_node_profile(
                 return Err(err.code);
             }
         };
+    if mesh_vouchers.len() > crate::mesh::MAX_MESH_VOUCHERS {
+        return Err(ErrorCode::VersionUnsupported);
+    }
+    let clean_caps = proto_caps
+        .iter()
+        .map(|cap| {
+            let value = cap.trim();
+            if value.is_empty() || value.len() > 64 || value.chars().any(char::is_control) {
+                Err(ErrorCode::ConsentRequired)
+            } else {
+                Ok(value.to_owned())
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let clean_role_callsign = role_callsign
+        .map(crate::mesh::RoleCallsign::parse)
+        .transpose()?
+        .map(|callsign| callsign.to_string());
+    let supports_mesh = crate::mesh::supports_v02(&clean_caps);
+    let clean_capsule = if supports_mesh {
+        session_capsule.cloned()
+    } else {
+        None
+    };
+    if let Some(capsule) = clean_capsule.as_ref() {
+        capsule.validate()?;
+    }
+    // Only introductions require a local workspace binding, not the profile itself.
+    let clean_mesh_vouchers = if !supports_mesh || mesh_vouchers.is_empty() {
+        Vec::new()
+    } else if let Some(hint) = node
+        .workspace_root()
+        .as_deref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+    {
+        crate::mesh::merge_mesh_gossip(
+            &node.device_fp,
+            project_id,
+            hint,
+            &[],
+            mesh_vouchers,
+            peerpact_store::now_ms(),
+        )?
+    } else {
+        Vec::new()
+    };
 
     let fp_low = author_fp.trim().to_ascii_lowercase();
     let key = crate::node_profile::peer_profile_key(&fp_low);
@@ -2194,6 +2253,10 @@ async fn apply_node_profile(
             ai_provider: clean_provider.clone(),
             adapter: clean_adapter.clone(),
             updated_at_ms,
+            proto_caps: clean_caps.clone(),
+            role_callsign: clean_role_callsign.clone(),
+            mesh_vouchers: clean_mesh_vouchers.clone(),
+            session_capsule: clean_capsule.clone(),
         };
         let encoded = serde_json::to_string(&profile).map_err(|_| ErrorCode::HashMismatch)?;
         sqlx::query(

@@ -48,7 +48,7 @@ import {
   toLeaseKey,
 } from './lib/lease-guard.mjs';
 import { wrapPeerContent } from './lib/peer-content.mjs';
-import { sessionStartEvents } from './lib/session-start.mjs';
+import { roleAnchorEvent, sessionStartEvents } from './lib/session-start.mjs';
 
 const DEFAULT_PORT = 8787;
 const HOST = process.env.PEERPACT_HOST || '127.0.0.1';
@@ -330,13 +330,16 @@ function resolveHookEvent(explicitEvent, hook) {
 }
 
 export function renderForHost(events, options = {}) {
-  const list = Array.isArray(events) ? events.filter((e) => e && typeof e === 'object') : [];
-  const framed = list.map((e) => wrapPeerContent(formatEventForFrame(e))).join('\n');
   const format = normalizeFormat(options.format);
-  if (framed === '') return format === 'plain' ? '' : {};
-  if (format === 'plain') return framed;
   const event = resolveHookEvent(options.event, options.hookInput ?? options.stdin);
   const hook = options.hookInput ?? options.stdin;
+  const list = Array.isArray(events) ? events.filter((e) => e && typeof e === 'object') : [];
+  const lines = list.map((e) => wrapPeerContent(formatEventForFrame(e)));
+  // Only the caller's local anchor is trusted; even a peer-authored role event stays framed.
+  if (typeof options.roleAnchor?.text === 'string' && options.roleAnchor.text) lines.unshift(options.roleAnchor.text);
+  const framed = lines.join('\n');
+  if (framed === '') return format === 'plain' ? '' : {};
+  if (format === 'plain') return framed;
   if (format === 'hermes') return { context: framed, ephemeral: true };
   if (format !== 'agy') {
     if (event === 'Stop') return hook?.stop_hook_active || hook?.continuationActive ? {} : { decision: 'block', reason: framed };
@@ -834,7 +837,17 @@ export async function run(parsed, target = {}) {
   });
 
   if (mode === 'arm') {
-    await request('POST', '/v1/events/arm', { ...base, timeoutMs: HOOK_TIMEOUT_MS });
+    const roleAnchor = roleAnchorEvent(env);
+    const renderStart = (events) => renderForHost(events, {
+      format: parsed?.format, event: 'SessionStart', hookInput: hook, roleAnchor,
+    });
+    if (roleAnchor && !controlAuthHeaders(base).Authorization) return renderStart([]);
+    try {
+      await request('POST', '/v1/events/arm', { ...base, timeoutMs: HOOK_TIMEOUT_MS });
+    } catch (error) {
+      if (roleAnchor) return renderStart([]);
+      throw error;
+    }
     const scope = conversationScope(parsed, hook);
     if (scope.stateId) {
       const release = acquireConversationLock(stateDir, scope.stateId);
@@ -847,19 +860,23 @@ export async function run(parsed, target = {}) {
       }
     }
     const events = await sessionStartEvents({ request, base, parsed, hook, stateDir, env });
-    return renderForHost(events, { format: parsed?.format, event: 'SessionStart', hookInput: hook });
+    return renderStart(events);
   }
 
-  if (mode === 'drain' && resolveHookEvent(parsed?.event, hook) === 'PreToolUse' && !['agy', 'plain', 'hermes'].includes(normalizeFormat(parsed?.format))) return {};
-  if (mode === 'drain' && resolveHookEvent(parsed?.event, hook) === 'Stop') return runStop(parsed, hook, base, stateDir);
-
   if (mode === 'drain') {
+    const event = resolveHookEvent(parsed?.event, hook);
+    if (event === 'PreToolUse' && !['agy', 'plain', 'hermes'].includes(normalizeFormat(parsed?.format))) return {};
+    if (event === 'Stop') return runStop(parsed, hook, base, stateDir);
+    const roleAnchor = event === 'PreInvocation' ? roleAnchorEvent(env) : null;
+    const renderDrain = (events) => renderForHost(events, { format: parsed?.format, event, hookInput: hook, roleAnchor });
+    // A local anchor is supplemental: still drain and acknowledge authenticated peer events.
+    if (event === 'PreInvocation' && !controlAuthHeaders(base).Authorization) return renderDrain([]);
     const hasExplicitSince = Number.isInteger(since) && since >= 0;
     const scope = conversationScope(parsed, hook);
     const scoped = !hasExplicitSince ? scope.stateId : null;
     const consumer = scope.consumer;
     const release = scoped ? acquireConversationLock(stateDir, scoped) : null;
-    if (scoped && !release) return {};
+    if (scoped && !release) return renderDrain([]);
     try {
       let floor = -1;
       if (scoped) {
@@ -881,9 +898,12 @@ export async function run(parsed, target = {}) {
       if (maxSeq !== null) {
         const persisted = scoped ? recordDeliveryFloor(stateDir, scoped, maxSeq) : false;
         const acked = await ackConsumer(base, maxSeq, consumer);
-        if (scoped && !persisted && !acked) return {};
+        if (scoped && !persisted && !acked) return renderDrain([]);
       }
-      return renderForHost(events, { format: parsed?.format, event: parsed?.event || hook.hookEventName, hookInput: hook });
+      return renderDrain(events);
+    } catch (error) {
+      if (roleAnchor) return renderDrain([]);
+      throw error;
     } finally { if (release) release(); }
   }
 
