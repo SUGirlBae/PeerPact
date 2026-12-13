@@ -122,6 +122,25 @@ pub fn control_router(state: ApiState) -> Router {
         )
         .route("/v1/graph", get(graph_handler))
         .route("/v1/members/tags", post(members_tags_handler))
+        .route(
+            "/v1/node/profile",
+            get(get_node_profile_handler).post(set_node_profile_handler),
+        )
+        .route("/v1/tunnel/status", get(tunnel_status_handler))
+        .route("/v1/tunnel/enable", post(tunnel_enable_handler))
+        .route("/v1/tunnel/disable", post(tunnel_disable_handler))
+        .route(
+            "/v1/tunnel/tailscale-check",
+            get(tunnel_tailscale_check_handler),
+        )
+        .route(
+            "/v1/tunnel/tailscale-enable",
+            post(tunnel_tailscale_enable_handler),
+        )
+        .route("/v1/auth/export", post(auth_export_handler))
+        .route("/v1/auth/import", post(auth_import_handler))
+        .route("/v1/version", get(version_get_handler))
+        .route("/v1/version/check", post(version_check_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_control_request,
@@ -770,6 +789,7 @@ async fn deck_handler(
     )
     .await;
 
+    let tunnel_snap = snapshot.graph.tunnel.clone();
     let mut data = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
     if let Some(object) = data.as_object_mut() {
         object.insert("head_event_seq".to_owned(), json!(head_event_seq));
@@ -777,6 +797,7 @@ async fn deck_handler(
         object.insert("coldstart_cursor".to_owned(), json!(coldstart_cursor));
         object.insert("capsules".to_owned(), json!(capsules));
         object.insert("overview".to_owned(), overview);
+        object.insert("tunnel".to_owned(), json!(tunnel_snap));
         object.insert(
             "sync_settings".to_owned(),
             json!({"auto_handoff_on_stop": auto_handoff_on_stop}),
@@ -853,6 +874,350 @@ async fn members_tags_handler(State(state): State<ApiState>, body: Bytes) -> imp
             (StatusCode::OK, Json(mcp::err(err.code, err.detail)))
         }
     }
+}
+
+async fn get_node_profile_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let profile = state.node.get_node_profile().await;
+    (
+        StatusCode::OK,
+        Json(mcp::ok(
+            serde_json::to_value(profile).unwrap_or_else(|_| json!({})),
+        )),
+    )
+}
+
+async fn set_node_profile_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let params = match serde_json::from_slice::<crate::node_profile::NodeProfileUpdateParams>(&body)
+    {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    format!("invalid node profile payload: {err}"),
+                )),
+            );
+        }
+    };
+    match state.node.update_node_profile(params).await {
+        Ok(profile) => (
+            StatusCode::OK,
+            Json(mcp::ok(
+                serde_json::to_value(profile).unwrap_or_else(|_| json!({})),
+            )),
+        ),
+        Err(err) => {
+            let status = match err.code {
+                peerpact_proto::ErrorCode::ConsentRequired => StatusCode::BAD_REQUEST,
+                peerpact_proto::ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(mcp::err(err.code, err.detail)))
+        }
+    }
+}
+
+fn status_for_tunnel_error(err: &crate::tunnel::TunnelError) -> StatusCode {
+    match err {
+        crate::tunnel::TunnelError::InvalidInput(_)
+        | crate::tunnel::TunnelError::PortRejected(_) => StatusCode::BAD_REQUEST,
+        crate::tunnel::TunnelError::NeedsLogin { .. } => StatusCode::CONFLICT,
+        crate::tunnel::TunnelError::Unavailable(_)
+        | crate::tunnel::TunnelError::ProcessFailed(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+async fn tunnel_status_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let status = state.node.tunnel_manager().status(false).await;
+    (
+        StatusCode::OK,
+        Json(mcp::ok(
+            serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+        )),
+    )
+}
+
+async fn tunnel_enable_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let req = if body.is_empty() {
+        crate::tunnel::CloudflareEnableRequest::default()
+    } else {
+        match serde_json::from_slice::<crate::tunnel::CloudflareEnableRequest>(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        format!("invalid tunnel enable payload: {err}"),
+                    )),
+                );
+            }
+        }
+    };
+    match state.node.tunnel_manager().enable_cloudflare(req).await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(mcp::ok(
+                serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+            )),
+        ),
+        Err(err) => (
+            status_for_tunnel_error(&err),
+            Json(mcp::err(err.code(), err.to_string())),
+        ),
+    }
+}
+
+async fn tunnel_disable_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let status = state.node.tunnel_manager().disable().await;
+    (
+        StatusCode::OK,
+        Json(mcp::ok(
+            serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+        )),
+    )
+}
+
+async fn tunnel_tailscale_check_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let check = state.node.tunnel_manager().check_tailscale().await;
+    (
+        StatusCode::OK,
+        Json(mcp::ok(
+            serde_json::to_value(check).unwrap_or_else(|_| json!({})),
+        )),
+    )
+}
+
+async fn tunnel_tailscale_enable_handler(
+    State(state): State<ApiState>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req = if body.is_empty() {
+        crate::tunnel::TailscaleEnableRequest::default()
+    } else {
+        match serde_json::from_slice::<crate::tunnel::TailscaleEnableRequest>(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        format!("invalid tailscale enable payload: {err}"),
+                    )),
+                );
+            }
+        }
+    };
+    match state.node.tunnel_manager().enable_tailscale(req).await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(mcp::ok(
+                serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+            )),
+        ),
+        Err(err) => (
+            status_for_tunnel_error(&err),
+            Json(mcp::err(err.code(), err.to_string())),
+        ),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuthExportHttpBody {
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    github_username: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    include_pair_code: Option<bool>,
+}
+
+async fn auth_export_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let req = if body.is_empty() {
+        AuthExportHttpBody::default()
+    } else {
+        match serde_json::from_slice::<AuthExportHttpBody>(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        format!("invalid auth export payload: {err}"),
+                    )),
+                );
+            }
+        }
+    };
+    let fmt = match crate::manual_auth::AuthFormat::parse(req.format.as_deref().unwrap_or("md")) {
+        Ok(f) => f,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err_with_hint(err.code(), err.to_string(), err.hint())),
+            );
+        }
+    };
+    let opts = crate::manual_auth::AuthExportOptions {
+        format: fmt,
+        project_id: req.project_id,
+        path: None,
+        display_name: req.display_name,
+        github_username: req.github_username,
+        endpoint: req.endpoint,
+        relay_url: req.relay_url,
+        include_pair_code: req.include_pair_code.unwrap_or(false),
+        ttl_secs: req.ttl_secs,
+    };
+    match crate::manual_auth::export_peer_auth(&state.node, state.node.identity_ref(), opts).await {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(mcp::ok(json!({
+                "format": outcome.format,
+                "card_text": outcome.content,
+                "peer_fp": outcome.card.fingerprint,
+                "display_name": outcome.card.display_name,
+                "endpoint": outcome.card.peer_endpoint,
+                "relay_url": outcome.card.relay_url,
+                "tunnel_injected": outcome.tunnel_injected,
+                "expires_at_ms": outcome.card.expires_at_ms,
+                "project_id": outcome.card.project_id,
+            }))),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err_with_hint(err.code(), err.to_string(), err.hint())),
+        ),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuthImportHttpBody {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    accept_pair: Option<bool>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn auth_import_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let req = match serde_json::from_slice::<AuthImportHttpBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    format!("invalid auth import payload: {err}"),
+                )),
+            );
+        }
+    };
+    if req.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "content must not be empty",
+            )),
+        );
+    }
+    let format = match req.format.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match crate::manual_auth::AuthFormat::parse(raw) {
+            Ok(f) => Some(f),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err_with_hint(err.code(), err.to_string(), err.hint())),
+                );
+            }
+        },
+        _ => None,
+    };
+    let accept_pair = req.accept_pair.unwrap_or(false);
+    if accept_pair && state.node.kill_switch.guard().is_err() {
+        state
+            .metrics
+            .killed_refusals
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::Killed,
+                "kill switch is engaged",
+            )),
+        );
+    }
+    let opts = crate::manual_auth::AuthImportOptions {
+        content: Some(req.content),
+        path: None,
+        format,
+        role: req.role,
+        accept_pair,
+    };
+    match crate::manual_auth::import_peer_auth(&state.node, state.node.identity_ref(), opts).await {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(mcp::ok(json!({
+                "imported": true,
+                "peer_fp": outcome.fingerprint,
+                "display_name": outcome.display_name,
+                "role": outcome.role,
+                "endpoint": outcome.peer_endpoint,
+                "relay_url": outcome.relay_url,
+                "pair_queued": outcome.pair_hello_queued,
+                "project_id": outcome.project_id,
+                "trust_state": outcome.trust_state,
+                "session_established": outcome.session_established,
+            }))),
+        ),
+        Err(err) => {
+            if err == crate::manual_auth::AuthError::Killed {
+                state
+                    .metrics
+                    .killed_refusals
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err_with_hint(err.code(), err.to_string(), err.hint())),
+            )
+        }
+    }
+}
+
+async fn version_get_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let report = state.node.version_checker().check(false).await;
+    (
+        StatusCode::OK,
+        Json(mcp::ok(
+            serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+        )),
+    )
+}
+
+async fn version_check_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let report = state.node.version_checker().check(true).await;
+    (
+        StatusCode::OK,
+        Json(mcp::ok(
+            serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+        )),
+    )
 }
 
 fn extract_seq_citations_from_text(text: &str) -> Vec<i64> {

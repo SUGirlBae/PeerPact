@@ -34,21 +34,27 @@ function canonical(file) {
 }
 
 function parseArgs(args) {
-  const options = { apply: false, check: false, mode: 'symlink', explicitMode: false, target: path.join(os.homedir(), '.gemini', 'config', 'plugins', 'peerpact') };
+  const options = { apply: false, check: false, mode: 'symlink', explicitMode: false, updateMode: null, target: path.join(os.homedir(), '.gemini', 'config', 'plugins', 'peerpact') };
   let dryRun = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === '--apply') options.apply = true;
     else if (arg === '--check') options.check = true;
     else if (arg === '--dry-run') dryRun = true;
-    else if (arg === '--mode' || arg === '--target') {
+    else if (arg === '--mode' || arg === '--target' || arg === '--update-mode') {
       const value = args[++index];
       if (!value || value.startsWith('--')) throw new Error(`Missing ${arg} argument`);
       if (arg === '--mode') { options.mode = value; options.explicitMode = true; }
+      else if (arg === '--update-mode') options.updateMode = value;
       else options.target = value;
     } else throw new Error(`Unknown argument: ${arg}`);
   }
   if (!['symlink', 'copy'].includes(options.mode)) throw new Error('Invalid mode: expected symlink or copy');
+  if (options.updateMode !== null) {
+    if (!['incremental', 'clean'].includes(options.updateMode)) throw new Error('Invalid update mode: expected incremental or clean');
+    if (options.explicitMode && options.mode !== 'copy') throw new Error('--update-mode requires --mode copy');
+    if (!options.explicitMode) options.mode = 'copy';
+  }
   if (dryRun && options.apply) throw new Error('--apply and --dry-run cannot be combined');
   options.target = path.resolve(options.target);
   return options;
@@ -204,16 +210,32 @@ try {
   const assets = inventory();
   let state = inspect(target);
   const mode = options.check && !options.apply && !options.explicitMode ? state.mode ?? options.mode : options.mode;
+  let updateResult = null;
   if (options.apply) {
-    apply(target, state, assets, mode);
+    if (options.updateMode) {
+      if (state.mode && state.mode !== 'copy') throw new Error(`Refusing mode conversion from ${state.mode} to copy`);
+      const { applyPluginUpdate } = await import('./updater.mjs');
+      updateResult = applyPluginUpdate({ mode: options.updateMode, dryRun: false, targetDir: target, sourceDir: source });
+    } else {
+      apply(target, state, assets, mode);
+    }
     state = inspect(target);
     check(target, state, assets, mode);
   } else if (options.check) check(target, state, assets, options.explicitMode ? mode : null);
   else {
     if (state.mode && state.mode !== mode) throw new Error(`Refusing mode conversion from ${state.mode} to ${mode}`);
-    if (mode === 'copy') preflightCopy(target, state, assets);
+    if (options.updateMode) {
+      const { applyPluginUpdate } = await import('./updater.mjs');
+      updateResult = applyPluginUpdate({ mode: options.updateMode, dryRun: true, targetDir: target, sourceDir: source });
+    } else if (mode === 'copy') preflightCopy(target, state, assets);
   }
-  console.log(JSON.stringify({ ok: true, action: options.apply ? 'apply' : options.check ? 'check' : 'dry-run', source, target, mode, files: Object.keys(assets.files) }, null, 2));
+  const output = { ok: true, action: options.apply ? 'apply' : options.check ? 'check' : 'dry-run', source, target, mode, files: Object.keys(assets.files) };
+  if (options.updateMode) {
+    output.updateMode = options.updateMode;
+    output.filesUpdated = updateResult?.files_updated ?? [];
+    output.filesRemoved = updateResult?.files_removed ?? [];
+  }
+  console.log(JSON.stringify(output, null, 2));
 } catch (error) {
   console.error(JSON.stringify({ ok: false, error: error.message }));
   process.exitCode = 1;

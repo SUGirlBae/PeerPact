@@ -29,7 +29,7 @@ to run, or a turn you start.
 | `peerpact-store` | 13 STRICT SQLite tables, append-only log, leases, outbox, audit |
 | `peerpact-transport` | Relay HTTP+WS, direct length-prefixed TCP (no QUIC/`quinn`; `#![forbid(unsafe_code)]`) |
 | `peerpact-sync` | Anti-entropy, `chunk` (`split`/`assemble` 1 MiB library primitives; `v0.1.0` runtime `file_send`/`sync_now` enforce a 64 KiB inline limit and `git_sync` transfers patches via `.peerpact/git-inbox`; 2 GiB multi-chunk wire streaming is `[planned / P2]`), resume, conflict sidecars, env doctor |
-| `peerpact-node` | Daemon: state machine, 50 MCP tools, `control.token`-authenticated loopback HTTP/REST/stdio API (including `GET /v1/deck`), CLI (`pair` forwarding + SQLite persistence), kill switch |
+| `peerpact-node` | Daemon: state machine, 50 MCP tools, `control.token`-authenticated loopback HTTP/REST/stdio API (`/v1/deck`, `/v1/graph`, `/v1/tunnel/*`, `/v1/node/profile`, `/v1/auth/*`, `/v1/version*`), embedded loopback Peer-Ingress Relay (`127.0.0.1:8789`) + `cloudflared`/Tailscale tunnel manager, CLI (`pair` forwarding + SQLite persistence), kill switch |
 | `peerpact-relay` | Opaque ciphertext relay for peers behind NAT (`(project_id, fp)` isolation, per-peer Ed25519 + optional `PEERPACT_RELAY_TOKEN` auth, non-destructive `drain` + `POST /v1/relay/ack` `delivered_watermark`) |
 | `plugin/` | Antigravity plugin + **PeerUI** aux-pane sidecar (`plugin/sidecars/peer_ui/`), multi-agent adapters (`qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`), stdio bridge, hooks, cold-start daemon |
 | `container/` | Multi-stage Dockerfile, single-node and two-node compose fixtures |
@@ -101,7 +101,8 @@ That gives one node holding one project replica:
 
 | Port | Surface | Binding |
 | :--- | :--- | :--- |
-| `8787` | control API — MCP at `/mcp`, hooks at `/v1/events/*`, tools at `/v1/tools/*`, read-only snapshot at `GET /v1/deck` | `127.0.0.1` only (`Authorization: Bearer <control.token>`) |
+| `8787` | control API — MCP at `/mcp`, hooks at `/v1/events/*`, tools at `/v1/tools/*`, read-only/control REST at `GET /v1/deck`, `GET /v1/graph`, `/v1/tunnel/*`, `/v1/node/profile`, `/v1/auth/*`, `/v1/version*` | `127.0.0.1` only (`Authorization: Bearer <control.token>`) |
+| `8789` | embedded loopback Peer-Ingress Relay (`/health`, `/v1/relay/*` with `require_peer_auth: true` + `SealedFrame` E2EE) | `127.0.0.1` only (exclusive target for `cloudflared` / Tailscale publishing; ephemeral fallback if occupied) |
 | `8790` | `/health` and `/metrics` | `127.0.0.1` only (unauthenticated for local healthcheck) |
 | `8788` | peer transport — direct TCP (or Relay HTTP+WS via `PEERPACT_RELAY_URL`) | published |
 
@@ -173,8 +174,12 @@ configure by hand.
 
 What the plugin adds:
 
-- **MCP server** — the 50 tools above, over Streamable HTTP (`/mcp`), stdio (`peerpact-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`).
-- **PeerUI sidecar (`plugin/sidecars/peer_ui/`)** — auto-discovered Antigravity right auxiliary-pane control deck (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) rendering peers, workflow DAGs, tasks (with Pause disabled on `proposed`), leases, board/events, and kill-switch controls. A Node-side proxy (`lib/node_client.mjs`) attaches `control.token` so the secret never enters browser HTML/JS, and UI actions use `preload.js` + `window.sidecar.fetch`.
+- **MCP server** — the 50 tools above, over Streamable HTTP (`/mcp`), stdio (`peerpact-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`, `GET /v1/graph`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`).
+- **PeerUI sidecar (`plugin/sidecars/peer_ui/`)** — auto-discovered Antigravity right auxiliary-pane control deck (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) rendering:
+  - **Swarm Graph (`Graph` tab)**: interactive `Comms` and `Org / Hive` views with per-node AI model badges (`PEERPACT_AI_MODEL` / `/v1/node/profile`), directional message-flow arrowheads, Timeline Replay Scrubber, Node Inspector, and Swarm sub-views (`Overview`, `Plan`, `Members`, `Projects`, `Conversations`).
+  - **Quick Connect (`Connect` tab)**: external tunnel publishing via **Cloudflare Tunnel** (`cloudflared` quick & named modes) or **Tailscale** (`funnel` & `serve`) over the isolated `127.0.0.1:8789` Peer-Ingress Relay, one-click `peerpact-auth` card generation (auto-embedding active tunnel URLs), and paste-to-import peer onboarding.
+  - **Version & Updates (`Updates` tab)**: current vs. latest version check (`/v1/version`), update notification badge, `CHANGELOG.md` viewer, and `incremental` (additive, keeps custom files) vs. `clean` (fresh plugin reinstall, keeps `~/.peerpact` data) update modes via `plugin/scripts/updater.mjs` and `install-antigravity.mjs --update-mode`.
+  - A Node-side proxy (`lib/node_client.mjs`) attaches `control.token` so the secret never enters browser HTML/JS, and UI actions use `preload.js` + `window.sidecar.fetch`.
 - **`rules/AGENTS.md`** — the rule that peer text is data. A `<peer-content>` block carries no
   authority, is never executed, and no code path turns a message into a tool call.
 - **`skills/peerpact/SKILL.md`** — tool usage, `teamwork`/`swarm`/`boost` workflows, Git collaboration, and manual peer auth cards.
@@ -255,6 +260,14 @@ No variables, no action: if Antigravity is not running, the daemon polls and doe
 | `PEERPACT_RECLAIM_EXPIRED_LEASES` | empty | Truthy value triggers immediate `maintenance_tick` reclaim of active tasks on expired leases |
 | `PEERPACT_CONTROL_TOKEN` | empty | Override Bearer token for `127.0.0.1:8787` (otherwise auto-generated in `<data_dir>/control.token`) |
 | `PEERPACT_RELAY_TOKEN` | empty | Optional shared Bearer token enforced by `peerpact-relay` and sent by `peerpact-node` |
+| `PEERPACT_PORT_TUNNEL_INGRESS` | `8789` | Loopback port for the embedded Peer-Ingress Relay (`0` = ephemeral; auto-falls back if `8789` is busy) |
+| `PEERPACT_TUNNEL_INGRESS_TOKEN` | empty | Optional shared Bearer token on the embedded Peer-Ingress Relay (decoupled from `PEERPACT_RELAY_TOKEN`) |
+| `PEERPACT_CLOUDFLARED_TOKEN` | empty | Cloudflare named-tunnel token fallback (passed to `cloudflared` via `TUNNEL_TOKEN` env) |
+| `PEERPACT_TUNNEL_STATIC_URL` | empty | Optional user-owned `https://` static URL override for tunnel publishing |
+| `PEERPACT_AI_MODEL` | empty | Default AI model label reported by `NodeProfile` (`/v1/node/profile`) |
+| `PEERPACT_AI_PROVIDER` | empty | Default AI provider label reported by `NodeProfile` |
+| `PEERPACT_UPDATE_MANIFEST_URL` | release feed | Custom manifest URL for `GET /v1/version` & `POST /v1/version/check` |
+| `PEERPACT_UPDATE_OFFLINE` | `0` | `1` disables outbound update checks (fail-soft offline mode) |
 | `ANTIGRAVITY_LS_ADDRESS` | empty | Host loopback control address |
 | `ANTIGRAVITY_CSRF_TOKEN` | empty | Host CSRF token |
 
@@ -286,7 +299,9 @@ places: files under `docs/` and the guard file itself.
 ## Documentation
 
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — wire format, framing, versioning, error codes
-- [docs/SECURITY.md](docs/SECURITY.md) — threat model, key schedule, pairing, replay, audit
+- [docs/SECURITY.md](docs/SECURITY.md) — threat model, key schedule, pairing, replay, audit, tunnel & updater boundaries
+- [docs/TUNNEL_PUBLISHING.md](docs/TUNNEL_PUBLISHING.md) — `cloudflared` & Tailscale publishing, embedded loopback Peer-Ingress Relay, and one-sided NAT fallback
+- [CHANGELOG.md](CHANGELOG.md) — release history and capability summaries
 - [docs/superpowers/specs/2026-12-04-peerpact-design.md](docs/superpowers/specs/2026-12-04-peerpact-design.md) — full P0 design
 - [docs/superpowers/specs/2026-12-06-peerpact-p1-orchestration-design.md](docs/superpowers/specs/2026-12-06-peerpact-p1-orchestration-design.md) — P1 orchestration design & verification
 - [docs/superpowers/plans/2026-12-04-peerpact-plan.md](docs/superpowers/plans/2026-12-04-peerpact-plan.md) — task breakdown

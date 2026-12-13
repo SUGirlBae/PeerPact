@@ -89,6 +89,15 @@ pub struct LocalNodeInfo {
     pub workspace_root: Option<String>,
     /// Current local node activity (`"working"` or `"waiting"`).
     pub activity_state: String,
+    /// Active AI model identifier configured on this node, if any.
+    #[serde(default)]
+    pub ai_model: Option<String>,
+    /// Active AI provider label configured on this node, if any.
+    #[serde(default)]
+    pub ai_provider: Option<String>,
+    /// Active host agent adapter label configured on this node, if any.
+    #[serde(default)]
+    pub adapter: Option<String>,
 }
 
 /// One node (self or paired peer) in [`GraphSnapshot`].
@@ -130,6 +139,15 @@ pub struct GraphNode {
     pub active_leases_count: usize,
     /// Latest seen timestamp (epoch ms), if known.
     pub last_seen_at: Option<i64>,
+    /// Reported AI model identifier for this node, if known.
+    #[serde(default)]
+    pub ai_model: Option<String>,
+    /// Reported AI provider label for this node, if known.
+    #[serde(default)]
+    pub ai_provider: Option<String>,
+    /// Reported host agent adapter label for this node, if known.
+    #[serde(default)]
+    pub adapter: Option<String>,
 }
 
 /// Channel cluster membership in [`GraphGroups`].
@@ -269,6 +287,12 @@ pub struct GraphFlowItem {
     /// Associated tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Reported AI model of the source node, if known.
+    #[serde(default)]
+    pub from_model: Option<String>,
+    /// Reported AI model of the target node, if known.
+    #[serde(default)]
+    pub to_model: Option<String>,
 }
 
 /// Aggregate network/workflow statistics in [`GraphSnapshot`].
@@ -286,6 +310,183 @@ pub struct GraphStats {
     pub active_workflows: usize,
     /// Unfinished tasks whose `updated_at` is older than `STALL_IDLE_MS`.
     pub stalled_tasks: usize,
+}
+
+/// Unified member summary (`self` + peers) exposed on [`GraphSnapshot::members`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphMemberSummary {
+    /// Node fingerprint.
+    pub fingerprint: String,
+    /// Resolved display name.
+    pub display_name: String,
+    /// Whether this entry is the local node.
+    pub is_self: bool,
+    /// Assigned role (`"owner"`, `"collaborator"`, `"observer"`, or `None`).
+    pub role: Option<String>,
+    /// Optional group label (from `local_group` or `group:*` tag).
+    pub group: Option<String>,
+    /// Effective normalized tags.
+    pub tags: Vec<String>,
+    /// Online/activity state (`"working"`, `"waiting"`, or `"offline"`).
+    pub online_state: String,
+    /// Active AI model identifier, if known.
+    pub ai_model: Option<String>,
+    /// Active AI provider label, if known.
+    pub ai_provider: Option<String>,
+    /// Active agent adapter label, if known.
+    pub adapter: Option<String>,
+    /// Active transport kind (`"direct_tcp"`, `"relay_ws_http"`, or `"offline_outbox"`).
+    pub transport_kind: String,
+    /// Latest seen timestamp (epoch ms), if known.
+    pub last_seen_ms: Option<i64>,
+}
+
+/// Project summary exposed on [`GraphSnapshot::projects`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphProjectSummary {
+    /// Project identifier.
+    pub project_id: String,
+    /// Project display name.
+    pub name: String,
+    /// Optional sanitized workspace directory basename hint (for active project).
+    pub root_hint: Option<String>,
+    /// Whether this is the node's active/effective project.
+    pub is_active: bool,
+    /// Count of non-revoked peers in this project.
+    pub peer_count: usize,
+    /// Count of tasks in this project.
+    pub task_count: usize,
+    /// Count of goals in this project.
+    pub goal_count: usize,
+}
+
+/// Subtask item within [`GraphPlanGoal`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphPlanSubtask {
+    /// Linked task ID, if created.
+    pub task_id: Option<String>,
+    /// Subtask title.
+    pub title: String,
+    /// Current lifecycle state (`proposed`, `accepted`, `active`, `submitted`, `verified`, etc.).
+    pub status: String,
+    /// Assigned peer fingerprint, if any.
+    pub assignee_fp: Option<String>,
+    /// Reported AI model of the assigned peer, if known.
+    pub assignee_model: Option<String>,
+    /// Blocking dependency IDs/titles.
+    pub depends_on: Vec<String>,
+}
+
+/// Goal and subtask DAG summary within [`GraphPlanSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphPlanGoal {
+    /// Goal identifier.
+    pub goal_id: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Goal title.
+    pub title: String,
+    /// Workflow mode (`"teamwork"`, `"swarm"`, or `"boost"`).
+    pub mode: String,
+    /// Goal status (`open`, `active`, `completed`, `failed`, `cancelled`).
+    pub status: String,
+    /// Primary assigned peer fingerprint, if any.
+    pub assigned_to: Option<String>,
+    /// Planned/active subtasks under this goal.
+    pub subtasks: Vec<GraphPlanSubtask>,
+}
+
+/// Consolidated plan & task DAG summary exposed on [`GraphSnapshot::plan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphPlanSummary {
+    /// Goals and their subtask DAGs.
+    pub goals: Vec<GraphPlanGoal>,
+    /// Total goals in scope.
+    pub total_goals: usize,
+    /// Non-terminal goals in scope.
+    pub active_goals: usize,
+    /// Total tasks in scope.
+    pub total_tasks: usize,
+    /// Open (unfinished) tasks in scope.
+    pub open_tasks: usize,
+    /// Verified/completed tasks in scope.
+    pub completed_tasks: usize,
+    /// Stalled tasks in scope.
+    pub stalled_tasks: usize,
+}
+
+/// Concise message preview item inside [`GraphConversationSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphConversationMessage {
+    /// Unique message identifier.
+    pub msg_id: String,
+    /// Channel sequence number, if assigned.
+    pub seq: Option<i64>,
+    /// Author fingerprint.
+    pub author_fp: String,
+    /// Resolved author display name.
+    pub author_name: String,
+    /// Reported AI model of the author, if known.
+    pub author_model: Option<String>,
+    /// Optional recipient fingerprint for directed messages.
+    pub to_fp: Option<String>,
+    /// Sanitized bounded preview of message text (max 200 UTF-8 bytes).
+    pub body_preview: String,
+    /// Structured board markers (`[checkpoint]`, `[done]`, `[stall]`, etc.).
+    pub markers: Vec<Value>,
+    /// Message creation timestamp (epoch ms).
+    pub ts_ms: i64,
+}
+
+/// Channel conversation thread summary exposed on [`GraphSnapshot::conversations`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphConversationSummary {
+    /// Bare channel name.
+    pub channel: String,
+    /// Number of recent messages in scope on this channel.
+    pub message_count: usize,
+    /// Timestamp of the latest message on this channel (0 if empty).
+    pub last_ts_ms: i64,
+    /// Sorted participating member fingerprints.
+    pub participants: Vec<String>,
+    /// Recent messages in chronological order (up to 25 per channel).
+    pub recent_messages: Vec<GraphConversationMessage>,
+}
+
+/// Compact tunnel status summary embedded in [`GraphOverviewSummary`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphTunnelSummary {
+    /// Active provider (`"cloudflare"`, `"tailscale"`, or `None`).
+    pub provider: Option<String>,
+    /// Status string (`"stopped"`, `"active"`, `"degraded"`, `"error"`).
+    pub status: String,
+    /// Effective published HTTPS URL, if active.
+    pub effective_url: Option<String>,
+    /// Whether health probes currently pass.
+    pub healthy: bool,
+    /// Post-bind loopback ingress port (`0` when unbound).
+    pub ingress_port: u16,
+}
+
+/// Swarm overview summary exposed on [`GraphSnapshot::overview`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphOverviewSummary {
+    /// Number of online nodes (`self` + peers).
+    pub online_count: usize,
+    /// Total member count (`self` + peers).
+    pub total_members: usize,
+    /// Active (non-terminal) goal count.
+    pub active_goals: usize,
+    /// Open (non-verified/non-cancelled) task count.
+    pub open_tasks: usize,
+    /// Completed (`verified`) task count.
+    pub completed_tasks: usize,
+    /// Stalled task count.
+    pub stalled_tasks: usize,
+    /// Number of flow items in [`GraphSnapshot::flows`].
+    pub flow_count: usize,
+    /// Current external tunnel publishing summary.
+    pub tunnel_status: GraphTunnelSummary,
 }
 
 /// Complete Swarm Graph Snapshot returned by `GET /v1/graph` and embedded in `GET /v1/deck`.
@@ -309,6 +510,45 @@ pub struct GraphSnapshot {
     pub flows: Vec<GraphFlowItem>,
     /// Aggregate summary counts.
     pub stats: GraphStats,
+    /// Unified member roster (`self` + peers) with AI model & transport metadata.
+    #[serde(default)]
+    pub members: Vec<GraphMemberSummary>,
+    /// Known workspace projects with peer/task/goal counts.
+    #[serde(default)]
+    pub projects: Vec<GraphProjectSummary>,
+    /// Active goals, workflows, and task DAG summary.
+    #[serde(default)]
+    pub plan: GraphPlanSummary,
+    /// Channel conversations and recent message previews.
+    #[serde(default)]
+    pub conversations: Vec<GraphConversationSummary>,
+    /// High-level swarm overview (strictly scoped to `GraphSnapshot.overview`).
+    #[serde(default)]
+    pub overview: GraphOverviewSummary,
+    /// Cached external tunnel publisher status snapshot.
+    #[serde(default = "default_tunnel_status")]
+    pub tunnel: crate::tunnel::TunnelStatus,
+}
+
+fn default_tunnel_status() -> crate::tunnel::TunnelStatus {
+    crate::tunnel::TunnelStatus {
+        enabled: false,
+        provider: None,
+        mode: None,
+        tailscale_mode: None,
+        status: "stopped".to_owned(),
+        healthy: false,
+        ingress_port: 0,
+        public_url: None,
+        static_url: None,
+        effective_url: None,
+        has_token: false,
+        pid: None,
+        started_at_ms: None,
+        checked_at_ms: None,
+        auto_restart: false,
+        last_error: None,
+    }
 }
 
 /// Consolidated payload produced in a single pass for `GET /v1/deck` and `GET /v1/graph`.
@@ -991,7 +1231,35 @@ pub async fn load_deck_and_graph(
         }
     }
 
-    // 5. Build display name map and channel participation map.
+    // 5. Build display name map, AI node profile map, and channel participation map.
+    let local_profile = node.get_node_profile().await;
+    let peer_profiles = crate::node_profile::load_all_peer_profiles(&node.store)
+        .await
+        .unwrap_or_default();
+    let local_ai_model =
+        (!local_profile.ai_model.trim().is_empty()).then(|| local_profile.ai_model.clone());
+    let local_ai_provider = local_profile.ai_provider.clone();
+    let local_adapter = local_profile.adapter.clone();
+
+    let mut model_by_fp: HashMap<String, Option<String>> = HashMap::new();
+    let mut provider_by_fp: HashMap<String, Option<String>> = HashMap::new();
+    let mut adapter_by_fp: HashMap<String, Option<String>> = HashMap::new();
+    model_by_fp.insert(node.device_fp.to_ascii_lowercase(), local_ai_model.clone());
+    provider_by_fp.insert(
+        node.device_fp.to_ascii_lowercase(),
+        local_ai_provider.clone(),
+    );
+    adapter_by_fp.insert(node.device_fp.to_ascii_lowercase(), local_adapter.clone());
+    for (fp_low, prof) in &peer_profiles {
+        let model_opt = (!prof.ai_model.trim().is_empty()).then(|| prof.ai_model.clone());
+        model_by_fp.insert(fp_low.clone(), model_opt);
+        provider_by_fp.insert(fp_low.clone(), prof.ai_provider.clone());
+        adapter_by_fp.insert(fp_low.clone(), prof.adapter.clone());
+    }
+    let resolve_model = |fp: &str| -> Option<String> {
+        model_by_fp.get(&fp.to_ascii_lowercase()).cloned().flatten()
+    };
+
     let local_display_name = node
         .local_display_name()
         .await
@@ -1147,6 +1415,9 @@ pub async fn load_deck_and_graph(
         listening,
         workspace_root: node.workspace_root().map(|p| p.display().to_string()),
         activity_state: self_activity.to_owned(),
+        ai_model: local_ai_model.clone(),
+        ai_provider: local_ai_provider.clone(),
+        adapter: local_adapter.clone(),
     };
 
     let online_sessions: HashSet<(String, String)> = node
@@ -1199,6 +1470,10 @@ pub async fn load_deck_and_graph(
             (None, None) => None,
         };
 
+        let peer_model = model_by_fp.get(&fp_low).cloned().flatten();
+        let peer_provider = provider_by_fp.get(&fp_low).cloned().flatten();
+        let peer_adapter = adapter_by_fp.get(&fp_low).cloned().flatten();
+
         deck_peers.push(json!({
             "fingerprint": p.fingerprint,
             "display_name": p.display_name,
@@ -1221,6 +1496,9 @@ pub async fn load_deck_and_graph(
             "active_leases_count": active_leases_count,
             "transport_path": transport_path,
             "stalled": stalled,
+            "ai_model": peer_model,
+            "ai_provider": peer_provider,
+            "adapter": peer_adapter,
         }));
 
         if p.trust_state != "revoked" {
@@ -1307,6 +1585,9 @@ pub async fn load_deck_and_graph(
                     active_tasks_count,
                     active_leases_count,
                     last_seen_at,
+                    ai_model: peer_model,
+                    ai_provider: peer_provider,
+                    adapter: peer_adapter,
                 },
             );
         }
@@ -1332,6 +1613,9 @@ pub async fn load_deck_and_graph(
         active_tasks_count: self_active_tasks,
         active_leases_count: self_active_leases,
         last_seen_at: Some(now),
+        ai_model: local_ai_model.clone(),
+        ai_provider: local_ai_provider.clone(),
+        adapter: local_adapter.clone(),
     });
     graph_nodes.extend(graph_peers_by_fp.into_values());
 
@@ -1866,6 +2150,8 @@ pub async fn load_deck_and_graph(
             from_fp: from_fp.clone(),
             from_name: resolve_name(&msg.project_id, &from_fp),
             to_name: to_fp.as_deref().map(|fp| resolve_name(&msg.project_id, fp)),
+            from_model: resolve_model(&from_fp),
+            to_model: to_fp.as_deref().and_then(&resolve_model),
             to_fp,
             channel: Some(msg.channel.clone()),
             summary: format!("#{} seq {} ({flow_kind})", msg.channel, seq_val),
@@ -1894,6 +2180,8 @@ pub async fn load_deck_and_graph(
             from_fp: from_fp.clone(),
             from_name: resolve_name(&t.project_id, &from_fp),
             to_name: to_fp.as_deref().map(|fp| resolve_name(&t.project_id, fp)),
+            from_model: resolve_model(&from_fp),
+            to_model: to_fp.as_deref().and_then(&resolve_model),
             to_fp,
             channel: Some("tasks".to_owned()),
             summary: format!("task {} ({})", t.title, t.state),
@@ -1923,6 +2211,8 @@ pub async fn load_deck_and_graph(
             from_fp: from_fp.clone(),
             from_name: resolve_name(&b.project_id, &from_fp),
             to_name: to_fp.as_deref().map(|fp| resolve_name(&b.project_id, fp)),
+            from_model: resolve_model(&from_fp),
+            to_model: to_fp.as_deref().and_then(&resolve_model),
             to_fp,
             channel: Some("boost".to_owned()),
             summary: format!(
@@ -1949,6 +2239,8 @@ pub async fn load_deck_and_graph(
             from_name: resolve_name(&g.project_id, &from_fp),
             to_fp: Some(node.device_fp.clone()),
             to_name: Some(local_display_name.clone()),
+            from_model: resolve_model(&from_fp),
+            to_model: local_ai_model.clone(),
             channel: Some("git".to_owned()),
             summary: format!("git sync {}@{}", g.repo_name, g.branch),
             ref_id: Some(g.bundle_hash.clone()),
@@ -1990,6 +2282,8 @@ pub async fn load_deck_and_graph(
             from_fp: from_fp.clone(),
             from_name: resolve_name(&ev.project_id, &from_fp),
             to_name: to_fp.as_deref().map(|fp| resolve_name(&ev.project_id, fp)),
+            from_model: resolve_model(&from_fp),
+            to_model: to_fp.as_deref().and_then(&resolve_model),
             to_fp,
             channel: ev.channel,
             summary: ev.summary,
@@ -2084,6 +2378,8 @@ pub async fn load_deck_and_graph(
                 from_name: resolve_name(entry_project, &from_fp),
                 to_fp: Some(to_fp.clone()),
                 to_name: Some(resolve_name(entry_project, &to_fp)),
+                from_model: resolve_model(&from_fp),
+                to_model: resolve_model(&to_fp),
                 channel: Some("peers".to_owned()),
                 summary: format!("{} ({} tags)", entry.action, tags.len()),
                 ref_id: Some(target_fp),
@@ -2104,7 +2400,7 @@ pub async fn load_deck_and_graph(
         flows.drain(0..drop_n);
     }
 
-    // 12. Stats.
+    // 12. Stats & extended Swarm views (members, projects, plan, conversations, overview, tunnel).
     let active_workflows = workflows
         .iter()
         .filter(|wf| !matches!(wf.state.as_str(), "completed" | "failed" | "cancelled"))
@@ -2118,6 +2414,223 @@ pub async fn load_deck_and_graph(
         stalled_tasks: stalled_tasks_total,
     };
 
+    let local_group = node.local_group_for_project(&effective_project_id).await;
+    let members: Vec<GraphMemberSummary> = graph_nodes
+        .iter()
+        .map(|gn| {
+            let group = if gn.is_self {
+                local_group.clone().or_else(|| {
+                    gn.tags
+                        .iter()
+                        .find_map(|t| t.strip_prefix("group:").map(str::to_owned))
+                })
+            } else {
+                gn.tags
+                    .iter()
+                    .find_map(|t| t.strip_prefix("group:").map(str::to_owned))
+            };
+            GraphMemberSummary {
+                fingerprint: gn.id.clone(),
+                display_name: gn.display_name.clone(),
+                is_self: gn.is_self,
+                role: gn.role.clone(),
+                group,
+                tags: gn.tags.clone(),
+                online_state: gn.activity_state.clone(),
+                ai_model: gn.ai_model.clone(),
+                ai_provider: gn.ai_provider.clone(),
+                adapter: gn.adapter.clone(),
+                transport_kind: gn.transport_path.clone(),
+                last_seen_ms: gn.last_seen_at,
+            }
+        })
+        .collect();
+
+    let mut task_counts_by_proj: HashMap<String, usize> = HashMap::new();
+    let mut open_tasks_total: usize = 0;
+    let mut completed_tasks_total: usize = 0;
+    for t in &raw_tasks {
+        *task_counts_by_proj.entry(t.project_id.clone()).or_insert(0) += 1;
+        if t.state == "verified" {
+            completed_tasks_total = completed_tasks_total.saturating_add(1);
+        } else if t.state != "cancelled" {
+            open_tasks_total = open_tasks_total.saturating_add(1);
+        }
+    }
+    let mut goal_counts_by_proj: HashMap<String, usize> = HashMap::new();
+    for g in &goals {
+        *goal_counts_by_proj.entry(g.project_id.clone()).or_insert(0) += 1;
+    }
+    let ws_hint = node.workspace_root().and_then(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty())
+    });
+    let mut project_summaries: Vec<GraphProjectSummary> = projects
+        .iter()
+        .filter_map(|p| {
+            let pid = p.get("project_id").and_then(Value::as_str)?.to_owned();
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&pid)
+                .to_owned();
+            let is_active = pid == effective_project_id;
+            Some(GraphProjectSummary {
+                peer_count: project_peers_map.get(&pid).map_or(0, BTreeSet::len),
+                task_count: task_counts_by_proj.get(&pid).copied().unwrap_or(0),
+                goal_count: goal_counts_by_proj.get(&pid).copied().unwrap_or(0),
+                root_hint: if is_active { ws_hint.clone() } else { None },
+                is_active,
+                project_id: pid,
+                name,
+            })
+        })
+        .collect();
+    if !project_summaries
+        .iter()
+        .any(|p| p.project_id == effective_project_id)
+    {
+        project_summaries.insert(
+            0,
+            GraphProjectSummary {
+                project_id: effective_project_id.clone(),
+                name: effective_project_id.clone(),
+                root_hint: ws_hint,
+                is_active: true,
+                peer_count: project_peers_map
+                    .get(&effective_project_id)
+                    .map_or(0, BTreeSet::len),
+                task_count: task_counts_by_proj
+                    .get(&effective_project_id)
+                    .copied()
+                    .unwrap_or(0),
+                goal_count: goal_counts_by_proj
+                    .get(&effective_project_id)
+                    .copied()
+                    .unwrap_or(0),
+            },
+        );
+    }
+
+    let plan_goals: Vec<GraphPlanGoal> = goals
+        .iter()
+        .map(|g| GraphPlanGoal {
+            goal_id: g.goal_id.clone(),
+            project_id: g.project_id.clone(),
+            title: g.title.clone(),
+            mode: g.workflow_mode.clone(),
+            status: g.state.clone(),
+            assigned_to: g.assigned_to.clone(),
+            subtasks: g
+                .subtasks
+                .iter()
+                .map(|s| GraphPlanSubtask {
+                    task_id: s.task_id.clone(),
+                    title: s.title.clone(),
+                    status: s.state.clone(),
+                    assignee_fp: s.assigned_to.clone(),
+                    assignee_model: s.assigned_to.as_deref().and_then(&resolve_model),
+                    depends_on: s.depends_on.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    let active_goals_count = goals
+        .iter()
+        .filter(|g| !matches!(g.state.as_str(), "completed" | "failed" | "cancelled"))
+        .count();
+    let plan = GraphPlanSummary {
+        total_goals: plan_goals.len(),
+        active_goals: active_goals_count,
+        total_tasks: raw_tasks.len(),
+        open_tasks: open_tasks_total,
+        completed_tasks: completed_tasks_total,
+        stalled_tasks: stalled_tasks_total,
+        goals: plan_goals,
+    };
+
+    let mut conv_map: BTreeMap<String, Vec<&RawMessageRow>> = BTreeMap::new();
+    for ch in &all_channels_set {
+        conv_map.entry(ch.clone()).or_default();
+    }
+    for msg in &raw_messages {
+        if !msg.channel.trim().is_empty() && include_activity_ts(msg.created_at) {
+            conv_map.entry(msg.channel.clone()).or_default().push(msg);
+        }
+    }
+    let mut conversations: Vec<GraphConversationSummary> = conv_map
+        .into_iter()
+        .map(|(channel, msgs)| {
+            let message_count = msgs.len();
+            let last_ts_ms = msgs.iter().map(|m| m.created_at).max().unwrap_or(0);
+            let mut participants_set: BTreeSet<String> = BTreeSet::new();
+            for m in &msgs {
+                participants_set.insert(canon(&m.author_fp));
+                if let Some(ref to) = m.meta.to_fp {
+                    participants_set.insert(canon(to));
+                }
+            }
+            let start = msgs.len().saturating_sub(25);
+            let recent_messages = msgs[start..]
+                .iter()
+                .map(|m| {
+                    let author_fp = canon(&m.author_fp);
+                    let raw_text = crate::tools::extract_board_text(&m.body_json);
+                    let clean_text = crate::tools::strip_peer_control_chars(&raw_text);
+                    let (preview, truncated) = crate::tools::clamp_utf8_bytes(&clean_text, 200);
+                    let body_preview = if truncated {
+                        format!("{preview}...")
+                    } else {
+                        preview.to_owned()
+                    };
+                    GraphConversationMessage {
+                        msg_id: m.msg_id.clone(),
+                        seq: m.seq,
+                        author_name: resolve_name(&m.project_id, &author_fp),
+                        author_model: resolve_model(&author_fp),
+                        author_fp,
+                        to_fp: m.meta.to_fp.as_deref().map(&canon),
+                        body_preview,
+                        markers: m.meta.markers.clone(),
+                        ts_ms: m.created_at,
+                    }
+                })
+                .collect();
+            GraphConversationSummary {
+                channel,
+                message_count,
+                last_ts_ms,
+                participants: participants_set.into_iter().collect(),
+                recent_messages,
+            }
+        })
+        .collect();
+    conversations.sort_by(|a, b| {
+        b.last_ts_ms
+            .cmp(&a.last_ts_ms)
+            .then_with(|| a.channel.cmp(&b.channel))
+    });
+
+    let tunnel = node.tunnel_manager().cached_status();
+    let overview = GraphOverviewSummary {
+        online_count: stats.online_nodes,
+        total_members: stats.total_nodes,
+        active_goals: active_goals_count,
+        open_tasks: open_tasks_total,
+        completed_tasks: completed_tasks_total,
+        stalled_tasks: stalled_tasks_total,
+        flow_count: flows.len(),
+        tunnel_status: GraphTunnelSummary {
+            provider: tunnel.provider.clone(),
+            status: tunnel.status.clone(),
+            effective_url: tunnel.effective_url.clone(),
+            healthy: tunnel.healthy,
+            ingress_port: tunnel.ingress_port,
+        },
+    };
+
     let graph = GraphSnapshot {
         project_id: effective_project_id.clone(),
         project_filter: filter_trimmed.clone(),
@@ -2128,6 +2641,12 @@ pub async fn load_deck_and_graph(
         edges,
         flows,
         stats,
+        members,
+        projects: project_summaries,
+        plan,
+        conversations,
+        overview,
+        tunnel,
     };
 
     // 13. Enrich deck board_messages (keep latest 100 in chronological order).

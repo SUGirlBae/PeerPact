@@ -1,0 +1,1616 @@
+//! External tunnel publishing via Cloudflare Tunnel (`cloudflared`) and Tailscale.
+//!
+//! Only the dedicated loopback Peer-Ingress Relay (`127.0.0.1:<ingress_port>`,
+//! default `8789`) may be published externally. Control (`8787`), direct peer
+//! TCP (`8788`), and metrics (`8790`) ports are strictly rejected by
+//! [`validate_publish_port`].
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use peerpact_proto::ErrorCode;
+use peerpact_store::Store;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::manual_auth::scan_secrets;
+use crate::tools::Ports;
+
+/// Default loopback Peer-Ingress Relay port (`8789`).
+pub const DEFAULT_TUNNEL_INGRESS_PORT: u16 = 8789;
+
+/// Cached status TTL (`10_000 ms`).
+pub const TUNNEL_STATUS_CACHE_TTL_MS: i64 = 10_000;
+
+/// Background health watchdog interval (`60_000 ms`).
+pub const TUNNEL_WATCHDOG_INTERVAL_MS: u64 = 60_000;
+
+/// Minimum cooldown between automatic tunnel restarts (`120_000 ms`).
+pub const TUNNEL_RESTART_COOLDOWN_MS: i64 = 120_000;
+
+const TUNNEL_CONFIG_KEY: &str = "tunnel.config";
+const TUNNEL_SUBDIR: &str = "tunnel";
+const CF_TOKEN_FILE: &str = "cf_token";
+const CF_PID_FILE: &str = "cloudflared.pid";
+const MAX_CAPTURED_LINES: usize = 64;
+
+/// Errors returned by tunnel lifecycle, validation, and subprocess operations.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TunnelError {
+    /// Request parameters or `static_url` are invalid or failed secret scanning.
+    #[error("{0}")]
+    InvalidInput(String),
+    /// Resolved publish port is `0` or collides with control, peer, or metrics ports.
+    #[error("{0}")]
+    PortRejected(String),
+    /// Tailscale daemon is installed but not running or logged in.
+    #[error("{message}")]
+    NeedsLogin {
+        /// Optional interactive authentication URL reported by Tailscale.
+        auth_url: Option<String>,
+        /// Diagnostic message including login instructions.
+        message: String,
+    },
+    /// Required tunnel binary (`cloudflared` or `tailscale`) is missing or unreachable.
+    #[error("{0}")]
+    Unavailable(String),
+    /// Tunnel subprocess failed or exited prematurely.
+    #[error("{0}")]
+    ProcessFailed(String),
+}
+
+impl TunnelError {
+    /// Map onto the closed 12-code protocol vocabulary.
+    #[must_use]
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidInput(_) | Self::PortRejected(_) | Self::NeedsLogin { .. } => {
+                ErrorCode::ConsentRequired
+            }
+            Self::Unavailable(_) | Self::ProcessFailed(_) => ErrorCode::NotPaired,
+        }
+    }
+}
+
+/// Public status snapshot for the node's external tunnel publisher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelStatus {
+    /// Whether external tunnel publishing is currently enabled.
+    pub enabled: bool,
+    /// Active provider (`"cloudflare"` or `"tailscale"`), if any.
+    pub provider: Option<String>,
+    /// Cloudflare mode (`"quick"` or `"named"`), if applicable.
+    pub mode: Option<String>,
+    /// Tailscale mode (`"funnel"` or `"serve"`), if applicable.
+    pub tailscale_mode: Option<String>,
+    /// Lifecycle state (`"stopped"`, `"starting"`, `"active"`, `"degraded"`, `"error"`).
+    pub status: String,
+    /// Whether local ingress (and public URL when probed) passed health checks.
+    pub healthy: bool,
+    /// Post-bind loopback Peer-Ingress Relay port (`0` when not yet bound).
+    pub ingress_port: u16,
+    /// Dynamically assigned or Tailscale-derived HTTPS URL.
+    pub public_url: Option<String>,
+    /// User-configured static HTTPS URL override, if any.
+    pub static_url: Option<String>,
+    /// Effective external relay URL advertised in `peerpact-auth` cards.
+    pub effective_url: Option<String>,
+    /// Whether a Cloudflare named-tunnel token is stored or supplied in env (never the token itself).
+    pub has_token: bool,
+    /// OS process ID of the active `cloudflared` child, if any.
+    pub pid: Option<u32>,
+    /// Start timestamp (epoch ms), if active.
+    pub started_at_ms: Option<i64>,
+    /// Last health/status probe timestamp (epoch ms), if checked.
+    pub checked_at_ms: Option<i64>,
+    /// Whether background watchdog auto-restart is enabled.
+    pub auto_restart: bool,
+    /// Latest redacted diagnostic error, if any.
+    pub last_error: Option<String>,
+}
+
+impl TunnelStatus {
+    fn stopped(ingress_port: u16, has_token: bool) -> Self {
+        Self {
+            enabled: false,
+            provider: None,
+            mode: None,
+            tailscale_mode: None,
+            status: "stopped".to_owned(),
+            healthy: false,
+            ingress_port,
+            public_url: None,
+            static_url: None,
+            effective_url: None,
+            has_token,
+            pid: None,
+            started_at_ms: None,
+            checked_at_ms: None,
+            auto_restart: false,
+            last_error: None,
+        }
+    }
+}
+
+/// Result of `GET /v1/tunnel/tailscale-check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleCheckResult {
+    /// Whether the `tailscale` CLI binary is executable.
+    pub installed: bool,
+    /// Whether `BackendState == "Running"`.
+    pub running: bool,
+    /// Whether the node is authenticated with a non-empty `DNSName`.
+    pub logged_in: bool,
+    /// Raw `BackendState` reported by `tailscale status --json` (or `"NotInstalled"`).
+    pub backend_state: String,
+    /// Trimmed Tailscale MagicDNS hostname, if available.
+    pub dns_name: Option<String>,
+    /// Derived `https://<dns_name>` URL, if available.
+    pub public_url: Option<String>,
+    /// Interactive Tailscale login URL when authentication is required.
+    pub auth_url: Option<String>,
+    /// Best-effort check of whether `tailscale funnel` is ready.
+    pub funnel_ready: bool,
+    /// Check timestamp (epoch ms).
+    pub checked_at_ms: i64,
+    /// Diagnostic error, if any.
+    pub last_error: Option<String>,
+}
+
+/// Request body for `POST /v1/tunnel/enable` (Cloudflare Tunnel).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CloudflareEnableRequest {
+    /// Tunnel mode (`"quick"` or `"named"`, defaults to `"quick"`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Optional Cloudflare Zero Trust tunnel token for `"named"` mode.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Optional static HTTPS URL (`https://...`) for `"named"` mode or custom proxy override.
+    #[serde(default)]
+    pub static_url: Option<String>,
+    /// Enable background watchdog auto-restart on failure.
+    #[serde(default)]
+    pub auto_restart: Option<bool>,
+}
+
+/// Request body for `POST /v1/tunnel/tailscale-enable`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TailscaleEnableRequest {
+    /// Tailscale publish mode (`"funnel"` or `"serve"`, defaults to `"funnel"`).
+    #[serde(default)]
+    pub tailscale_mode: Option<String>,
+    /// Enable background watchdog auto-restart on failure.
+    #[serde(default)]
+    pub auto_restart: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedTunnelConfig {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    tailscale_mode: Option<String>,
+    #[serde(default)]
+    static_url: Option<String>,
+    #[serde(default)]
+    auto_restart: bool,
+    #[serde(default)]
+    enabled: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PidRecord {
+    pid: u32,
+    exe_hint: String,
+}
+
+#[derive(Debug)]
+struct ChildGuard {
+    child: Option<Child>,
+    pid: u32,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        Self {
+            child: Some(child),
+            pid,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(c) => c.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    fn terminate(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _kill = child.kill();
+            let _wait = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+#[derive(Debug)]
+struct TunnelRuntime {
+    status: TunnelStatus,
+    child: Option<ChildGuard>,
+    captured_lines: Option<Arc<Mutex<VecDeque<String>>>>,
+    last_restart_ms: i64,
+    active_secret: Option<String>,
+}
+
+/// Coordinates the embedded loopback ingress port and `cloudflared` / `tailscale` subprocesses.
+#[derive(Debug)]
+pub struct TunnelManager {
+    store: Store,
+    ports: Ports,
+    data_dir: PathBuf,
+    ingress_port: AtomicU16,
+    local_ingress_url: std::sync::RwLock<Option<String>>,
+    runtime: tokio::sync::Mutex<TunnelRuntime>,
+    snapshot: std::sync::RwLock<TunnelStatus>,
+}
+
+impl TunnelManager {
+    /// Create a [`TunnelManager`] bound to `store`, `ports`, and `data_dir`.
+    #[must_use]
+    pub fn new(store: Store, ports: Ports, data_dir: PathBuf) -> Self {
+        let has_tok = has_persisted_or_env_token(&data_dir);
+        let initial = TunnelStatus::stopped(0, has_tok);
+        Self {
+            store,
+            ports,
+            data_dir,
+            ingress_port: AtomicU16::new(0),
+            local_ingress_url: std::sync::RwLock::new(None),
+            runtime: tokio::sync::Mutex::new(TunnelRuntime {
+                status: initial.clone(),
+                child: None,
+                captured_lines: None,
+                last_restart_ms: 0,
+                active_secret: None,
+            }),
+            snapshot: std::sync::RwLock::new(initial),
+        }
+    }
+
+    /// Record the post-bind loopback Peer-Ingress Relay port and validate it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TunnelError::PortRejected`] if `port == 0` or collides with
+    /// control, peer, or metrics ports.
+    pub fn set_ingress_port(&self, port: u16) -> Result<(), TunnelError> {
+        validate_publish_port(port, &self.ports)?;
+        self.ingress_port.store(port, Ordering::SeqCst);
+        if let Ok(mut guard) = self.local_ingress_url.write() {
+            *guard = Some(format!("http://127.0.0.1:{port}"));
+        }
+        if let Ok(mut snap) = self.snapshot.write() {
+            snap.ingress_port = port;
+        }
+        Ok(())
+    }
+
+    /// Return the resolved loopback ingress port (`0` if not yet bound).
+    #[must_use]
+    pub fn ingress_port(&self) -> u16 {
+        self.ingress_port.load(Ordering::SeqCst)
+    }
+
+    /// Return `Some("http://127.0.0.1:<port>")` when the embedded ingress relay is bound.
+    #[must_use]
+    pub fn local_ingress_url(&self) -> Option<String> {
+        self.local_ingress_url.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Non-blocking snapshot of current [`TunnelStatus`] for graph/auth queries.
+    #[must_use]
+    pub fn cached_status(&self) -> TunnelStatus {
+        let port = self.ingress_port();
+        let has_tok = has_persisted_or_env_token(&self.data_dir);
+        let mut st = self
+            .snapshot
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| TunnelStatus::stopped(port, has_tok));
+        st.ingress_port = port;
+        st.has_token = st.has_token || has_tok;
+        st
+    }
+
+    /// Return `Some(effective_url)` only when the tunnel is enabled, active, and HTTPS.
+    #[must_use]
+    pub fn active_effective_url(&self) -> Option<String> {
+        let st = self.cached_status();
+        if st.enabled && matches!(st.status.as_str(), "active" | "degraded") {
+            st.effective_url.filter(|u| u.starts_with("https://"))
+        } else {
+            None
+        }
+    }
+
+    fn update_snapshot(&self, status: &TunnelStatus) {
+        if let Ok(mut snap) = self.snapshot.write() {
+            *snap = status.clone();
+        }
+    }
+
+    /// Query current tunnel status, using the 10-second cache unless `force_refresh` is `true`.
+    pub async fn status(&self, force_refresh: bool) -> TunnelStatus {
+        let now = peerpact_store::now_ms();
+        let port = self.ingress_port();
+        let has_tok = has_persisted_or_env_token(&self.data_dir);
+
+        let probe_target = {
+            let mut rt = self.runtime.lock().await;
+            rt.status.ingress_port = port;
+            rt.status.has_token = rt.status.has_token || has_tok;
+
+            // Check if cloudflared child exited unexpectedly.
+            let exited_status = if let Some(ref mut child) = rt.child {
+                child.try_wait().ok().flatten()
+            } else {
+                None
+            };
+            if let Some(exit_st) = exited_status {
+                let tail = rt
+                    .captured_lines
+                    .as_ref()
+                    .and_then(|lines| lines.lock().ok().map(|q| join_tail(&q)))
+                    .unwrap_or_default();
+                let redacted = redact_opt_secret(&tail, rt.active_secret.as_deref());
+                rt.child = None;
+                rt.captured_lines = None;
+                rt.status.pid = None;
+                rt.status.healthy = false;
+                rt.status.status = "error".to_owned();
+                rt.status.last_error = Some(if redacted.is_empty() {
+                    format!("cloudflared exited with status {exit_st}")
+                } else {
+                    format!("cloudflared exited ({exit_st}): {redacted}")
+                });
+                rt.status.checked_at_ms = Some(now);
+                self.update_snapshot(&rt.status);
+                return rt.status.clone();
+            }
+
+            if !force_refresh {
+                if let Some(checked) = rt.status.checked_at_ms {
+                    if now.saturating_sub(checked) < TUNNEL_STATUS_CACHE_TTL_MS {
+                        self.update_snapshot(&rt.status);
+                        return rt.status.clone();
+                    }
+                }
+            }
+
+            if !rt.status.enabled {
+                rt.status.checked_at_ms = Some(now);
+                self.update_snapshot(&rt.status);
+                return rt.status.clone();
+            }
+
+            (rt.status.effective_url.clone(), rt.status.provider.clone())
+        };
+
+        let (effective_url, _provider) = probe_target;
+        let local_ok = probe_local_health(port).await;
+        let public_ok = match effective_url.as_deref() {
+            Some(url) if !skip_public_probe() => probe_public_health(url).await,
+            Some(_) => true,
+            None => false,
+        };
+
+        let mut rt = self.runtime.lock().await;
+        rt.status.ingress_port = port;
+        rt.status.checked_at_ms = Some(peerpact_store::now_ms());
+        if rt.status.enabled {
+            let healthy = local_ok && public_ok;
+            rt.status.healthy = healthy;
+            if healthy {
+                rt.status.status = "active".to_owned();
+                rt.status.last_error = None;
+            } else if local_ok {
+                rt.status.status = "degraded".to_owned();
+                if rt.status.last_error.is_none() {
+                    rt.status.last_error = Some("public tunnel health probe failed".to_owned());
+                }
+            } else {
+                rt.status.status = "error".to_owned();
+                rt.status.last_error = Some("local ingress health probe failed".to_owned());
+            }
+        }
+        self.update_snapshot(&rt.status);
+        rt.status.clone()
+    }
+
+    /// Enable Cloudflare Tunnel (`"quick"` or `"named"` mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TunnelError`] on invalid mode/URL, missing named token, port
+    /// validation failure, missing `cloudflared` binary, or premature exit.
+    pub async fn enable_cloudflare(
+        &self,
+        req: CloudflareEnableRequest,
+    ) -> Result<TunnelStatus, TunnelError> {
+        let port = self.ingress_port();
+        validate_publish_port(port, &self.ports)?;
+
+        let mode = req
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("quick")
+            .to_ascii_lowercase();
+        if !matches!(mode.as_str(), "quick" | "named") {
+            return Err(TunnelError::InvalidInput(format!(
+                "unsupported cloudflare tunnel mode '{mode}'; expected 'quick' or 'named'"
+            )));
+        }
+
+        let static_url = resolve_and_validate_static_url(req.static_url.as_deref())?;
+        let auto_restart = req.auto_restart.unwrap_or(false);
+
+        let token_opt = if mode == "named" {
+            if static_url.is_none() {
+                return Err(TunnelError::InvalidInput(
+                    "named cloudflare tunnel requires a non-empty https:// static_url".to_owned(),
+                ));
+            }
+            let tok = resolve_or_persist_cf_token(&self.data_dir, req.token.as_deref())?;
+            Some(tok)
+        } else {
+            if let Some(raw_tok) = req
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if raw_tok.chars().any(char::is_control) {
+                    return Err(TunnelError::InvalidInput(
+                        "cloudflare tunnel token contains control characters".to_owned(),
+                    ));
+                }
+                write_cf_token_file(&self.data_dir, raw_tok)?;
+            }
+            None
+        };
+
+        // Stop any previously active provider before starting the new one.
+        let _stopped = self.disable().await;
+
+        let data_dir_clone = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || reap_stale_pid(&data_dir_clone))
+            .await
+            .map_err(|e| TunnelError::ProcessFailed(format!("pid cleanup failed: {e}")))?;
+
+        let bin = resolve_cloudflared_bin();
+        let started_at_ms = peerpact_store::now_ms();
+
+        if mode == "quick" {
+            let (guard, assigned_url, lines) =
+                spawn_cloudflared_quick(bin, port, self.data_dir.clone()).await?;
+            let pid = guard.pid();
+            let effective_url = static_url.clone().or_else(|| Some(assigned_url.clone()));
+            let has_token = has_persisted_or_env_token(&self.data_dir);
+
+            let local_ok = probe_local_health(port).await;
+            let public_ok = match effective_url.as_deref() {
+                Some(u) if !skip_public_probe() => probe_public_health(u).await,
+                _ => true,
+            };
+
+            let status = TunnelStatus {
+                enabled: true,
+                provider: Some("cloudflare".to_owned()),
+                mode: Some("quick".to_owned()),
+                tailscale_mode: None,
+                status: if local_ok && public_ok {
+                    "active".to_owned()
+                } else {
+                    "degraded".to_owned()
+                },
+                healthy: local_ok && public_ok,
+                ingress_port: port,
+                public_url: Some(assigned_url),
+                static_url: static_url.clone(),
+                effective_url,
+                has_token,
+                pid: Some(pid),
+                started_at_ms: Some(started_at_ms),
+                checked_at_ms: Some(peerpact_store::now_ms()),
+                auto_restart,
+                last_error: None,
+            };
+
+            {
+                let mut rt = self.runtime.lock().await;
+                rt.child = Some(guard);
+                rt.captured_lines = Some(lines);
+                rt.active_secret = None;
+                rt.last_restart_ms = started_at_ms;
+                rt.status = status.clone();
+            }
+            self.update_snapshot(&status);
+            self.persist_config(&PersistedTunnelConfig {
+                provider: Some("cloudflare".to_owned()),
+                mode: Some("quick".to_owned()),
+                tailscale_mode: None,
+                static_url,
+                auto_restart,
+                enabled: true,
+            })
+            .await;
+            Ok(status)
+        } else {
+            let token = token_opt.ok_or_else(|| {
+                TunnelError::InvalidInput("missing cloudflare named tunnel token".to_owned())
+            })?;
+            let (guard, lines) =
+                spawn_cloudflared_named(bin, token.clone(), self.data_dir.clone()).await?;
+            let pid = guard.pid();
+            let effective_url = static_url.clone();
+
+            let local_ok = probe_local_health(port).await;
+            let public_ok = match effective_url.as_deref() {
+                Some(u) if !skip_public_probe() => probe_public_health(u).await,
+                _ => true,
+            };
+
+            let status = TunnelStatus {
+                enabled: true,
+                provider: Some("cloudflare".to_owned()),
+                mode: Some("named".to_owned()),
+                tailscale_mode: None,
+                status: if local_ok && public_ok {
+                    "active".to_owned()
+                } else {
+                    "degraded".to_owned()
+                },
+                healthy: local_ok && public_ok,
+                ingress_port: port,
+                public_url: static_url.clone(),
+                static_url: static_url.clone(),
+                effective_url,
+                has_token: true,
+                pid: Some(pid),
+                started_at_ms: Some(started_at_ms),
+                checked_at_ms: Some(peerpact_store::now_ms()),
+                auto_restart,
+                last_error: None,
+            };
+
+            {
+                let mut rt = self.runtime.lock().await;
+                rt.child = Some(guard);
+                rt.captured_lines = Some(lines);
+                rt.active_secret = Some(token);
+                rt.last_restart_ms = started_at_ms;
+                rt.status = status.clone();
+            }
+            self.update_snapshot(&status);
+            self.persist_config(&PersistedTunnelConfig {
+                provider: Some("cloudflare".to_owned()),
+                mode: Some("named".to_owned()),
+                tailscale_mode: None,
+                static_url,
+                auto_restart,
+                enabled: true,
+            })
+            .await;
+            Ok(status)
+        }
+    }
+
+    /// Inspect local Tailscale CLI/daemon state without mutating funnel/serve.
+    pub async fn check_tailscale(&self) -> TailscaleCheckResult {
+        let bin = resolve_tailscale_bin();
+        tokio::task::spawn_blocking(move || run_tailscale_check(&bin))
+            .await
+            .unwrap_or_else(|e| TailscaleCheckResult {
+                installed: false,
+                running: false,
+                logged_in: false,
+                backend_state: "Error".to_owned(),
+                dns_name: None,
+                public_url: None,
+                auth_url: None,
+                funnel_ready: false,
+                checked_at_ms: peerpact_store::now_ms(),
+                last_error: Some(format!("tailscale check task failed: {e}")),
+            })
+    }
+
+    /// Enable Tailscale Funnel or Serve targeting `127.0.0.1:<ingress_port>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TunnelError`] on invalid mode, port validation failure,
+    /// missing/logged-out Tailscale daemon, or CLI execution failure.
+    pub async fn enable_tailscale(
+        &self,
+        req: TailscaleEnableRequest,
+    ) -> Result<TunnelStatus, TunnelError> {
+        let port = self.ingress_port();
+        validate_publish_port(port, &self.ports)?;
+
+        let ts_mode = req
+            .tailscale_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("funnel")
+            .to_ascii_lowercase();
+        if !matches!(ts_mode.as_str(), "funnel" | "serve") {
+            return Err(TunnelError::InvalidInput(format!(
+                "unsupported tailscale_mode '{ts_mode}'; expected 'funnel' or 'serve'"
+            )));
+        }
+        let auto_restart = req.auto_restart.unwrap_or(false);
+
+        let check = self.check_tailscale().await;
+        if !check.installed {
+            return Err(TunnelError::Unavailable(
+                check
+                    .last_error
+                    .unwrap_or_else(|| "tailscale binary is not installed".to_owned()),
+            ));
+        }
+        if !check.running || !check.logged_in {
+            let msg = match check.auth_url.as_deref() {
+                Some(url) => format!(
+                    "tailscale is {} (needs login); authenticate at {url}",
+                    check.backend_state
+                ),
+                None => format!(
+                    "tailscale is not running/authenticated (BackendState={})",
+                    check.backend_state
+                ),
+            };
+            return Err(TunnelError::NeedsLogin {
+                auth_url: check.auth_url,
+                message: msg,
+            });
+        }
+        let Some(public_url) = check.public_url.clone() else {
+            return Err(TunnelError::NeedsLogin {
+                auth_url: check.auth_url,
+                message: "tailscale status missing Self.DNSName".to_owned(),
+            });
+        };
+
+        let _stopped = self.disable().await;
+
+        let bin = resolve_tailscale_bin();
+        let mode_clone = ts_mode.clone();
+        tokio::task::spawn_blocking(move || run_tailscale_enable(&bin, &mode_clone, port))
+            .await
+            .map_err(|e| TunnelError::ProcessFailed(format!("tailscale spawn failed: {e}")))??;
+
+        let local_ok = probe_local_health(port).await;
+        let public_ok = if !skip_public_probe() {
+            probe_public_health(&public_url).await
+        } else {
+            true
+        };
+        let started_at_ms = peerpact_store::now_ms();
+        let has_token = has_persisted_or_env_token(&self.data_dir);
+
+        let status = TunnelStatus {
+            enabled: true,
+            provider: Some("tailscale".to_owned()),
+            mode: None,
+            tailscale_mode: Some(ts_mode.clone()),
+            status: if local_ok && public_ok {
+                "active".to_owned()
+            } else {
+                "degraded".to_owned()
+            },
+            healthy: local_ok && public_ok,
+            ingress_port: port,
+            public_url: Some(public_url.clone()),
+            static_url: None,
+            effective_url: Some(public_url),
+            has_token,
+            pid: None,
+            started_at_ms: Some(started_at_ms),
+            checked_at_ms: Some(peerpact_store::now_ms()),
+            auto_restart,
+            last_error: None,
+        };
+
+        {
+            let mut rt = self.runtime.lock().await;
+            rt.child = None;
+            rt.captured_lines = None;
+            rt.active_secret = None;
+            rt.last_restart_ms = started_at_ms;
+            rt.status = status.clone();
+        }
+        self.update_snapshot(&status);
+        self.persist_config(&PersistedTunnelConfig {
+            provider: Some("tailscale".to_owned()),
+            mode: None,
+            tailscale_mode: Some(ts_mode),
+            static_url: None,
+            auto_restart,
+            enabled: true,
+        })
+        .await;
+        Ok(status)
+    }
+
+    /// Stop any active `cloudflared` process or Tailscale funnel/serve and clear active state.
+    pub async fn disable(&self) -> TunnelStatus {
+        let port = self.ingress_port();
+        let has_tok = has_persisted_or_env_token(&self.data_dir);
+
+        let (prev_provider, prev_ts_mode, mut old_child) = {
+            let mut rt = self.runtime.lock().await;
+            let prov = rt.status.provider.clone();
+            let ts_mode = rt.status.tailscale_mode.clone();
+            let child = rt.child.take();
+            rt.captured_lines = None;
+            rt.active_secret = None;
+            rt.status = TunnelStatus::stopped(port, has_tok);
+            rt.status.checked_at_ms = Some(peerpact_store::now_ms());
+            self.update_snapshot(&rt.status);
+            (prov, ts_mode, child)
+        };
+
+        let data_dir_clone = self.data_dir.clone();
+        let _killed = tokio::task::spawn_blocking(move || {
+            if let Some(ref mut c) = old_child {
+                c.terminate();
+            }
+            remove_pid_file(&data_dir_clone);
+        })
+        .await;
+
+        if prev_provider.as_deref() == Some("tailscale") {
+            let bin = resolve_tailscale_bin();
+            let mode = prev_ts_mode.unwrap_or_else(|| "funnel".to_owned());
+            let _reset =
+                tokio::task::spawn_blocking(move || run_tailscale_disable(&bin, &mode)).await;
+        }
+
+        self.persist_config(&PersistedTunnelConfig::default()).await;
+        self.cached_status()
+    }
+
+    /// Background watchdog tick: probes active tunnel and restarts if `auto_restart`
+    /// is enabled and the restart cooldown has elapsed.
+    pub async fn watchdog_tick(&self) {
+        let st = self.status(true).await;
+        if !st.enabled || !st.auto_restart || st.healthy {
+            return;
+        }
+        let now = peerpact_store::now_ms();
+        let can_restart = {
+            let rt = self.runtime.lock().await;
+            now.saturating_sub(rt.last_restart_ms) >= TUNNEL_RESTART_COOLDOWN_MS
+        };
+        if !can_restart {
+            return;
+        }
+
+        match st.provider.as_deref() {
+            Some("cloudflare") => {
+                let req = CloudflareEnableRequest {
+                    mode: st.mode.clone(),
+                    token: None,
+                    static_url: st.static_url.clone(),
+                    auto_restart: Some(true),
+                };
+                if let Err(err) = self.enable_cloudflare(req).await {
+                    tracing::warn!(error = %err, "tunnel watchdog restart failed for cloudflare");
+                }
+            }
+            Some("tailscale") => {
+                let req = TailscaleEnableRequest {
+                    tailscale_mode: st.tailscale_mode.clone(),
+                    auto_restart: Some(true),
+                };
+                if let Err(err) = self.enable_tailscale(req).await {
+                    tracing::warn!(error = %err, "tunnel watchdog restart failed for tailscale");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn persist_config(&self, cfg: &PersistedTunnelConfig) {
+        if let Ok(encoded) = serde_json::to_string(cfg) {
+            let _saved = self.store.set_local(TUNNEL_CONFIG_KEY, &encoded).await;
+        }
+    }
+}
+
+/// Validate that `resolved_ingress_port` is non-zero and never aliases `control`,
+/// `peer`, or `metrics` ports.
+///
+/// # Errors
+///
+/// Returns [`TunnelError::PortRejected`] when the port is `0` or matches
+/// `ports.mcp`, `ports.peer`, or `ports.metrics`.
+pub fn validate_publish_port(resolved_ingress_port: u16, ports: &Ports) -> Result<(), TunnelError> {
+    if resolved_ingress_port == 0 {
+        return Err(TunnelError::PortRejected(
+            "refusing to publish unresolved port 0".to_owned(),
+        ));
+    }
+    if resolved_ingress_port == ports.mcp {
+        return Err(TunnelError::PortRejected(format!(
+            "refusing to publish MCP/control port {}",
+            ports.mcp
+        )));
+    }
+    if resolved_ingress_port == ports.peer {
+        return Err(TunnelError::PortRejected(format!(
+            "refusing to publish direct peer TCP port {}",
+            ports.peer
+        )));
+    }
+    if resolved_ingress_port == ports.metrics {
+        return Err(TunnelError::PortRejected(format!(
+            "refusing to publish metrics port {}",
+            ports.metrics
+        )));
+    }
+    Ok(())
+}
+
+/// Extract a `https://<slug>.trycloudflare.com` URL from a `cloudflared` log line.
+#[must_use]
+pub fn extract_trycloudflare_url(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let suffix = ".trycloudflare.com";
+    let end_host = lower.find(suffix)? + suffix.len();
+    let prefix = "https://";
+    let start = lower[..end_host].rfind(prefix)?;
+    let slug = &lower[start + prefix.len()..end_host - suffix.len()];
+    if slug.is_empty() || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    Some(lower[start..end_host].to_owned())
+}
+
+fn resolve_and_validate_static_url(explicit: Option<&str>) -> Result<Option<String>, TunnelError> {
+    let candidate = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("PEERPACT_TUNNEL_STATIC_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(raw) = candidate else {
+        return Ok(None);
+    };
+    if raw.chars().any(char::is_control) {
+        return Err(TunnelError::InvalidInput(
+            "static_url contains control characters".to_owned(),
+        ));
+    }
+    if let Err(err) = scan_secrets(&raw) {
+        return Err(TunnelError::InvalidInput(format!(
+            "static_url rejected by secret scanner: {err}"
+        )));
+    }
+    let parsed = reqwest::Url::parse(&raw)
+        .map_err(|e| TunnelError::InvalidInput(format!("invalid static_url: {e}")))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err(TunnelError::InvalidInput(
+            "static_url must be a valid https:// URL".to_owned(),
+        ));
+    }
+    let authority = raw
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or("");
+    if !parsed.username().is_empty() || parsed.password().is_some() || authority.contains('@') {
+        return Err(TunnelError::InvalidInput(
+            "static_url must not contain userinfo".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || raw.contains('?') {
+        return Err(TunnelError::InvalidInput(
+            "static_url must not contain a query string".to_owned(),
+        ));
+    }
+    if parsed.fragment().is_some() || raw.contains('#') {
+        return Err(TunnelError::InvalidInput(
+            "static_url must not contain a fragment".to_owned(),
+        ));
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        return Err(TunnelError::InvalidInput(
+            "static_url must be a clean https://host[:port] origin without a path".to_owned(),
+        ));
+    }
+    Ok(Some(raw.trim_end_matches('/').to_owned()))
+}
+
+fn tunnel_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(TUNNEL_SUBDIR)
+}
+
+fn cf_token_path(data_dir: &Path) -> PathBuf {
+    tunnel_dir(data_dir).join(CF_TOKEN_FILE)
+}
+
+fn cf_pid_path(data_dir: &Path) -> PathBuf {
+    tunnel_dir(data_dir).join(CF_PID_FILE)
+}
+
+fn has_persisted_or_env_token(data_dir: &Path) -> bool {
+    if std::env::var("PEERPACT_CLOUDFLARED_TOKEN")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    std::fs::read_to_string(cf_token_path(data_dir))
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn resolve_or_persist_cf_token(
+    data_dir: &Path,
+    explicit: Option<&str>,
+) -> Result<String, TunnelError> {
+    if let Some(tok) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if tok.chars().any(char::is_control) {
+            return Err(TunnelError::InvalidInput(
+                "cloudflare tunnel token contains control characters".to_owned(),
+            ));
+        }
+        write_cf_token_file(data_dir, tok)?;
+        return Ok(tok.to_owned());
+    }
+    if let Ok(tok) = std::fs::read_to_string(cf_token_path(data_dir)) {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    if let Ok(env_tok) = std::env::var("PEERPACT_CLOUDFLARED_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err(TunnelError::InvalidInput(
+        "named cloudflare tunnel requires a token (provide token, cf_token file, or PEERPACT_CLOUDFLARED_TOKEN)".to_owned(),
+    ))
+}
+
+fn write_cf_token_file(data_dir: &Path, token: &str) -> Result<(), TunnelError> {
+    if token.chars().any(char::is_control) {
+        return Err(TunnelError::InvalidInput(
+            "cloudflare tunnel token contains control characters".to_owned(),
+        ));
+    }
+    let dir = tunnel_dir(data_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| TunnelError::ProcessFailed(format!("create tunnel dir: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _perm = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let final_path = cf_token_path(data_dir);
+    let tmp_path = dir.join(format!(".cf_token.tmp.{}", std::process::id()));
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(token.as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            file.write_all(token.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _rm = std::fs::remove_file(&tmp_path);
+        return Err(TunnelError::ProcessFailed(format!(
+            "write cf_token file failed: {err}"
+        )));
+    }
+    Ok(())
+}
+
+fn write_pid_file(data_dir: &Path, pid: u32, exe_hint: &str) {
+    let dir = tunnel_dir(data_dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let rec = PidRecord {
+        pid,
+        exe_hint: exe_hint.to_owned(),
+    };
+    if let Ok(json) = serde_json::to_string(&rec) {
+        let _wr = std::fs::write(cf_pid_path(data_dir), json);
+    }
+}
+
+fn remove_pid_file(data_dir: &Path) {
+    let _rm = std::fs::remove_file(cf_pid_path(data_dir));
+}
+
+fn reap_stale_pid(data_dir: &Path) {
+    let pid_path = cf_pid_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&pid_path) else {
+        return;
+    };
+    let Ok(rec) = serde_json::from_str::<PidRecord>(&raw) else {
+        remove_pid_file(data_dir);
+        return;
+    };
+    if rec.pid == 0 || rec.pid == std::process::id() {
+        remove_pid_file(data_dir);
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/{}", rec.pid));
+        if proc_dir.exists() {
+            let cmdline = std::fs::read(proc_dir.join("cmdline"))
+                .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+                .unwrap_or_default();
+            let comm = std::fs::read_to_string(proc_dir.join("comm")).unwrap_or_default();
+            let hint_base = Path::new(&rec.exe_hint)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cloudflared");
+            let matches_hint = cmdline.contains("cloudflared")
+                || comm.contains("cloudflared")
+                || (!hint_base.is_empty()
+                    && (cmdline.contains(hint_base) || comm.contains(hint_base)));
+            if matches_hint {
+                let pid_str = rec.pid.to_string();
+                let _term = Command::new("kill").args(["-TERM", &pid_str]).status();
+                std::thread::sleep(Duration::from_millis(150));
+                if proc_dir.exists() {
+                    let _kill = Command::new("kill").args(["-KILL", &pid_str]).status();
+                }
+            }
+        }
+    }
+
+    remove_pid_file(data_dir);
+}
+
+fn resolve_cloudflared_bin() -> String {
+    if let Ok(explicit) = std::env::var("PEERPACT_CLOUDFLARED_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    #[cfg(windows)]
+    {
+        "cloudflared.exe".to_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        "cloudflared".to_owned()
+    }
+}
+
+fn resolve_tailscale_bin() -> String {
+    if let Ok(explicit) = std::env::var("PEERPACT_TAILSCALE_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    #[cfg(windows)]
+    {
+        "tailscale.exe".to_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        "tailscale".to_owned()
+    }
+}
+
+fn push_bounded_line(lines: &Arc<Mutex<VecDeque<String>>>, line: &str, secret: Option<&str>) {
+    let cleaned = redact_opt_secret(line, secret);
+    if let Ok(mut guard) = lines.lock() {
+        while guard.len() >= MAX_CAPTURED_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(cleaned);
+    }
+}
+
+fn join_tail(lines: &VecDeque<String>) -> String {
+    lines.iter().cloned().collect::<Vec<_>>().join(" | ")
+}
+
+fn redact_opt_secret(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(s) if !s.is_empty() => text.replace(s, "[REDACTED]"),
+        _ => text.to_owned(),
+    }
+}
+
+async fn spawn_cloudflared_quick(
+    bin: String,
+    ingress_port: u16,
+    data_dir: PathBuf,
+) -> Result<(ChildGuard, String, Arc<Mutex<VecDeque<String>>>), TunnelError> {
+    let timeout_ms = std::env::var("PEERPACT_TUNNEL_START_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 100)
+        .unwrap_or(20_000);
+
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            "tunnel",
+            "--no-autoupdate",
+            "--url",
+            &format!("http://127.0.0.1:{ingress_port}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                TunnelError::Unavailable(format!("cloudflared binary '{bin}' not found: {e}"))
+            } else {
+                TunnelError::ProcessFailed(format!("failed to spawn '{bin}': {e}"))
+            }
+        })?;
+
+        write_pid_file(&data_dir, child.id(), &bin);
+
+        let lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CAPTURED_LINES)));
+        let found_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        if let Some(stdout) = child.stdout.take() {
+            let lines_c = Arc::clone(&lines);
+            let url_c = Arc::clone(&found_url);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    push_bounded_line(&lines_c, &line, None);
+                    if let Some(url) = extract_trycloudflare_url(&line) {
+                        if let Ok(mut g) = url_c.lock() {
+                            if g.is_none() {
+                                *g = Some(url);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some(stderr) = child.stderr.take() {
+            let lines_c = Arc::clone(&lines);
+            let url_c = Arc::clone(&found_url);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    push_bounded_line(&lines_c, &line, None);
+                    if let Some(url) = extract_trycloudflare_url(&line) {
+                        if let Ok(mut g) = url_c.lock() {
+                            if g.is_none() {
+                                *g = Some(url);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut guard = ChildGuard::new(child);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if let Some(url) = found_url.lock().ok().and_then(|g| g.clone()) {
+                return Ok((guard, url, lines));
+            }
+            match guard.try_wait() {
+                Ok(Some(status)) => {
+                    // Brief yield so reader threads flush final stderr lines.
+                    std::thread::sleep(Duration::from_millis(25));
+                    if let Some(url) = found_url.lock().ok().and_then(|g| g.clone()) {
+                        return Ok((guard, url, lines));
+                    }
+                    let tail = lines.lock().ok().map(|q| join_tail(&q)).unwrap_or_default();
+                    remove_pid_file(&data_dir);
+                    return Err(TunnelError::ProcessFailed(if tail.is_empty() {
+                        format!("cloudflared exited prematurely with status {status}")
+                    } else {
+                        format!("cloudflared exited prematurely ({status}): {tail}")
+                    }));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    remove_pid_file(&data_dir);
+                    return Err(TunnelError::ProcessFailed(format!(
+                        "cloudflared wait error: {err}"
+                    )));
+                }
+            }
+            if Instant::now() >= deadline {
+                guard.terminate();
+                remove_pid_file(&data_dir);
+                let tail = lines.lock().ok().map(|q| join_tail(&q)).unwrap_or_default();
+                return Err(TunnelError::ProcessFailed(if tail.is_empty() {
+                    "timed out waiting for trycloudflare.com URL".to_owned()
+                } else {
+                    format!("timed out waiting for trycloudflare.com URL: {tail}")
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })
+    .await
+    .map_err(|e| TunnelError::ProcessFailed(format!("cloudflared task panicked: {e}")))?
+}
+
+async fn spawn_cloudflared_named(
+    bin: String,
+    token: String,
+    data_dir: PathBuf,
+) -> Result<(ChildGuard, Arc<Mutex<VecDeque<String>>>), TunnelError> {
+    let settle_ms = std::env::var("PEERPACT_TUNNEL_NAMED_SETTLE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 20)
+        .unwrap_or(250);
+
+    tokio::task::spawn_blocking(move || {
+        // Never pass the token via CLI argv; pass strictly via TUNNEL_TOKEN env var.
+        let mut cmd = Command::new(&bin);
+        cmd.args(["tunnel", "--no-autoupdate", "run"])
+            .env("TUNNEL_TOKEN", &token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                TunnelError::Unavailable(format!("cloudflared binary '{bin}' not found: {e}"))
+            } else {
+                TunnelError::ProcessFailed(format!("failed to spawn '{bin}': {e}"))
+            }
+        })?;
+
+        write_pid_file(&data_dir, child.id(), &bin);
+
+        let lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CAPTURED_LINES)));
+        if let Some(stdout) = child.stdout.take() {
+            let lines_c = Arc::clone(&lines);
+            let tok_c = token.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    push_bounded_line(&lines_c, &line, Some(&tok_c));
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let lines_c = Arc::clone(&lines);
+            let tok_c = token.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    push_bounded_line(&lines_c, &line, Some(&tok_c));
+                }
+            });
+        }
+
+        let mut guard = ChildGuard::new(child);
+        let deadline = Instant::now() + Duration::from_millis(settle_ms);
+        while Instant::now() < deadline {
+            match guard.try_wait() {
+                Ok(Some(status)) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                    let tail = lines.lock().ok().map(|q| join_tail(&q)).unwrap_or_default();
+                    let redacted = redact_opt_secret(&tail, Some(&token));
+                    remove_pid_file(&data_dir);
+                    return Err(TunnelError::ProcessFailed(if redacted.is_empty() {
+                        format!("named cloudflared exited prematurely with status {status}")
+                    } else {
+                        format!("named cloudflared exited prematurely ({status}): {redacted}")
+                    }));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(err) => {
+                    remove_pid_file(&data_dir);
+                    return Err(TunnelError::ProcessFailed(format!(
+                        "cloudflared wait error: {err}"
+                    )));
+                }
+            }
+        }
+        Ok((guard, lines))
+    })
+    .await
+    .map_err(|e| TunnelError::ProcessFailed(format!("cloudflared task panicked: {e}")))?
+}
+
+fn run_tailscale_check(bin: &str) -> TailscaleCheckResult {
+    let now = peerpact_store::now_ms();
+    let output = match Command::new(bin)
+        .args(["status", "--json"])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let installed = err.kind() != std::io::ErrorKind::NotFound;
+            return TailscaleCheckResult {
+                installed,
+                running: false,
+                logged_in: false,
+                backend_state: if installed {
+                    "Error".to_owned()
+                } else {
+                    "NotInstalled".to_owned()
+                },
+                dns_name: None,
+                public_url: None,
+                auth_url: None,
+                funnel_ready: false,
+                checked_at_ms: now,
+                last_error: Some(format!("tailscale status failed: {err}")),
+            };
+        }
+    };
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let parsed: Value = match serde_json::from_str(&stdout_str) {
+        Ok(v) => v,
+        Err(err) => {
+            return TailscaleCheckResult {
+                installed: true,
+                running: false,
+                logged_in: false,
+                backend_state: "Unknown".to_owned(),
+                dns_name: None,
+                public_url: None,
+                auth_url: None,
+                funnel_ready: false,
+                checked_at_ms: now,
+                last_error: Some(if stderr_str.is_empty() {
+                    format!("tailscale status JSON error: {err}")
+                } else {
+                    stderr_str
+                }),
+            };
+        }
+    };
+
+    let backend_state = parsed
+        .get("BackendState")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown")
+        .to_owned();
+    let dns_name = parsed
+        .get("Self")
+        .and_then(|s| s.get("DNSName"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_tailscale_dns_name);
+    let auth_url = parsed
+        .get("AuthURL")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let running = backend_state == "Running";
+    let logged_in = running && dns_name.is_some();
+    let public_url = dns_name.as_ref().map(|d| format!("https://{d}"));
+
+    let funnel_ready = if logged_in {
+        Command::new(bin)
+            .args(["funnel", "status", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|out| out.status.success())
+    } else {
+        false
+    };
+
+    TailscaleCheckResult {
+        installed: true,
+        running,
+        logged_in,
+        backend_state,
+        dns_name,
+        public_url,
+        auth_url,
+        funnel_ready,
+        checked_at_ms: now,
+        last_error: (!output.status.success() && !stderr_str.is_empty()).then_some(stderr_str),
+    }
+}
+
+fn sanitize_tailscale_dns_name(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    if trimmed.split('.').any(|label| {
+        label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+    }) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn run_tailscale_enable(bin: &str, mode: &str, ingress_port: u16) -> Result<(), TunnelError> {
+    let port_arg = ingress_port.to_string();
+    let out = Command::new(bin)
+        .args([mode, "--bg", &port_arg])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                TunnelError::Unavailable(format!("tailscale binary '{bin}' not found: {e}"))
+            } else {
+                TunnelError::ProcessFailed(format!("failed to run tailscale {mode}: {e}"))
+            }
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(TunnelError::ProcessFailed(format!(
+            "tailscale {mode} --bg {port_arg} failed ({}): {detail}",
+            out.status
+        )));
+    }
+    Ok(())
+}
+
+fn run_tailscale_disable(bin: &str, mode: &str) {
+    let off_ok = Command::new(bin)
+        .args([mode, "--bg", "off"])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !off_ok {
+        let _reset = Command::new(bin)
+            .args([mode, "reset"])
+            .stdin(Stdio::null())
+            .output();
+    }
+}
+
+fn skip_public_probe() -> bool {
+    std::env::var("PEERPACT_TUNNEL_SKIP_PUBLIC_PROBE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+async fn probe_local_health(ingress_port: u16) -> bool {
+    if ingress_port == 0 {
+        return false;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let url = format!("http://127.0.0.1:{ingress_port}/health");
+    client
+        .get(url)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+async fn probe_public_health(effective_url: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return false;
+    };
+    let trimmed = effective_url.trim_end_matches('/');
+    let url = format!("{trimmed}/health");
+    client
+        .get(url)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_publish_port_rejects_zero_and_protected_ports() {
+        let ports = Ports::default();
+        assert!(validate_publish_port(0, &ports).is_err());
+        assert!(validate_publish_port(8787, &ports).is_err());
+        assert!(validate_publish_port(8788, &ports).is_err());
+        assert!(validate_publish_port(8790, &ports).is_err());
+        assert!(validate_publish_port(8789, &ports).is_ok());
+        assert!(validate_publish_port(18789, &ports).is_ok());
+    }
+
+    #[test]
+    fn extract_trycloudflare_url_parses_cleanly() {
+        let line = "2026-12-13T00:00:00Z INF |  https://amber-tiger-42.trycloudflare.com  |";
+        assert_eq!(
+            extract_trycloudflare_url(line).as_deref(),
+            Some("https://amber-tiger-42.trycloudflare.com")
+        );
+        assert_eq!(
+            extract_trycloudflare_url("https://.trycloudflare.com"),
+            None
+        );
+        assert_eq!(extract_trycloudflare_url("no url here"), None);
+    }
+}

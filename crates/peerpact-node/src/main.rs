@@ -52,6 +52,10 @@ struct Cli {
     #[arg(long, global = true)]
     metrics_port: Option<u16>,
 
+    /// Override the loopback Peer-Ingress Relay port (default 8789, fallback to ephemeral).
+    #[arg(long, global = true)]
+    tunnel_ingress_port: Option<u16>,
+
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
@@ -454,9 +458,19 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         );
     }
 
+    let requested_tunnel_ingress_port =
+        resolve_requested_tunnel_ingress_port(cli.tunnel_ingress_port)?;
+
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
-            serve(node, &ports, &device_fp, &data_dir).await?;
+            serve(
+                node,
+                &ports,
+                requested_tunnel_ingress_port,
+                &device_fp,
+                &data_dir,
+            )
+            .await?;
             Ok(true)
         }
         Command::McpStdio { connect } => {
@@ -706,10 +720,60 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
-/// Bring the three surfaces up and wait for one to stop or for Ctrl-C.
+fn resolve_requested_tunnel_ingress_port(
+    cli_flag: Option<u16>,
+) -> Result<Option<u16>, Box<dyn std::error::Error>> {
+    if cli_flag.is_some() {
+        return Ok(cli_flag);
+    }
+    match std::env::var("PEERPACT_PORT_TUNNEL_INGRESS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                let port = trimmed.parse::<u16>().map_err(|_| {
+                    format!("PEERPACT_PORT_TUNNEL_INGRESS={trimmed} is not a valid port")
+                })?;
+                Ok(Some(port))
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+async fn bind_tunnel_ingress_listener(
+    requested_port: Option<u16>,
+    ports: &Ports,
+) -> Result<tokio::net::TcpListener, Box<dyn std::error::Error>> {
+    match requested_port {
+        Some(0) => Ok(tokio::net::TcpListener::bind("127.0.0.1:0").await?),
+        Some(explicit) => {
+            peerpact_node::tunnel::validate_publish_port(explicit, ports)?;
+            Ok(tokio::net::TcpListener::bind(("127.0.0.1", explicit)).await?)
+        }
+        None => {
+            let default_port = peerpact_node::tunnel::DEFAULT_TUNNEL_INGRESS_PORT;
+            let collides = default_port == ports.mcp
+                || default_port == ports.peer
+                || default_port == ports.metrics;
+            if !collides {
+                match tokio::net::TcpListener::bind(("127.0.0.1", default_port)).await {
+                    Ok(listener) => return Ok(listener),
+                    Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Ok(tokio::net::TcpListener::bind("127.0.0.1:0").await?)
+        }
+    }
+}
+
+/// Bring the control, metrics, peer, and embedded loopback Peer-Ingress Relay surfaces up.
 async fn serve(
     node: Node,
     ports: &Ports,
+    requested_tunnel_ingress_port: Option<u16>,
     device_fp: &str,
     data_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -722,6 +786,24 @@ async fn serve(
     let control_addr = loopback(ports.mcp, "PEERPACT_PORT_MCP")?;
     let metrics_addr = loopback(ports.metrics, "PEERPACT_PORT_METRICS")?;
 
+    let ingress_listener =
+        bind_tunnel_ingress_listener(requested_tunnel_ingress_port, ports).await?;
+    let resolved_ingress_port = ingress_listener.local_addr()?.port();
+    peerpact_node::tunnel::validate_publish_port(resolved_ingress_port, ports)?;
+    shared.set_tunnel_ingress_port(resolved_ingress_port)?;
+
+    let ingress_relay = peerpact_relay::Relay::with_auth(peerpact_relay::RelayAuthConfig {
+        require_peer_auth: true,
+        bearer_token: peerpact_node::peer::server::tunnel_ingress_token(),
+    });
+    let mut tunnel_ingress = tokio::spawn(async move {
+        axum::serve(
+            ingress_listener,
+            peerpact_relay::relay_router(ingress_relay),
+        )
+        .await
+    });
+
     // The peer listener and the relay client are best-effort by design: a taken port
     // is the documented `OfflineOutbox` transition, not a reason to refuse to start.
     let peer = peerpact_node::peer::server::spawn(Arc::clone(&shared)).await;
@@ -732,6 +814,7 @@ async fn serve(
         control = %control_addr,
         metrics = %metrics_addr,
         peer_port = ports.peer,
+        tunnel_ingress_port = resolved_ingress_port,
         transport = %shared
             .transport_state()
             .0
@@ -763,6 +846,18 @@ async fn serve(
         }
     });
 
+    let watchdog_node = Arc::clone(&shared);
+    let tunnel_watchdog = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(
+            peerpact_node::tunnel::TUNNEL_WATCHDOG_INTERVAL_MS,
+        ));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            watchdog_node.tunnel_manager().watchdog_tick().await;
+        }
+    });
+
     tokio::select! {
         outcome = &mut control => match outcome {
             Ok(Ok(())) => tracing::warn!("control surface stopped"),
@@ -774,11 +869,19 @@ async fn serve(
             Ok(Err(err)) => tracing::error!(%err, "metrics surface failed"),
             Err(err) => tracing::error!(%err, "metrics task panicked"),
         },
-        _ = tokio::signal::ctrl_c() => {
+        outcome = &mut tunnel_ingress => match outcome {
+            Ok(Ok(())) => tracing::warn!("tunnel ingress surface stopped"),
+            Ok(Err(err)) => tracing::error!(%err, "tunnel ingress surface failed"),
+            Err(err) => tracing::error!(%err, "tunnel ingress task panicked"),
+        },
+        _ = wait_for_shutdown_signal() => {
             tracing::info!("shutdown requested");
         }
     }
 
+    let _stopped = shared.tunnel_manager().disable().await;
+    tunnel_watchdog.abort();
+    tunnel_ingress.abort();
     maintenance.abort();
     control.abort();
     metrics.abort();
@@ -786,6 +889,37 @@ async fn serve(
         handle.abort();
     }
     Ok(())
+}
+
+/// Wait for `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM` so background children are cleanly torn down.
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if let Err(err) = res {
+                            tracing::debug!(%err, "ctrl_c listener exited");
+                        }
+                    }
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to install SIGTERM handler; falling back to ctrl_c");
+                if let Err(ctrl_err) = tokio::signal::ctrl_c().await {
+                    tracing::debug!(error = %ctrl_err, "ctrl_c listener exited");
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::debug!(%err, "ctrl_c listener exited");
+        }
+    }
 }
 
 /// Serve newline-delimited JSON-RPC 2.0 MCP messages on stdin/stdout.

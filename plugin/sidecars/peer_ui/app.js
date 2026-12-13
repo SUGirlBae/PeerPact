@@ -427,6 +427,55 @@
     return { headline, phase, progress_done, progress_total, counts: countMap, markers, attention, residual_risks, circuit_breaker_tripped, mention_edges: Array.isArray(deckOv?.mention_edges) ? deckOv.mention_edges : [] };
   }
 
+  const ALLOWED_AUTH_ROLES = new Set(['observer', 'collaborator', 'owner']);
+
+  function normalizeAuthRole(role) {
+    const clean = String(role || '').trim().toLowerCase();
+    return ALLOWED_AUTH_ROLES.has(clean) ? clean : 'observer';
+  }
+
+  function parseChangelogMarkdown(markdown) {
+    const text = String(markdown || '').trim();
+    if (!text) return [];
+    const releases = [];
+    let currentRelease = null;
+    let currentSection = null;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const relMatch = /^##\s+\[?([^\]\s]+)\]?(?:\s*[-–]\s*(.+))?$/.exec(line);
+      if (relMatch) {
+        currentRelease = { version: relMatch[1], date: (relMatch[2] || '').trim(), sections: [] };
+        releases.push(currentRelease);
+        currentSection = null;
+        continue;
+      }
+      const secMatch = /^###\s+(.+)$/.exec(line);
+      if (secMatch) {
+        if (!currentRelease) {
+          currentRelease = { version: 'Changelog', date: '', sections: [] };
+          releases.push(currentRelease);
+        }
+        currentSection = { title: secMatch[1].trim(), items: [] };
+        currentRelease.sections.push(currentSection);
+        continue;
+      }
+      const itemMatch = /^[-*]\s+(.+)$/.exec(line);
+      if (itemMatch) {
+        if (!currentRelease) {
+          currentRelease = { version: 'Changelog', date: '', sections: [] };
+          releases.push(currentRelease);
+        }
+        if (!currentSection) {
+          currentSection = { title: 'Changes', items: [] };
+          currentRelease.sections.push(currentSection);
+        }
+        currentSection.items.push(itemMatch[1].trim());
+      }
+    }
+    return releases;
+  }
+
   const logicApi = {
     canPauseTask,
     canResumeTask,
@@ -445,6 +494,8 @@
     extractTaskGateInfo,
     extractWorkflowOverview,
     classifyBoardMarkers,
+    normalizeAuthRole,
+    parseChangelogMarkdown,
   };
   if (typeof globalThis !== 'undefined') {
     globalThis.__PEER_UI_LOGIC__ = logicApi;
@@ -466,6 +517,10 @@
     projectFilter: '',
     deck: null,
     graph: null,
+    tunnel: null,
+    tunnelProvider: 'cloudflare',
+    tailscaleCheck: null,
+    versionInfo: null,
     pollTimer: 0,
     inFlight: false,
     toastTimer: 0,
@@ -1122,7 +1177,24 @@
     renderWorkflowsAndGoals(deck);
     renderPeersAndLeases(deck);
     renderBoardAndAudit(deck);
+    syncNodeProfileInputs(deck);
+    if (graphSnapshot?.tunnel || deck?.tunnel) {
+      renderTunnelCard(graphSnapshot?.tunnel || deck?.tunnel);
+    }
     renderGraphTab(deck, graphSnapshot);
+  }
+
+  function syncNodeProfileInputs(deck) {
+    const local = deck?.local_node;
+    if (!local || typeof local !== 'object') return;
+    const modelEl = $('node-profile-model');
+    const provEl = $('node-profile-provider');
+    const adapEl = $('node-profile-adapter');
+    const focused = document.activeElement;
+    if (focused && (focused === modelEl || focused === provEl || focused === adapEl)) return;
+    if (modelEl && typeof local.ai_model === 'string' && !modelEl.value) modelEl.value = local.ai_model;
+    if (provEl && typeof local.ai_provider === 'string' && !provEl.value) provEl.value = local.ai_provider;
+    if (adapEl && typeof local.adapter === 'string' && !adapEl.value) adapEl.value = local.adapter;
   }
 
   function renderGraphTab(deck, graphSnapshot) {
@@ -1203,7 +1275,338 @@
         console.error('[peer_ui] graph refresh failed:', err);
       }
       void refreshDeck();
+    } else if (tabName === 'connect') {
+      void refreshTunnelStatus();
+    } else if (tabName === 'updates') {
+      void refreshVersionInfo(false);
     }
+  }
+
+  // ---- R2 + R4: Tunnel & Quick Connect (peerpact-auth) --------------------
+
+  async function copyTextWithFallback(text, label) {
+    const val = String(text || '');
+    if (!val) return;
+    try {
+      if (typeof navigator !== 'undefined' && navigator?.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(val);
+        showToast(`${label} copied to clipboard`);
+        return;
+      }
+    } catch {
+      // Fall through to manual copy guidance.
+    }
+    showToast(`Clipboard unavailable: select and copy ${label} manually`);
+  }
+
+  function setTunnelProviderView(provider) {
+    uiState.tunnelProvider = provider === 'tailscale' ? 'tailscale' : 'cloudflare';
+    $('tunnel-cf-panel')?.classList.toggle('hidden', uiState.tunnelProvider !== 'cloudflare');
+    $('tunnel-ts-panel')?.classList.toggle('hidden', uiState.tunnelProvider !== 'tailscale');
+    for (const btn of document.querySelectorAll('[data-tunnel-provider]')) {
+      const active = btn.getAttribute('data-tunnel-provider') === uiState.tunnelProvider;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  }
+
+  function syncCloudflareModeFields() {
+    const mode = $('tunnel-cf-mode')?.value || 'quick';
+    $('tunnel-cf-token-row')?.classList.toggle('hidden', mode !== 'named');
+  }
+
+  function renderTunnelCard(status) {
+    if (!status || typeof status !== 'object') return;
+    uiState.tunnel = status;
+    const pill = $('tunnel-status-pill');
+    const st = String(status.status || (status.enabled ? 'active' : 'stopped'));
+    if (pill) {
+      pill.textContent = st;
+      pill.className = `badge ${st === 'active' || status.healthy ? 'ok' : (st === 'error' ? 'error' : '')}`;
+    }
+
+    const effective = String(status.effective_url || status.public_url || status.static_url || '').trim();
+    const isTunnelActive = Boolean(status.enabled && (st === 'active' || st === 'degraded') && effective);
+    const urlEl = $('tunnel-effective-url');
+    if (urlEl) urlEl.textContent = effective || 'Not active';
+    const copyBtn = $('tunnel-copy-url-btn');
+    if (copyBtn) copyBtn.disabled = !effective;
+
+    const meta = $('tunnel-meta');
+    if (meta) {
+      const items = [];
+      if (status.provider) items.push(el('span', 'badge', `provider:${status.provider}`));
+      if (status.mode) items.push(el('span', 'badge', `mode:${status.mode}`));
+      if (status.tailscale_mode) items.push(el('span', 'badge', `ts:${status.tailscale_mode}`));
+      if (status.ingress_port) items.push(el('span', 'mono', `ingress:127.0.0.1:${status.ingress_port}`));
+      if (status.has_token) items.push(el('span', 'badge', 'token:saved'));
+      if (status.pid) items.push(el('span', 'mono', `pid:${status.pid}`));
+      meta.replaceChildren(...items);
+    }
+
+    const errBanner = $('tunnel-error-banner');
+    if (errBanner) {
+      if (status.last_error) {
+        errBanner.textContent = String(status.last_error);
+        errBanner.classList.remove('hidden');
+      } else {
+        errBanner.textContent = '';
+        errBanner.classList.add('hidden');
+      }
+    }
+
+    const tabBadge = $('connect-tunnel-badge');
+    if (tabBadge) {
+      tabBadge.classList.toggle('hidden', !isTunnelActive);
+      if (isTunnelActive) tabBadge.textContent = status.provider === 'tailscale' ? 'ts' : 'cf';
+    }
+
+    const exportBadge = $('auth-export-tunnel-badge');
+    if (exportBadge) {
+      if (isTunnelActive) {
+        exportBadge.textContent = `Will embed active tunnel URL: ${effective}`;
+        exportBadge.className = 'badge ok';
+        exportBadge.dataset.source = 'tunnel';
+      } else if (exportBadge.dataset.source !== 'export-relay') {
+        exportBadge.textContent = '';
+        exportBadge.className = 'badge hidden';
+        delete exportBadge.dataset.source;
+      }
+    }
+  }
+
+  function renderTailscaleCheck(info) {
+    const box = $('tunnel-ts-info');
+    if (!box || !info || typeof info !== 'object') return;
+    uiState.tailscaleCheck = info;
+    const frag = document.createDocumentFragment();
+    const pills = el('div', 'pill-row');
+    pills.appendChild(el('span', `badge ${info.installed ? 'ok' : 'error'}`, info.installed ? 'installed' : 'not installed'));
+    pills.appendChild(el('span', `badge ${info.running ? 'ok' : 'warning'}`, info.running ? 'running' : 'stopped'));
+    pills.appendChild(el('span', `badge ${info.logged_in ? 'ok' : 'warning'}`, info.logged_in ? 'logged in' : 'logged out'));
+    if (info.funnel_ready) pills.appendChild(el('span', 'badge ok', 'funnel ready'));
+    if (info.backend_state) pills.appendChild(el('span', 'badge', `state:${info.backend_state}`));
+    frag.appendChild(pills);
+
+    const details = [];
+    if (info.dns_name) details.push(`DNS: ${info.dns_name}`);
+    if (info.public_url) details.push(`URL: ${info.public_url}`);
+    if (info.last_error) details.push(`Note: ${info.last_error}`);
+    if (details.length > 0) frag.appendChild(el('div', 'card-meta mono', details.join(' · ')));
+
+    if (info.auth_url && /^https?:\/\//i.test(String(info.auth_url))) {
+      const linkRow = el('div', 'card-meta');
+      linkRow.appendChild(el('span', '', 'Login URL: '));
+      const a = el('a', 'mono', info.auth_url);
+      a.href = String(info.auth_url);
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      linkRow.appendChild(a);
+      frag.appendChild(linkRow);
+    }
+    box.replaceChildren(frag);
+  }
+
+  async function refreshTunnelStatus() {
+    try {
+      const reply = await apiGet('/api/tunnel/status');
+      if (!reply.ok) return;
+      const status = unwrapDeck(reply.body);
+      if (status) renderTunnelCard(status);
+    } catch {
+      // Ignore silent background tunnel poll errors when offline or unconfigured.
+    }
+  }
+
+  // ---- R5: Version & Update Management ------------------------------------
+
+  function renderInlineCodeNodes(container, text) {
+    const raw = String(text || '');
+    const parts = raw.split(/(`[^`]+`)/g);
+    for (const part of parts) {
+      if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
+        container.appendChild(el('code', '', part.slice(1, -1)));
+      } else if (part) {
+        container.appendChild(document.createTextNode(part));
+      }
+    }
+    return container;
+  }
+
+  function renderChangelog(info) {
+    const viewer = $('changelog-viewer');
+    if (!viewer) return;
+    let releases = [];
+    if (Array.isArray(info?.changelog) && info.changelog.length > 0) {
+      releases = info.changelog;
+    } else if (typeof info?.changelog === 'string' && info.changelog.trim()) {
+      releases = parseChangelogMarkdown(info.changelog);
+    } else if (typeof info?.changelog_md === 'string' && info.changelog_md.trim()) {
+      releases = parseChangelogMarkdown(info.changelog_md);
+    } else if (Array.isArray(info?.local_changelog) && info.local_changelog.length > 0) {
+      releases = info.local_changelog;
+    } else if (typeof info?.local_changelog === 'string' && info.local_changelog.trim()) {
+      releases = parseChangelogMarkdown(info.local_changelog);
+    }
+
+    if (releases.length === 0) {
+      renderEmpty(viewer, 'No changelog entries available.');
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const rel of releases) {
+      const heading = rel.date ? `${rel.version || 'Release'} — ${rel.date}` : String(rel.version || 'Release');
+      frag.appendChild(el('h4', '', heading));
+      for (const sec of Array.isArray(rel.sections) ? rel.sections : []) {
+        const secTitle = String(sec?.title || sec?.heading || '').trim();
+        if (secTitle) frag.appendChild(el('div', 'field-label', secTitle));
+        const ul = el('ul');
+        for (const item of Array.isArray(sec?.items) ? sec.items : []) {
+          const li = el('li');
+          renderInlineCodeNodes(li, item);
+          ul.appendChild(li);
+        }
+        frag.appendChild(ul);
+      }
+      if (!Array.isArray(rel.sections) && Array.isArray(rel.items)) {
+        const ul = el('ul');
+        for (const item of rel.items) {
+          const li = el('li');
+          renderInlineCodeNodes(li, item);
+          ul.appendChild(li);
+        }
+        frag.appendChild(ul);
+      }
+    }
+    viewer.replaceChildren(frag);
+  }
+
+  function renderVersionInfo(info) {
+    if (!info || typeof info !== 'object') return;
+    uiState.versionInfo = info;
+    const hasUpdate = Boolean(info.has_update);
+    const badge = $('updates-badge');
+    if (badge) {
+      badge.classList.toggle('hidden', !hasUpdate);
+      if (hasUpdate) badge.textContent = '1';
+    }
+
+    if ($('ver-current')) $('ver-current').textContent = String(info.current_version || '---');
+    if ($('ver-latest')) $('ver-latest').textContent = String(info.latest_version || info.current_version || '---');
+    if ($('ver-checked-at')) {
+      $('ver-checked-at').textContent = info.checked_at_ms ? new Date(Number(info.checked_at_ms)).toLocaleString() : 'just now';
+    }
+
+    const pill = $('ver-status-pill');
+    if (pill) {
+      if (hasUpdate) {
+        pill.textContent = 'Update available';
+        pill.className = 'badge warning';
+      } else if (info.offline) {
+        pill.textContent = 'Offline (local)';
+        pill.className = 'badge';
+      } else {
+        pill.textContent = 'Up to date';
+        pill.className = 'badge ok';
+      }
+    }
+
+    const relBox = $('ver-release-link');
+    if (relBox) {
+      if (info.release_url && /^https?:\/\//i.test(String(info.release_url))) {
+        const a = el('a', 'mono', info.release_url);
+        a.href = String(info.release_url);
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        relBox.replaceChildren(a);
+      } else {
+        relBox.textContent = String(info.source || 'local');
+      }
+    }
+
+    const errBanner = $('ver-error-banner');
+    if (errBanner) {
+      if (info.error) {
+        errBanner.textContent = String(info.error);
+        errBanner.classList.remove('hidden');
+      } else {
+        errBanner.textContent = '';
+        errBanner.classList.add('hidden');
+      }
+    }
+
+    renderChangelog(info);
+  }
+
+  async function refreshVersionInfo(forceCheck = false) {
+    try {
+      const reply = forceCheck
+        ? await apiPost('/api/actions/version-check', {})
+        : await apiGet('/api/version');
+      if (!reply.ok) {
+        if (forceCheck) showToast(`Version check failed: ${formatErrorReply(reply)}`);
+        return;
+      }
+      const info = unwrapDeck(reply.body);
+      if (info) renderVersionInfo(info);
+    } catch {
+      if (forceCheck) showToast('Version check failed');
+    }
+  }
+
+  function renderUpdateLog(result) {
+    const logHost = $('update-result-log');
+    if (!logHost) return;
+    const data = unwrapDeck(result) || {};
+    const entry = el('div', 'update-log-entry');
+    const mode = String(data.mode || 'incremental');
+    const dryRun = Boolean(data.dry_run);
+    const updated = Array.isArray(data.files_updated)
+      ? data.files_updated
+      : (Array.isArray(data.updated_files)
+        ? data.updated_files
+        : (Array.isArray(data.copied_files) ? data.copied_files : []));
+    const unchanged = Array.isArray(data.files_unchanged) ? data.files_unchanged : [];
+    const removed = Array.isArray(data.files_removed)
+      ? data.files_removed
+      : (Array.isArray(data.removed_files) ? data.removed_files : []);
+    const updatedCount = Number.isFinite(Number(data.updated_count)) ? Number(data.updated_count) : updated.length;
+    const removedCount = Number.isFinite(Number(data.removed_count)) ? Number(data.removed_count) : removed.length;
+
+    const header = el('strong', '', `${dryRun ? '[Dry Run] ' : ''}Update (${mode}) completed`);
+    entry.appendChild(header);
+    const summaryParts = [];
+    if (data.target_dir) summaryParts.push(`target: ${data.target_dir}`);
+    summaryParts.push(`updated: ${updatedCount}`);
+    if (Array.isArray(data.files_unchanged)) summaryParts.push(`unchanged: ${unchanged.length}`);
+    summaryParts.push(`removed: ${removedCount}`);
+    if (Number.isFinite(Number(data.total_files))) summaryParts.push(`total: ${Number(data.total_files)}`);
+    entry.appendChild(el('div', 'card-meta mono', summaryParts.join(' · ')));
+
+    const steps = Array.isArray(data.steps) && data.steps.length > 0
+      ? data.steps.map((s) => String(s))
+      : (() => {
+          const out = [];
+          const verbUpdate = dryRun ? 'Would update' : 'Updated';
+          const verbRemove = dryRun ? 'Would remove' : 'Removed';
+          for (const rel of removed.slice(0, 15)) out.push(`${verbRemove}: ${rel}`);
+          if (removed.length > 15) out.push(`...and ${removed.length - 15} more removed`);
+          for (const rel of updated.slice(0, 15)) out.push(`${verbUpdate}: ${rel}`);
+          if (updated.length > 15) out.push(`...and ${updated.length - 15} more updated`);
+          if (out.length === 0) out.push(`No file changes required (${unchanged.length} unchanged)`);
+          return out;
+        })();
+
+    if (steps.length > 0) {
+      const ul = el('ul', 'gate-findings');
+      for (const s of steps) ul.appendChild(el('li', 'mono', s));
+      entry.appendChild(ul);
+    }
+    if (data.restart_required || data.restart_guidance) {
+      entry.appendChild(el('div', 'card-body', String(data.restart_guidance || 'Restart sidecar / reload Antigravity plugin if sidecar scripts changed.')));
+    }
+    logHost.replaceChildren(entry);
   }
 
   for (const btn of document.querySelectorAll('.tab')) {
@@ -1309,6 +1712,215 @@
     await refreshDeck();
   });
 
+  $('node-profile-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const ai_model = $('node-profile-model')?.value.trim() || '';
+    const ai_provider = $('node-profile-provider')?.value.trim() || '';
+    const adapter = $('node-profile-adapter')?.value.trim() || '';
+    if (!ai_model) {
+      showToast('Enter an AI model name');
+      return;
+    }
+    const btn = $('node-profile-save');
+    if (btn) btn.disabled = true;
+    const payload = { ai_model };
+    if (ai_provider) payload.ai_provider = ai_provider;
+    if (adapter) payload.adapter = adapter;
+    const res = await apiPost('/api/actions/node-profile', payload);
+    if (btn) btn.disabled = false;
+    if (!res.ok) {
+      showToast(`Model update failed: ${formatErrorReply(res)}`);
+      return;
+    }
+    showToast(`Local AI model set to ${ai_model}`);
+    await refreshDeck();
+  });
+
+  for (const btn of document.querySelectorAll('[data-tunnel-provider]')) {
+    btn.addEventListener('click', () => setTunnelProviderView(btn.getAttribute('data-tunnel-provider')));
+  }
+
+  $('tunnel-cf-mode')?.addEventListener('change', () => syncCloudflareModeFields());
+
+  $('tunnel-copy-url-btn')?.addEventListener('click', () => {
+    const url = $('tunnel-effective-url')?.textContent || '';
+    if (url && url !== 'Not active') void copyTextWithFallback(url, 'Tunnel URL');
+  });
+
+  $('tunnel-cf-panel')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const mode = $('tunnel-cf-mode')?.value || 'quick';
+    const static_url = $('tunnel-cf-static-url')?.value.trim() || '';
+    const token = $('tunnel-cf-token')?.value.trim() || '';
+    const auto_restart = Boolean($('tunnel-cf-autorestart')?.checked);
+    const payload = { mode, auto_restart };
+    if (static_url) payload.static_url = static_url;
+    if (token) payload.token = token;
+    const btn = $('tunnel-cf-start-btn');
+    if (btn) btn.disabled = true;
+    const res = await apiPost('/api/actions/tunnel-cloudflare', payload);
+    if (btn) btn.disabled = false;
+    if (!res.ok) {
+      showToast(`Cloudflare tunnel failed: ${formatErrorReply(res)}`);
+      return;
+    }
+    if ($('tunnel-cf-token')) $('tunnel-cf-token').value = '';
+    const status = unwrapDeck(res.body);
+    if (status) renderTunnelCard(status);
+    showToast('Cloudflare tunnel started');
+    await refreshDeck();
+  });
+
+  async function stopActiveTunnel() {
+    const res = await apiPost('/api/actions/tunnel-disable', {});
+    if (!res.ok) {
+      showToast(`Stop tunnel failed: ${formatErrorReply(res)}`);
+      return;
+    }
+    const status = unwrapDeck(res.body);
+    if (status) renderTunnelCard(status);
+    showToast('Tunnel stopped');
+    await refreshDeck();
+  }
+
+  $('tunnel-stop-btn')?.addEventListener('click', () => { void stopActiveTunnel(); });
+  $('tunnel-ts-stop-btn')?.addEventListener('click', () => { void stopActiveTunnel(); });
+
+  $('tunnel-ts-check-btn')?.addEventListener('click', async () => {
+    const btn = $('tunnel-ts-check-btn');
+    if (btn) btn.disabled = true;
+    const res = await apiGet('/api/tunnel/tailscale-check');
+    if (btn) btn.disabled = false;
+    if (!res.ok) {
+      showToast(`Tailscale check failed: ${formatErrorReply(res)}`);
+      return;
+    }
+    const info = unwrapDeck(res.body);
+    if (info) renderTailscaleCheck(info);
+  });
+
+  $('tunnel-ts-panel')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const tailscale_mode = $('tunnel-ts-mode')?.value || 'funnel';
+    const auto_restart = Boolean($('tunnel-ts-autorestart')?.checked);
+    const btn = $('tunnel-ts-start-btn');
+    if (btn) btn.disabled = true;
+    const res = await apiPost('/api/actions/tunnel-tailscale', { tailscale_mode, auto_restart });
+    if (btn) btn.disabled = false;
+    if (!res.ok) {
+      showToast(`Tailscale start failed: ${formatErrorReply(res)}`);
+      return;
+    }
+    const status = unwrapDeck(res.body);
+    if (status) renderTunnelCard(status);
+    showToast(`Tailscale ${tailscale_mode} started`);
+    await refreshDeck();
+  });
+
+  $('auth-export-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const format = $('auth-export-format')?.value || 'md';
+    const ttl_secs = Number($('auth-export-ttl')?.value || 86400);
+    const display_name = $('auth-export-name')?.value.trim() || '';
+    const endpoint = $('auth-export-endpoint')?.value.trim() || '';
+    const project_id = $('auth-export-project')?.value.trim() || '';
+    const payload = { format, ttl_secs };
+    if (display_name) payload.display_name = display_name;
+    if (endpoint) payload.endpoint = endpoint;
+    if (project_id) payload.project_id = project_id;
+    const btn = $('auth-export-btn');
+    if (btn) btn.disabled = true;
+    const res = await apiPost('/api/actions/auth-export', payload);
+    if (btn) btn.disabled = false;
+    if (!res.ok) {
+      showToast(`Export failed: ${formatErrorReply(res)}`);
+      return;
+    }
+    const data = unwrapDeck(res.body) || {};
+    const out = $('auth-export-output');
+    if (out) out.value = String(data.card_text || '');
+    const copyBtn = $('auth-export-copy-btn');
+    if (copyBtn) copyBtn.disabled = !out?.value;
+    const badge = $('auth-export-tunnel-badge');
+    if (badge && (data.tunnel_injected || data.relay_url)) {
+      badge.textContent = data.tunnel_injected
+        ? `Tunnel injected: ${data.relay_url || ''}`
+        : `Relay URL: ${data.relay_url}`;
+      badge.className = 'badge ok';
+      badge.dataset.source = data.tunnel_injected ? 'tunnel' : 'export-relay';
+    }
+    showToast('Signed peerpact-auth card generated');
+  });
+
+  $('auth-export-copy-btn')?.addEventListener('click', () => {
+    const val = $('auth-export-output')?.value || '';
+    if (val) void copyTextWithFallback(val, 'peerpact-auth card');
+  });
+
+  $('auth-import-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const content = $('auth-import-input')?.value.trim() || '';
+    if (!content) {
+      showToast('Paste a peerpact-auth card first');
+      return;
+    }
+    const role = normalizeAuthRole($('auth-import-role')?.value);
+    const accept_pair = Boolean($('auth-import-accept')?.checked);
+    const btn = $('auth-import-btn');
+    if (btn) btn.disabled = true;
+    const res = await apiPost('/api/actions/auth-import', { content, role, accept_pair });
+    if (btn) btn.disabled = false;
+    if (!res.ok) {
+      showToast(`Connect failed: ${formatErrorReply(res)}`);
+      return;
+    }
+    const data = unwrapDeck(res.body) || {};
+    const resultEl = $('auth-import-result');
+    if (resultEl) {
+      resultEl.className = 'confirm-box';
+      const summary = [
+        `Connected peer ${data.display_name || data.peer_fp || 'unknown'} (${data.peer_fp || ''})`,
+        `role: ${data.role || role}`,
+        data.relay_url ? `relay: ${data.relay_url}` : '',
+        data.endpoint ? `endpoint: ${data.endpoint}` : '',
+        data.pair_queued ? 'pair handshake queued' : 'pinned',
+      ].filter(Boolean).join(' · ');
+      resultEl.textContent = summary;
+    }
+    showToast('Peer card imported and pinned');
+    await refreshDeck();
+  });
+
+  $('ver-check-btn')?.addEventListener('click', () => {
+    void refreshVersionInfo(true);
+  });
+
+  $('update-mode-incremental')?.addEventListener('click', () => {
+    if ($('update-mode-incremental')) $('update-mode-incremental').checked = true;
+    if ($('update-mode-clean')) $('update-mode-clean').checked = false;
+  });
+  $('update-mode-clean')?.addEventListener('click', () => {
+    if ($('update-mode-clean')) $('update-mode-clean').checked = true;
+    if ($('update-mode-incremental')) $('update-mode-incremental').checked = false;
+  });
+
+  $('update-apply-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const mode = $('update-mode-clean')?.checked ? 'clean' : 'incremental';
+    const dry_run = Boolean($('update-dry-run')?.checked);
+    const btn = $('update-apply-btn');
+    if (btn) btn.disabled = true;
+    const res = await apiPost('/api/actions/update-apply', { mode, dry_run });
+    if (btn) btn.disabled = false;
+    if (!res.ok) {
+      showToast(`Update failed: ${formatErrorReply(res)}`);
+      return;
+    }
+    renderUpdateLog(res.body);
+    showToast(dry_run ? `Dry-run (${mode}) completed` : `Plugin update (${mode}) applied`);
+    void refreshVersionInfo(false);
+  });
+
   function schedulePoll() {
     clearTimeout(uiState.pollTimer);
     uiState.pollTimer = setTimeout(async () => {
@@ -1321,6 +1933,8 @@
     uiState.hive = globalThis.PeerHive.mount({ isActive: () => uiState.tab === 'graph' });
   }
 
+  syncCloudflareModeFields();
   void refreshDeck();
+  void refreshVersionInfo(false);
   schedulePoll();
 })();

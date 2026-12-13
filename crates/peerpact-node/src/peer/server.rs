@@ -453,7 +453,8 @@ impl FrameSink for DirectTcpSink {
 }
 
 /// Prefer [`DirectTcpSink`] when a peer endpoint is registered, falling back to
-/// [`RelayHttpSink`] if direct delivery is unavailable or unconfigured for `to`.
+/// per-peer `peer_relay.<fp>`, the configured default [`RelayHttpSink`], or the
+/// local embedded Peer-Ingress Relay when active.
 ///
 /// Failed direct deliveries are negative-cached per peer for `cooldown` (default
 /// 30 seconds) so subsequent frames route straight to the relay without paying
@@ -462,7 +463,14 @@ impl FrameSink for DirectTcpSink {
 #[derive(Debug)]
 pub struct CompositeSink {
     direct: Arc<DirectTcpSink>,
-    relay: RelayHttpSink,
+    default_relay: Option<RelayHttpSink>,
+    store: Option<peerpact_store::Store>,
+    local_fp: String,
+    signing_key: Option<[u8; 32]>,
+    local_tunnel_ingress_url: Option<Arc<std::sync::RwLock<Option<String>>>>,
+    dynamic_relays: std::sync::Mutex<HashMap<String, Arc<RelayHttpSink>>>,
+    peer_relay_cache: std::sync::Mutex<HashMap<String, String>>,
+    tunnel_routed_peers: std::sync::Mutex<std::collections::HashSet<String>>,
     cooldowns: std::sync::Mutex<HashMap<String, tokio::time::Instant>>,
     cooldown: std::time::Duration,
 }
@@ -481,11 +489,150 @@ impl CompositeSink {
         relay: RelayHttpSink,
         cooldown: std::time::Duration,
     ) -> Self {
+        let local_fp = relay.local_fp.clone();
+        let signing_key = relay.signing_key;
         Self {
             direct,
-            relay,
+            default_relay: Some(relay),
+            store: None,
+            local_fp,
+            signing_key,
+            local_tunnel_ingress_url: None,
+            dynamic_relays: std::sync::Mutex::new(HashMap::new()),
+            peer_relay_cache: std::sync::Mutex::new(HashMap::new()),
+            tunnel_routed_peers: std::sync::Mutex::new(std::collections::HashSet::new()),
             cooldowns: std::sync::Mutex::new(HashMap::new()),
             cooldown,
+        }
+    }
+
+    /// Construct a node-aware [`CompositeSink`] supporting dynamic per-peer
+    /// `peer_relay.<fp>` routing, optional default relay, and local embedded
+    /// Peer-Ingress Relay fallback for NAT-ed peers.
+    #[must_use]
+    pub fn for_node(
+        direct: Arc<DirectTcpSink>,
+        default_relay: Option<RelayHttpSink>,
+        node: &crate::tools::Node,
+    ) -> Self {
+        let mut initial_cache = HashMap::new();
+        for (fp, url) in node.all_peer_relay_entries() {
+            initial_cache.insert(fp, url);
+        }
+        Self {
+            direct,
+            default_relay,
+            store: Some(node.store.clone()),
+            local_fp: node.device_fp.clone(),
+            signing_key: Some(node.signing_secret_bytes()),
+            local_tunnel_ingress_url: Some(node.local_tunnel_ingress_url_arc()),
+            dynamic_relays: std::sync::Mutex::new(HashMap::new()),
+            peer_relay_cache: std::sync::Mutex::new(initial_cache),
+            tunnel_routed_peers: std::sync::Mutex::new(std::collections::HashSet::new()),
+            cooldowns: std::sync::Mutex::new(HashMap::new()),
+            cooldown: std::time::Duration::from_secs(30),
+        }
+    }
+
+    fn local_ingress_url(&self) -> Option<String> {
+        self.local_tunnel_ingress_url
+            .as_ref()
+            .and_then(|arc| arc.read().ok().and_then(|g| g.clone()))
+    }
+
+    fn get_or_create_dynamic_relay(
+        &self,
+        base_url: &str,
+        bearer_token: Option<String>,
+    ) -> Result<Arc<RelayHttpSink>, ErrorCode> {
+        let normalised = normalise_relay_url(base_url);
+        let cache_key = format!("{normalised}|{}", bearer_token.as_deref().unwrap_or(""));
+        if let Ok(guard) = self.dynamic_relays.lock() {
+            if let Some(existing) = guard.get(&cache_key) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let mut sink = RelayHttpSink::new(normalised, "default", self.local_fp.clone())
+            .map_err(ErrorCode::from)?;
+        if let Some(key) = self.signing_key {
+            sink = sink.with_signing_key(key);
+        }
+        if bearer_token.is_some() {
+            sink = sink.with_bearer_token(bearer_token);
+        }
+        let sink = Arc::new(sink);
+        if let Ok(mut guard) = self.dynamic_relays.lock() {
+            let entry = guard.entry(cache_key).or_insert_with(|| Arc::clone(&sink));
+            return Ok(Arc::clone(entry));
+        }
+        Ok(sink)
+    }
+
+    async fn resolve_peer_relay_url(&self, to: &str) -> Option<String> {
+        let key = to.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(ref store) = self.store {
+            let from_db = match store.get_local(&format!("peer_relay.{key}")).await {
+                Ok(Some(v)) => Some(v),
+                _ => store
+                    .get_local(&format!("peer_relay.{}", to.trim()))
+                    .await
+                    .ok()
+                    .flatten(),
+            };
+            if let Some(raw) = from_db {
+                let norm = normalise_relay_url(&raw);
+                if !norm.is_empty() {
+                    if let Ok(mut guard) = self.peer_relay_cache.lock() {
+                        guard.insert(key, norm.clone());
+                    }
+                    return Some(norm);
+                }
+            }
+        }
+        self.peer_relay_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).cloned())
+    }
+
+    fn cached_peer_relay_url(&self, to: &str) -> Option<String> {
+        let key = to.trim().to_ascii_lowercase();
+        self.peer_relay_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).cloned())
+    }
+
+    fn matches_default_relay(&self, url: &str) -> bool {
+        let norm = normalise_relay_url(url);
+        self.default_relay
+            .as_ref()
+            .is_some_and(|relay| normalise_relay_url(relay.base_url()) == norm)
+    }
+
+    fn is_tunnel_routed_peer(&self, key: &str) -> bool {
+        self.tunnel_routed_peers
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(key))
+    }
+
+    fn has_cached_relay_fallback(&self, to: &str, key: &str) -> bool {
+        self.default_relay.is_some()
+            || self.cached_peer_relay_url(to).is_some()
+            || self.is_tunnel_routed_peer(key)
+    }
+
+    fn record_direct_cooldown(&self, key: String) {
+        if let Ok(mut guard) = self.cooldowns.lock() {
+            let now = tokio::time::Instant::now();
+            if guard.len() > 256 {
+                guard.retain(|_, &mut until| until > now);
+            }
+            guard.insert(key, now + self.cooldown);
         }
     }
 }
@@ -522,7 +669,10 @@ impl FrameSink for CompositeSink {
                 false
             }
         };
-        if !in_cooldown && self.direct.has_endpoint(to) {
+        let mut direct_failed = false;
+        if !(in_cooldown && self.has_cached_relay_fallback(to, &key))
+            && self.direct.has_endpoint(to)
+        {
             match self.direct.submit_with_outcome(project_id, to, frame).await {
                 Ok(receipt) => return Ok(receipt),
                 Err(
@@ -531,17 +681,50 @@ impl FrameSink for CompositeSink {
                     return Err(err);
                 }
                 Err(_) => {
-                    if let Ok(mut guard) = self.cooldowns.lock() {
-                        let now = tokio::time::Instant::now();
-                        if guard.len() > 256 {
-                            guard.retain(|_, &mut until| until > now);
-                        }
-                        guard.insert(key, now + self.cooldown);
-                    }
+                    direct_failed = true;
                 }
             }
         }
-        self.relay.submit_with_outcome(project_id, to, frame).await
+
+        let fallback_res = if let Some(peer_relay_url) = self.resolve_peer_relay_url(to).await {
+            if self.matches_default_relay(&peer_relay_url) {
+                if let Some(ref relay) = self.default_relay {
+                    Some(relay.submit_with_outcome(project_id, to, frame).await)
+                } else {
+                    let sink = self.get_or_create_dynamic_relay(&peer_relay_url, None)?;
+                    Some(sink.submit_with_outcome(project_id, to, frame).await)
+                }
+            } else {
+                let sink = self.get_or_create_dynamic_relay(&peer_relay_url, None)?;
+                Some(sink.submit_with_outcome(project_id, to, frame).await)
+            }
+        } else if let Some(ref relay) = self.default_relay {
+            Some(relay.submit_with_outcome(project_id, to, frame).await)
+        } else if let Some(local_url) = self.local_ingress_url() {
+            let sink = self.get_or_create_dynamic_relay(&local_url, tunnel_ingress_token())?;
+            let res = sink.submit_with_outcome(project_id, to, frame).await;
+            if res.is_ok() {
+                if let Ok(mut set) = self.tunnel_routed_peers.lock() {
+                    set.insert(key.clone());
+                }
+            } else if let Ok(mut set) = self.tunnel_routed_peers.lock() {
+                set.remove(&key);
+            }
+            Some(res)
+        } else {
+            None
+        };
+
+        match fallback_res {
+            Some(Ok(receipt)) => {
+                if direct_failed {
+                    self.record_direct_cooldown(key);
+                }
+                Ok(receipt)
+            }
+            Some(Err(err)) => Err(err),
+            None => Err(ErrorCode::NotPaired),
+        }
     }
 
     fn is_opaque_relay_path(&self, to: &str) -> bool {
@@ -557,12 +740,36 @@ impl FrameSink for CompositeSink {
             .ok()
             .and_then(|guard| guard.get(&key).copied())
             .is_some_and(|until| now < until);
-        if !in_cooldown {
+        if !(in_cooldown && self.has_cached_relay_fallback(to, &key)) {
             if let Some(path) = self.direct.peer_transport_path(to) {
                 return Some(path);
             }
         }
-        self.relay.peer_transport_path(to)
+        if let Some(peer_url) = self.cached_peer_relay_url(to) {
+            if self.matches_default_relay(&peer_url) {
+                if let Some(ref relay) = self.default_relay {
+                    return relay.peer_transport_path(to);
+                }
+            }
+            if let Ok(sink) = self.get_or_create_dynamic_relay(&peer_url, None) {
+                return sink.peer_transport_path(to);
+            }
+            return Some("relay_ws_http");
+        }
+        if let Some(ref relay) = self.default_relay {
+            return relay.peer_transport_path(to);
+        }
+        if self.is_tunnel_routed_peer(&key) {
+            if let Some(local_url) = self.local_ingress_url() {
+                if let Ok(sink) =
+                    self.get_or_create_dynamic_relay(&local_url, tunnel_ingress_token())
+                {
+                    return sink.peer_transport_path(to);
+                }
+            }
+            return Some("relay_ws_http");
+        }
+        None
     }
 
     fn is_peer_circuit_open(&self, to: &str) -> bool {
@@ -574,10 +781,36 @@ impl FrameSink for CompositeSink {
             .ok()
             .and_then(|guard| guard.get(&key).copied())
             .is_some_and(|until| now < until);
-        if !in_cooldown && self.direct.has_endpoint(to) && !self.direct.is_peer_circuit_open(to) {
+        if !(in_cooldown && self.has_cached_relay_fallback(to, &key))
+            && self.direct.has_endpoint(to)
+            && !self.direct.is_peer_circuit_open(to)
+        {
             return false;
         }
-        self.relay.is_peer_circuit_open(to)
+        if let Some(peer_url) = self.cached_peer_relay_url(to) {
+            if self.matches_default_relay(&peer_url) {
+                if let Some(ref relay) = self.default_relay {
+                    return relay.is_peer_circuit_open(to);
+                }
+            }
+            if let Ok(sink) = self.get_or_create_dynamic_relay(&peer_url, None) {
+                return sink.is_peer_circuit_open(to);
+            }
+            return false;
+        }
+        if let Some(ref relay) = self.default_relay {
+            return relay.is_peer_circuit_open(to);
+        }
+        if self.is_tunnel_routed_peer(&key) {
+            if let Some(local_url) = self.local_ingress_url() {
+                if let Ok(sink) =
+                    self.get_or_create_dynamic_relay(&local_url, tunnel_ingress_token())
+                {
+                    return sink.is_peer_circuit_open(to);
+                }
+            }
+        }
+        false
     }
 
     async fn clear_peer_cooldown(&self, to: &str) {
@@ -586,7 +819,17 @@ impl FrameSink for CompositeSink {
             guard.remove(&key);
         }
         self.direct.clear_peer_cooldown(&key).await;
-        self.relay.clear_peer_cooldown(&key).await;
+        if let Some(ref relay) = self.default_relay {
+            relay.clear_peer_cooldown(&key).await;
+        }
+        let dyn_sinks: Vec<Arc<RelayHttpSink>> = self
+            .dynamic_relays
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        for sink in dyn_sinks {
+            sink.clear_peer_cooldown(&key).await;
+        }
     }
 }
 
@@ -631,16 +874,17 @@ async fn serve_direct_outbox_retry(node: SharedNode) {
     }
 }
 
-/// Start the peer listener and, when `PEERPACT_RELAY_URL` is set, the relay client.
+/// Start the peer listener, dynamic per-peer / embedded tunnel relay clients,
+/// and (when `PEERPACT_RELAY_URL` is set) the shared relay client.
 ///
-/// Restores persisted peer sessions and direct-TCP endpoints from `local_device`
-/// on startup. Returns the state it reached rather than an error: a node with a
-/// taken peer port is still a working node, and reporting the failure as a
-/// shutdown would make the container fail its first healthcheck for no reason.
+/// Always installs a [`CompositeSink`] on `node` so direct TCP, per-peer
+/// `peer_relay.<fp>`, optional `PEERPACT_RELAY_URL`, and embedded tunnel ingress
+/// fallback work seamlessly across restarts.
 pub async fn spawn(node: SharedNode) -> PeerHandles {
     if let Err(code) = node.restore_persisted_sessions().await {
         tracing::warn!(code = code.as_str(), "could not restore persisted sessions");
     }
+    node.restore_persisted_relay_state().await;
     let direct_sink = node.direct_sink();
     if let Err(code) = node.register_persisted_endpoints(&direct_sink).await {
         tracing::warn!(
@@ -669,15 +913,15 @@ pub async fn spawn(node: SharedNode) -> PeerHandles {
         }
     }
 
+    let mut default_relay = None;
     if let Some(base_url) = relay_url() {
         match RelayHttpSink::new(base_url.clone(), "default", node.device_fp.clone()) {
             Ok(relay_sink) => {
-                let relay_sink = relay_sink
-                    .with_signing_key(node.signing_secret_bytes())
-                    .with_bearer_token(relay_token());
-                let sink: Arc<dyn FrameSink> =
-                    Arc::new(CompositeSink::new(Arc::clone(&direct_sink), relay_sink));
-                node.set_sink(Arc::clone(&sink));
+                default_relay = Some(
+                    relay_sink
+                        .with_signing_key(node.signing_secret_bytes())
+                        .with_bearer_token(relay_token()),
+                );
                 tasks.push(tokio::spawn(serve_relay_client(
                     Arc::clone(&node),
                     base_url,
@@ -689,12 +933,21 @@ pub async fn spawn(node: SharedNode) -> PeerHandles {
             }
         }
     } else {
-        if node.sink().is_none() {
-            let sink: Arc<dyn FrameSink> = direct_sink;
-            node.set_sink(sink);
-        }
         tasks.push(tokio::spawn(serve_direct_outbox_retry(Arc::clone(&node))));
     }
+
+    if node.sink().is_none() {
+        let sink: Arc<dyn FrameSink> = Arc::new(CompositeSink::for_node(
+            Arc::clone(&direct_sink),
+            default_relay,
+            &node,
+        ));
+        node.set_sink(sink);
+    }
+
+    tasks.push(tokio::spawn(serve_dynamic_tunnel_and_peer_relays(
+        Arc::clone(&node),
+    )));
 
     node.set_listening(listener_bound);
     node.set_transport_state(state);
@@ -718,6 +971,15 @@ pub fn relay_url() -> Option<String> {
 #[must_use]
 fn relay_token() -> Option<String> {
     std::env::var("PEERPACT_RELAY_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Read `PEERPACT_TUNNEL_INGRESS_TOKEN`, treating an empty value as unset.
+#[must_use]
+pub fn tunnel_ingress_token() -> Option<String> {
+    std::env::var("PEERPACT_TUNNEL_INGRESS_TOKEN")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -919,9 +1181,9 @@ async fn apply_relay_inbound(
     }
 }
 
-struct TaskAbortGuard(HashMap<String, tokio::task::JoinHandle<()>>);
+struct TaskAbortGuard<K: Eq + std::hash::Hash>(HashMap<K, tokio::task::JoinHandle<()>>);
 
-impl Drop for TaskAbortGuard {
+impl<K: Eq + std::hash::Hash> Drop for TaskAbortGuard<K> {
     fn drop(&mut self) {
         for (_, handle) in self.0.drain() {
             handle.abort();
@@ -930,6 +1192,16 @@ impl Drop for TaskAbortGuard {
 }
 
 async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_id: String) {
+    serve_project_relay_inbox_with_opts(node, base_url, project_id, relay_token(), true).await;
+}
+
+async fn serve_project_relay_inbox_with_opts(
+    node: SharedNode,
+    base_url: String,
+    project_id: String,
+    bearer_token: Option<String>,
+    update_global_transport_state: bool,
+) {
     let normalised = normalise_relay_url(&base_url);
     let transport = match RelayHttpWsTransport::new(
         normalised,
@@ -939,7 +1211,7 @@ async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_i
     ) {
         Ok(transport) => transport
             .with_signing_key(node.signing_secret_bytes())
-            .with_bearer_token(relay_token()),
+            .with_bearer_token(bearer_token),
         Err(err) => {
             tracing::warn!(project = %project_id, error = %err, "relay client could not be built");
             return;
@@ -959,7 +1231,9 @@ async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_i
         ws_stream = transport.connect_ws().await.ok();
         if ws_stream.is_some() {
             healthy = true;
-            node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
+            if update_global_transport_state {
+                node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
+            }
             tracing::info!(project = %project_id, "relay websocket push connected");
             if let Ok(frames) = transport.drain().await {
                 let mut max_seq = 0u64;
@@ -984,7 +1258,9 @@ async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_i
             }
             if healthy {
                 healthy = false;
-                node.set_transport_state(TransportState::OfflineOutbox);
+                if update_global_transport_state {
+                    node.set_transport_state(TransportState::OfflineOutbox);
+                }
             }
             tokio::time::sleep(peerpact_transport::wire::DRAIN_POLL_INTERVAL).await;
             continue;
@@ -1000,7 +1276,11 @@ async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_i
                 ws_stream = transport.connect_ws().await.ok();
                 if ws_stream.is_some() {
                     healthy = true;
-                    node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
+                    if update_global_transport_state {
+                        node.set_transport_state(TransportState::from_kind(
+                            TransportKind::RelayWsHttp,
+                        ));
+                    }
                     tracing::info!(project = %project_id, "relay websocket push connected");
                     if let Ok(frames) = transport.drain().await {
                         let mut max_seq = 0u64;
@@ -1055,7 +1335,11 @@ async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_i
             Ok(frames) => {
                 if !healthy {
                     healthy = true;
-                    node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
+                    if update_global_transport_state {
+                        node.set_transport_state(TransportState::from_kind(
+                            TransportKind::RelayWsHttp,
+                        ));
+                    }
                     tracing::info!(project = %project_id, "relay reachable");
                 }
                 let mut max_seq = 0u64;
@@ -1081,7 +1365,9 @@ async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_i
             Err(code) => {
                 if healthy {
                     healthy = false;
-                    node.set_transport_state(TransportState::OfflineOutbox);
+                    if update_global_transport_state {
+                        node.set_transport_state(TransportState::OfflineOutbox);
+                    }
                     tracing::warn!(project = %project_id, code = code.as_str(), "relay unreachable; queueing");
                 }
                 if code == ErrorCode::NotPaired {
@@ -1093,6 +1379,84 @@ async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_i
     }
 }
 
+/// Background client manager for the embedded loopback Peer-Ingress Relay and
+/// any per-peer `peer_relay.<fp>` URLs imported from `peerpact-auth` cards.
+pub async fn serve_dynamic_tunnel_and_peer_relays(node: SharedNode) {
+    let mut tasks = TaskAbortGuard::<(String, String)>(HashMap::new());
+    let mut notify_rx = node.subscribe_relay_projects();
+    let mut poll_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let global_relay = relay_url().map(|u| normalise_relay_url(&u));
+
+    loop {
+        drop(notify_rx.borrow_and_update());
+        let projects = node.active_relay_projects();
+        let mut desired: HashMap<(String, String), Option<String>> = HashMap::new();
+
+        if let Some(ingress_url) = node.tunnel_manager().local_ingress_url() {
+            let norm = normalise_relay_url(&ingress_url);
+            let token = tunnel_ingress_token();
+            for pid in &projects {
+                desired.insert((norm.clone(), pid.clone()), token.clone());
+            }
+        }
+
+        let peer_entries = node.all_peer_relay_entries();
+        if !peer_entries.is_empty() {
+            let sessions = node.established_sessions_summary();
+            let mut peer_projects: HashMap<String, Vec<String>> = HashMap::new();
+            for (fp, pid) in sessions {
+                peer_projects
+                    .entry(fp.trim().to_ascii_lowercase())
+                    .or_default()
+                    .push(pid);
+            }
+            for (fp_low, raw_url) in peer_entries {
+                let norm = normalise_relay_url(&raw_url);
+                if norm.is_empty() || global_relay.as_deref() == Some(norm.as_str()) {
+                    continue;
+                }
+                if let Some(pids) = peer_projects.get(&fp_low) {
+                    for pid in pids {
+                        desired.entry((norm.clone(), pid.clone())).or_insert(None);
+                    }
+                }
+                for pid in &projects {
+                    desired.entry((norm.clone(), pid.clone())).or_insert(None);
+                }
+            }
+        }
+
+        tasks.0.retain(|key, handle| {
+            let keep = desired.contains_key(key);
+            if !keep {
+                handle.abort();
+            }
+            keep
+        });
+
+        for ((url, pid), bearer) in desired {
+            tasks
+                .0
+                .entry((url.clone(), pid.clone()))
+                .or_insert_with(|| {
+                    tokio::spawn(serve_project_relay_inbox_with_opts(
+                        Arc::clone(&node),
+                        url,
+                        pid,
+                        bearer,
+                        false,
+                    ))
+                });
+        }
+
+        tokio::select! {
+            _changed = notify_rx.changed() => {}
+            _ = poll_tick.tick() => {}
+        }
+    }
+}
+
 /// Receive frames addressed to this node via `/v1/relay/ws` push (`ws://`),
 /// falling back to `reqwest` HTTPS/HTTP `drain` polling when WebSocket is
 /// unavailable or requires TLS, across all active project scopes and pairing
@@ -1101,12 +1465,13 @@ async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_i
 /// A poll failure is logged once per state change, not once per interval: a relay
 /// that is down for an hour must not fill the operator's disk with the same line.
 pub async fn serve_relay_client(node: SharedNode, base_url: String) {
-    let mut project_tasks = TaskAbortGuard(HashMap::new());
-    let notify = node.relay_projects_notify();
+    let mut project_tasks = TaskAbortGuard::<String>(HashMap::new());
+    let mut notify_rx = node.subscribe_relay_projects();
     let mut flush_tick = tokio::time::interval(FLUSH_RETRY_INTERVAL);
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        drop(notify_rx.borrow_and_update());
         let active = node.active_relay_projects();
         let active_set: std::collections::HashSet<&str> =
             active.iter().map(String::as_str).collect();
@@ -1128,7 +1493,7 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
         }
 
         tokio::select! {
-            () = notify.notified() => {}
+            _changed = notify_rx.changed() => {}
             _ = flush_tick.tick() => {
                 if !node.kill_switch.is_engaged() {
                     let _flushed = node.flush_outbox().await;

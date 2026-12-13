@@ -515,7 +515,7 @@ struct PeerCell {
     /// The sequence counter for outbound frames.
     frame_seq: AtomicU64,
     /// Wakeup signal when active pairing/project scopes change for the relay client.
-    relay_projects_notify: Arc<tokio::sync::Notify>,
+    relay_projects_tx: tokio::sync::watch::Sender<u64>,
     /// Per-peer 1 Hz outbox retry cooldown deadlines (epoch ms), keyed by lowercase fp.
     outbox_retry_until_ms: Mutex<HashMap<String, i64>>,
     /// Reset SQLite `next_attempt_at` backoff on the next flush after `set_sink`.
@@ -551,6 +551,12 @@ struct PeerCell {
     next_hello_waiter_id: AtomicU64,
     /// Monotonic identifier assigned to each `PreviousSession` entry.
     next_prev_session_id: AtomicU64,
+    /// Additional project IDs persisted or exported/imported that relay clients should track.
+    extra_relay_projects: Mutex<HashSet<String>>,
+    /// Cached per-peer relay URLs (`fp_lower -> relay_url`) synced with `peer_relay.*` KV rows.
+    peer_relay_urls: Mutex<HashMap<String, String>>,
+    /// Loopback URL (`http://127.0.0.1:<port>`) of the embedded Peer-Ingress Relay when bound.
+    local_tunnel_ingress_url: Arc<RwLock<Option<String>>>,
     /// Deterministic test barrier parked right after Phase 2 `UPDATE outbox` in `promote_next_candidate_for_hello`.
     #[cfg(test)]
     test_promote_phase2_barrier: Mutex<
@@ -570,7 +576,7 @@ impl Default for PeerCell {
             transport: Mutex::new((TransportState::OfflineOutbox, None)),
             listening: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
-            relay_projects_notify: Arc::new(tokio::sync::Notify::new()),
+            relay_projects_tx: tokio::sync::watch::channel(0u64).0,
             outbox_retry_until_ms: Mutex::new(HashMap::new()),
             outbox_reset_backoff: AtomicBool::new(false),
             outbox_flush_lock: tokio::sync::Mutex::new(()),
@@ -588,6 +594,9 @@ impl Default for PeerCell {
             hello_relay_attempts: Mutex::new(HashMap::new()),
             next_hello_waiter_id: AtomicU64::new(0),
             next_prev_session_id: AtomicU64::new(0),
+            extra_relay_projects: Mutex::new(HashSet::new()),
+            peer_relay_urls: Mutex::new(HashMap::new()),
+            local_tunnel_ingress_url: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             test_promote_phase2_barrier: Mutex::new(None),
         }
@@ -627,6 +636,10 @@ pub struct Node {
     last_doctor: Arc<Mutex<Option<DoctorReport>>>,
     /// How many telemetry events have been accepted, for diagnostics.
     telemetry_count: Arc<AtomicU64>,
+    /// External tunnel publishing manager (`cloudflared` + Tailscale).
+    tunnel: Arc<crate::tunnel::TunnelManager>,
+    /// Cached version & changelog checker.
+    version_checker: Arc<crate::version_check::VersionChecker>,
 }
 
 impl Node {
@@ -689,6 +702,15 @@ impl Node {
         workspace_root: Option<PathBuf>,
         blob_root: PathBuf,
     ) -> Result<Self, StoreError> {
+        let data_dir = blob_root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| blob_root.clone(), Path::to_path_buf);
+        let tunnel = Arc::new(crate::tunnel::TunnelManager::new(
+            store.clone(),
+            ports.clone(),
+            data_dir,
+        ));
         let blobs = BlobStore::open(&blob_root).map_err(StoreError::Protocol)?;
         Ok(Self {
             store,
@@ -704,7 +726,137 @@ impl Node {
             plans: Arc::new(Mutex::new(HashMap::new())),
             last_doctor: Arc::new(Mutex::new(None)),
             telemetry_count: Arc::new(AtomicU64::new(0)),
+            tunnel,
+            version_checker: Arc::new(crate::version_check::VersionChecker::new()),
         })
+    }
+
+    /// Return this node's external tunnel manager.
+    #[must_use]
+    pub fn tunnel_manager(&self) -> Arc<crate::tunnel::TunnelManager> {
+        Arc::clone(&self.tunnel)
+    }
+
+    /// Return this node's cached version & changelog checker.
+    #[must_use]
+    pub fn version_checker(&self) -> Arc<crate::version_check::VersionChecker> {
+        Arc::clone(&self.version_checker)
+    }
+
+    /// Record the post-bind loopback Peer-Ingress Relay port and expose its URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::tunnel::TunnelError::PortRejected`] when `port` is invalid.
+    pub fn set_tunnel_ingress_port(&self, port: u16) -> Result<(), crate::tunnel::TunnelError> {
+        self.tunnel.set_ingress_port(port)?;
+        if let Ok(mut guard) = self.peer.local_tunnel_ingress_url.write() {
+            *guard = Some(format!("http://127.0.0.1:{port}"));
+        }
+        Ok(())
+    }
+
+    /// Shared handle to the embedded tunnel ingress loopback URL (`http://127.0.0.1:<port>`).
+    #[must_use]
+    pub fn local_tunnel_ingress_url_arc(&self) -> Arc<RwLock<Option<String>>> {
+        Arc::clone(&self.peer.local_tunnel_ingress_url)
+    }
+
+    /// Return the active external tunnel URL when enabled and healthy/active.
+    #[must_use]
+    pub fn active_tunnel_effective_url(&self) -> Option<String> {
+        self.tunnel.active_effective_url()
+    }
+
+    /// Record a project identifier so relay clients subscribe to it immediately.
+    pub fn record_relay_project(&self, project_id: &str) {
+        let trimmed = project_id.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut guard) = self.peer.extra_relay_projects.lock() {
+                guard.insert(trimmed.to_owned());
+            }
+        }
+    }
+
+    /// Cache a peer's explicit relay URL (`peer_relay.<fp>`) in memory.
+    pub fn register_peer_relay(&self, peer_fp: &str, relay_url: &str) {
+        let fp_low = peer_fp.trim().to_ascii_lowercase();
+        let url_trimmed = crate::peer::server::normalise_relay_url(relay_url);
+        if !fp_low.is_empty() && !url_trimmed.is_empty() {
+            if let Ok(mut guard) = self.peer.peer_relay_urls.lock() {
+                guard.insert(fp_low, url_trimmed);
+            }
+        }
+    }
+
+    /// Look up a cached per-peer relay URL.
+    #[must_use]
+    pub fn peer_relay_url_cached(&self, peer_fp: &str) -> Option<String> {
+        let fp_low = peer_fp.trim().to_ascii_lowercase();
+        self.peer
+            .peer_relay_urls
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&fp_low).cloned())
+    }
+
+    /// Return all cached `(peer_fp_lower, relay_url)` mappings.
+    #[must_use]
+    pub fn all_peer_relay_entries(&self) -> Vec<(String, String)> {
+        self.peer
+            .peer_relay_urls
+            .lock()
+            .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    /// Load persisted `projects` and `peer_relay.*` mappings from SQLite into memory.
+    pub async fn restore_persisted_relay_state(&self) {
+        use sqlx::Row;
+        if let Ok(rows) = sqlx::query("SELECT project_id FROM projects")
+            .fetch_all(self.store.pool())
+            .await
+        {
+            for row in rows {
+                if let Ok(pid) = row.try_get::<String, _>("project_id") {
+                    self.record_relay_project(&pid);
+                }
+            }
+        }
+        if let Ok(rows) = sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'peer_relay.%'")
+            .fetch_all(self.store.pool())
+            .await
+        {
+            for row in rows {
+                let Ok(k) = row.try_get::<String, _>("k") else {
+                    continue;
+                };
+                let Ok(v) = row.try_get::<String, _>("v") else {
+                    continue;
+                };
+                if let Some(fp) = k.strip_prefix("peer_relay.") {
+                    self.register_peer_relay(fp, &v);
+                }
+            }
+        }
+        self.notify_relay_projects();
+    }
+
+    /// Return `(peer_fp, project_id)` for every established peer session.
+    #[must_use]
+    pub fn established_sessions_summary(&self) -> Vec<(String, String)> {
+        self.peer
+            .state
+            .lock()
+            .map(|state| {
+                state
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| s.state == SessionState::Established)
+                    .map(|(fp, s)| (fp.clone(), s.project_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// This node's fingerprint.
@@ -725,12 +877,18 @@ impl Node {
         self.identity.signing_secret_bytes()
     }
 
-    pub(crate) fn relay_projects_notify(&self) -> Arc<tokio::sync::Notify> {
-        Arc::clone(&self.peer.relay_projects_notify)
+    pub(crate) fn identity_ref(&self) -> &Identity {
+        &self.identity
+    }
+
+    pub(crate) fn subscribe_relay_projects(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.peer.relay_projects_tx.subscribe()
     }
 
     pub(crate) fn notify_relay_projects(&self) {
-        self.peer.relay_projects_notify.notify_one();
+        self.peer
+            .relay_projects_tx
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     /// All active project scopes this node should register and listen for on the relay.
@@ -761,6 +919,11 @@ impl Node {
                 if pending.is_live(now) {
                     push(&pending.project_id);
                 }
+            }
+        }
+        if let Ok(extra) = self.peer.extra_relay_projects.lock() {
+            for pid in extra.iter() {
+                push(pid);
             }
         }
         projects
@@ -5806,6 +5969,8 @@ impl Node {
             self.store
                 .ensure_channel(&channel_id, project_id, channel)
                 .await?;
+            self.record_relay_project(project_id);
+            self.notify_relay_projects();
             return Ok(());
         }
 
@@ -5922,6 +6087,8 @@ impl Node {
         match tx_res {
             Ok(()) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
+                self.record_relay_project(project_id);
+                self.notify_relay_projects();
                 Ok(())
             }
             Err(err) => {
@@ -8673,6 +8840,9 @@ impl Node {
         let _synced = self
             .enqueue_local_member_tags_to_locked(enqueue_guard, target_project, &sender_canon)
             .await;
+        let _synced_profile = self
+            .enqueue_local_node_profile_to_locked(enqueue_guard, target_project, &sender_canon)
+            .await;
         let _purged = self
             .purge_revoked_outbox_rows_locked(enqueue_guard, target_project, &sender_canon)
             .await;
@@ -8873,6 +9043,9 @@ impl Node {
         crate::manual_auth::clear_unconfirmed_peer_salts(self, target_project, &sender_canon).await;
         let _synced = self
             .enqueue_local_member_tags_to_locked(enqueue_guard, target_project, &sender_canon)
+            .await;
+        let _synced_profile = self
+            .enqueue_local_node_profile_to_locked(enqueue_guard, target_project, &sender_canon)
             .await;
         self.clear_peer_backoff(&sender_canon).await;
         for tx in waiters {
@@ -12063,6 +12236,9 @@ impl Node {
                     let _synced = self
                         .enqueue_local_member_tags_to(&request.project_id, &fingerprint)
                         .await;
+                    let _synced_profile = self
+                        .enqueue_local_node_profile_to(&request.project_id, &fingerprint)
+                        .await;
                 }
                 let _audit = self
                     .store
@@ -12877,7 +13053,7 @@ pub const MAX_PEER_CONTENT_BYTES: usize = 64 * 1024;
 const MAX_PEER_ATTR_BYTES: usize = 256;
 const PEER_CONTENT_TRUNCATION_MARKER: &str = "\n[...truncated by peerpact]";
 
-fn strip_peer_control_chars(input: &str) -> String {
+pub(crate) fn strip_peer_control_chars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         let code = ch as u32;
@@ -12930,7 +13106,7 @@ fn escape_peer_attr(input: &str) -> String {
     }
 }
 
-fn clamp_utf8_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
+pub(crate) fn clamp_utf8_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
     if input.len() <= max_bytes {
         return (input, false);
     }
@@ -13232,7 +13408,12 @@ pub fn authorize(
     if header_project_id != bound_project_id || frame.project_id() != bound_project_id {
         return Err(ErrorCode::NotPaired);
     }
-    if role == PeerRole::Observer && !matches!(frame, PeerFrame::Hello { .. }) {
+    if role == PeerRole::Observer
+        && !matches!(
+            frame,
+            PeerFrame::Hello { .. } | PeerFrame::NodeProfile { .. }
+        )
+    {
         return Err(ErrorCode::ConsentRequired);
     }
     Ok(())
@@ -13463,6 +13644,13 @@ fn frame_flow_meta(
             None,
             format!("member_tags ({} tags)", tags.len()),
             tags.clone(),
+        ),
+        PeerFrame::NodeProfile { ai_model, .. } => (
+            "node_profile",
+            Some("peers".to_owned()),
+            None,
+            format!("node_profile ({ai_model})"),
+            Vec::new(),
         ),
     }
 }

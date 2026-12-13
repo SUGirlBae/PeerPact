@@ -49,6 +49,10 @@
     return Array.isArray(value) ? value : [];
   }
 
+  function objArr(value) {
+    return Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : [];
+  }
+
   function shortFp(fp) {
     const s = str(fp);
     return s.length > 10 ? s.slice(0, 8) : s;
@@ -85,8 +89,8 @@
   function filterEdges(edges, filters, cutoffMs = null) {
     const f = filters || {};
     const out = [];
-    for (const e of arr(edges)) {
-      if (!e || !e.from || !e.to) continue;
+    for (const e of objArr(edges)) {
+      if (!e.from || !e.to) continue;
       const cat = edgeCategory(e.kind);
       if (cat === 'transport' && f.transport === false) continue;
       if ((cat === 'task' || cat === 'lease') && f.task === false) continue;
@@ -103,7 +107,8 @@
   /** Collapse parallel directional edges of one category into a weighted edge. */
   function aggregateEdges(edges) {
     const map = new Map();
-    for (const e of arr(edges)) {
+    for (const e of objArr(edges)) {
+      if (!e.from || !e.to) continue;
       const cat = edgeCategory(e.kind);
       const key = `${cat}|${e.from}|${e.to}`;
       let agg = map.get(key);
@@ -135,7 +140,7 @@
   /** Ellipse layout; the local node sits at the top, peers follow clockwise. */
   function computeLayout(nodes, selfId, width = VIEW_W, height = VIEW_H) {
     const pos = new Map();
-    const list = arr(nodes);
+    const list = objArr(nodes).filter((node) => node.id !== undefined && node.id !== null);
     const n = list.length;
     if (n === 0) return pos;
     const cx = width / 2;
@@ -195,7 +200,7 @@
   }
 
   function sortFlows(flows) {
-    return [...arr(flows)].sort((a, b) => (
+    return [...objArr(flows)].sort((a, b) => (
       (Number(a.ts_ms) || 0) - (Number(b.ts_ms) || 0)
       || (Number(a.seq) || 0) - (Number(b.seq) || 0)
       || str(a.id).localeCompare(str(b.id))
@@ -210,13 +215,22 @@
     return last ? Number(last.ts_ms) || 0 : -Infinity;
   }
 
+  function aiModelLabel(node) {
+    const model = str(node?.ai_model).trim();
+    return model || 'unknown';
+  }
+
   function describeFlow(flow) {
     if (!flow) return '';
     const from = str(flow.from_name) || shortFp(flow.from_fp) || 'node';
     const to = str(flow.to_name) || shortFp(flow.to_fp) || 'all';
+    const fromModel = str(flow.from_model).trim();
+    const toModel = str(flow.to_model).trim();
+    const fromPart = fromModel ? `${from} [${fromModel}]` : from;
+    const toPart = toModel ? `${to} [${toModel}]` : to;
     const chan = flow.channel ? ` #${flow.channel}` : '';
     const summary = str(flow.summary);
-    return `${from} \u2192 ${to} \u00b7 ${str(flow.kind) || 'event'}${chan}${summary ? ` \u2014 ${summary}` : ''}`;
+    return `${fromPart} \u2192 ${toPart} \u00b7 ${str(flow.kind) || 'event'}${chan}${summary ? ` \u2014 ${summary}` : ''}`;
   }
 
   function taskKey(task) {
@@ -259,7 +273,7 @@
 
   /** Layer tasks by depends_on depth. Cycles are broken defensively. */
   function taskLevels(tasks) {
-    const list = arr(tasks);
+    const list = objArr(tasks);
     const byKey = new Map();
     list.forEach((t, i) => {
       if (t?.task_id) byKey.set(str(t.task_id), i);
@@ -299,7 +313,7 @@
   }
 
   function taskProgress(tasks) {
-    const list = arr(tasks);
+    const list = objArr(tasks);
     const done = list.filter((t) => DONE_TASK_STATES.has(str(t?.state))).length;
     return { done, total: list.length };
   }
@@ -318,8 +332,8 @@
   /** Map lease index -> task cell uids whose owned_paths cover the lease path. */
   function leaseLinks(tasks, leases) {
     const links = [];
-    arr(leases).forEach((lease, li) => {
-      arr(tasks).forEach((task, ti) => {
+    objArr(leases).forEach((lease, li) => {
+      objArr(tasks).forEach((task, ti) => {
         if (taskPaths(task).some((p) => leaseMatchesPath(lease?.rel_path, p))) {
           links.push({ lease: li, task: `c${ti}` });
         }
@@ -345,7 +359,7 @@
    * modes: team | tag | channel | goal | workflow
    */
   function buildGroups(graph, deck, mode) {
-    const nodes = arr(graph?.nodes);
+    const nodes = objArr(graph?.nodes);
     const groups = [];
     const withMembers = (id, title, subtitle, members, extra = {}) => ({
       id,
@@ -388,7 +402,7 @@
 
     if (mode === 'channel') {
       const buckets = new Map();
-      const channelGroups = arr(graph?.groups?.channels);
+      const channelGroups = objArr(graph?.groups?.channels);
       if (channelGroups.length > 0) {
         for (const g of channelGroups) buckets.set(str(g.name), arr(g.members));
       } else {
@@ -411,15 +425,16 @@
       return groups;
     }
 
-    const workflows = arr(deck?.workflows);
-    const deckLeases = arr(deck?.leases);
+    const workflows = objArr(deck?.workflows);
+    const deckLeases = objArr(deck?.leases);
 
     if (mode === 'workflow') {
       for (const wf of workflows) {
-        const subtasks = arr(wf.subtasks);
+        const subtasks = objArr(wf.subtasks);
         const members = [...arr(wf.peers), ...subtasks.map((s) => s.assigned_to).filter(Boolean)];
-        const leases = arr(wf.leases).length > 0
-          ? arr(wf.leases)
+        const wfLeases = objArr(wf.leases);
+        const leases = wfLeases.length > 0
+          ? wfLeases
           : deckLeases.filter((l) => subtasks.some((s) => taskPaths(s).some((p) => leaseMatchesPath(l.rel_path, p))));
         groups.push(withMembers(
           `workflow:${str(wf.workflow_id)}`,
@@ -441,22 +456,23 @@
 
     if (mode === 'goal') {
       const seen = new Set();
-      const graphGoals = arr(graph?.groups?.goals);
-      const goalRows = graphGoals.length > 0 ? graphGoals : arr(deck?.goals);
+      const graphGoals = objArr(graph?.groups?.goals);
+      const goalRows = graphGoals.length > 0 ? graphGoals : objArr(deck?.goals);
       for (const goal of goalRows) {
         seen.add(str(goal.goal_id));
         const wf = workflows.find((w) => str(w.goal_id) === str(goal.goal_id)
           || (goal.workflow_id && str(w.workflow_id) === str(goal.workflow_id)));
-        const subtasks = wf ? arr(wf.subtasks) : arr(goal.subtasks);
+        const subtasks = wf ? objArr(wf.subtasks) : objArr(goal.subtasks);
         const total = Number(goal.subtasks_total);
         const verified = Number(goal.subtasks_verified);
         const progress = Number.isFinite(total) && total > 0 && !wf
           ? { done: Number.isFinite(verified) ? verified : 0, total }
           : taskProgress(subtasks);
         const members = [...arr(goal.members), goal.assigned_to, ...arr(wf?.peers)].filter(Boolean);
+        const wfLeases = wf ? objArr(wf.leases) : [];
         const leases = wf
-          ? (arr(wf.leases).length > 0
-            ? arr(wf.leases)
+          ? (wfLeases.length > 0
+            ? wfLeases
             : deckLeases.filter((l) => subtasks.some((s) => taskPaths(s).some((p) => leaseMatchesPath(l.rel_path, p)))))
           : [];
         groups.push(withMembers(
@@ -491,10 +507,13 @@
         channels: arr(local.channels),
         os_arch: str(local.os_arch),
         transport_path: 'local',
+        ai_model: local.ai_model || null,
+        ai_provider: local.ai_provider || null,
+        adapter: local.adapter || null,
       });
     }
     const edges = [];
-    for (const p of arr(deck?.peers)) {
+    for (const p of objArr(deck?.peers)) {
       const id = str(p.fingerprint);
       if (!id) continue;
       nodes.push({
@@ -515,6 +534,9 @@
         active_tasks_count: Number(p.active_tasks_count) || 0,
         active_leases_count: Number(p.active_leases_count) || 0,
         last_seen_at: p.last_seen_at ?? null,
+        ai_model: p.ai_model || null,
+        ai_provider: p.ai_provider || null,
+        adapter: p.adapter || null,
       });
       if (selfFp) {
         edges.push({
@@ -538,7 +560,216 @@
       edges,
       flows: [],
       stats: {},
+      tunnel: deck?.tunnel || null,
     };
+  }
+
+  function extractSwarmOverview(graph, deck) {
+    const ov = graph?.overview && typeof graph.overview === 'object' ? graph.overview : {};
+    const stats = graph?.stats && typeof graph.stats === 'object' ? graph.stats : {};
+    const nodes = objArr(graph?.nodes);
+    const tasks = objArr(deck?.tasks);
+    const goals = objArr(deck?.goals);
+    const flows = objArr(graph?.flows);
+    const tunnel = ov.tunnel_status || graph?.tunnel || deck?.tunnel || null;
+    const doneSet = new Set(['verified', 'completed', 'done']);
+    const onlineCount = Number.isFinite(Number(ov.online_count))
+      ? Number(ov.online_count)
+      : (Number.isFinite(Number(stats.online_nodes)) ? Number(stats.online_nodes) : nodes.filter((n) => n.online).length);
+    const totalMembers = Number.isFinite(Number(ov.total_members))
+      ? Number(ov.total_members)
+      : (Number.isFinite(Number(stats.total_nodes)) ? Number(stats.total_nodes) : nodes.length);
+    const activeGoals = Number.isFinite(Number(ov.active_goals))
+      ? Number(ov.active_goals)
+      : goals.filter((g) => !doneSet.has(str(g?.state).toLowerCase())).length;
+    const completedTasks = Number.isFinite(Number(ov.completed_tasks))
+      ? Number(ov.completed_tasks)
+      : tasks.filter((t) => doneSet.has(str(t?.state).toLowerCase())).length;
+    const openTasks = Number.isFinite(Number(ov.open_tasks))
+      ? Number(ov.open_tasks)
+      : tasks.filter((t) => !doneSet.has(str(t?.state).toLowerCase()) && str(t?.state).toLowerCase() !== 'cancelled').length;
+    const stalledTasks = Number.isFinite(Number(ov.stalled_tasks))
+      ? Number(ov.stalled_tasks)
+      : (Number.isFinite(Number(stats.stalled_tasks)) ? Number(stats.stalled_tasks) : tasks.filter((t) => str(t?.state).toLowerCase() === 'blocked').length);
+    const flowCount = Number.isFinite(Number(ov.flow_count)) ? Number(ov.flow_count) : flows.length;
+    const phase = str(ov.phase || deck?.overview?.phase?.label || '');
+    return {
+      online_count: onlineCount,
+      total_members: totalMembers,
+      active_goals: activeGoals,
+      open_tasks: openTasks,
+      completed_tasks: completedTasks,
+      stalled_tasks: stalledTasks,
+      flow_count: flowCount,
+      phase,
+      tunnel_status: tunnel,
+    };
+  }
+
+  function extractSwarmMembers(graph, deck) {
+    const rawMembers = objArr(graph?.members);
+    if (rawMembers.length > 0) {
+      return rawMembers.map((m) => ({
+        fingerprint: str(m.fingerprint || m.id),
+        display_name: str(m.display_name) || shortFp(m.fingerprint || m.id) || 'node',
+        is_self: Boolean(m.is_self) || str(m.fingerprint || m.id) === str(graph?.self_fp || deck?.device_fp),
+        role: str(m.role),
+        group: str(m.group),
+        tags: arr(m.tags).map(str).filter(Boolean),
+        online_state: str(m.online_state || (m.online ? 'online' : 'offline')),
+        ai_model: aiModelLabel(m),
+        ai_provider: str(m.ai_provider),
+        adapter: str(m.adapter),
+        transport_kind: str(m.transport_kind || m.transport_path),
+        last_seen_ms: m.last_seen_ms ?? m.last_seen_at ?? null,
+      }));
+    }
+    return objArr(graph?.nodes).map((n) => ({
+      fingerprint: str(n.id),
+      display_name: nodeLabel(n),
+      is_self: Boolean(n.is_self),
+      role: str(n.role),
+      group: '',
+      tags: arr(n.tags).map(str).filter(Boolean),
+      online_state: n.online ? (str(n.activity_state) || 'online') : 'offline',
+      ai_model: aiModelLabel(n),
+      ai_provider: str(n.ai_provider),
+      adapter: str(n.adapter),
+      transport_kind: str(n.transport_path),
+      last_seen_ms: n.last_seen_at ?? null,
+    }));
+  }
+
+  function extractSwarmPlan(graph, deck) {
+    const plan = graph?.plan;
+    if (Array.isArray(plan)) {
+      return objArr(plan).map((g) => ({
+        goal_id: str(g.goal_id || g.id),
+        title: str(g.title || g.goal_id || 'Goal'),
+        mode: str(g.mode || g.workflow_mode || 'teamwork'),
+        status: str(g.status || g.state || 'open'),
+        subtasks: objArr(g.subtasks),
+      }));
+    }
+    if (plan && typeof plan === 'object' && Array.isArray(plan.goals)) {
+      return objArr(plan.goals).map((g) => ({
+        goal_id: str(g.goal_id || g.id),
+        title: str(g.title || g.goal_id || 'Goal'),
+        mode: str(g.mode || g.workflow_mode || 'teamwork'),
+        status: str(g.status || g.state || 'open'),
+        subtasks: objArr(g.subtasks),
+      }));
+    }
+    const workflows = objArr(deck?.workflows);
+    const tasks = objArr(deck?.tasks);
+    const goals = objArr(deck?.goals);
+    if (goals.length > 0) {
+      return goals.map((g) => {
+        const wf = workflows.find((w) => str(w.goal_id) === str(g.goal_id) || (g.workflow_id && str(w.workflow_id) === str(g.workflow_id)));
+        const subtasks = wf ? objArr(wf.subtasks) : tasks.filter((t) => str(t.goal_id) === str(g.goal_id));
+        return {
+          goal_id: str(g.goal_id),
+          title: str(g.title || g.goal_id || 'Goal'),
+          mode: str(g.workflow_mode || wf?.mode || 'teamwork'),
+          status: str(g.state || 'open'),
+          subtasks,
+        };
+      });
+    }
+    if (workflows.length > 0) {
+      return workflows.map((wf) => ({
+        goal_id: str(wf.goal_id || wf.workflow_id),
+        title: str(wf.goal_title || wf.workflow_id || 'Workflow'),
+        mode: str(wf.mode || 'teamwork'),
+        status: str(wf.state || 'open'),
+        subtasks: objArr(wf.subtasks),
+      }));
+    }
+    if (tasks.length > 0) {
+      return [{
+        goal_id: str(graph?.project_id || deck?.project_id || 'default'),
+        title: 'Project Tasks',
+        mode: 'teamwork',
+        status: 'active',
+        subtasks: tasks,
+      }];
+    }
+    return [];
+  }
+
+  function extractSwarmProjects(graph, deck) {
+    const rawGraph = objArr(graph?.projects);
+    const rawDeck = objArr(deck?.projects);
+    const raw = rawGraph.length > 0 ? rawGraph : rawDeck;
+    const activePid = str(graph?.project_id || deck?.project_id || 'default');
+    if (raw.length === 0 && activePid) {
+      return [{
+        project_id: activePid,
+        name: activePid,
+        root_hint: str(deck?.local_node?.workspace_root),
+        is_active: true,
+        peer_count: objArr(deck?.peers).length,
+        task_count: objArr(deck?.tasks).length,
+        goal_count: objArr(deck?.goals).length,
+      }];
+    }
+    return raw.map((p) => ({
+      project_id: str(p.project_id || p.id),
+      name: str(p.name || p.project_id || p.id || 'project'),
+      root_hint: str(p.root_hint || p.workspace_root || ''),
+      is_active: p.is_active !== undefined ? Boolean(p.is_active) : str(p.project_id || p.id) === activePid,
+      peer_count: Number(p.peer_count) || 0,
+      task_count: Number(p.task_count) || 0,
+      goal_count: Number(p.goal_count) || 0,
+    }));
+  }
+
+  function extractSwarmConversations(graph, deck) {
+    const rawConvs = objArr(graph?.conversations);
+    if (rawConvs.length > 0) {
+      return rawConvs.map((c) => ({
+        ...c,
+        recent_messages: objArr(c.recent_messages),
+      }));
+    }
+    const msgs = objArr(deck?.board_messages);
+    if (msgs.length === 0) return [];
+    const byChan = new Map();
+    for (const m of msgs) {
+      const rawChan = str(m.channel || m.channel_id || 'general');
+      const chan = rawChan.includes(':') ? rawChan.split(':').slice(1).join(':') : rawChan;
+      if (!byChan.has(chan)) {
+        byChan.set(chan, { channel: chan, message_count: 0, last_ts_ms: 0, participants: new Set(), recent_messages: [] });
+      }
+      const entry = byChan.get(chan);
+      entry.message_count += 1;
+      const ts = Number(m.created_at || m.received_at || m.ts_ms) || 0;
+      entry.last_ts_ms = Math.max(entry.last_ts_ms, ts);
+      const fp = str(m.author_fp);
+      if (fp) entry.participants.add(fp);
+      let preview = str(m.text);
+      if (!preview && typeof m.body === 'string') {
+        try {
+          const parsed = JSON.parse(m.body);
+          preview = str(parsed?.text || parsed?.title || m.body);
+        } catch {
+          preview = m.body;
+        }
+      }
+      entry.recent_messages.push({
+        seq: m.seq ?? null,
+        author_fp: fp,
+        author_name: str(m.author_name || shortFp(fp) || 'peer'),
+        author_model: str(m.author_model || ''),
+        body_preview: truncate(preview, 200),
+        markers: arr(m.markers),
+        ts_ms: ts,
+      });
+    }
+    return [...byChan.values()].map((c) => ({
+      ...c,
+      participants: [...c.participants],
+    }));
   }
 
   const hiveLogic = {
@@ -550,12 +781,18 @@
     sortFlows,
     replayCutoff,
     describeFlow,
+    aiModelLabel,
     taskLevels,
     taskProgress,
     leaseLinks,
     leaseMatchesPath,
     buildGroups,
     fallbackGraph,
+    extractSwarmOverview,
+    extractSwarmMembers,
+    extractSwarmPlan,
+    extractSwarmProjects,
+    extractSwarmConversations,
     formatAgo,
     shortFp,
   };
@@ -625,6 +862,7 @@
       graph: null,
       flows: [],
       filters: { atAll: true, task: true, boost: true, git: true, transport: true },
+      convFilter: { node: '', channel: '' },
       replay: { index: null, playing: false, speed: 1, timer: 0 },
       selection: null,
       seenFlowIds: new Set(),
@@ -635,7 +873,9 @@
 
     function nodesById() {
       const map = new Map();
-      for (const n of arr(state.graph?.nodes)) map.set(n.id, n);
+      for (const n of objArr(state.graph?.nodes)) {
+        if (n.id !== undefined && n.id !== null) map.set(n.id, n);
+      }
       return map;
     }
 
@@ -689,7 +929,7 @@
       const canvas = $('graph-comms-canvas');
       if (!canvas) return;
       const graph = state.graph;
-      const nodes = arr(graph?.nodes);
+      const nodes = objArr(graph?.nodes);
       if (nodes.length === 0) {
         canvas.replaceChildren(emptyState('No nodes yet. Pair a peer to see the network graph.'));
         updateReplayControls();
@@ -764,6 +1004,12 @@
             'stroke-width': 3.5,
             'marker-end': 'url(#arrow-comms)',
           }));
+          labelLayer.appendChild(svgEl('text', {
+            x: geo.mid.x,
+            y: geo.mid.y - 6,
+            class: 'edge-label',
+            'text-anchor': 'middle',
+          }, `${nameOf(active.from_fp)} \u2192 ${nameOf(toFp)}`));
         }
       }
       svg.appendChild(labelLayer);
@@ -815,11 +1061,13 @@
       g.appendChild(svgEl('text', { y: 4, 'text-anchor': 'middle', class: 'node-initial' }, name.slice(0, 2).toUpperCase()));
       g.appendChild(svgEl('text', { y: NODE_R + 16, 'text-anchor': 'middle', class: 'node-name' }, name));
       g.appendChild(svgEl('text', { y: NODE_R + 29, 'text-anchor': 'middle', class: 'node-fp' }, shortFp(node.id)));
+      const modelText = aiModelLabel(node);
+      g.appendChild(svgEl('text', { y: NODE_R + 41, 'text-anchor': 'middle', class: 'node-model' }, truncate(modelText, 22)));
       const tags = arr(node.tags).map(str).filter(Boolean);
       if (tags.length > 0) {
         const shown = tags.slice(0, 3).map((t) => `#${t}`).join(' ');
         const extra = tags.length > 3 ? ` +${tags.length - 3}` : '';
-        g.appendChild(svgEl('text', { y: NODE_R + 42, 'text-anchor': 'middle', class: 'node-tags' }, `${shown}${extra}`));
+        g.appendChild(svgEl('text', { y: NODE_R + 54, 'text-anchor': 'middle', class: 'node-tags' }, `${shown}${extra}`));
       }
       const outbox = Number(node.outbox_pending) || 0;
       if (outbox > 0) {
@@ -828,7 +1076,7 @@
         badge.appendChild(svgEl('text', { y: 3, 'text-anchor': 'middle' }, String(outbox)));
         g.appendChild(badge);
       }
-      g.appendChild(svgEl('title', null, `${name} \u00b7 ${node.trust_state || ''} \u00b7 ${node.activity_state || ''}`));
+      g.appendChild(svgEl('title', null, `${name} \u00b7 ${modelText} \u00b7 ${node.trust_state || ''} \u00b7 ${node.activity_state || ''}`));
       makeActivatable(g, () => inspect({ type: 'node', id: node.id }));
       return g;
     }
@@ -940,6 +1188,7 @@
       wrap.appendChild(head);
       const meta = el('div', 'org-node-meta');
       meta.appendChild(el('span', 'mono', shortFp(fp)));
+      meta.appendChild(pill(aiModelLabel(node), 'model', 'AI model'));
       if (node.role) meta.appendChild(el('span', '', node.role));
       meta.appendChild(el('span', '', str(node.activity_state) || (node.online ? 'online' : 'offline')));
       wrap.appendChild(meta);
@@ -955,8 +1204,8 @@
     }
 
     function buildTaskDag(group) {
-      const tasks = arr(group.tasks);
-      const leases = arr(group.leases);
+      const tasks = objArr(group.tasks);
+      const leases = objArr(group.leases);
       const { cells, edges } = taskLevels(tasks);
       const links = leaseLinks(tasks, leases);
       const colW = 168;
@@ -1074,7 +1323,7 @@
 
     function buildLeaseList(group) {
       const list = el('div', 'org-leases');
-      for (const lease of arr(group.leases)) {
+      for (const lease of objArr(group.leases)) {
         const row = el('div', 'org-lease');
         row.setAttribute('data-lease-path', str(lease.rel_path));
         row.setAttribute('role', 'button');
@@ -1137,8 +1386,8 @@
           section.appendChild(el('div', 'meta-text', 'No members assigned yet.'));
         }
 
-        if (arr(group.tasks).length > 0) section.appendChild(buildTaskDag(group));
-        if (arr(group.leases).length > 0) section.appendChild(buildLeaseList(group));
+        if (objArr(group.tasks).length > 0) section.appendChild(buildTaskDag(group));
+        if (objArr(group.leases).length > 0) section.appendChild(buildLeaseList(group));
         frag.appendChild(section);
       }
       host.replaceChildren(frag);
@@ -1172,7 +1421,7 @@
 
     function edgeSummaryFor(fp) {
       const counts = { sent: 0, received: 0 };
-      for (const e of arr(state.graph?.edges)) {
+      for (const e of objArr(state.graph?.edges)) {
         if (edgeCategory(e.kind) === 'transport') continue;
         if (e.from === fp) counts.sent += 1;
         if (e.to === fp && e.from !== fp) counts.received += 1;
@@ -1183,9 +1432,12 @@
     function drawerForNode(fp) {
       const node = nodesById().get(fp);
       if (!node) return null;
-      const peer = arr(state.deck?.peers).find((p) => p.fingerprint === fp);
+      const peer = objArr(state.deck?.peers).find((p) => p.fingerprint === fp);
       const rows = [
         ['Fingerprint', node.id],
+        ['AI Model', aiModelLabel(node)],
+        ['AI Provider', node.ai_provider],
+        ['Adapter', node.adapter],
         ['Role', node.role || (node.is_self ? 'local' : '')],
         ['Trust', node.trust_state],
         ['Activity', `${str(node.activity_state) || 'waiting'}${node.online ? ' \u00b7 online' : ' \u00b7 offline'}${node.stalled ? ' \u00b7 stalled' : ''}`],
@@ -1205,7 +1457,7 @@
         rows.push(['Self tags', tagRow(peer.self_tags)]);
         rows.push(['Local tags', tagRow(peer.local_tags)]);
       }
-      const held = arr(state.deck?.leases).filter((l) => l.holder_fp === fp).map((l) => str(l.rel_path));
+      const held = objArr(state.deck?.leases).filter((l) => l.holder_fp === fp).map((l) => str(l.rel_path));
       if (held.length > 0) rows.push(['Held leases', held.join(', ')]);
       return { title: nodeLabel(node), body: detailList(rows) };
     }
@@ -1228,8 +1480,8 @@
         ['Members', group.members.map(nameOf).join(', ')],
         ['Progress', group.progress && group.progress.total > 0 ? `${group.progress.done}/${group.progress.total} verified` : ''],
         ['State', group.state],
-        ['Tasks', arr(group.tasks).length > 0 ? String(group.tasks.length) : ''],
-        ['Leases', arr(group.leases).length > 0 ? group.leases.map((l) => str(l.rel_path)).join(', ') : ''],
+        ['Tasks', objArr(group.tasks).length > 0 ? String(objArr(group.tasks).length) : ''],
+        ['Leases', objArr(group.leases).length > 0 ? objArr(group.leases).map((l) => str(l.rel_path)).join(', ') : ''],
         ['Workflow', group.workflow ? str(group.workflow.workflow_id) : ''],
         ['Channel', group.channel ? `#${group.channel}` : ''],
       ];
@@ -1240,10 +1492,10 @@
       const pools = [];
       if (sel.group) {
         const g = findGroup(sel.group);
-        if (g) pools.push(arr(g.tasks));
+        if (g) pools.push(objArr(g.tasks));
       }
-      pools.push(arr(state.deck?.tasks));
-      for (const wf of arr(state.deck?.workflows)) pools.push(arr(wf.subtasks));
+      pools.push(objArr(state.deck?.tasks));
+      for (const wf of objArr(state.deck?.workflows)) pools.push(objArr(wf.subtasks));
       for (const pool of pools) {
         const t = pool.find((x) => taskKey(x) === sel.id);
         if (t) return t;
@@ -1268,8 +1520,8 @@
     }
 
     function drawerForLease(sel) {
-      const lease = arr(state.deck?.leases).find((l) => str(l.rel_path) === sel.id && (!sel.holder || l.holder_fp === sel.holder))
-        || arr(state.deck?.workflows).flatMap((w) => arr(w.leases)).find((l) => str(l.rel_path) === sel.id);
+      const lease = objArr(state.deck?.leases).find((l) => str(l.rel_path) === sel.id && (!sel.holder || l.holder_fp === sel.holder))
+        || objArr(state.deck?.workflows).flatMap((w) => objArr(w.leases)).find((l) => str(l.rel_path) === sel.id);
       if (!lease) return null;
       const holder = str(lease.holder_fp);
       const rows = [
@@ -1319,12 +1571,351 @@
       }
     }
 
+    // ---- swarm inspector sub-views (overview, plan, members, projects, conversations) ----
+
+    function statCard(label, value) {
+      const card = el('div', 'stat-card');
+      card.appendChild(el('div', 'field-label', label));
+      card.appendChild(el('div', 'stat-value', String(value)));
+      return card;
+    }
+
+    function renderOverview() {
+      const host = $('swarm-overview-content');
+      if (!host) return;
+      const ov = extractSwarmOverview(state.graph, state.deck);
+      const frag = document.createDocumentFragment();
+
+      const grid = el('div', 'stat-grid');
+      grid.appendChild(statCard('Nodes Online', `${ov.online_count} / ${ov.total_members}`));
+      grid.appendChild(statCard('Active Goals', ov.active_goals));
+      grid.appendChild(statCard('Open Tasks', ov.open_tasks));
+      grid.appendChild(statCard('Completed', ov.completed_tasks));
+      grid.appendChild(statCard('Stalled', ov.stalled_tasks));
+      grid.appendChild(statCard('Message Flows', ov.flow_count));
+      frag.appendChild(grid);
+
+      if (ov.phase) {
+        const phaseCard = el('article', 'card');
+        const head = el('div', 'card-head');
+        head.appendChild(el('div', 'card-title', 'Active Workflow Phase'));
+        head.appendChild(el('span', 'badge active', ov.phase));
+        phaseCard.appendChild(head);
+        frag.appendChild(phaseCard);
+      }
+
+      const tunnel = ov.tunnel_status;
+      const tunnelCard = el('article', 'card');
+      const tHead = el('div', 'card-head');
+      tHead.appendChild(el('div', 'card-title', 'Tunnel Publishing'));
+      const tStatus = str(tunnel?.status || (tunnel?.enabled ? 'active' : 'stopped'));
+      const tBadgeCls = (tunnel?.enabled && (tStatus === 'active' || tStatus === 'degraded')) ? 'ok' : (tStatus === 'error' ? 'error' : '');
+      tHead.appendChild(el('span', `badge ${tBadgeCls}`, tStatus));
+      tunnelCard.appendChild(tHead);
+      const tMeta = el('div', 'card-meta');
+      if (tunnel?.provider) tMeta.appendChild(el('span', 'badge', str(tunnel.provider)));
+      if (tunnel?.mode) tMeta.appendChild(el('span', 'badge', str(tunnel.mode)));
+      if (tunnel?.effective_url) tMeta.appendChild(el('span', 'mono', str(tunnel.effective_url)));
+      if (!tunnel?.effective_url) tMeta.appendChild(el('span', '', 'No external tunnel URL active'));
+      tunnelCard.appendChild(tMeta);
+      frag.appendChild(tunnelCard);
+
+      const flowCard = el('article', 'card');
+      flowCard.appendChild(el('div', 'card-title', 'Directional Node Flows'));
+      const recentFlows = [...state.flows].slice(-8).reverse();
+      if (recentFlows.length === 0) {
+        flowCard.appendChild(el('div', 'card-body', 'No node-to-node flows recorded yet.'));
+      } else {
+        const list = el('div', 'stack');
+        for (const f of recentFlows) {
+          const row = el('div', 'flow-row');
+          const fromText = `${str(f.from_name) || shortFp(f.from_fp) || 'node'}${f.from_model ? ` (${f.from_model})` : ''}`;
+          const toText = `${str(f.to_name) || shortFp(f.to_fp) || 'all'}${f.to_model ? ` (${f.to_model})` : ''}`;
+          row.appendChild(el('span', 'mono', `${fromText} \u2192 ${toText}`));
+          row.appendChild(el('span', 'badge', str(f.kind || 'event')));
+          if (f.channel) row.appendChild(el('span', 'badge mono', `#${f.channel}`));
+          if (f.summary) row.appendChild(el('span', 'meta-text', f.summary));
+          list.appendChild(row);
+        }
+        flowCard.appendChild(list);
+      }
+      frag.appendChild(flowCard);
+
+      host.replaceChildren(frag);
+    }
+
+    function renderPlan() {
+      const host = $('swarm-plan-content');
+      if (!host) return;
+      const goals = extractSwarmPlan(state.graph, state.deck);
+      if (goals.length === 0) {
+        host.replaceChildren(emptyState('No goals or plan tasks recorded yet.'));
+        return;
+      }
+      const byId = nodesById();
+      const frag = document.createDocumentFragment();
+      for (const g of goals) {
+        const card = el('article', 'card');
+        const head = el('div', 'card-head');
+        head.appendChild(el('div', 'card-title', g.title));
+        head.appendChild(el('span', `badge ${g.status}`, `${g.mode || 'teamwork'} \u00b7 ${g.status || 'open'}`));
+        card.appendChild(head);
+        const meta = el('div', 'card-meta');
+        const subtasks = objArr(g.subtasks);
+        if (g.goal_id) meta.appendChild(el('span', 'mono', g.goal_id));
+        meta.appendChild(el('span', '', `${subtasks.length} subtasks`));
+        card.appendChild(meta);
+
+        if (subtasks.length > 0) {
+          const dag = el('div', 'dag-list');
+          for (const st of subtasks) {
+            const node = el('div', 'dag-node');
+            const row = el('div', 'dag-row');
+            const tTitle = str(st.title || st.task_id || 'Subtask');
+            row.appendChild(el('span', 'card-title', tTitle));
+            const stState = str(st.status || st.state || 'proposed');
+            row.appendChild(el('span', `badge ${stState}`, stState));
+            node.appendChild(row);
+
+            const stMeta = el('div', 'card-meta');
+            const assignee = str(st.assignee_fp || st.assigned_to);
+            if (assignee) {
+              const peerNode = byId.get(assignee);
+              const model = str(st.assignee_model || peerNode?.ai_model).trim() || 'unknown';
+              stMeta.appendChild(el('span', 'mono', `assignee:${nameOf(assignee)} (${shortFp(assignee)})`));
+              stMeta.appendChild(pill(model, 'model', 'Assignee AI model'));
+            }
+            const deps = taskDeps(st);
+            if (deps.length > 0) {
+              for (const d of deps) {
+                stMeta.appendChild(el('span', 'badge mono', `depends_on:${d}`));
+              }
+            }
+            if (stMeta.childNodes.length > 0) node.appendChild(stMeta);
+            makeActivatable(node, () => inspect({ type: 'task', id: taskKey(st) }));
+            dag.appendChild(node);
+          }
+          card.appendChild(dag);
+        }
+        frag.appendChild(card);
+      }
+      host.replaceChildren(frag);
+    }
+
+    function renderMembers() {
+      const host = $('swarm-members-content');
+      if (!host) return;
+      const members = extractSwarmMembers(state.graph, state.deck);
+      if (members.length === 0) {
+        host.replaceChildren(emptyState('No swarm members observed yet.'));
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const m of members) {
+        const card = el('article', `card member-card ${m.is_self ? 'local-card' : 'peer-card'}`);
+        card.setAttribute('data-fp', m.fingerprint);
+        card.setAttribute('tabindex', '0');
+        card.setAttribute('role', 'button');
+        const head = el('div', 'card-head');
+        head.appendChild(el('div', 'card-title', m.display_name));
+        const onlineCls = m.online_state === 'offline' ? 'error' : 'ok';
+        head.appendChild(el('span', `badge ${onlineCls}`, m.online_state || 'unknown'));
+        card.appendChild(head);
+
+        const meta = el('div', 'card-meta');
+        if (m.fingerprint) meta.appendChild(el('span', 'mono', m.fingerprint));
+        if (m.is_self) meta.appendChild(el('span', 'badge', 'local'));
+        if (m.role) meta.appendChild(el('span', 'badge', m.role));
+        if (m.group) meta.appendChild(el('span', 'badge', `group:${m.group}`));
+        if (m.transport_kind) meta.appendChild(el('span', 'mono', m.transport_kind));
+        if (!m.is_self && m.last_seen_ms) meta.appendChild(el('span', '', `seen ${formatAgo(m.last_seen_ms)}`));
+        card.appendChild(meta);
+
+        const pills = el('div', 'pill-row');
+        pills.appendChild(pill(m.ai_model || 'unknown', 'model', 'AI model'));
+        if (m.ai_provider) pills.appendChild(pill(m.ai_provider, 'host', 'AI provider'));
+        if (m.adapter) pills.appendChild(pill(m.adapter, 'role', 'Agent adapter'));
+        for (const t of arr(m.tags)) pills.appendChild(pill(t, 'custom'));
+        card.appendChild(pills);
+
+        makeActivatable(card, () => inspect({ type: 'node', id: m.fingerprint }));
+        frag.appendChild(card);
+      }
+      host.replaceChildren(frag);
+    }
+
+    function renderProjects() {
+      const host = $('swarm-projects-content');
+      if (!host) return;
+      const projects = extractSwarmProjects(state.graph, state.deck);
+      if (projects.length === 0) {
+        host.replaceChildren(emptyState('No projects recorded.'));
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const p of projects) {
+        const card = el('article', 'card');
+        const head = el('div', 'card-head');
+        head.appendChild(el('div', 'card-title', p.name));
+        head.appendChild(el('span', `badge ${p.is_active ? 'active' : ''}`, p.is_active ? 'active' : 'known'));
+        card.appendChild(head);
+        const meta = el('div', 'card-meta');
+        if (p.project_id) meta.appendChild(el('span', 'mono', p.project_id));
+        meta.appendChild(el('span', '', `${p.peer_count} peers`));
+        meta.appendChild(el('span', '', `${p.task_count} tasks`));
+        meta.appendChild(el('span', '', `${p.goal_count} goals`));
+        if (p.root_hint) meta.appendChild(el('span', 'mono', p.root_hint));
+        card.appendChild(meta);
+        frag.appendChild(card);
+      }
+      host.replaceChildren(frag);
+    }
+
+    function syncConversationFilters(convs) {
+      const nodeSelect = $('conv-filter-node');
+      const chanSelect = $('conv-filter-channel');
+      if (nodeSelect) {
+        const cur = state.convFilter.node;
+        const nodes = objArr(state.graph?.nodes);
+        const opts = [el('option', '', 'All nodes')];
+        opts[0].value = '';
+        for (const n of nodes) {
+          const opt = el('option', '', `${nodeLabel(n)} (${shortFp(n.id)})`);
+          opt.value = n.id;
+          opts.push(opt);
+        }
+        nodeSelect.replaceChildren(...opts);
+        nodeSelect.value = cur;
+      }
+      if (chanSelect) {
+        const cur = state.convFilter.channel;
+        const chans = [...new Set([
+          ...convs.map((c) => str(c.channel)).filter(Boolean),
+          ...state.flows.map((f) => str(f.channel)).filter(Boolean),
+        ])].sort();
+        const opts = [el('option', '', 'All channels')];
+        opts[0].value = '';
+        for (const ch of chans) {
+          const opt = el('option', '', `#${ch}`);
+          opt.value = ch;
+          opts.push(opt);
+        }
+        chanSelect.replaceChildren(...opts);
+        chanSelect.value = cur;
+      }
+    }
+
+    function renderConversations() {
+      const host = $('swarm-conversations-content');
+      if (!host) return;
+      const convs = extractSwarmConversations(state.graph, state.deck);
+      syncConversationFilters(convs);
+
+      const nodeFilter = state.convFilter.node;
+      const chanFilter = state.convFilter.channel;
+      const byId = nodesById();
+      const frag = document.createDocumentFragment();
+
+      const matchingFlows = [...state.flows].filter((f) => {
+        if (nodeFilter && f.from_fp !== nodeFilter && f.to_fp !== nodeFilter) return false;
+        if (chanFilter && str(f.channel) !== chanFilter) return false;
+        return true;
+      }).slice(-20).reverse();
+
+      const flowSection = el('article', 'card');
+      flowSection.appendChild(el('div', 'card-title', `Node-to-Node Flows (${matchingFlows.length})`));
+      if (matchingFlows.length === 0) {
+        flowSection.appendChild(el('div', 'card-body', 'No matching directional flows.'));
+      } else {
+        const list = el('div', 'stack');
+        for (const f of matchingFlows) {
+          const row = el('div', 'flow-row');
+          const fromModel = str(f.from_model || byId.get(f.from_fp)?.ai_model || 'unknown');
+          const toModel = str(f.to_model || (f.to_fp ? byId.get(f.to_fp)?.ai_model : '') || '');
+          const fromName = str(f.from_name) || nameOf(f.from_fp);
+          const toName = f.to_fp ? (str(f.to_name) || nameOf(f.to_fp)) : 'all';
+          row.appendChild(el('span', 'mono', `${fromName} -> ${toName}`));
+          row.appendChild(pill(fromModel, 'model', 'Sender AI model'));
+          if (toModel) row.appendChild(pill(toModel, 'model', 'Recipient AI model'));
+          row.appendChild(el('span', 'badge', str(f.kind || 'event')));
+          if (f.channel) row.appendChild(el('span', 'badge mono', `#${f.channel}`));
+          if (f.summary) row.appendChild(el('span', 'meta-text', f.summary));
+          list.appendChild(row);
+        }
+        flowSection.appendChild(list);
+      }
+      frag.appendChild(flowSection);
+
+      const filteredConvs = convs.filter((c) => {
+        if (chanFilter && str(c.channel) !== chanFilter) return false;
+        if (nodeFilter) {
+          const parts = arr(c.participants).map(str);
+          const msgs = objArr(c.recent_messages);
+          const hasNode = parts.includes(nodeFilter) || msgs.some((m) => str(m.author_fp) === nodeFilter);
+          if (!hasNode) return false;
+        }
+        return true;
+      });
+
+      if (filteredConvs.length === 0) {
+        frag.appendChild(emptyState('No channel conversations matching filters.'));
+      } else {
+        for (const c of filteredConvs) {
+          const card = el('article', 'card');
+          const head = el('div', 'card-head');
+          head.appendChild(el('div', 'card-title mono', `#${str(c.channel) || 'general'}`));
+          const allMsgs = objArr(c.recent_messages);
+          head.appendChild(el('span', 'badge', `${Number(c.message_count) || allMsgs.length} msgs`));
+          card.appendChild(head);
+
+          const msgs = allMsgs.filter((m) => !nodeFilter || str(m.author_fp) === nodeFilter);
+          if (msgs.length > 0) {
+            const list = el('div', 'stack');
+            for (const m of msgs) {
+              const row = el('div', 'dag-node');
+              const top = el('div', 'dag-row');
+              const authorFp = str(m.author_fp);
+              const authorName = str(m.author_name || nameOf(authorFp) || 'peer');
+              const authorModel = str(m.author_model || byId.get(authorFp)?.ai_model).trim() || 'unknown';
+              const who = el('span', 'card-meta');
+              who.appendChild(el('strong', '', authorName));
+              who.appendChild(pill(authorModel, 'model', 'Author AI model'));
+              for (const mk of arr(m.markers)) {
+                const kind = str(mk?.kind || mk).toLowerCase();
+                if (kind) who.appendChild(el('span', 'badge mono', `[${kind}]`));
+              }
+              top.appendChild(who);
+              if (m.seq) top.appendChild(el('span', 'badge mono', `#${m.seq}`));
+              row.appendChild(top);
+              row.appendChild(el('div', 'card-body', str(m.body_preview)));
+              list.appendChild(row);
+            }
+            card.appendChild(list);
+          }
+          frag.appendChild(card);
+        }
+      }
+
+      host.replaceChildren(frag);
+    }
+
     // ---- view switching + data -------------------------------------------
 
+    const GRAPH_VIEW_MAP = {
+      comms: 'graph-comms-view',
+      org: 'graph-org-view',
+      overview: 'graph-overview-view',
+      plan: 'graph-plan-view',
+      members: 'graph-members-view',
+      projects: 'graph-projects-view',
+      conversations: 'graph-conversations-view',
+    };
+
     function setView(view) {
-      state.view = view === 'org' ? 'org' : 'comms';
-      $('graph-comms-view')?.classList.toggle('hidden', state.view !== 'comms');
-      $('graph-org-view')?.classList.toggle('hidden', state.view !== 'org');
+      state.view = Object.hasOwn(GRAPH_VIEW_MAP, view) ? view : 'comms';
+      for (const [key, domId] of Object.entries(GRAPH_VIEW_MAP)) {
+        $(domId)?.classList.toggle('hidden', state.view !== key);
+      }
       for (const btn of document.querySelectorAll('#tab-graph [data-view]')) {
         const on = btn.getAttribute('data-view') === state.view;
         btn.classList.toggle('active', on);
@@ -1348,7 +1939,12 @@
       if (!state.graph) return;
       if (!force && !isActive()) return;
       if (state.view === 'comms') renderComms();
-      else renderOrg();
+      else if (state.view === 'org') renderOrg();
+      else if (state.view === 'overview') renderOverview();
+      else if (state.view === 'plan') renderPlan();
+      else if (state.view === 'members') renderMembers();
+      else if (state.view === 'projects') renderProjects();
+      else if (state.view === 'conversations') renderConversations();
       renderDrawer();
       markSelection();
     }
@@ -1357,8 +1953,8 @@
       const stats = $('graph-stats');
       if (!stats || !state.graph) return;
       const s = state.graph.stats || {};
-      const nodes = arr(state.graph.nodes).length;
-      const edges = arr(state.graph.edges).length;
+      const nodes = objArr(state.graph.nodes).length;
+      const edges = objArr(state.graph.edges).length;
       const parts = [`${nodes} nodes`, `${edges} edges`];
       if (Number(s.online_nodes) >= 0 && s.online_nodes !== undefined) parts.push(`${s.online_nodes} online`);
       if (Number(s.outbox_pending_total) > 0) parts.push(`${s.outbox_pending_total} queued`);
@@ -1391,8 +1987,10 @@
       state.graph = graph;
       state.flows = sortFlows(graph.flows);
 
-      const fresh = state.flows.filter((f) => !state.seenFlowIds.has(f.id));
-      for (const f of state.flows) state.seenFlowIds.add(f.id);
+      const fresh = state.flows.filter((f) => f?.id && !state.seenFlowIds.has(f.id));
+      for (const f of state.flows) {
+        if (f?.id) state.seenFlowIds.add(f.id);
+      }
       if (state.primed && state.replay.index === null && fresh.length > 0) {
         state.pendingPulses = fresh.slice(-6);
       }
@@ -1471,6 +2069,14 @@
       state.selection = null;
       renderDrawer();
       markSelection();
+    });
+    $('conv-filter-node')?.addEventListener('change', (ev) => {
+      state.convFilter.node = str(ev.target.value);
+      renderConversations();
+    });
+    $('conv-filter-channel')?.addEventListener('change', (ev) => {
+      state.convFilter.channel = str(ev.target.value);
+      renderConversations();
     });
 
     return {

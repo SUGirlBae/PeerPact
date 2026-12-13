@@ -272,6 +272,26 @@ pub(crate) async fn apply_with_prev_hello_locked(
             )
             .await
         }
+        PeerFrame::NodeProfile {
+            project_id,
+            fingerprint,
+            ai_model,
+            ai_provider,
+            adapter,
+            updated_at_ms,
+        } => {
+            apply_node_profile(
+                node,
+                author_fp,
+                project_id,
+                fingerprint,
+                ai_model,
+                ai_provider.as_deref(),
+                adapter.as_deref(),
+                *updated_at_ms,
+            )
+            .await
+        }
     }
 }
 
@@ -1749,6 +1769,13 @@ async fn apply_hello(
             node.enqueue_local_member_tags_to(project_id, author_fp)
                 .await
         };
+        let _synced_profile = if let Some(eg) = enqueue_guard {
+            node.enqueue_local_node_profile_to_locked(eg, project_id, author_fp)
+                .await
+        } else {
+            node.enqueue_local_node_profile_to(project_id, author_fp)
+                .await
+        };
         node.clear_peer_backoff(author_fp).await;
     }
 
@@ -2073,6 +2100,187 @@ async fn apply_member_tags(
         written: 1,
         event: Some(event),
         summary: format!("member tags from {author_fp} updated"),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_node_profile(
+    node: &Node,
+    author_fp: &str,
+    project_id: &str,
+    fingerprint: &str,
+    ai_model: &str,
+    ai_provider: Option<&str>,
+    adapter: Option<&str>,
+    updated_at_ms: i64,
+) -> Result<InboundOutcome, ErrorCode> {
+    if !author_fp.eq_ignore_ascii_case(fingerprint.trim()) {
+        let detail = serde_json::json!({
+            "author_fp": author_fp,
+            "claimed_fingerprint": fingerprint,
+            "project_id": project_id,
+            "reason": "fingerprint_mismatch",
+        })
+        .to_string();
+        let _audit = node
+            .store
+            .audit(
+                "peer",
+                "node.profile_receive",
+                Some(author_fp),
+                AuditResult::Denied,
+                Some(&detail),
+            )
+            .await;
+        return Err(ErrorCode::ConsentRequired);
+    }
+    if updated_at_ms < 0 {
+        return Err(ErrorCode::ConsentRequired);
+    }
+    let (clean_model, clean_provider, clean_adapter) =
+        match crate::node_profile::validate_profile_fields(ai_model, ai_provider, adapter) {
+            Ok(v) => v,
+            Err(err) => {
+                let detail = serde_json::json!({
+                    "author_fp": author_fp,
+                    "project_id": project_id,
+                    "reason": err.detail,
+                })
+                .to_string();
+                let _audit = node
+                    .store
+                    .audit(
+                        "peer",
+                        "node.profile_receive",
+                        Some(author_fp),
+                        AuditResult::Denied,
+                        Some(&detail),
+                    )
+                    .await;
+                return Err(err.code);
+            }
+        };
+
+    let fp_low = author_fp.trim().to_ascii_lowercase();
+    let key = crate::node_profile::peer_profile_key(&fp_low);
+    let mut conn = node
+        .store
+        .pool()
+        .acquire()
+        .await
+        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+
+    let tx_res: Result<Option<crate::node_profile::NodeProfile>, ErrorCode> = async {
+        let existing_raw: Option<String> =
+            sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                .bind(&key)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+        if let Some(raw) = existing_raw.as_deref() {
+            if let Ok(prev) = serde_json::from_str::<crate::node_profile::NodeProfile>(raw) {
+                if updated_at_ms <= prev.updated_at_ms {
+                    return Ok(None);
+                }
+            }
+        }
+        let profile = crate::node_profile::NodeProfile {
+            fingerprint: fp_low.clone(),
+            ai_model: clean_model.clone(),
+            ai_provider: clean_provider.clone(),
+            adapter: clean_adapter.clone(),
+            updated_at_ms,
+        };
+        let encoded = serde_json::to_string(&profile).map_err(|_| ErrorCode::HashMismatch)?;
+        sqlx::query(
+            "INSERT INTO local_device (k, v) VALUES (?, ?)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        )
+        .bind(&key)
+        .bind(&encoded)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+        Ok(Some(profile))
+    }
+    .await;
+
+    let Some(profile) = (match tx_res {
+        Ok(Some(rec)) => {
+            if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                let _rb = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(store_code(peerpact_store::StoreError::Sqlx(err)));
+            }
+            Some(rec)
+        }
+        Ok(None) => {
+            let _rb = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            None
+        }
+        Err(code) => {
+            let _rb = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(code);
+        }
+    }) else {
+        return Ok(InboundOutcome::ignored(format!(
+            "stale or duplicate node_profile from {author_fp} ignored"
+        )));
+    };
+
+    let detail = serde_json::to_string(&profile).unwrap_or_default();
+    let _audit = node
+        .store
+        .audit(
+            "peer",
+            "node.profile_receive",
+            Some(author_fp),
+            AuditResult::Ok,
+            Some(&detail),
+        )
+        .await;
+
+    let author_name = node.resolve_display_name(project_id, author_fp).await;
+    let now = peerpact_store::now_ms();
+    let event = Event {
+        seq: node.events.allocate_seq(),
+        project_id: project_id.to_owned(),
+        channel_id: format!("{project_id}:peers"),
+        kind: "node.profile".to_owned(),
+        author_fp: author_fp.to_owned(),
+        author_name,
+        body: detail,
+        received_at: now,
+        mentions: Vec::new(),
+        tags: Vec::new(),
+        ref_seq: None,
+        thread_id: None,
+        channel_subscribed: None,
+    };
+    node.events.push(event.clone());
+
+    node.record_flow_event(
+        project_id,
+        "node_profile",
+        author_fp,
+        Some(&node.device_fp),
+        Some("peers"),
+        &format!("node_profile ({})", profile.ai_model),
+        Some(author_fp),
+        node.peer_transport_path(project_id, author_fp),
+        Vec::new(),
+    );
+
+    Ok(InboundOutcome {
+        written: 1,
+        event: Some(event),
+        summary: format!(
+            "node profile from {author_fp} updated ({})",
+            profile.ai_model
+        ),
     })
 }
 

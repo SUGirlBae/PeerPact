@@ -257,6 +257,23 @@ pub enum PeerFrame {
         /// Sender-monotonic update timestamp, milliseconds since Unix epoch.
         updated_at_ms: i64,
     },
+    /// Self-reported AI model, provider, and agent adapter metadata.
+    NodeProfile {
+        /// Project the profile update is scoped to.
+        project_id: String,
+        /// Author's fingerprint (must match authenticated frame sender).
+        fingerprint: String,
+        /// Active AI model identifier.
+        ai_model: String,
+        /// Optional AI provider label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ai_provider: Option<String>,
+        /// Optional agent adapter label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adapter: Option<String>,
+        /// Sender-monotonic update timestamp, milliseconds since Unix epoch.
+        updated_at_ms: i64,
+    },
 }
 
 impl PeerFrame {
@@ -267,7 +284,9 @@ impl PeerFrame {
             Self::Board { .. } => FrameKind::Board,
             Self::Task { .. } | Self::Goal { .. } => FrameKind::Task,
             Self::Boost { .. } => FrameKind::Boost,
-            Self::Telemetry { .. } | Self::MemberTags { .. } => FrameKind::Telemetry,
+            Self::Telemetry { .. } | Self::MemberTags { .. } | Self::NodeProfile { .. } => {
+                FrameKind::Telemetry
+            }
             Self::Blob { .. } | Self::GitSync { .. } => FrameKind::Chunk,
             Self::Hello { .. } => FrameKind::Hello,
         }
@@ -285,7 +304,8 @@ impl PeerFrame {
             | Self::Hello { project_id, .. }
             | Self::Goal { project_id, .. }
             | Self::GitSync { project_id, .. }
-            | Self::MemberTags { project_id, .. } => project_id,
+            | Self::MemberTags { project_id, .. }
+            | Self::NodeProfile { project_id, .. } => project_id,
         }
     }
 

@@ -29,6 +29,7 @@ Mọi frame control dùng tiền tố cố định 6 byte, payload theo sau:
 
 - **`PeerFrame::Board`** (`FrameKind::Board`): bổ sung `mentions: Vec<String>`, `tags: Vec<String>`, `markers: Vec<BoardMarker>` (`{ kind, goal_id?, task_id? }`), `ref_seq: Option<i64>`, `thread_id: Option<String>`. Frame P0 cũ thiếu các trường này vẫn giải mã bình thường.
 - **`PeerFrame::Boost`** (`FrameKind::Boost`): bổ sung `round_index: Option<i64>`, `max_rounds: Option<i64>`, `turn_budget: Option<i64>`, `turns_used: Option<i64>`, `conclusion: Option<String>`.
+- **`PeerFrame::NodeProfile`** (`FrameKind::Telemetry`): mở rộng hồ sơ AI của node (`project_id`, `fingerprint`, `ai_model`, `ai_provider`, `adapter`, `updated_at_ms`, dùng `#[serde(default)]` để giữ nguyên `FrameKind::ALL == 12` và `PROTOCOL_VERSION == 1`). Khi nhận frame, node bắt buộc kiểm tra ràng buộc người gửi (`fingerprint == author_fp`), từ chối ký tự điều khiển / vi phạm `scan_secrets`, và chỉ cập nhật `peer_profile.<fp>` trong `local_device` khi `updated_at_ms` tăng đơn điệu.
 - **`Event` (`peerpact-node`)**: bổ sung `mentions: Vec<String>`, `tags: Vec<String>`, `ref_seq: Option<i64>`, `thread_id: Option<String>`, `channel_subscribed: Option<bool>`.
 
 Ánh xạ lỗi wire → mã Phụ lục A (bảng duy nhất, không có mã thứ 13):
@@ -55,7 +56,7 @@ QUIC (`quinn`) **không** được sử dụng vì workspace bật `#![forbid(un
 **TCP trực tiếp khi có endpoint, relay HTTP+WS làm dự phòng, outbox khi offline.** Cả `DirectTcpTransport` và `RelayHttpWsTransport` cùng hiện thực `trait Transport` (tại `peerpact-transport`), không có `Probing` hay `TransportSelector`. Ở tầng node (`peerpact-node`), `CompositeSink` điều phối gửi frame theo đúng hai bước:
 
 1. **`DirectTcpTransport` (`TransportKind::TunnelWsHttp`):** Nếu đã đăng ký endpoint TCP trực tiếp cho peer đích và endpoint không nằm trong thời gian cooldown, `CompositeSink` thử gửi qua `DirectTcpSink` trước (`MutexGuard` bảng cooldown được drop trước mọi `.await`). Khi TCP trực tiếp lỗi, endpoint được đánh dấu negative-cache cooldown mặc định **30 s** và tự động fallback sang relay; riêng `ErrorCode::Killed` trả về ngay lập tức, **không** fallback sang relay.
-2. **`RelayHttpWsTransport` (`TransportKind::RelayWsHttp`):** Nếu chưa có endpoint trực tiếp, đang trong cooldown 30 s, hoặc gửi TCP thất bại, `CompositeSink` tự động fallback sang `RelayHttpSink` (`POST /v1/relay/submit`).
+2. **`RelayHttpWsTransport` (`TransportKind::RelayWsHttp`):** `peer::server::spawn()` luôn cài đặt `CompositeSink` (ngay cả khi `PEERPACT_RELAY_URL` rỗng), giữ bộ nhớ đệm `RelayHttpSink` động theo `(relay_url, project_id, to)` dựa trên `peer_relay.<fp>` trong `local_device`. Khi peer B (sau NAT, không có tunnel riêng) nhập thẻ `peerpact-auth` của host A mang URL tunnel, B tự đăng ký và drain mailbox `(project_id, B_fp)` trên tunnel của A; ở chiều ngược lại, nếu `load_peer_relay(&store, B_fp)` là `None`, `CompositeSink` của A fallback về embedded loopback Peer-Ingress Relay (`http://127.0.0.1:<resolved_ingress_port>`) khi tunnel đang bật để giao tiếp E2EE hai chiều qua một tunnel duy nhất. `export_peer_auth`, `import_peer_auth` và thao tác tạo/cập nhật project đều gọi `node.notify_relay_projects()` để đăng ký kịp thời các `project_id` mới.
 3. **`OfflineOutbox` (`TransportState::OfflineOutbox`):** Nếu cả hai đường đều thất bại hoặc chưa cấu hình, frame nằm lại an toàn trong bảng `outbox` của SQLite (write-ahead) để `flush_outbox` thử lại theo lịch backoff.
 
 Ở tầng `Node`, `established_peers_for(project_id)` chỉ chọn peer đã thiết lập phiên đúng `project_id`; `seal_for(project_id, to, body)` trả `Ok(None)` nếu phiên của `to` thuộc project khác (chống rò rỉ chéo project). `send_frame_to` hỗ trợ unicast tường minh qua `board_post(to=...)`, `task_propose(unicast=true, assigned_to=...)` và `boost_request(unicast=true, responder_fp=...)`.
@@ -94,7 +95,7 @@ Mọi frame inbound đã giải mã và xác thực chữ ký trong `Node::handl
 
 1. **Kill switch:** Nếu `kill_switch` đang bật → từ chối ngay ở đầu `handle_inbound_frame` và trong `authorize` với `ErrorCode::Killed`, không ghi DB hay đĩa.
 2. **Ràng buộc project:** Kiểm tra cả `header.project_id` và `frame.project_id()` phải khớp chính xác `bound_project_id` của phiên đã pin; sai lệch trả về `ErrorCode::NotPaired` (ngăn tạo project tuỳ ý qua `upsert_project`).
-3. **Phân quyền theo `PeerRole` (`Owner` | `Collaborator` | `Observer`):** `Observer` bị từ chối (`ErrorCode::ConsentRequired`) đối với mọi frame thay đổi trạng thái (`Board`, `Task`, `Boost`, `Telemetry`, `Blob`, `Goal`, `GitSync`), chỉ được phép gửi `PeerFrame::Hello`. Mọi lần `authorize` từ chối đều ghi `AuditResult::Denied` vào `audit_log`.
+3. **Phân quyền theo `PeerRole` (`Owner` | `Collaborator` | `Observer`):** `Observer` bị từ chối (`ErrorCode::ConsentRequired`) đối với mọi frame thay đổi trạng thái dùng chung (`Board`, `Task`, `Boost`, `Telemetry`, `Blob`, `Goal`, `GitSync`, `MemberTags`), chỉ được phép gửi `PeerFrame::Hello` và `PeerFrame::NodeProfile` (với `apply_node_profile` cưỡng chế ràng buộc người gửi `fingerprint == author_fp` để observer công bố hồ sơ AI của mình trong Swarm Graph mà không leo thang quyền ghi). Mọi lần `authorize` từ chối đều ghi `AuditResult::Denied` vào `audit_log`.
 4. **Kiểm tra đường dẫn & bí mật:** Trước khi ghi `blobs`, `artifact_blobs`, hoặc workspace trong `apply_blob` và `file_fetch`, đường dẫn tương đối bắt buộc đi qua `validate_rel_path` + `strip_prefix(&root)` (hoặc `normalize_rel_path`) để thành `&Path` tương đối đã chuẩn hoá trước khi kiểm tra `is_git_internal_path(&Path)` và `is_secret_path(&Path, &SyncConfig)` (cấm truyền `&str` thô). `.peerpact/` nằm trong `DEFAULT_EXCLUDES` mặc định.
 
 ## 6. Ghép cặp (§6)
@@ -410,11 +411,29 @@ Không có mã thứ 13. Lỗi tầng wire ánh xạ vào bảng ở §1.
 
 | Cổng | Bind | Giao thức | Ai gọi |
 | :--- | :--- | :--- | :--- |
-| `8787` | `127.0.0.1` **only** | MCP Streamable HTTP tại `/mcp`; REST nội bộ `/v1/events/{arm,pending,next,ack}`, `GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck` (snapshot read-only cho PeerUI) | Plugin, **PeerUI** (`plugin/sidecars/peer_ui/`), `mcp-stdio-bridge.mjs` & adapter trên cùng máy (bắt buộc Bearer `<control.token>` khi `serve`) |
+| `8787` | `127.0.0.1` **only** | MCP Streamable HTTP tại `/mcp`; REST nội bộ `/v1/events/{arm,pending,next,ack}`, `GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`, `GET /v1/graph`, `/v1/tunnel/*`, `/v1/node/profile`, `/v1/auth/{export,import}`, `/v1/version`, `/v1/version/check` | Plugin, **PeerUI** (`plugin/sidecars/peer_ui/`), `mcp-stdio-bridge.mjs` & adapter trên cùng máy (bắt buộc Bearer `<control.token>` khi `serve`) |
 | `8788` | `0.0.0.0` | Direct length-prefixed TCP (`DirectTcpTransport`) — peer transport | Peer |
+| `8789` | `127.0.0.1` **only** (tự fallback sang `127.0.0.1:0` nếu cổng mặc định bận khi không chỉ định tường minh) | Embedded loopback Peer-Ingress Relay (`peerpact_relay::relay_router`: `/health`, `/v1/relay/{register,submit,drain,ack,ws}` với `require_peer_auth: true` + `SealedFrame` E2EE) | `cloudflared` / Tailscale Funnel & Serve (tuyệt đối không trỏ tới `8787`, `8788`, `8790`) |
 | `8790` | `127.0.0.1` **only** | `/health` + `/metrics` (mở không token cho healthcheck cục bộ) | Docker healthcheck, `peerpact_diagnostics` |
 
-Trên `peerpact-node serve`, middleware `guard_control_request` trên `127.0.0.1:8787` kiểm tra theo đúng thứ tự: `Host` loopback (`403 forbidden_host`) → `Origin` loopback khi có mặt (`403 forbidden_origin`) → `Authorization: Bearer <control.token>` (`401 missing_control_token` / `403 invalid_control_token` bằng `blake3` constant-time, kiểm **trước** `Content-Type` để không rò `415`) → `POST Content-Type: application/json` (`415 unsupported_media_type`). Token đọc theo thứ tự `PEERPACT_CONTROL_TOKEN` > `<data_dir>/control.token` (tự sinh 32 byte ngẫu nhiên = 64 ký tự hex, quyền `0600` trên Unix). PeerUI (`plugin/sidecars/peer_ui/`, entrypoint `SIDECAR_UI_ENTRYPOINT_AUX_PANE`) dùng proxy Node-side `lib/node_client.mjs` giữ `control.token` hoàn toàn ở phía Node và gọi `GET /v1/deck` / `POST /v1/tools/*`.
+Trên `peerpact-node serve`, middleware `guard_control_request` trên `127.0.0.1:8787` kiểm tra theo đúng thứ tự: `Host` loopback (`403 forbidden_host`) → `Origin` loopback khi có mặt (`403 forbidden_origin`) → `Authorization: Bearer <control.token>` (`401 missing_control_token` / `403 invalid_control_token` bằng `blake3` constant-time, kiểm **trước** `Content-Type` để không rò `415`) → `POST Content-Type: application/json` (`415 unsupported_media_type`). Mọi route `/v1/*` đều trả envelope chuẩn `mcp::ok(data)` (`{"ok": true, "data": ...}`) hoặc `mcp::err(ErrorCode, message)`. Token đọc theo thứ tự `PEERPACT_CONTROL_TOKEN` > `<data_dir>/control.token` (tự sinh 32 byte ngẫu nhiên = 64 ký tự hex, quyền `0600` trên Unix). PeerUI (`plugin/sidecars/peer_ui/`, entrypoint `SIDECAR_UI_ENTRYPOINT_AUX_PANE`) dùng proxy Node-side `lib/node_client.mjs` giữ `control.token` hoàn toàn ở phía Node và gọi các route REST `/v1/*`.
+
+### 13.1 Các bề mặt REST điều khiển mở rộng (R2–R5)
+
+- **Tunnel Publishing (`/v1/tunnel/*`, chi tiết tại `docs/TUNNEL_PUBLISHING.md`):**
+  - `GET /v1/tunnel/status`: trả `TunnelStatus` (`enabled`, `provider`, `mode`, `tailscale_mode`, `status`, `healthy`, `ingress_port`, `public_url`, `static_url`, `effective_url`, `has_token`, `pid`, `started_at_ms`, `checked_at_ms`, `auto_restart`, `last_error`; cache TTL `10_000 ms`).
+  - `POST /v1/tunnel/enable`: khởi chạy `cloudflared` ở chế độ `quick` hoặc `named` (`static_url` + token qua env `TUNNEL_TOKEN`).
+  - `POST /v1/tunnel/disable`: dừng `cloudflared` hoặc tắt Tailscale `funnel`/`serve`.
+  - `GET /v1/tunnel/tailscale-check`: kiểm tra `tailscale status --json` (`installed`, `running`, `logged_in`, `backend_state`, `dns_name`, `public_url`, `auth_url`, `funnel_ready`).
+  - `POST /v1/tunnel/tailscale-enable`: bật Tailscale `funnel` hoặc `serve` trỏ tới `127.0.0.1:<ingress_port>`.
+- **Hồ sơ AI của Node & Swarm Graph (`/v1/node/profile`, `/v1/graph`, `/v1/deck`):**
+  - `GET /v1/node/profile` & `POST /v1/node/profile`: đọc/cập nhật `NodeProfile` cục bộ (`ai_model`, `ai_provider`, `adapter` `<= 128` ký tự, chặn ký tự điều khiển và `scan_secrets`), lưu `local_node_profile` và phát `PeerFrame::NodeProfile` tới các phiên peer đang kết nối.
+  - `GraphSnapshot` (`GET /v1/graph` và trường `data.graph` trong `GET /v1/deck`) bổ sung các trường `#[serde(default)]`: `ai_model`, `ai_provider`, `adapter` trên `LocalNodeInfo` & `GraphNode`; `from_model`, `to_model` trên `GraphFlowItem`; cùng các tập hợp `members`, `projects`, `plan`, `conversations`, `overview` (`GraphOverviewSummary` tại `data.graph.overview`, tách biệt hoàn toàn với `WorkflowOverview` ở `data.overview` của `GET /v1/deck`) và `tunnel` (`TunnelStatus`).
+- **Quick Connect `peerpact-auth` (`/v1/auth/export`, `/v1/auth/import`):**
+  - `POST /v1/auth/export`: gọi `manual_auth::export_peer_auth` (`.md` | `.txt` | `.json`); nếu bỏ trống `relay_url` và tunnel R2 đang hoạt động (`effective_url` hợp lệ), backend tự động chèn `relay_url = effective_url` (`tunnel_injected: true`) và gọi `node.notify_relay_projects()`.
+  - `POST /v1/auth/import`: xác thực chữ ký Ed25519, hạn dùng, `scan_secrets`, vai trò chuẩn (`observer` | `collaborator` | `owner`), pin peer, lưu `peer_relay.<fp>`, gắn `RelayHttpSink` động và gọi `node.notify_relay_projects()`.
+- **Version & Changelog (`/v1/version`, `/v1/version/check`):**
+  - `GET /v1/version` (cache `300_000 ms`) và `POST /v1/version/check` (làm mới cưỡng bức): so sánh `CARGO_PKG_VERSION` với manifest từ `PEERPACT_UPDATE_MANIFEST_URL` (hỗ trợ cả manifest rút gọn và JSON GitHub Releases) và phân tích `CHANGELOG.md` cục bộ (`PEERPACT_CHANGELOG_PATH`); fail-soft khi offline (`PEERPACT_UPDATE_OFFLINE=1`).
 
 Ngoài HTTP loopback, `peerpact-node mcp-stdio` (Linux/WSL/native) và `node plugin/scripts/mcp-stdio-bridge.mjs` (Windows/Docker fallback) cung cấp giao tiếp MCP JSON-RPC 2.0 qua stdin/stdout cho các agent đa nền tảng (`antigravity`, `qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`) được khai báo trong `plugin/adapters/registry.json`.
 
@@ -431,10 +450,13 @@ Bind `8787` và `8790` vào loopback là biện pháp cứng: không có đườ
 | `PEERPACT_HOME` | `~/.peerpact` | Thư mục state cục bộ |
 | `PEERPACT_PORT_MCP` | `8787` | Cổng API nội bộ (loopback only) |
 | `PEERPACT_PORT_PEER` | `8788` | Cổng peer |
+| `PEERPACT_PORT_TUNNEL_INGRESS` | `8789` (fallback `0`) | Cổng loopback cho Embedded Peer-Ingress Relay (bề mặt duy nhất cho `cloudflared` / Tailscale) |
 | `PEERPACT_PORT_METRICS` | `8790` | Health/metrics |
 | `PEERPACT_DATA_DIR` | `/data` (container) | SQLite + blob store |
 | `PEERPACT_COLDSTART` | `on` | `off` để tắt hoàn toàn cold-start |
-| `PEERPACT_AGENT_ADAPTER` | rỗng | Adapter đánh thức (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `hermes`) |
+| `PEERPACT_AGENT_ADAPTER` | rỗng | Adapter đánh thức & hồ sơ node (`antigravity`, `agy`, `qoder`, `qodercli`, `codex`, `claude`, `qwen`, `hermes`) |
+| `PEERPACT_AI_MODEL` | rỗng | Tên model AI mặc định của node cho `NodeProfile` |
+| `PEERPACT_AI_PROVIDER` | rỗng | Tên provider AI mặc định của node cho `NodeProfile` |
 | `PEERPACT_COLDSTART_CLI` | rỗng | CLI fallback khi không dùng `ConversationService` |
 | `PEERPACT_COLDSTART_ACTIVE_CHECK` | `require` | `require` / `best-effort` / `off` |
 | `PEERPACT_CURSOR_FILE` | rỗng | Đường dẫn lưu cursor cold-start (opt-in) |
@@ -448,6 +470,15 @@ Bind `8787` và `8790` vào loopback là biện pháp cứng: không có đườ
 | `PEERPACT_RELAY_URL` | rỗng | Relay tự host, ví dụ `https://relay.example` / `http://127.0.0.1:8788` |
 | `PEERPACT_CONTROL_TOKEN` | rỗng | Ghi đè Bearer token cho bề mặt điều khiển `127.0.0.1:8787` (mặc định dùng `<data_dir>/control.token`) |
 | `PEERPACT_RELAY_TOKEN` | rỗng | Shared Bearer token tuỳ chọn trên `peerpact-relay` (`/v1/relay/*`); `peerpact-node` tự gửi kèm khi cấu hình |
+| `PEERPACT_TUNNEL_INGRESS_TOKEN` | rỗng (`None`) | Shared Bearer token tuỳ chọn riêng cho Embedded Peer-Ingress Relay (tách khỏi `PEERPACT_RELAY_TOKEN`) |
+| `PEERPACT_CLOUDFLARED_TOKEN` | rỗng | Token Cloudflare Named Tunnel fallback (chuyền qua env `TUNNEL_TOKEN` của process con) |
+| `PEERPACT_TUNNEL_STATIC_URL` | rỗng | URL `https://` tĩnh do người dùng tự quản lý ghi đè cho tunnel |
+| `PEERPACT_CLOUDFLARED_BIN` | tra cứu `PATH` | Đường dẫn binary `cloudflared` (dùng cho harness test E2E) |
+| `PEERPACT_TAILSCALE_BIN` | tra cứu `PATH` | Đường dẫn binary `tailscale` (dùng cho harness test E2E) |
+| `PEERPACT_TUNNEL_SKIP_PUBLIC_PROBE` | `0` | Đặt `1` để bỏ qua probe HTTPS công khai trong môi trường test offline |
+| `PEERPACT_CHANGELOG_PATH` | tự tìm `CHANGELOG.md` | Đường dẫn file `CHANGELOG.md` cho `/v1/version` |
+| `PEERPACT_UPDATE_MANIFEST_URL` | mặc định release feed | URL manifest kiểm tra phiên bản mới (JSON tự host hoặc GitHub Releases) |
+| `PEERPACT_UPDATE_OFFLINE` | `0` | Đặt `1` để buộc `/v1/version*` chạy ở chế độ offline fail-soft |
 | `PEERPACT_TUNNEL` | `auto` | `auto`/`cloudflare`/`tailscale`/`off` |
 | `PEERPACT_LOG_LEVEL` | `info` | `trace`/`debug`/`info`/`warn`/`error` |
 | `PEERPACT_KILL_SWITCH` | `0` | `1` để dừng mọi hoạt động mạng |

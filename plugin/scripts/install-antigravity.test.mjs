@@ -24,7 +24,7 @@ function snapshot(root) {
 }
 
 function fixture(run) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-installer-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-installer-')));
   const source = path.join(root, 'source', 'plugin');
   const home = path.join(root, 'home');
   const target = path.join(home, 'plugins', 'peerpact');
@@ -281,4 +281,47 @@ test('real repository source installs complete plugin assets in an isolated targ
   for (const file of ['plugin.json', 'hooks.json', 'mcp_config.json', 'scripts/wait-event.mjs', 'skills/peerpact/SKILL.md', 'rules/AGENTS.md', 'sidecars/peer_ui/index.html', 'adapters/registry.json']) {
     assert.ok(fs.existsSync(path.join(target, file)), `missing ${file}`);
   }
+}));
+
+test('installer --update-mode incremental preserves user files and updates modified assets', () => fixture(({ source, target, cli }) => {
+  fs.copyFileSync(fileURLToPath(new URL('./updater.mjs', import.meta.url)), path.join(source, 'scripts', 'updater.mjs'));
+  succeeds(cli(['--apply', '--mode', 'copy', '--target', target]));
+  fs.writeFileSync(path.join(target, 'user-custom.txt'), 'keep me');
+  fs.writeFileSync(path.join(source, 'hooks.json'), '{"hooks":{"v":2}}\n');
+
+  const dry = succeeds(cli(['--dry-run', '--mode', 'copy', '--update-mode', 'incremental', '--target', target]));
+  assert.equal(dry.action, 'dry-run');
+  assert.equal(dry.updateMode, 'incremental');
+  assert.ok(dry.filesUpdated.includes('hooks.json'));
+  assert.equal(fs.readFileSync(path.join(target, 'hooks.json'), 'utf8'), '{"hooks":{}}\n');
+
+  const res = succeeds(cli(['--apply', '--mode', 'copy', '--update-mode', 'incremental', '--target', target]));
+  assert.equal(res.action, 'apply');
+  assert.equal(res.updateMode, 'incremental');
+  assert.equal(fs.readFileSync(path.join(target, 'hooks.json'), 'utf8'), '{"hooks":{"v":2}}\n');
+  assert.equal(fs.readFileSync(path.join(target, 'user-custom.txt'), 'utf8'), 'keep me');
+  succeeds(cli(['--check', '--target', target]));
+}));
+
+test('installer --update-mode clean removes stale managed files and passes --check', () => fixture(({ source, target, cli }) => {
+  fs.copyFileSync(fileURLToPath(new URL('./updater.mjs', import.meta.url)), path.join(source, 'scripts', 'updater.mjs'));
+  fs.writeFileSync(path.join(source, 'scripts', 'stale.mjs'), '// old\n');
+  succeeds(cli(['--apply', '--mode', 'copy', '--target', target]));
+  assert.equal(fs.existsSync(path.join(target, 'scripts', 'stale.mjs')), true);
+
+  fs.unlinkSync(path.join(source, 'scripts', 'stale.mjs'));
+  const res = succeeds(cli(['--apply', '--mode', 'copy', '--update-mode', 'clean', '--target', target]));
+  assert.equal(res.action, 'apply');
+  assert.equal(res.updateMode, 'clean');
+  assert.ok(res.filesRemoved.includes('scripts/stale.mjs'));
+  assert.equal(fs.existsSync(path.join(target, 'scripts', 'stale.mjs')), false);
+  succeeds(cli(['--check', '--target', target]));
+}));
+
+test('installer rejects invalid --update-mode and symlink combination without mutating target', () => fixture(({ root, source, target, cli }) => {
+  fs.copyFileSync(fileURLToPath(new URL('./updater.mjs', import.meta.url)), path.join(source, 'scripts', 'updater.mjs'));
+  const before = snapshot(root);
+  refuses(cli(['--apply', '--mode', 'copy', '--update-mode', 'bogus', '--target', target]), /update mode|incremental|clean/i);
+  refuses(cli(['--apply', '--mode', 'symlink', '--update-mode', 'clean', '--target', target]), /--mode copy/i);
+  assert.deepEqual(snapshot(root), before);
 }));

@@ -21,7 +21,7 @@ function toSdkResponse(reply) {
 export function startPeerUiSidecar(options = {}) {
   const app = new SidecarApp();
   const nodeClient = createNodeClient(options);
-  const handler = createPeerUiHandler({ nodeClient });
+  const handler = createPeerUiHandler({ nodeClient, env: options.env });
 
   app.page('/', () => toSdkResponse(handler.readAsset('/')));
   app.page('/index.html', () => toSdkResponse(handler.readAsset('/index.html')));
@@ -29,24 +29,23 @@ export function startPeerUiSidecar(options = {}) {
   app.page('/app.js', () => toSdkResponse(handler.readAsset('/app.js')));
   app.page('/styles.css', () => toSdkResponse(handler.readAsset('/styles.css')));
 
-  app.api(
+  for (const apiPath of [
     '/api/state',
-    async (data) => toSdkResponse(await handler.handleApi('GET', '/api/state', data, data)),
-    'GET',
-  );
-  app.api(
     '/api/graph',
-    async (data) => toSdkResponse(await handler.handleApi('GET', '/api/graph', data, data)),
-    'GET',
-  );
-
-  app.api(
     '/api/sync-settings',
-    async (data) => toSdkResponse(await handler.handleApi('GET', '/api/sync-settings', data, data)),
-    'GET',
-  );
+    '/api/tunnel/status',
+    '/api/tunnel/tailscale-check',
+    '/api/node/profile',
+    '/api/version',
+  ]) {
+    app.api(
+      apiPath,
+      async (data) => toSdkResponse(await handler.handleApi('GET', apiPath, data, data)),
+      'GET',
+    );
+  }
 
-  for (const path of [
+  for (const apiPath of [
     '/api/actions/task-pause',
     '/api/actions/task-resume',
     '/api/actions/kill-switch',
@@ -54,10 +53,18 @@ export function startPeerUiSidecar(options = {}) {
     '/api/actions/workflow-run',
     '/api/actions/member-tags',
     '/api/actions/sync-settings',
+    '/api/actions/tunnel-cloudflare',
+    '/api/actions/tunnel-tailscale',
+    '/api/actions/tunnel-disable',
+    '/api/actions/node-profile',
+    '/api/actions/auth-export',
+    '/api/actions/auth-import',
+    '/api/actions/version-check',
+    '/api/actions/update-apply',
   ]) {
     app.api(
-      path,
-      async (data) => toSdkResponse(await handler.handleApi('POST', path, data)),
+      apiPath,
+      async (data) => toSdkResponse(await handler.handleApi('POST', apiPath, data)),
       'POST',
     );
   }

@@ -467,6 +467,9 @@ impl ManualPeerAuthCard {
                 }
             }
         }
+        if let Some(relay) = self.relay_url.as_deref() {
+            validate_relay_url(relay)?;
+        }
         Ok(())
     }
 
@@ -496,6 +499,46 @@ impl ManualPeerAuthCard {
         }
         Ok(())
     }
+}
+
+fn validate_relay_url(raw: &str) -> Result<(), AuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AuthError::InvalidFormat(
+            "relay_url contains control characters".to_owned(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| AuthError::InvalidFormat(format!("invalid relay_url: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(AuthError::InvalidFormat(
+            "relay_url must use http:// or https:// with a valid host".to_owned(),
+        ));
+    }
+    let authority = trimmed
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or("");
+    if !parsed.username().is_empty() || parsed.password().is_some() || authority.contains('@') {
+        return Err(AuthError::InvalidFormat(
+            "relay_url must not contain userinfo".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || trimmed.contains('?') {
+        return Err(AuthError::InvalidFormat(
+            "relay_url must not contain a query string".to_owned(),
+        ));
+    }
+    if parsed.fragment().is_some() || trimmed.contains('#') {
+        return Err(AuthError::InvalidFormat(
+            "relay_url must not contain a fragment".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Options for [`export_peer_auth`].
@@ -532,6 +575,9 @@ pub struct AuthExportOutcome {
     pub content: String,
     /// Output file path if written.
     pub path: Option<String>,
+    /// Whether the active external tunnel URL was auto-injected into `relay_url`.
+    #[serde(default)]
+    pub tunnel_injected: bool,
 }
 
 /// Options for [`import_peer_auth`].
@@ -742,11 +788,21 @@ pub async fn export_peer_auth(
             .ok()
             .and_then(|v| clean_opt(Some(v)))
     });
-    let relay_url = clean_opt(opts.relay_url).or_else(|| {
+    let explicit_or_env_relay = clean_opt(opts.relay_url).or_else(|| {
         std::env::var("PEERPACT_RELAY_URL")
             .ok()
             .and_then(|v| clean_opt(Some(v)))
     });
+    if let Some(ref url) = explicit_or_env_relay {
+        validate_relay_url(url)?;
+    }
+    let (relay_url, tunnel_injected) = match explicit_or_env_relay {
+        Some(url) => (Some(url), false),
+        None => match node.active_tunnel_effective_url() {
+            Some(url) => (Some(url), true),
+            None => (None, false),
+        },
+    };
     let pair_code = if opts.include_pair_code {
         Some(PairCode::generate().as_str().to_owned())
     } else {
@@ -808,11 +864,15 @@ pub async fn export_peer_auth(
         .await
         .map_err(|err| AuthError::Store(err.to_string()))?;
 
+    node.record_relay_project(&project_id);
+    node.notify_relay_projects();
+
     Ok(AuthExportOutcome {
         format: opts.format.as_str().to_owned(),
         card,
         content,
         path: written_path,
+        tunnel_injected,
     })
 }
 
@@ -914,7 +974,10 @@ pub async fn import_peer_auth(
             .set_local(&format!("peer_relay.{peer_fp_hex}"), relay)
             .await
             .map_err(|err| AuthError::Store(err.to_string()))?;
+        node.register_peer_relay(&peer_fp_hex, relay);
     }
+    node.record_relay_project(&card.project_id);
+    node.notify_relay_projects();
 
     let live_status = node.live_peer_session_status(&peer_fp_hex);
     let existing_session = load_persisted_session_raw(node, &peer_fp_hex).await;

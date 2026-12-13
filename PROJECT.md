@@ -114,7 +114,7 @@ Every feature discovered in Step 0 Survey is assigned a milestone below:
 
 ### 5. M5 ↔ Devbox Antigravity Deployment
 - `plugin/scripts/install-antigravity.mjs` supports `--dry-run` (default), `--apply`, `--mode symlink|copy`, `--check`, `--target <dir>`.
-- Verified Windows native copy keeps all source assets hash-checked at [installed peerpact](file:///C:/Users/Administrator/.gemini/config/plugins/peerpact), retains removed managed assets and never deletes user files. Atomicity is per-file, not multi-file rollback; same-user TOCTOU remains. Legacy installed `ai-comm` was unchanged (44 non-credential files, links not followed).
+- Verified Windows native copy keeps all source assets hash-checked at [installed peerpact](file:///C:/Users/Administrator/.gemini/config/plugins/peerpact), retains removed managed assets and never deletes user files. Atomicity is per-file, not multi-file rollback; same-user TOCTOU remains. Any legacy pre-rebrand plugin directory was left unchanged (44 non-credential files, links not followed).
 
 ## Final evidence checkpoint (2026-12-13)
 
