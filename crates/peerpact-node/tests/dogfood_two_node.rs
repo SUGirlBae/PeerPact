@@ -1416,6 +1416,22 @@ assert.equal(ksOff.status, 200);
             })
             .unwrap_or(0)
     };
+    // The reclaim event is emitted asynchronously relative to the DB snapshot
+    // transition we poll above; on slower schedulers (e.g. macOS runners) it
+    // may lag the `proposed`+empty-assignee visibility by a few hundred ms.
+    // Wait for it with the same bounded-poll pattern used elsewhere, then
+    // assert the stability invariants (exactly one, and it does not regrow).
+    let reclaim_event_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if count_reclaim_events().await >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < reclaim_event_deadline,
+            "coordinator node_a never emitted a reclaim event for {q_tid}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let n1 = count_reclaim_events().await;
     assert_eq!(n1, 1, "expected exactly 1 reclaim event for {q_tid}");
     tokio::time::sleep(Duration::from_millis(1500)).await;
