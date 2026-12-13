@@ -636,6 +636,8 @@ pub struct Node {
     last_doctor: Arc<Mutex<Option<DoctorReport>>>,
     /// How many telemetry events have been accepted, for diagnostics.
     telemetry_count: Arc<AtomicU64>,
+    /// Monotonic counter disambiguating same-millisecond task and boost IDs.
+    local_id_seq: Arc<AtomicU64>,
     /// External tunnel publishing manager (`cloudflared` + Tailscale).
     tunnel: Arc<crate::tunnel::TunnelManager>,
     /// Cached version & changelog checker.
@@ -726,6 +728,7 @@ impl Node {
             plans: Arc::new(Mutex::new(HashMap::new())),
             last_doctor: Arc::new(Mutex::new(None)),
             telemetry_count: Arc::new(AtomicU64::new(0)),
+            local_id_seq: Arc::new(AtomicU64::new(0)),
             tunnel,
             version_checker: Arc::new(crate::version_check::VersionChecker::new()),
         })
@@ -3634,7 +3637,8 @@ impl Node {
         {
             return store_error(err);
         }
-        let task_id = format!("{}-{}", self.device_fp, peerpact_store::now_ms());
+        let id_seq = self.local_id_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let task_id = format!("{}-{}-{id_seq}", self.device_fp, peerpact_store::now_ms());
         let mut contract_map = serde_json::Map::new();
         contract_map.insert("task_id".to_owned(), json!(task_id));
         contract_map.insert("title".to_owned(), json!(title));
@@ -4251,7 +4255,12 @@ impl Node {
                 );
             }
         }
-        let boost_id = format!("{}-boost-{}", self.device_fp, peerpact_store::now_ms());
+        let id_seq = self.local_id_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let boost_id = format!(
+            "{}-boost-{}-{id_seq}",
+            self.device_fp,
+            peerpact_store::now_ms()
+        );
         if let Err(err) = self
             .store
             .upsert_project(&project_id, &project_id, None)
@@ -14533,6 +14542,7 @@ mod tests {
                 &json!({"project_id": "p1", "title": "self-work"}),
             )
             .await;
+        assert!(mcp::is_ok(&p2), "{p2}");
         let t2 = p2["data"]["task_id"].as_str().unwrap().to_owned();
         assert!(mcp::is_ok(
             &node
@@ -14554,6 +14564,44 @@ mod tests {
             mcp::error_code(&self_verify),
             Some(ErrorCode::ConsentRequired)
         );
+    }
+
+    #[tokio::test]
+    async fn rapid_task_propose_and_boost_request_generate_distinct_ids() {
+        let node = node().await;
+        let mut task_ids = HashSet::new();
+        for i in 0..10 {
+            let proposed = node
+                .call(
+                    "peerpact_task_propose",
+                    &json!({"project_id": "p1", "title": format!("rapid task {i}")}),
+                )
+                .await;
+            assert!(mcp::is_ok(&proposed), "{proposed}");
+            let task_id = proposed["data"]["task_id"].as_str().unwrap().to_owned();
+            assert!(
+                task_ids.insert(task_id),
+                "duplicate task ID at iteration {i}"
+            );
+        }
+        assert_eq!(task_ids.len(), 10);
+
+        let mut boost_ids = HashSet::new();
+        for i in 0..10 {
+            let requested = node
+                .call(
+                    "peerpact_boost_request",
+                    &json!({"project_id": "p1", "question": format!("rapid question {i}")}),
+                )
+                .await;
+            assert!(mcp::is_ok(&requested), "{requested}");
+            let boost_id = requested["data"]["boost_id"].as_str().unwrap().to_owned();
+            assert!(
+                boost_ids.insert(boost_id),
+                "duplicate boost ID at iteration {i}"
+            );
+        }
+        assert_eq!(boost_ids.len(), 10);
     }
 
     #[tokio::test]
