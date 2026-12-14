@@ -240,6 +240,7 @@ pub struct RelayHttpWsTransport {
     signing_key: Option<SigningKey>,
     bearer_token: Option<String>,
     watermark: Watermark,
+    submit_lock: Mutex<()>,
     retry: Mutex<RetryState>,
     heartbeat: Mutex<HeartbeatMonitor>,
     resume: Mutex<crate::resume::ResumeWindow>,
@@ -297,6 +298,7 @@ impl RelayHttpWsTransport {
             signing_key: None,
             bearer_token: None,
             watermark: Watermark::default(),
+            submit_lock: Mutex::new(()),
             retry: Mutex::new(RetryState::default()),
             heartbeat: Mutex::new(HeartbeatMonitor::new(now_ms())),
             resume: Mutex::new(crate::resume::ResumeWindow::new()),
@@ -604,6 +606,9 @@ impl RelayHttpWsTransport {
     /// should stay in the outbox), [`ErrorCode::VersionUnsupported`] when the
     /// breaker is open and no attempt is permitted yet.
     pub async fn submit(&self, ciphertext: &[u8]) -> Result<u64, ErrorCode> {
+        // Serialize watermark allocation with HTTP submission so concurrent callers
+        // never trigger out-of-order 409 Replay on the relay.
+        let _submit_guard = self.submit_lock.lock().await;
         let at = now_ms();
         let epoch_before = {
             let mut retry = self.retry.lock().await;
@@ -1642,6 +1647,98 @@ mod tests {
         assert_eq!(err, ErrorCode::NotPaired);
         assert_eq!(transport.consecutive_failures().await, 1);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_submits_preserve_monotonic_watermark_order_on_relay() {
+        use std::sync::Mutex as StdMutex;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let last_seen = std::sync::Arc::new(StdMutex::new(0u64));
+        let server_last = std::sync::Arc::clone(&last_seen);
+        let server = tokio::spawn(async move {
+            let mut handles = Vec::new();
+            for _ in 0..20 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let last_seen = std::sync::Arc::clone(&server_last);
+                handles.push(tokio::spawn(async move {
+                    let req = read_http_json_request(&mut stream).await;
+                    let wm = req["watermark"].as_u64().expect("watermark");
+                    let ct = hex::decode(req["ciphertext"].as_str().expect("ciphertext"))
+                        .expect("hex decode");
+                    // If a concurrent caller overtook watermark 1, the relay would
+                    // see 2 before 1; this delay makes that race deterministic.
+                    if wm == 1 {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                    let (accepted, prev_last) = {
+                        let mut last = last_seen.lock().unwrap();
+                        if wm <= *last {
+                            (false, *last)
+                        } else {
+                            *last = wm;
+                            (true, wm)
+                        }
+                    };
+                    if !accepted {
+                        write_http_json_response(
+                            &mut stream,
+                            "409 Conflict",
+                            &serde_json::json!({
+                                "ok": false,
+                                "error": "replay",
+                                "last_watermark": prev_last,
+                            }),
+                        )
+                        .await;
+                        return (wm, false);
+                    }
+                    let hash = blake3::hash(&ct).to_hex().to_string();
+                    write_http_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "watermark": wm,
+                            "ciphertext_len": ct.len(),
+                            "ciphertext_hash": hash,
+                        }),
+                    )
+                    .await;
+                    (wm, true)
+                }));
+            }
+            let mut seen = Vec::new();
+            for handle in handles {
+                seen.push(handle.await.unwrap());
+            }
+            seen
+        });
+
+        let transport = std::sync::Arc::new(
+            RelayHttpWsTransport::new(format!("http://{addr}"), "p1", "aabbccdd", "11223344")
+                .unwrap(),
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..20 {
+            let transport = std::sync::Arc::clone(&transport);
+            tasks.spawn(async move {
+                let payload = format!("burst-{i}").into_bytes();
+                transport.submit(&payload).await
+            });
+        }
+        let mut watermarks = Vec::new();
+        while let Some(res) = tasks.join_next().await {
+            watermarks.push(res.expect("join").expect("concurrent submit must succeed"));
+        }
+        watermarks.sort_unstable();
+        assert_eq!(watermarks, (1..=20).collect::<Vec<u64>>());
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 20);
+        assert!(seen.iter().all(|(_, ok)| *ok), "no 409 replays expected");
+        assert_eq!(*last_seen.lock().unwrap(), 20);
+        assert_eq!(transport.consecutive_failures().await, 0);
     }
 
     #[tokio::test]
