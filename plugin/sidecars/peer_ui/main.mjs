@@ -36,6 +36,7 @@ export function startPeerUiSidecar(options = {}) {
     '/api/tunnel/status',
     '/api/tunnel/tailscale-check',
     '/api/node/profile',
+    '/api/actions/probe-status',
     '/api/version',
     '/api/hot-reload/check',
     '/api/ops/logs',
@@ -55,6 +56,7 @@ export function startPeerUiSidecar(options = {}) {
   for (const apiPath of [
     '/api/actions/task-pause',
     '/api/actions/task-resume',
+    '/api/actions/probe',
     '/api/actions/kill-switch',
     '/api/actions/board-post',
     '/api/actions/workflow-run',

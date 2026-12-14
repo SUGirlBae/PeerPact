@@ -553,6 +553,7 @@
     callsign: '',
     meshRevision: 0,
     probeRows: [],
+    ephemeralProbeRows: new Map(),
     sessionRevision: 0,
     opsRevision: 0,
     harnessRevision: 0,
@@ -1137,12 +1138,60 @@
     return '';
   }
 
+  function probeRowKey(row) {
+    return String(row?.peer_fp || row?.fingerprint || row?.to || '').trim();
+  }
+
+  function normalizeProbeRow(row, keyFallback = '') {
+    const peerFp = probeRowKey(row) || keyFallback;
+    return {
+      ...row,
+      ...(peerFp ? { peer_fp: peerFp } : {}),
+      status: row?.status ?? row?.last_probe_status,
+      detail: row?.detail ?? row?.last_probe_detail,
+      latency_ms: row?.latency_ms ?? row?.last_probe_latency_ms,
+    };
+  }
+
+  function mergeProbeRows(persistedPeers, freshResults = []) {
+    const peers = Array.isArray(persistedPeers) ? persistedPeers : [];
+    const byKey = new Map();
+    for (const peer of peers) {
+      if (peer?.last_probe_status == null) continue;
+      const normalized = normalizeProbeRow(peer);
+      const key = probeRowKey(normalized);
+      if (key) {
+        uiState.ephemeralProbeRows.delete(key);
+        byKey.set(key, normalized);
+      }
+    }
+    for (const result of Array.isArray(freshResults) ? freshResults : []) {
+      const normalized = normalizeProbeRow(result);
+      const key = probeRowKey(normalized);
+      const status = Number(normalized.status);
+      if (key) {
+        if (status === 404 || !byKey.has(key)) {
+          uiState.ephemeralProbeRows.set(key, normalized);
+        } else {
+          uiState.ephemeralProbeRows.delete(key);
+        }
+        byKey.set(key, normalized);
+      } else {
+        byKey.set(`anon-${byKey.size}`, normalized);
+      }
+    }
+    for (const [key, eph] of uiState.ephemeralProbeRows.entries()) {
+      if (!byKey.has(key)) byKey.set(key, eph);
+    }
+    return [...byKey.values()];
+  }
+
   function renderProbeResults(peers) {
     const body = $('probe-table-body');
     if (!body) return;
     const rows = Array.isArray(uiState.probeRows) && uiState.probeRows.length > 0
       ? uiState.probeRows
-      : peers.filter((peer) => peer?.last_probe_status != null);
+      : mergeProbeRows(peers);
     if (!rows.length) {
       const row = el('tr');
       const cell = el('td', 'empty-state', tr('No probe results yet.', 'Chưa có kết quả kiểm tra.'));
@@ -1153,9 +1202,10 @@
     }
     const fragment = document.createDocumentFragment();
     for (const row of rows) {
-      const peer = peers.find((item) => item.fingerprint === row.fingerprint && item.project_id === row.project_id) || row;
+      const rowKey = probeRowKey(row);
+      const peer = peers.find((item) => item.fingerprint === rowKey && (!row.project_id || item.project_id === row.project_id)) || row;
       const trEl = el('tr');
-      trEl.appendChild(el('td', 'mono', peer.display_name || peer.fingerprint || row.to || '—'));
+      trEl.appendChild(el('td', 'mono', peer.display_name || peer.fingerprint || row.peer_fp || row.to || '—'));
       const status = row.status ?? row.last_probe_status;
       const statusCell = el('td');
       statusCell.appendChild(el('span', `badge ${probeStatusClass(status)}`, status == null ? '—' : String(status)));
@@ -1174,12 +1224,7 @@
       if (!reply.ok) return;
       const data = unwrapDeck(reply.body) || {};
       const peers = Array.isArray(data.peers) ? data.peers : (uiState.deck?.peers || []);
-      uiState.probeRows = peers.filter((peer) => peer?.last_probe_status != null).map((peer) => ({
-        ...peer,
-        status: peer.last_probe_status,
-        detail: peer.last_probe_detail,
-        latency_ms: peer.last_probe_latency_ms,
-      }));
+      uiState.probeRows = mergeProbeRows(peers);
       renderProbeResults(peers);
     } catch {
       // Keep the last known results visible when the node is temporarily unavailable.
@@ -1190,7 +1235,8 @@
     const selector = $('probe-peer');
     const button = $('probe-btn');
     if (!selector || !button || button.disabled) return;
-    const option = selector.selectedOptions[0];
+    const option = selector.selectedOptions?.[0]
+      ?? [...(selector.querySelectorAll?.('option') || [])].find((opt) => opt.value === selector.value);
     const to = selector.value;
     const payload = { timeout_ms: 5000 };
     if (to) {
@@ -1206,13 +1252,9 @@
       }
       const data = unwrapDeck(reply.body) || {};
       const results = Array.isArray(data.probes) ? data.probes : (data.status !== undefined ? [data] : []);
-      uiState.probeRows = results.map((result) => ({
-        ...result,
-        status: result.status ?? result.last_probe_status,
-        detail: result.detail ?? result.last_probe_detail,
-        latency_ms: result.latency_ms ?? result.last_probe_latency_ms,
-      }));
-      renderProbeResults(uiState.deck?.peers || []);
+      const persistedPeers = uiState.deck?.peers || [];
+      uiState.probeRows = mergeProbeRows(persistedPeers, results);
+      renderProbeResults(persistedPeers);
       showToast(tr('Probe completed', 'Đã hoàn tất kiểm tra'));
     } catch (error) {
       showToast(tr(`Probe failed: ${error?.message || error}`, `Kiểm tra thất bại: ${error?.message || error}`));
@@ -1313,7 +1355,9 @@
     const killed = Boolean(deck?.killed);
     $('kill-banner').classList.toggle('hidden', !killed);
     const killBtn = $('kill-switch-btn');
-    killBtn.textContent = killed ? 'Release Kill-Switch' : 'Engage Kill-Switch';
+    killBtn.dataset.en = killed ? 'Release Kill-Switch' : 'Engage Kill-Switch';
+    killBtn.setAttribute('data-vi', killed ? 'Tắt công tắc ngắt khẩn cấp' : 'Bật công tắc ngắt khẩn cấp');
+    killBtn.textContent = tr(killBtn.dataset.en, killBtn.getAttribute('data-vi'));
     killBtn.setAttribute('aria-pressed', killed ? 'true' : 'false');
     killBtn.classList.toggle('engaged', killed);
 
@@ -1733,19 +1777,82 @@
       finally { save.disabled = roleInput.disabled = false; }
     });
     $('open-browser-link').addEventListener('click', openInBrowser);
+    $('hot-reload-pill')?.addEventListener('click', () => {
+      switchTab('updates');
+      void refreshVersionInfo(false);
+    });
 
     let savedTab = '';
     try { savedTab = safeStorage('sessionStorage')?.getItem('peerpact-active-tab') || ''; } catch { /* Storage is optional. */ }
     if (savedTab && $(`tabbtn-${savedTab}`)) switchTab(savedTab);
   }
 
+  function renderDaemonUpdateControls(info = {}) {
+    const coord = info?.update_coordinator && typeof info.update_coordinator === 'object' ? info.update_coordinator : info;
+    const pending = coord?.pending_update ?? info?.pending_update ?? null;
+    const hasPending = Boolean(
+      pending
+      || info?.daemon_update_pending
+      || info?.queued
+      || info?.ready
+      || info?.readyToApply
+      || info?.queuedUntilIdle,
+    );
+    $('hot-reload-pill')?.classList.toggle('hidden', !hasPending);
+    const daemonBtn = $('daemon-update-apply-btn');
+    daemonBtn?.classList.toggle('hidden', !hasPending);
+    const statusEl = $('daemon-update-status');
+    if (statusEl) {
+      if (!hasPending) {
+        statusEl.textContent = '';
+        statusEl.classList.add('hidden');
+      } else {
+        const state = pending?.state ?? coord?.state ?? (info?.queued || info?.queuedUntilIdle ? 'queuedUntilIdle' : 'pending');
+        const counters = [];
+        if (Number.isFinite(Number(coord?.active_tasks))) counters.push(`tasks:${Number(coord.active_tasks)}`);
+        if (Number.isFinite(Number(coord?.active_leases))) counters.push(`leases:${Number(coord.active_leases)}`);
+        if (Number.isFinite(Number(coord?.outbox_pending))) counters.push(`outbox:${Number(coord.outbox_pending)}`);
+        statusEl.textContent = [
+          tr(`Daemon update: ${state}`, `Cập nhật daemon: ${state}`),
+          ...counters,
+        ].join(' · ');
+        statusEl.classList.remove('hidden');
+      }
+    }
+    return hasPending;
+  }
+
+  function bustStylesheetCache() {
+    if (typeof document === 'undefined') return;
+    for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
+      const href = link.getAttribute('href') || '';
+      if (href.includes('styles.css')) {
+        link.setAttribute('href', `/styles.css?v=${Date.now()}`);
+      }
+    }
+  }
+
+  async function triggerHotReloadRefresh() {
+    try { safeStorage('sessionStorage')?.setItem('peerpact-active-tab', uiState.tab); } catch { /* Storage is optional. */ }
+    const applied = await apiPost('/api/actions/hot-reload', {});
+    if (!applied.ok) throw new Error(formatErrorReply(applied));
+    const result = unwrapDeck(applied.body) || {};
+    renderDaemonUpdateControls(result);
+    bustStylesheetCache();
+    if (result.restarting && typeof window.location?.reload === 'function') {
+      window.location.reload();
+      return result;
+    }
+    await Promise.all([refreshDeck(), refreshVersionInfo(false)]);
+    await refreshActivePanel();
+    return result;
+  }
+
   async function checkForHotReload() {
-    const pill = $('hot-reload-pill');
     const reply = await apiGet('/api/hot-reload/check');
     if (!reply.ok) throw new Error(formatErrorReply(reply));
     const info = unwrapDeck(reply.body) || {};
-    const queued = Boolean(info.queued || info.queuedUntilIdle || info.daemon_update_pending || info.readyToApply);
-    pill?.classList.toggle('hidden', !queued);
+    const queued = renderDaemonUpdateControls(info);
     return { changed: Boolean(info.ui_changed || info.sidecar_changed), queued };
   }
 
@@ -1999,7 +2106,7 @@
     setStat('stats-hooks', 'stats-hooks-meta', hooks.events ?? hooks.handled ?? hooks.total, hooks.errors !== undefined ? `${hooks.errors} ${tr('errors', 'lỗi')}` : events, '—');
     setStat('stats-subagents', 'stats-subagents-meta', agents.active ?? agents.running ?? agents.events ?? agents.total,
       agents.completed !== undefined ? `${agents.completed} completed` : agents.events !== undefined ? events : tr('Active workers', 'Tác nhân đang chạy'), '—');
-    setStat('stats-quota', 'stats-quota-meta', quota.used_percent != null ? `${quota.used_percent}%` : quota.remaining ?? quota.used, quota.reset_at ? `resets ${quota.reset_at}` : (quota.provider || tr('Usage unavailable', 'Chưa có dữ liệu')), '—');
+    setStat('stats-quota', 'stats-quota-meta', quota.used_percent != null ? `${quota.used_percent}%` : quota.remaining ?? quota.used, quota.reset_at ? `resets ${quota.reset_at}` : (quota.provider || tr('Not implemented in OpsStats', 'Chưa có máy đo trên nút')), '—');
     renderHealthChecklist(data);
   }
 
@@ -2269,30 +2376,33 @@
   function renderVersionInfo(info) {
     if (!info || typeof info !== 'object') return;
     uiState.versionInfo = info;
-    if (info.daemon_update_pending || info.update_coordinator?.pending_update) $('hot-reload-pill')?.classList.remove('hidden');
+    renderDaemonUpdateControls(info);
     const hasUpdate = Boolean(info.has_update);
     const badge = $('updates-badge');
     if (badge) {
       badge.classList.toggle('hidden', !hasUpdate);
       if (hasUpdate) badge.textContent = '1';
     }
+    $('ver-quick-update-btn')?.classList.toggle('hidden', !hasUpdate);
 
     if ($('ver-current')) $('ver-current').textContent = String(info.current_version || '---');
-    if ($('ver-latest')) $('ver-latest').textContent = String(info.latest_version || info.current_version || '---');
+    if ($('ver-latest')) $('ver-latest').textContent = info.latest_version ? String(info.latest_version) : '---';
     if ($('ver-checked-at')) {
       $('ver-checked-at').textContent = info.checked_at_ms ? new Date(Number(info.checked_at_ms)).toLocaleString() : 'just now';
     }
+    const sourceText = String(info.source || (info.offline ? 'offline' : 'local'));
+    if ($('ver-source')) $('ver-source').textContent = sourceText;
 
     const pill = $('ver-status-pill');
     if (pill) {
       if (hasUpdate) {
-        pill.textContent = 'Update available';
+        pill.textContent = tr('Update available', 'Có bản cập nhật mới');
         pill.className = 'badge warning';
       } else if (info.offline) {
-        pill.textContent = 'Offline (local)';
+        pill.textContent = tr('Offline (local)', 'Ngoại tuyến (cục bộ)');
         pill.className = 'badge';
       } else {
-        pill.textContent = 'Up to date';
+        pill.textContent = tr('Up to date', 'Đã cập nhật');
         pill.className = 'badge ok';
       }
     }
@@ -2306,7 +2416,7 @@
         a.rel = 'noopener noreferrer';
         relBox.replaceChildren(a);
       } else {
-        relBox.textContent = String(info.source || 'local');
+        relBox.textContent = sourceText;
       }
     }
 
@@ -2388,10 +2498,61 @@
       for (const s of steps) ul.appendChild(el('li', 'mono', s));
       entry.appendChild(ul);
     }
-    if (data.restart_required || data.restart_guidance) {
-      entry.appendChild(el('div', 'card-body', String(data.restart_guidance || 'Restart sidecar / reload Antigravity plugin if sidecar scripts changed.')));
+    const hasUiOrSidecarChange = !dryRun && (
+      Boolean(data.restart_required)
+      || updated.some((rel) => String(rel).startsWith('sidecars/peer_ui/'))
+    );
+    if (data.restart_required || data.restart_guidance || hasUiOrSidecarChange) {
+      entry.appendChild(el('div', 'card-body', String(data.restart_guidance || tr('Sidecar or UI assets updated. Click Reload Sidecar / Apply Update to refresh.', 'Tài nguyên UI hoặc sidecar đã cập nhật. Nhấn Tải lại Sidecar / Áp dụng cập nhật để làm mới.'))));
+    }
+    if (hasUiOrSidecarChange) {
+      const actions = el('div', 'card-actions');
+      const reloadBtn = el('button', 'ghost-btn sm', tr('Reload Sidecar / Apply Update', 'Tải lại Sidecar / Áp dụng cập nhật'));
+      reloadBtn.type = 'button';
+      reloadBtn.id = 'update-hot-reload-btn';
+      reloadBtn.addEventListener('click', () => runAction(reloadBtn, async () => {
+        const reloadRes = await triggerHotReloadRefresh();
+        showToast(reloadRes?.restarting
+          ? tr('Sidecar restarting with updated files...', 'Đang khởi động lại sidecar với tệp mới...')
+          : tr('UI assets reloaded', 'Đã tải lại tài nguyên giao diện'));
+      }));
+      actions.appendChild(reloadBtn);
+      entry.appendChild(actions);
     }
     logHost.replaceChildren(entry);
+  }
+
+  async function applyPluginUpdateRequest(mode, dryRun) {
+    const applyBtn = $('update-apply-btn');
+    const quickBtn = $('ver-quick-update-btn');
+    if (applyBtn) applyBtn.disabled = true;
+    if (quickBtn) quickBtn.disabled = true;
+    try {
+      const res = await apiPost('/api/actions/update-apply', { mode, dry_run: dryRun });
+      if (!res.ok) {
+        showToast(tr(`Update failed: ${formatErrorReply(res)}`, `Cập nhật thất bại: ${formatErrorReply(res)}`));
+        return;
+      }
+      renderUpdateLog(res.body);
+      const data = unwrapDeck(res.body) || {};
+      const updated = Array.isArray(data.files_updated) ? data.files_updated : [];
+      const sidecarJsChanged = updated.some((rel) => ['sidecars/peer_ui/main.mjs', 'sidecars/peer_ui/lib/handler.mjs', 'sidecars/peer_ui/lib/node_client.mjs'].includes(rel));
+      if (!dryRun && updated.some((rel) => String(rel).startsWith('sidecars/peer_ui/')) && !sidecarJsChanged) {
+        try {
+          await apiPost('/api/actions/hot-reload', {});
+          bustStylesheetCache();
+        } catch {
+          // Ignore non-fatal cache-bust failures.
+        }
+      }
+      showToast(dryRun
+        ? tr(`Dry-run (${mode}) completed`, `Chạy thử (${mode}) hoàn tất`)
+        : tr(`Plugin update (${mode}) applied`, `Đã áp dụng cập nhật plugin (${mode})`));
+      await refreshVersionInfo(false);
+    } finally {
+      if (applyBtn) applyBtn.disabled = false;
+      if (quickBtn) quickBtn.disabled = false;
+    }
   }
 
   for (const btn of document.querySelectorAll('.tab')) {
@@ -2746,6 +2907,25 @@
     void refreshVersionInfo(true);
   });
 
+  onAction('ver-quick-update-btn', () => applyPluginUpdateRequest('incremental', false));
+
+  onAction('daemon-update-apply-btn', async () => {
+    const res = await apiPost('/api/actions/hot-reload', { apply_daemon_update: true });
+    const data = unwrapDeck(res.body) || {};
+    if (res.status === 202 || data.queued || data.state === 'queuedUntilIdle') {
+      renderDaemonUpdateControls(data);
+      showToast(tr('Daemon update queued until active tasks, leases, and outbox drain.', 'Cập nhật daemon đang chờ tác vụ, quyền giữ và hộp thư đi hoàn tất.'));
+      return;
+    }
+    if (!res.ok) {
+      showToast(tr(`Daemon update failed: ${formatErrorReply(res)}`, `Cập nhật daemon thất bại: ${formatErrorReply(res)}`));
+      return;
+    }
+    renderDaemonUpdateControls(data);
+    showToast(tr('Daemon update applied', 'Đã áp dụng cập nhật daemon'));
+    await Promise.all([refreshDeck(), refreshVersionInfo(false)]);
+  });
+
   $('update-mode-incremental')?.addEventListener('click', () => {
     if ($('update-mode-incremental')) $('update-mode-incremental').checked = true;
     if ($('update-mode-clean')) $('update-mode-clean').checked = false;
@@ -2759,17 +2939,7 @@
     ev.preventDefault();
     const mode = $('update-mode-clean')?.checked ? 'clean' : 'incremental';
     const dry_run = Boolean($('update-dry-run')?.checked);
-    const btn = $('update-apply-btn');
-    if (btn) btn.disabled = true;
-    const res = await apiPost('/api/actions/update-apply', { mode, dry_run });
-    if (btn) btn.disabled = false;
-    if (!res.ok) {
-      showToast(`Update failed: ${formatErrorReply(res)}`);
-      return;
-    }
-    renderUpdateLog(res.body);
-    showToast(dry_run ? `Dry-run (${mode}) completed` : `Plugin update (${mode}) applied`);
-    void refreshVersionInfo(false);
+    await applyPluginUpdateRequest(mode, dry_run);
   });
 
   function schedulePoll() {

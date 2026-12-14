@@ -780,6 +780,42 @@ impl Node {
         Arc::clone(&self.version_checker)
     }
 
+    /// Return this node's workload-drain [`crate::version_check::UpdateCoordinator`].
+    #[must_use]
+    pub fn version_coordinator(&self) -> Arc<crate::version_check::UpdateCoordinator> {
+        Arc::clone(self.version_checker.coordinator())
+    }
+
+    /// Refresh [`crate::version_check::UpdateCoordinator`] workload counters from SQLite.
+    pub(crate) async fn refresh_update_coordinator_activity(
+        &self,
+    ) -> crate::version_check::UpdateSnapshot {
+        let now_ms = peerpact_store::now_ms();
+        let active_tasks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tasks WHERE state IN ('accepted', 'active', 'blocked', 'submitted')",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap_or(0);
+        let active_leases: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM file_leases WHERE expires_at > ?")
+                .bind(now_ms)
+                .fetch_one(self.store.pool())
+                .await
+                .unwrap_or(0);
+        let outbox_pending: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE acked_at IS NULL")
+                .fetch_one(self.store.pool())
+                .await
+                .unwrap_or(0);
+
+        self.version_checker.coordinator().update_activity(
+            usize::try_from(active_tasks.max(0)).unwrap_or(usize::MAX),
+            usize::try_from(active_leases.max(0)).unwrap_or(usize::MAX),
+            usize::try_from(outbox_pending.max(0)).unwrap_or(usize::MAX),
+        )
+    }
+
     /// Record the post-bind loopback Peer-Ingress Relay port and expose its URL.
     ///
     /// # Errors

@@ -7,9 +7,12 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import {
   INSTALL_MARKER_NAME,
   applyPluginUpdate,
+  resolveRemotePluginSource,
   resolveSourceDir,
 } from './updater.mjs';
 import { createNodeClient } from '../sidecars/peer_ui/lib/node_client.mjs';
@@ -453,4 +456,247 @@ test('handler update-apply treats null target_dir/source_dir as omitted and reje
     assert.equal(badReply.body.error?.code, 'invalid_params');
   }
   assert.equal(invoked.length, 1);
+});
+
+function buildTestTarGz(entries) {
+  const chunks = [];
+  for (const entry of entries) {
+    const data = entry.data ? Buffer.from(entry.data) : Buffer.alloc(0);
+    const typeflag = entry.type ?? '0';
+    let entryName = entry.name;
+    let prefix = '';
+
+    if (entry.paxPath) {
+      const recBody = `path=${entry.paxPath}\n`;
+      let totalLen = Buffer.byteLength(recBody) + 2;
+      while (true) {
+        const line = `${totalLen} ${recBody}`;
+        const actualLen = Buffer.byteLength(line);
+        if (actualLen === totalLen) {
+          const paxBuf = Buffer.from(line, 'utf8');
+          const paxHdr = Buffer.alloc(512);
+          paxHdr.write('paxheader', 0, 'utf8');
+          paxHdr.write('0000644\0', 100, 'utf8');
+          paxHdr.write('0000000\0', 108, 'utf8');
+          paxHdr.write('0000000\0', 116, 'utf8');
+          paxHdr.write(`${paxBuf.length.toString(8).padStart(11, '0')}\0`, 124, 'utf8');
+          paxHdr.write('00000000000\0', 136, 'utf8');
+          paxHdr[156] = 'x'.charCodeAt(0);
+          paxHdr.write('ustar\0', 257, 'utf8');
+          paxHdr.write('00', 263, 'utf8');
+          paxHdr.write('        ', 148, 'utf8');
+          let sum = 0;
+          for (let i = 0; i < 512; i += 1) sum += paxHdr[i];
+          paxHdr.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'utf8');
+          chunks.push(paxHdr, paxBuf);
+          const paxPad = (512 - (paxBuf.length % 512)) % 512;
+          if (paxPad) chunks.push(Buffer.alloc(paxPad));
+          break;
+        }
+        totalLen = actualLen;
+      }
+    }
+
+    if (Buffer.byteLength(entryName) > 100 && !entry.paxPath) {
+      const idx = entryName.indexOf('/');
+      prefix = entryName.slice(0, idx);
+      entryName = entryName.slice(idx + 1);
+    }
+
+    const header = Buffer.alloc(512);
+    header.write(entryName.slice(0, 100), 0, 'utf8');
+    header.write('0000644\0', 100, 'utf8');
+    header.write('0000000\0', 108, 'utf8');
+    header.write('0000000\0', 116, 'utf8');
+    header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 'utf8');
+    header.write('00000000000\0', 136, 'utf8');
+    header[156] = typeflag.charCodeAt(0);
+    if (entry.linkname) header.write(entry.linkname.slice(0, 100), 157, 'utf8');
+    header.write('ustar\0', 257, 'utf8');
+    header.write('00', 263, 'utf8');
+    if (prefix) header.write(prefix.slice(0, 155), 345, 'utf8');
+    header.write('        ', 148, 'utf8');
+    let sum = 0;
+    for (let i = 0; i < 512; i += 1) sum += header[i];
+    header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'utf8');
+    chunks.push(header);
+    if (data.length > 0) {
+      chunks.push(data);
+      const pad = (512 - (data.length % 512)) % 512;
+      if (pad) chunks.push(Buffer.alloc(pad));
+    }
+  }
+  chunks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(chunks));
+}
+
+function makeResponse(status, body) {
+  const buf = Buffer.isBuffer(body)
+    ? body
+    : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    async json() { return JSON.parse(buf.toString('utf8')); },
+    async text() { return buf.toString('utf8'); },
+    async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); },
+  };
+}
+
+test('resolveRemotePluginSource verifies SHA256 release asset, applies synchronous update, and cleans up staging', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-remote-rel-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(home);
+  const target = path.join(home, '.gemini', 'config', 'plugins', 'peerpact');
+  const env = { HOME: home, USERPROFILE: home };
+
+  const pluginTar = buildTestTarGz([
+    { name: 'plugin/', type: '5' },
+    { name: 'plugin/plugin.json', data: JSON.stringify(MANIFEST) },
+    { name: 'plugin/hooks.json', data: '{"hooks":{"remote":true}}\n' },
+    { name: 'plugin/skills/peerpact/SKILL.md', data: '# Remote Release\n' },
+  ]);
+  const digest = createHash('sha256').update(pluginTar).digest('hex');
+  const sums = `${digest}  peerpact-plugin.tar.gz\n${'0'.repeat(64)}  peerpact-linux-x86_64.tar.gz\n`;
+
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/releases/latest')) {
+      return makeResponse(200, {
+        tag_name: 'v0.1.0',
+        draft: false,
+        prerelease: false,
+        assets: [
+          { name: 'peerpact-plugin.tar.gz', browser_download_url: 'https://downloads.example.test/peerpact-plugin.tar.gz' },
+          { name: 'SHA256SUMS', browser_download_url: 'https://downloads.example.test/SHA256SUMS' },
+        ],
+      });
+    }
+    if (url === 'https://downloads.example.test/SHA256SUMS') return makeResponse(200, sums);
+    if (url === 'https://downloads.example.test/peerpact-plugin.tar.gz') return makeResponse(200, pluginTar);
+    return makeResponse(404, { message: 'Not Found' });
+  };
+
+  const staged = await resolveRemotePluginSource({ fetchImpl, env: {} });
+  let applyRes;
+  try {
+    assert.equal(staged.version, 'v0.1.0');
+    assert.equal(staged.sourceKind, 'github');
+    assert.equal(fs.existsSync(staged.sourceDir), true);
+    applyRes = applyPluginUpdate({ mode: 'incremental', targetDir: target, sourceDir: staged.sourceDir, env });
+  } finally {
+    staged.cleanup();
+  }
+  assert.equal(fs.existsSync(path.dirname(staged.sourceDir)), false);
+  assert.equal(applyRes.ok, true);
+  assert.equal(fs.readFileSync(path.join(target, 'skills', 'peerpact', 'SKILL.md'), 'utf8'), '# Remote Release\n');
+});
+
+test('resolveRemotePluginSource falls back on 404 to main tarball with PAX paths and skips non-plugin files', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-remote-main-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const mainTar = buildTestTarGz([
+    { name: 'PeerPact-main/', type: '5' },
+    { name: 'PeerPact-main/README.md', data: '# Ignored repo readme\n' },
+    { name: 'PeerPact-main/crates/peerpact-node/src/main.rs', data: 'fn main() {}\n' },
+    { name: 'PeerPact-main/plugin/', type: '5' },
+    { name: 'PeerPact-main/plugin/plugin.json', data: JSON.stringify(MANIFEST) },
+    {
+      name: 'PeerPact-main/plugin/sidecars/peer_ui/long.txt',
+      paxPath: 'PeerPact-main/plugin/sidecars/peer_ui/nested/deep/file-with-very-long-pax-path-name-exceeding-ustar.txt',
+      data: 'pax-ok\n',
+    },
+  ]);
+
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/releases/latest')) return makeResponse(404, { message: 'Not Found' });
+    if (url.includes('/releases?per_page=10')) {
+      return makeResponse(200, [{ tag_name: 'v0.1.0-rc1', draft: false, prerelease: true, assets: [] }]);
+    }
+    if (url === 'https://codeload.github.com/SUGirlBae/PeerPact/tar.gz/refs/heads/main') {
+      return makeResponse(200, mainTar);
+    }
+    return makeResponse(404, { message: 'Not Found' });
+  };
+
+  const staged = await resolveRemotePluginSource({
+    fetchImpl,
+    env: { PEERPACT_UPDATE_MANIFEST_URL: 'https://api.github.com/repos/SUGirlBae/PeerPact/releases/latest' },
+  });
+  try {
+    assert.equal(staged.version, 'main');
+    assert.equal(staged.sourceKind, 'github-main');
+    assert.equal(
+      fs.readFileSync(
+        path.join(staged.sourceDir, 'sidecars', 'peer_ui', 'nested', 'deep', 'file-with-very-long-pax-path-name-exceeding-ustar.txt'),
+        'utf8',
+      ),
+      'pax-ok\n',
+    );
+    assert.equal(fs.existsSync(path.join(staged.sourceDir, 'README.md')), false);
+    assert.equal(fs.existsSync(path.join(staged.sourceDir, 'crates')), false);
+  } finally {
+    staged.cleanup();
+  }
+  assert.equal(fs.existsSync(staged.sourceDir), false);
+});
+
+test('resolveRemotePluginSource rejects checksum mismatch, symlinks, path traversal, offline flag, and HTTP 500', async () => {
+  await assert.rejects(
+    () => resolveRemotePluginSource({ env: { PEERPACT_UPDATE_OFFLINE: '1' }, fetchImpl: async () => makeResponse(200, {}) }),
+    /PEERPACT_UPDATE_OFFLINE/,
+  );
+
+  await assert.rejects(
+    () => resolveRemotePluginSource({ env: {}, fetchImpl: async () => makeResponse(500, { message: 'boom' }) }),
+    /HTTP 500/,
+  );
+
+  const validTar = buildTestTarGz([
+    { name: 'plugin/plugin.json', data: JSON.stringify(MANIFEST) },
+  ]);
+  await assert.rejects(
+    () => resolveRemotePluginSource({
+      env: {},
+      fetchImpl: async (url) => {
+        if (url.endsWith('/releases/latest')) {
+          return makeResponse(200, {
+            tag_name: 'v0.1.0',
+            assets: [
+              { name: 'peerpact-plugin.tar.gz', browser_download_url: 'https://downloads.example.test/p.tgz' },
+              { name: 'SHA256SUMS', browser_download_url: 'https://downloads.example.test/sums' },
+            ],
+          });
+        }
+        if (url.endsWith('/sums')) return makeResponse(200, `${'a'.repeat(64)}  peerpact-plugin.tar.gz\n`);
+        return makeResponse(200, validTar);
+      },
+    }),
+    /checksum mismatch/i,
+  );
+
+  const symlinkTar = buildTestTarGz([
+    { name: 'PeerPact-main/plugin/plugin.json', data: JSON.stringify(MANIFEST) },
+    { name: 'PeerPact-main/plugin/bad-link', type: '2', linkname: '/etc/passwd' },
+  ]);
+  await assert.rejects(
+    () => resolveRemotePluginSource({
+      env: {},
+      fetchImpl: async (url) => (url.includes('codeload') ? makeResponse(200, symlinkTar) : makeResponse(404, {})),
+    }),
+    /unsafe archive link/i,
+  );
+
+  const traversalTar = buildTestTarGz([
+    { name: 'PeerPact-main/plugin/../escape.txt', data: 'bad' },
+  ]);
+  await assert.rejects(
+    () => resolveRemotePluginSource({
+      env: {},
+      fetchImpl: async (url) => (url.includes('codeload') ? makeResponse(200, traversalTar) : makeResponse(404, {})),
+    }),
+    /unsafe archive path/i,
+  );
 });

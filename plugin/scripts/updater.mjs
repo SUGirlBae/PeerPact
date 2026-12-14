@@ -4,11 +4,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { copyFileAtomic, writeFileAtomic } from './lib/atomic-write.mjs';
 
 export const INSTALL_MARKER_NAME = '.peerpact-install.json';
 export const MANAGED_SUBDIRS = ['scripts', 'adapters', 'rules', 'skills', 'sidecars'];
 export const MANAGED_ROOT_FILES = ['plugin.json', 'hooks.json', 'mcp_config.json', 'icon.svg', 'LICENSE', 'NOTICE'];
+export const DEFAULT_UPDATE_MANIFEST_URL = 'https://api.github.com/repos/SUGirlBae/PeerPact/releases/latest';
+export const DEFAULT_RELEASES_LIST_URL = 'https://api.github.com/repos/SUGirlBae/PeerPact/releases?per_page=10';
+export const DEFAULT_MAIN_TARBALL_URL = 'https://codeload.github.com/SUGirlBae/PeerPact/tar.gz/refs/heads/main';
+const DEFAULT_REMOTE_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -536,4 +542,366 @@ export function applyPluginUpdate(options = {}) {
     total_files: filesUpdated.length,
     restart_required: restartRequired,
   };
+}
+
+function readTarString(buf, start, end) {
+  const slice = buf.subarray(start, end);
+  const zero = slice.indexOf(0);
+  return (zero === -1 ? slice : slice.subarray(0, zero)).toString('utf8');
+}
+
+function readTarSize(buf) {
+  const slice = buf.subarray(124, 136);
+  if ((slice[0] & 0x80) !== 0) {
+    let value = 0;
+    for (let i = 1; i < slice.length; i += 1) {
+      value = value * 256 + slice[i];
+    }
+    return value;
+  }
+  const raw = readTarString(buf, 124, 136).trim();
+  if (!raw) return 0;
+  if (!/^[0-7]+$/.test(raw)) {
+    throw new Error(`Invalid tar entry size: ${raw}`);
+  }
+  return Number.parseInt(raw, 8);
+}
+
+function parsePaxRecords(data) {
+  const out = Object.create(null);
+  let offset = 0;
+  while (offset < data.length) {
+    const spaceIdx = data.indexOf(0x20, offset);
+    if (spaceIdx === -1) break;
+    const lenStr = data.subarray(offset, spaceIdx).toString('utf8');
+    const recLen = Number.parseInt(lenStr, 10);
+    if (!Number.isFinite(recLen) || recLen <= 0 || offset + recLen > data.length) break;
+    const line = data.subarray(spaceIdx + 1, offset + recLen).toString('utf8').replace(/\n$/, '');
+    const eqIdx = line.indexOf('=');
+    if (eqIdx > 0) {
+      out[line.slice(0, eqIdx)] = line.slice(eqIdx + 1);
+    }
+    offset += recLen;
+  }
+  return out;
+}
+
+function normalizeSafeTarPath(rawPath) {
+  let cleaned = String(rawPath || '').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!cleaned) return '';
+  if (cleaned.includes('\0') || cleaned.includes('\\') || cleaned.includes(':') || cleaned.startsWith('/')) {
+    throw new Error(`Unsafe archive path: ${rawPath}`);
+  }
+  const parts = cleaned.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..' || /[. ]$/.test(part) || /[*?"<>|]/.test(part)) {
+      throw new Error(`Unsafe archive path segment: ${rawPath}`);
+    }
+  }
+  return cleaned;
+}
+
+function extractPluginFromTarGz(gzBuffer, stagingRoot, { requireRootPlugin, maxArchiveBytes = DEFAULT_MAX_ARCHIVE_BYTES }) {
+  const tar = gunzipSync(gzBuffer, { maxOutputLength: maxArchiveBytes });
+  const sourceDir = path.join(stagingRoot, 'plugin');
+  fs.mkdirSync(sourceDir, { recursive: true });
+
+  let offset = 0;
+  let paxAttrs = null;
+  let gnuLongName = null;
+  let totalExtracted = 0;
+  let sawPluginEntry = false;
+
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    offset += 512;
+    if (header.every((b) => b === 0)) break;
+
+    const rawType = header[156];
+    const typeflag = rawType === 0 ? '0' : String.fromCharCode(rawType);
+    let size = readTarSize(header);
+    if (paxAttrs?.size !== undefined) {
+      const parsedPaxSize = Number(paxAttrs.size);
+      if (Number.isFinite(parsedPaxSize) && parsedPaxSize >= 0) size = parsedPaxSize;
+    }
+    const paddedSize = Math.ceil(size / 512) * 512;
+    if (size < 0 || offset + paddedSize > tar.length) {
+      throw new Error('Truncated or invalid tar archive entry');
+    }
+
+    const payload = tar.subarray(offset, offset + size);
+    offset += paddedSize;
+
+    if (typeflag === 'g') {
+      continue;
+    }
+    if (typeflag === 'x') {
+      paxAttrs = parsePaxRecords(payload);
+      continue;
+    }
+    if (typeflag === 'L') {
+      const zero = payload.indexOf(0);
+      gnuLongName = (zero === -1 ? payload : payload.subarray(0, zero)).toString('utf8');
+      continue;
+    }
+    if (typeflag === 'K') {
+      throw new Error('Unsafe archive entry: long symlink target');
+    }
+
+    const headerName = readTarString(header, 0, 100);
+    const headerPrefix = readTarString(header, 345, 500);
+    const combinedHeaderPath = headerPrefix ? `${headerPrefix}/${headerName}` : headerName;
+    const rawEntryPath = paxAttrs?.path ?? gnuLongName ?? combinedHeaderPath;
+    paxAttrs = null;
+    gnuLongName = null;
+
+    if (!rawEntryPath || rawEntryPath === '.' || rawEntryPath === './') {
+      continue;
+    }
+
+    const entryPath = normalizeSafeTarPath(rawEntryPath);
+    if (!entryPath) continue;
+
+    let relPath = null;
+    if (requireRootPlugin) {
+      if (entryPath === 'plugin') {
+        relPath = '';
+      } else if (entryPath.startsWith('plugin/')) {
+        relPath = entryPath.slice('plugin/'.length);
+      } else {
+        throw new Error(`Unexpected archive entry outside plugin/: ${entryPath}`);
+      }
+    } else {
+      const parts = entryPath.split('/');
+      if (parts.length >= 2 && parts[1] === 'plugin') {
+        relPath = parts.slice(2).join('/');
+      } else {
+        continue;
+      }
+    }
+
+    sawPluginEntry = true;
+    if (typeflag === '1' || typeflag === '2') {
+      throw new Error(`Unsafe archive link entry: ${entryPath}`);
+    }
+    if (typeflag !== '0' && typeflag !== '5') {
+      throw new Error(`Unsupported archive entry type (${typeflag}): ${entryPath}`);
+    }
+    if (relPath === INSTALL_MARKER_NAME) {
+      throw new Error('Remote archive contains reserved installer ownership marker');
+    }
+    if (!relPath) {
+      continue;
+    }
+
+    const destPath = path.join(sourceDir, ...relPath.split('/'));
+    if (!within(sourceDir, destPath)) {
+      throw new Error(`Archive path escapes staging root: ${entryPath}`);
+    }
+
+    if (typeflag === '5') {
+      fs.mkdirSync(destPath, { recursive: true });
+    } else {
+      totalExtracted += size;
+      if (totalExtracted > maxArchiveBytes) {
+        throw new Error('Remote plugin archive exceeds maximum allowed size');
+      }
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.writeFileSync(destPath, payload);
+    }
+  }
+
+  if (!sawPluginEntry) {
+    throw new Error('Remote archive did not contain a plugin/ directory');
+  }
+
+  validateManifest(sourceDir);
+  inventorySource(sourceDir);
+  return sourceDir;
+}
+
+function verifySha256Sums(buffer, sumsText, assetName) {
+  let expected = null;
+  for (const rawLine of String(sumsText || '').split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const fields = trimmed.split(/\s+/);
+    if (fields.length === 2 && (fields[1] === assetName || fields[1] === `*${assetName}`)) {
+      if (expected !== null) {
+        throw new Error(`Duplicate SHA-256 entry for ${assetName}`);
+      }
+      expected = fields[0].toLowerCase();
+    }
+  }
+  if (!expected || !/^[0-9a-f]{64}$/.test(expected)) {
+    throw new Error(`Missing or invalid SHA-256 entry for ${assetName}`);
+  }
+  const actual = createHash('sha256').update(buffer).digest('hex').toLowerCase();
+  if (actual !== expected) {
+    throw new Error(`SHA-256 checksum mismatch for ${assetName}`);
+  }
+}
+
+function isReleaseEligible(release, currentVersion) {
+  if (!release || typeof release !== 'object' || Array.isArray(release)) return false;
+  if (release.draft === true) return false;
+  const allowPrerelease = typeof currentVersion === 'string' && currentVersion.includes('-');
+  if (release.prerelease === true && !allowPrerelease) return false;
+  return typeof release.tag_name === 'string' && release.tag_name.trim() !== '';
+}
+
+function findReleaseAssetUrl(release, name) {
+  const assets = Array.isArray(release?.assets) ? release.assets : [];
+  const match = assets.find((asset) => asset?.name === name && typeof asset.browser_download_url === 'string');
+  if (!match) return null;
+  try {
+    const parsed = new URL(match.browser_download_url);
+    const isLoopbackHttp = parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+    if (parsed.protocol !== 'https:' && !isLoopbackHttp) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve and stage a remote plugin source into an isolated temporary directory.
+ * Queries latest non-draft/non-prerelease GitHub Release (`releases/latest` -> `releases?per_page=10`)
+ * and verifies `SHA256SUMS`, falling back to `codeload` `main` tarball on HTTP 404.
+ *
+ * @param {{
+ *   env?: NodeJS.ProcessEnv,
+ *   fetchImpl?: typeof fetch,
+ *   manifestUrl?: string,
+ *   releasesListUrl?: string,
+ *   mainTarballUrl?: string,
+ *   currentVersion?: string,
+ *   timeoutMs?: number,
+ *   maxArchiveBytes?: number,
+ * }} [options]
+ * @returns {Promise<{ sourceDir: string, version: string, sourceKind: 'github' | 'github-main', cleanup: () => void }>}
+ */
+export async function resolveRemotePluginSource(options = {}) {
+  const env = options?.env ?? process.env;
+  if (env?.PEERPACT_UPDATE_OFFLINE === '1' || env?.PEERPACT_UPDATE_OFFLINE === 'true') {
+    throw new Error('Outbound plugin update staging is disabled (PEERPACT_UPDATE_OFFLINE=1).');
+  }
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('Fetch implementation is unavailable for remote plugin update staging.');
+  }
+
+  const timeoutMs = Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : DEFAULT_REMOTE_TIMEOUT_MS;
+  const maxArchiveBytes = Number.isFinite(options?.maxArchiveBytes) && options.maxArchiveBytes > 0
+    ? options.maxArchiveBytes
+    : DEFAULT_MAX_ARCHIVE_BYTES;
+
+  const envManifest = typeof env?.PEERPACT_UPDATE_MANIFEST_URL === 'string' && env.PEERPACT_UPDATE_MANIFEST_URL.trim() !== ''
+    ? env.PEERPACT_UPDATE_MANIFEST_URL.trim()
+    : '';
+  const manifestUrl = (typeof options?.manifestUrl === 'string' && options.manifestUrl.trim() !== '' ? options.manifestUrl.trim() : '')
+    || envManifest
+    || DEFAULT_UPDATE_MANIFEST_URL;
+
+  let releasesListUrl = typeof options?.releasesListUrl === 'string' && options.releasesListUrl.trim() !== ''
+    ? options.releasesListUrl.trim()
+    : null;
+  if (!releasesListUrl) {
+    if (manifestUrl === DEFAULT_UPDATE_MANIFEST_URL) {
+      releasesListUrl = DEFAULT_RELEASES_LIST_URL;
+    } else if (manifestUrl.endsWith('/releases/latest')) {
+      releasesListUrl = `${manifestUrl.slice(0, -'/releases/latest'.length)}/releases?per_page=10`;
+    }
+  }
+  const mainTarballUrl = typeof options?.mainTarballUrl === 'string' && options.mainTarballUrl.trim() !== ''
+    ? options.mainTarballUrl.trim()
+    : DEFAULT_MAIN_TARBALL_URL;
+
+  const currentVersion = typeof options?.currentVersion === 'string' ? options.currentVersion.trim() : '';
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'PeerPact-Updater',
+  };
+  const requestInit = () => (typeof AbortSignal?.timeout === 'function'
+    ? { headers, signal: AbortSignal.timeout(timeoutMs) }
+    : { headers });
+
+  let selectedRelease = null;
+  const manifestResp = await fetchImpl(manifestUrl, requestInit());
+  if (manifestResp.status === 200) {
+    const candidate = await manifestResp.json();
+    if (isReleaseEligible(candidate, currentVersion)) {
+      selectedRelease = candidate;
+    }
+  } else if (manifestResp.status !== 404) {
+    throw new Error(`Remote release manifest returned HTTP ${manifestResp.status}`);
+  }
+
+  if (!selectedRelease && releasesListUrl) {
+    const listResp = await fetchImpl(releasesListUrl, requestInit());
+    if (listResp.status === 200) {
+      const releases = await listResp.json();
+      if (Array.isArray(releases)) {
+        selectedRelease = releases.find((item) => isReleaseEligible(item, currentVersion)) ?? null;
+      }
+    } else if (listResp.status !== 404) {
+      throw new Error(`Remote releases list returned HTTP ${listResp.status}`);
+    }
+  }
+
+  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-remote-plugin-'));
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
+  };
+
+  try {
+    if (selectedRelease) {
+      const version = selectedRelease.tag_name.trim();
+      const pluginUrl = findReleaseAssetUrl(selectedRelease, 'peerpact-plugin.tar.gz');
+      const sumsUrl = findReleaseAssetUrl(selectedRelease, 'SHA256SUMS');
+      if (!pluginUrl || !sumsUrl) {
+        throw new Error(`Release ${version} is missing peerpact-plugin.tar.gz or SHA256SUMS`);
+      }
+      const [sumsResp, pluginResp] = await Promise.all([
+        fetchImpl(sumsUrl, requestInit()),
+        fetchImpl(pluginUrl, requestInit()),
+      ]);
+      if (!sumsResp.ok) {
+        throw new Error(`Failed to download SHA256SUMS (HTTP ${sumsResp.status})`);
+      }
+      if (!pluginResp.ok) {
+        throw new Error(`Failed to download peerpact-plugin.tar.gz (HTTP ${pluginResp.status})`);
+      }
+      const [sumsText, pluginArrayBuf] = await Promise.all([
+        sumsResp.text(),
+        pluginResp.arrayBuffer(),
+      ]);
+      const pluginBuffer = Buffer.from(pluginArrayBuf);
+      verifySha256Sums(pluginBuffer, sumsText, 'peerpact-plugin.tar.gz');
+      const sourceDir = extractPluginFromTarGz(pluginBuffer, stagingRoot, {
+        requireRootPlugin: true,
+        maxArchiveBytes,
+      });
+      return { sourceDir, version, sourceKind: 'github', cleanup };
+    }
+
+    const mainResp = await fetchImpl(mainTarballUrl, requestInit());
+    if (!mainResp.ok) {
+      throw new Error(`Failed to download main plugin archive (HTTP ${mainResp.status})`);
+    }
+    const mainBuffer = Buffer.from(await mainResp.arrayBuffer());
+    const sourceDir = extractPluginFromTarGz(mainBuffer, stagingRoot, {
+      requireRootPlugin: false,
+      maxArchiveBytes,
+    });
+    return { sourceDir, version: 'main', sourceKind: 'github-main', cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
 }

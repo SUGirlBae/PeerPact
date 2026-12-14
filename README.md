@@ -69,7 +69,37 @@ into the other's sandbox, and the relay only ever sees the sealed shape. Files: 
 (badge), `assets/logo-mark.svg` (transparent mark), `assets/banner-{dark,light}.svg` (README
 header), `plugin/icon.svg` (plugin icon).
 
-## Quick start
+## Quick Install
+
+Install `peerpact-node`, `peerpact-relay`, and the Antigravity plugin into user-local directories (`%LOCALAPPDATA%\PeerPact\bin` on Windows, `~/.local/bin` on Linux/macOS, and `~/.gemini/config/plugins/peerpact`) without administrator/root privileges. Requires **Node.js 22+**.
+
+**Windows (64-bit PowerShell 5.1+ or PowerShell 7+):**
+
+```powershell
+irm https://raw.githubusercontent.com/SUGirlBae/PeerPact/main/get.ps1 | iex
+```
+
+**Linux / macOS:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SUGirlBae/PeerPact/main/get.sh | bash
+```
+
+Optional environment variables (or script flags `-Clean` / `--clean`, `-Source` / `--source`, `-Version` / `--version`, `-BinDir` / `--bin-dir` when running a downloaded copy):
+
+| Variable | Purpose |
+| :--- | :--- |
+| `PEERPACT_VERSION=v0.1.0` | Pin a specific release tag instead of `releases/latest` |
+| `PEERPACT_CLEAN=1` | Clean plugin reinstall (removes managed plugin files first; preserves `~/.peerpact` state and custom files outside managed paths) |
+| `PEERPACT_SOURCE=1` | Skip release archives and build directly from source |
+| `PEERPACT_BIN_DIR=<path>` | Override the binary install directory with an absolute local path |
+
+> [!NOTE]
+> **Pre-release source fallback:** Until the first public GitHub Release (`v0.1.0`) is published, GitHub's `releases/latest` lookup returns HTTP 404 and both installers automatically fall back to building from source, which requires **Git**, **Rust/Cargo 1.88+**, and a native **C compiler/toolchain** in addition to Node.js 22+.
+
+See [docs/INSTALL_AND_UPGRADE.md](docs/INSTALL_AND_UPGRADE.md) for SHA-256 verification details, rolling-upgrade guarantees, and rollback steps.
+
+## Quick start (build from local checkout)
 
 Requires Rust **1.88+** and Node 22+ (the hook scripts are ESM). Docker is optional.
 
@@ -101,7 +131,7 @@ That gives one node holding one project replica:
 
 | Port | Surface | Binding |
 | :--- | :--- | :--- |
-| `8787` | control API — MCP at `/mcp`, hooks at `/v1/events/*`, tools at `/v1/tools/*`, read-only/control REST at `GET /v1/deck`, `GET /v1/graph`, `/v1/tunnel/*`, `/v1/node/profile`, `/v1/auth/*`, `/v1/version*` | `127.0.0.1` only (`Authorization: Bearer <control.token>`) |
+| `8787` | control API — MCP at `/mcp`, hooks at `/v1/events/*`, tools at `/v1/tools/*`, control/UI REST at `GET /v1/deck`, `GET /v1/graph`, `/v1/probe*`, `/v1/tunnel/*`, `/v1/node/profile`, `/v1/mesh/*`, `/v1/harness/*`, `/v1/sessions/*`, `/v1/ops/*`, `/v1/auth/*`, `/v1/version*`, `POST /v1/ui/ticket`, plus cookie-authenticated loopback browser UI at `/ui` | `127.0.0.1` only (`Authorization: Bearer <control.token>`, or `HttpOnly` `peerpact_ui` session cookie on `/ui` + `/ui/api/*`) |
 | `8789` | embedded loopback Peer-Ingress Relay (`/health`, `/v1/relay/*` with `require_peer_auth: true` + `SealedFrame` E2EE) | `127.0.0.1` only (exclusive target for `cloudflared` / Tailscale publishing; ephemeral fallback if occupied) |
 | `8790` | `/health` and `/metrics` | `127.0.0.1` only (unauthenticated for local healthcheck) |
 | `8788` | peer transport — direct TCP (or Relay HTTP+WS via `PEERPACT_RELAY_URL`) | published |
@@ -161,8 +191,16 @@ GitHub username, when set, is a *label* — never a credential and never a key.
 
 ## Install the plugin
 
+The one-line quick installers above automatically install and upgrade the Antigravity plugin via `plugin/scripts/install-antigravity.mjs --apply --update-mode incremental`. If you are working from a local repository checkout, you can also run the installer directly (or copy `plugin/` manually):
+
 ```bash
-# global
+# Managed install from a local checkout (preferred)
+node plugin/scripts/install-antigravity.mjs --apply --mode copy
+
+# Upgrade an existing manual cp -r plugin install and write .peerpact-install.json
+node plugin/scripts/install-antigravity.mjs --apply --update-mode incremental
+
+# Manual copy (global or per workspace)
 cp -r plugin ~/.gemini/config/plugins/peerpact
 # or per workspace
 cp -r plugin .agents/plugins/peerpact
@@ -175,11 +213,15 @@ configure by hand.
 What the plugin adds:
 
 - **MCP server** — the 51 tools above, including `peerpact_probe` (`200` ok, `404` not paired/unknown, `408` timeout, `5xx` peer error; `GET /v1/probe/status`, `POST /v1/probe`; ops logs on both ends, never wakes an agent), over Streamable HTTP (`/mcp`), stdio (`peerpact-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`, `GET /v1/graph`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`).
-- **PeerUI sidecar (`plugin/sidecars/peer_ui/`)** — auto-discovered Antigravity right auxiliary-pane control deck (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) rendering:
-  - **Node probe** — `peerpact_probe` reports `200` ok, `404` not paired/unknown peer, `408` timeout, and `5xx` peer error through `GET /v1/probe/status` and `POST /v1/probe`; both ends write ops logs, and probes never wake an agent.
-  - **Swarm Graph (`Graph` tab)**: interactive `Comms` and `Org / Hive` views with per-node AI model badges (`PEERPACT_AI_MODEL` / `/v1/node/profile`), directional message-flow arrowheads, Timeline Replay Scrubber, Node Inspector, and Swarm sub-views (`Overview`, `Plan`, `Members`, `Projects`, `Conversations`).
-  - **Quick Connect (`Connect` tab)**: external tunnel publishing via **Cloudflare Tunnel** (`cloudflared` quick & named modes) or **Tailscale** (`funnel` & `serve`) over the isolated `127.0.0.1:8789` Peer-Ingress Relay, one-click `peerpact-auth` card generation (auto-embedding active tunnel URLs), and paste-to-import peer onboarding.
-  - **Version & Updates (`Updates` tab)**: current vs. latest version check (`/v1/version`), update notification badge, `CHANGELOG.md` viewer, and `incremental` (additive, keeps custom files) vs. `clean` (fresh plugin reinstall, keeps `~/.peerpact` data) update modes via `plugin/scripts/updater.mjs` and `install-antigravity.mjs --update-mode`.
+- **PeerUI sidecar (`plugin/sidecars/peer_ui/`)** — auto-discovered Antigravity right auxiliary-pane control deck (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) and loopback browser view (`Open in Browser` -> `POST /v1/ui/ticket` -> single-use `/ui?ticket=...` exchanged for an `HttpOnly` `peerpact_ui` cookie on `127.0.0.1:8787`, never exposing `control.token`):
+  - **Tasks & Workflow (`Tasks`, `Workflow` tabs)** — task Pause/Resume (`peerpact_task_update`), Project -> Goal -> Plan outcome map, Git Worktree Isolation (`GET /v1/harness/state`, `POST /v1/harness/worktree`, `POST /v1/harness/integrate`), Hook & Permission Mode (`POST /v1/harness/permissions`), and `Run Workflow` (`teamwork`/`swarm`/`boost`, including advanced options `Roles`, `Groups`, `Coordinator role`, `Sharded prefix`, and `Require verification gate` mapped to `WorkflowRunParams`).
+  - **Peers & Probe (`Peers & Leases` tab)** — local machine summary, member tag editor (`self` vs `local` tags), active file leases, and **Node probe** (`GET /v1/probe/status`, `POST /v1/probe`).
+  - **Swarm Graph (`Graph` tab)** — interactive `Comms` and `Org / Hive` views with per-node AI model badges (`PEERPACT_AI_MODEL` / `/v1/node/profile`), directional message-flow arrowheads, Timeline Replay Scrubber, Node Inspector, and Swarm sub-views (`Overview`, `Plan`, `Members`, `Projects`, `Conversations`).
+  - **Board (`Board` tab)** — board post composer (`peerpact_board_post`), live board messages, and recent audit entries.
+  - **Quick Connect (`Connect` tab)** — external tunnel publishing via **Cloudflare Tunnel** (`cloudflared` quick & named modes) or **Tailscale** (`funnel` & `serve`) over the isolated `127.0.0.1:8789` Peer-Ingress Relay, Auto-Mesh & Transitive Discovery (`/v1/mesh/status`, `/v1/mesh/settings`, and header `@role(Agent)` callsign editor), one-click `peerpact-auth` card generation (auto-embedding active tunnel URLs + server-side native clipboard bridge `POST /api/actions/clipboard-copy` via `clip.exe`/`pbcopy`/`wl-copy`/`xclip`/`xsel` up to 128 KiB), and paste-to-import peer onboarding.
+  - **Sessions (`Sessions` tab)** — project-scoped conversation lineage discovery (`GET /v1/sessions/tree`) and P2P capsule sync (`POST /v1/sessions/sync`). Cross-peer remote agent process spawning (`Fork / Continue on Peer or Engine`, `POST /v1/sessions/fork`) is **intentionally unimplemented** (`501 remote_fork_unsupported`, per `I1`–`I3` no remote model-turn spawning).
+  - **Logs & Stats (`Logs & Stats` tab)** — P2P/MCP/Hooks/Sub-Agents counters (`/v1/ops/stats`), Health Checklist & redacted Debug Bundle copy (`/v1/ops/debug-bundle`), and Live Operational Logs (`/v1/ops/logs`). The **Quota** stat card (`—`, *Usage unavailable*) is **intentionally unimplemented** because PeerPact never accesses or meters provider quotas (`I2`).
+  - **Version, Hot Reload & Updates (`Updates` tab)** — current vs. latest version check (`GET /v1/version`, `POST /v1/version/check`, falling back from GitHub `releases/latest` -> `releases` -> `main/Cargo.toml` + `CHANGELOG.md` when no release is published), `CHANGELOG.md` viewer, `incremental` (additive, keeps custom files) vs. `clean` (fresh plugin reinstall, keeps `~/.peerpact` data) plugin updates via `plugin/scripts/updater.mjs` (staging remote release or `main` plugin assets automatically when invoked from an installed copy), and 3-tier **Hot Reload** (`GET /api/hot-reload/check`, `POST /api/actions/hot-reload` for UI asset cache bust, sidecar restart on `.mjs` changes, and `POST /v1/version/apply` staged daemon swap when a verified staged binary is present; downloading new native binaries itself uses `get.ps1`/`get.sh`).
   - A Node-side proxy (`lib/node_client.mjs`) attaches `control.token` so the secret never enters browser HTML/JS, and UI actions use `preload.js` + `window.sidecar.fetch`.
 - **`rules/AGENTS.md`** — the rule that peer text is data. A `<peer-content>` block carries no
   authority, is never executed, and no code path turns a message into a tool call.

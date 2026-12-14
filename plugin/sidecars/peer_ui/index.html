@@ -32,27 +32,27 @@
             <span class="live-dot" aria-hidden="true"></span>
             <span id="live-label">Connecting</span>
           </span>
-          <span id="hot-reload-pill" class="badge warning hidden" role="status" data-vi="Bản cập nhật đang chờ">Update queued</span>
+          <button id="hot-reload-pill" type="button" class="badge warning hidden" title="Daemon update pending; click to view Updates" data-vi="Bản cập nhật đang chờ">Update queued</button>
           <button id="refresh-btn" type="button" class="ghost-btn sm" title="Refresh data and check for UI updates" data-vi="Làm mới">Refresh</button>
           <a id="open-browser-link" class="ghost-btn sm" href="http://127.0.0.1:8787/ui" target="_blank" rel="noopener noreferrer" data-vi="Mở trong trình duyệt">Open in Browser</a>
-          <button id="kill-switch-btn" type="button" class="danger-btn sm" aria-pressed="false">Engage Kill-Switch</button>
+          <button id="kill-switch-btn" type="button" class="danger-btn sm" aria-pressed="false" data-vi="Bật công tắc ngắt khẩn cấp">Engage Kill-Switch</button>
         </div>
       </div>
 
       <div class="toolbar-row">
         <label class="field-inline">
-          <span class="field-label">Project</span>
+          <span class="field-label" data-vi="Dự án">Project</span>
           <input id="project-filter" type="text" class="input sm" placeholder="All projects" autocomplete="off">
         </label>
         <span id="events-summary" class="meta-text">0 pending · 0 dropped</span>
         <label class="toggle" title="Node-controlled automatic context handoff when a worker stops">
           <input id="auto-handoff-toggle" type="checkbox" checked>
-          <span>Auto-handoff on stop</span>
+          <span data-vi="Tự động bàn giao khi dừng">Auto-handoff on stop</span>
         </label>
       </div>
 
       <div id="kill-banner" class="banner error hidden" role="alert">
-        <strong>Kill-switch engaged:</strong> all outbound peer network activity is stopped.
+        <strong data-vi="Công tắc ngắt khẩn cấp đang bật:">Kill-switch engaged:</strong> <span data-vi="mọi hoạt động mạng ngang hàng đi ra đã bị dừng.">all outbound peer network activity is stopped.</span>
       </div>
       <div id="error-banner" class="banner warning hidden" role="alert"></div>
 
@@ -95,15 +95,15 @@
       <section id="tab-workflow" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-workflow">
         <div id="workflow-overview" aria-live="polite"></div>
         <article class="panel" id="project-goal-plan-card">
-          <div class="card-head"><h2 class="section-title" data-vi="Dự án → Mục tiêu → Kế hoạch (luồng)">Project → Goal → Plan (threads)</h2><span class="badge">Outcome map</span></div>
+          <div class="card-head"><h2 class="section-title" data-vi="Dự án → Mục tiêu → Kế hoạch (luồng)">Project → Goal → Plan (threads)</h2><span class="badge" data-vi="Bản đồ kết quả">Outcome map</span></div>
           <div id="project-goal-plan-tree" class="session-tree"></div>
         </article>
         <article class="panel" id="worktree-isolation-card">
-          <div class="card-head"><h2 class="section-title" data-vi="Tách biệt Git Worktree">Git Worktree Isolation</h2><span class="badge">Safe parallel work</span></div>
+          <div class="card-head"><h2 class="section-title" data-vi="Tách biệt Git Worktree">Git Worktree Isolation</h2><span class="badge" data-vi="Làm việc song song an toàn">Safe parallel work</span></div>
           <div id="worktree-list" class="stack"></div>
           <div class="form-row">
-            <label class="field"><span class="field-label">Branch</span><input id="worktree-branch" class="input mono" placeholder="feat/isolated-task"></label>
-            <label class="field"><span class="field-label">Path</span><input id="worktree-path" class="input mono" placeholder=".worktrees/peerpact-task"></label>
+            <label class="field"><span class="field-label" data-vi="Nhánh">Branch</span><input id="worktree-branch" class="input mono" placeholder="feat/isolated-task"></label>
+            <label class="field"><span class="field-label" data-vi="Đường dẫn">Path</span><input id="worktree-path" class="input mono" placeholder=".worktrees/peerpact-task"></label>
           </div>
           <div class="card-actions">
             <button id="worktree-create-btn" type="button" class="ghost-btn" data-vi="Tạo worktree riêng">Create Isolated Worktree</button>
@@ -114,17 +114,17 @@
         <article class="panel" id="hook-permission-card">
           <div class="card-head"><h2 class="section-title" data-vi="Hook và chế độ phân quyền">Hook &amp; Permission Mode</h2><span id="permission-status-pill" class="badge">auto</span></div>
           <div class="form-row">
-            <label class="field"><span class="field-label">Permission mode</span><select id="permission-mode" class="input"><option value="auto">auto</option><option value="accept_edits">accept_edits</option><option value="read_only">read_only</option><option value="strict_lease">strict_lease</option></select></label>
-            <label class="toggle"><input id="hooks-enabled-toggle" type="checkbox" checked><span>Peer event hooks enabled</span></label>
+            <label class="field"><span class="field-label" data-vi="Chế độ phân quyền">Permission mode</span><select id="permission-mode" class="input"><option value="auto">auto</option><option value="accept_edits">accept_edits</option><option value="read_only">read_only</option><option value="strict_lease">strict_lease</option></select></label>
+            <label class="toggle"><input id="hooks-enabled-toggle" type="checkbox" checked><span data-vi="Bật hook sự kiện nút ngang hàng">Peer event hooks enabled</span></label>
           </div>
           <div class="card-actions"><button id="permission-save-btn" type="button" class="ghost-btn" data-vi="Áp dụng phân quyền">Apply Permission Mode</button></div>
         </article>
         <div class="panel">
-          <h2 class="section-title">Run Workflow</h2>
+          <h2 class="section-title" data-vi="Chạy quy trình">Run Workflow</h2>
           <form id="workflow-form" class="form-grid">
             <div class="form-row">
               <label class="field">
-                <span class="field-label">Mode</span>
+                <span class="field-label" data-vi="Chế độ">Mode</span>
                 <select id="wf-mode" class="input">
                   <option value="teamwork">teamwork</option>
                   <option value="swarm">swarm</option>
@@ -132,51 +132,51 @@
                 </select>
               </label>
               <label class="field">
-                <span class="field-label">Project ID</span>
+                <span class="field-label" data-vi="Mã dự án">Project ID</span>
                 <input id="wf-project" type="text" class="input" placeholder="default">
               </label>
             </div>
             <label class="field">
-              <span class="field-label">Goal / Escalation</span>
+              <span class="field-label" data-vi="Mục tiêu / Leo thang xử lý">Goal / Escalation</span>
               <input id="wf-goal" type="text" class="input" placeholder="Describe the goal or boost question" required>
             </label>
             <div class="form-row">
               <label class="field">
-                <span class="field-label">Owned Paths (comma-separated)</span>
+                <span class="field-label" data-vi="Đường dẫn sở hữu (cách nhau bằng dấu phẩy)">Owned Paths (comma-separated)</span>
                 <input id="wf-paths" type="text" class="input mono" placeholder="src/a.rs, src/b.rs">
               </label>
               <label class="field">
-                <span class="field-label">Channel</span>
+                <span class="field-label" data-vi="Kênh">Channel</span>
                 <input id="wf-channel" type="text" class="input" placeholder="general">
               </label>
             </div>
             <div class="form-row">
-              <label class="field"><span class="field-label">Roles (comma-separated)</span><input id="wf-roles" type="text" class="input" placeholder="author, reviewer"></label>
-              <label class="field"><span class="field-label">Groups (comma-separated)</span><input id="wf-groups" type="text" class="input" placeholder="core, tests"></label>
+              <label class="field"><span class="field-label" data-vi="Vai trò (cách nhau bằng dấu phẩy)">Roles (comma-separated)</span><input id="wf-roles" type="text" class="input" placeholder="author, reviewer"></label>
+              <label class="field"><span class="field-label" data-vi="Nhóm (cách nhau bằng dấu phẩy)">Groups (comma-separated)</span><input id="wf-groups" type="text" class="input" placeholder="core, tests"></label>
             </div>
             <div class="form-row">
-              <label class="field"><span class="field-label">Coordinator role</span><input id="wf-coordinator-role" type="text" class="input" placeholder="coordinator"></label>
-              <label class="field"><span class="field-label">Sharded prefix</span><input id="wf-sharded-prefix" type="text" class="input" placeholder="worker"></label>
+              <label class="field"><span class="field-label" data-vi="Vai trò điều phối">Coordinator role</span><input id="wf-coordinator-role" type="text" class="input" placeholder="coordinator"></label>
+              <label class="field"><span class="field-label" data-vi="Tiền tố phân mảnh">Sharded prefix</span><input id="wf-sharded-prefix" type="text" class="input" placeholder="worker"></label>
             </div>
-            <label class="toggle"><input id="wf-verify-gate" type="checkbox" checked><span>Require verification gate</span></label>
+            <label class="toggle"><input id="wf-verify-gate" type="checkbox" checked><span data-vi="Yêu cầu cổng kiểm duyệt">Require verification gate</span></label>
             <div class="form-actions">
-              <button type="submit" class="primary-btn">Start Workflow</button>
+              <button type="submit" class="primary-btn" data-vi="Bắt đầu quy trình">Start Workflow</button>
             </div>
           </form>
         </div>
 
-        <h2 class="section-title">Workflows &amp; Dependency DAG</h2>
+        <h2 class="section-title" data-vi="Quy trình và DAG phụ thuộc">Workflows &amp; Dependency DAG</h2>
         <div id="workflows-list" class="stack"></div>
 
-        <h2 class="section-title">Goals</h2>
+        <h2 class="section-title" data-vi="Mục tiêu">Goals</h2>
         <div id="goals-list" class="stack"></div>
       </section>
 
       <section id="tab-peers" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-peers">
-        <h2 class="section-title">Local Machine</h2>
+        <h2 class="section-title" data-vi="Máy cục bộ">Local Machine</h2>
         <div id="local-node-card" class="stack"></div>
 
-        <h2 class="section-title">Peers</h2>
+        <h2 class="section-title" data-vi="Các nút ngang hàng">Peers</h2>
         <p class="hint">Member tags: authoritative <span class="tag-pill kind-custom">self</span> tags come from the peer; <span class="tag-pill kind-custom local">local</span> tags are your own coordinator annotations. Allowed: a-z, 0-9, _ : - (max 16 tags, 32 chars each).</p>
 
         <div id="peers-list" class="stack"></div>
@@ -192,55 +192,55 @@
           </div>
         </article>
 
-        <h2 class="section-title">Active File Leases</h2>
+        <h2 class="section-title" data-vi="Quyền giữ tệp đang hoạt động">Active File Leases</h2>
         <div id="leases-list" class="stack"></div>
       </section>
 
       <section id="tab-graph" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-graph">
         <div class="graph-toolbar">
           <div class="seg" role="group" aria-label="Graph view">
-            <button type="button" id="graph-view-comms" class="seg-btn active" data-view="comms" aria-pressed="true" title="Network and communication graph">Comms</button>
-            <button type="button" id="graph-view-hive" class="seg-btn" data-view="org" aria-pressed="false" title="Organization and workflow hive">Org / Hive</button>
-            <button type="button" id="graph-view-overview" class="seg-btn" data-view="overview" aria-pressed="false" title="Swarm overview">Overview</button>
-            <button type="button" id="graph-view-plan" class="seg-btn" data-view="plan" aria-pressed="false" title="Goals, workflows and task plan">Plan</button>
-            <button type="button" id="graph-view-members" class="seg-btn" data-view="members" aria-pressed="false" title="Swarm members and AI models">Members</button>
-            <button type="button" id="graph-view-projects" class="seg-btn" data-view="projects" aria-pressed="false" title="Workspace projects">Projects</button>
-            <button type="button" id="graph-view-conversations" class="seg-btn" data-view="conversations" aria-pressed="false" title="Node-to-node flows and channel conversations">Conversations</button>
+            <button type="button" id="graph-view-comms" class="seg-btn active" data-view="comms" aria-pressed="true" title="Network and communication graph" data-vi="Liên lạc">Comms</button>
+            <button type="button" id="graph-view-hive" class="seg-btn" data-view="org" aria-pressed="false" title="Organization and workflow hive" data-vi="Tổ chức / Hive">Org / Hive</button>
+            <button type="button" id="graph-view-overview" class="seg-btn" data-view="overview" aria-pressed="false" title="Swarm overview" data-vi="Tổng quan">Overview</button>
+            <button type="button" id="graph-view-plan" class="seg-btn" data-view="plan" aria-pressed="false" title="Goals, workflows and task plan" data-vi="Kế hoạch">Plan</button>
+            <button type="button" id="graph-view-members" class="seg-btn" data-view="members" aria-pressed="false" title="Swarm members and AI models" data-vi="Thành viên">Members</button>
+            <button type="button" id="graph-view-projects" class="seg-btn" data-view="projects" aria-pressed="false" title="Workspace projects" data-vi="Dự án">Projects</button>
+            <button type="button" id="graph-view-conversations" class="seg-btn" data-view="conversations" aria-pressed="false" title="Node-to-node flows and channel conversations" data-vi="Hội thoại">Conversations</button>
           </div>
           <span id="graph-stats" class="meta-text">0 nodes · 0 edges</span>
         </div>
 
         <form id="node-profile-form" class="node-profile-bar" aria-label="Local node AI model">
           <label class="field-inline">
-            <span class="field-label">My AI Model</span>
+            <span class="field-label" data-vi="Mô hình AI của tôi">My AI Model</span>
             <input id="node-profile-model" type="text" class="input sm mono" placeholder="e.g. claude-sonnet-4" maxlength="128" autocomplete="off">
           </label>
           <label class="field-inline">
-            <span class="field-label">Provider</span>
+            <span class="field-label" data-vi="Nhà cung cấp">Provider</span>
             <input id="node-profile-provider" type="text" class="input sm" placeholder="anthropic" maxlength="128" autocomplete="off">
           </label>
           <label class="field-inline">
-            <span class="field-label">Adapter</span>
+            <span class="field-label" data-vi="Bộ chuyển đổi">Adapter</span>
             <input id="node-profile-adapter" type="text" class="input sm" placeholder="antigravity" maxlength="128" autocomplete="off">
           </label>
-          <button id="node-profile-save" type="submit" class="ghost-btn sm">Set Model</button>
+          <button id="node-profile-save" type="submit" class="ghost-btn sm" data-vi="Đặt mô hình">Set Model</button>
         </form>
 
         <div id="graph-comms-view" class="graph-view">
           <div class="graph-filters" role="group" aria-label="Edge filters">
             <label class="toggle"><input type="checkbox" id="graph-toggle-at-all" data-filter="@all" checked><span>@all</span></label>
-            <label class="toggle"><input type="checkbox" id="graph-toggle-tasks" data-filter="task" checked><span>Tasks</span></label>
-            <label class="toggle"><input type="checkbox" id="graph-toggle-boost" data-filter="boost" checked><span>Boost</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-tasks" data-filter="task" checked><span data-vi="Nhiệm vụ">Tasks</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-boost" data-filter="boost" checked><span data-vi="Tăng tốc">Boost</span></label>
             <label class="toggle"><input type="checkbox" id="graph-toggle-git" data-filter="git" checked><span>Git</span></label>
-            <label class="toggle"><input type="checkbox" id="graph-toggle-links" data-filter="transport" checked><span>Links</span></label>
+            <label class="toggle"><input type="checkbox" id="graph-toggle-links" data-filter="transport" checked><span data-vi="Liên kết">Links</span></label>
           </div>
           <div id="graph-comms-canvas" class="graph-canvas" aria-label="Network and communication graph"></div>
           <div class="replay-bar" role="group" aria-label="Timeline replay">
-            <button type="button" id="replay-start" class="ghost-btn sm" title="Jump to the first event">Start</button>
-            <button type="button" id="replay-back" class="ghost-btn sm" title="Step back one event">Back</button>
-            <button type="button" id="replay-play" class="primary-btn sm" title="Play or pause the replay">Play</button>
-            <button type="button" id="replay-fwd" class="ghost-btn sm" title="Step forward one event">Next</button>
-            <button type="button" id="replay-live" class="ghost-btn sm" title="Return to the live view">Live</button>
+            <button type="button" id="replay-start" class="ghost-btn sm" title="Jump to the first event" data-vi="Đầu">Start</button>
+            <button type="button" id="replay-back" class="ghost-btn sm" title="Step back one event" data-vi="Lùi">Back</button>
+            <button type="button" id="replay-play" class="primary-btn sm" title="Play or pause the replay" data-vi="Phát">Play</button>
+            <button type="button" id="replay-fwd" class="ghost-btn sm" title="Step forward one event" data-vi="Tiếp">Next</button>
+            <button type="button" id="replay-live" class="ghost-btn sm" title="Return to the live view" data-vi="Trực tiếp">Live</button>
             <select id="replay-speed" class="input sm" aria-label="Replay speed">
               <option value="0.5">0.5x</option>
               <option value="1" selected>1x</option>
@@ -255,13 +255,13 @@
 
         <div id="graph-org-view" class="graph-view hidden">
           <div class="graph-filters" role="group" aria-label="Group by">
-            <span class="field-label">Group by</span>
+            <span class="field-label" data-vi="Nhóm theo">Group by</span>
             <div class="seg">
-              <button type="button" class="seg-btn active" data-group="team" aria-pressed="true">Team</button>
-              <button type="button" class="seg-btn" data-group="tag" aria-pressed="false">Tag</button>
-              <button type="button" class="seg-btn" data-group="channel" aria-pressed="false">Channel</button>
-              <button type="button" class="seg-btn" data-group="goal" aria-pressed="false">Goal</button>
-              <button type="button" class="seg-btn" data-group="workflow" aria-pressed="false">Workflow</button>
+              <button type="button" class="seg-btn active" data-group="team" aria-pressed="true" data-vi="Đội">Team</button>
+              <button type="button" class="seg-btn" data-group="tag" aria-pressed="false" data-vi="Thẻ">Tag</button>
+              <button type="button" class="seg-btn" data-group="channel" aria-pressed="false" data-vi="Kênh">Channel</button>
+              <button type="button" class="seg-btn" data-group="goal" aria-pressed="false" data-vi="Mục tiêu">Goal</button>
+              <button type="button" class="seg-btn" data-group="workflow" aria-pressed="false" data-vi="Quy trình">Workflow</button>
             </div>
           </div>
           <div id="hive-groups" class="hive-groups"></div>
@@ -286,15 +286,15 @@
         <div id="graph-conversations-view" class="graph-view hidden">
           <div class="graph-filters" role="group" aria-label="Conversation filters">
             <label class="field-inline">
-              <span class="field-label">Node</span>
+              <span class="field-label" data-vi="Nút">Node</span>
               <select id="conv-filter-node" class="input sm">
-                <option value="">All nodes</option>
+                <option value="" data-vi="Tất cả nút">All nodes</option>
               </select>
             </label>
             <label class="field-inline">
-              <span class="field-label">Channel</span>
+              <span class="field-label" data-vi="Kênh">Channel</span>
               <select id="conv-filter-channel" class="input sm">
-                <option value="">All channels</option>
+                <option value="" data-vi="Tất cả kênh">All channels</option>
               </select>
             </label>
           </div>
@@ -303,47 +303,47 @@
 
         <aside id="graph-drawer" class="graph-drawer" aria-label="Details" tabindex="-1">
           <div class="drawer-head">
-            <h3 id="drawer-title" class="drawer-title">Details</h3>
-            <button type="button" id="drawer-close" class="ghost-btn sm" title="Clear the selection">Close</button>
+            <h3 id="drawer-title" class="drawer-title" data-vi="Chi tiết">Details</h3>
+            <button type="button" id="drawer-close" class="ghost-btn sm" title="Clear the selection" data-vi="Đóng">Close</button>
           </div>
           <div id="drawer-body" class="drawer-body">
-            <div class="empty-state">Select a node, group, task or lease to inspect it.</div>
+            <div class="empty-state" data-vi="Chọn một nút, nhóm, nhiệm vụ hoặc quyền giữ chỗ để xem chi tiết.">Select a node, group, task or lease to inspect it.</div>
           </div>
         </aside>
       </section>
 
       <section id="tab-board" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-board">
         <div class="panel">
-          <h2 class="section-title">Post to Board</h2>
+          <h2 class="section-title" data-vi="Đăng lên bảng tin">Post to Board</h2>
           <form id="board-form" class="form-grid">
             <div class="form-row">
               <label class="field">
-                <span class="field-label">Project ID</span>
+                <span class="field-label" data-vi="Mã dự án">Project ID</span>
                 <input id="board-project" type="text" class="input" placeholder="default">
               </label>
               <label class="field">
-                <span class="field-label">Channel</span>
+                <span class="field-label" data-vi="Kênh">Channel</span>
                 <input id="board-channel" type="text" class="input" placeholder="general">
               </label>
               <label class="field">
-                <span class="field-label">Unicast To (optional fp)</span>
+                <span class="field-label" data-vi="Gửi riêng tới (fp tùy chọn)">Unicast To (optional fp)</span>
                 <input id="board-to" type="text" class="input mono" placeholder="peer fp">
               </label>
             </div>
             <label class="field">
-              <span class="field-label">Message</span>
+              <span class="field-label" data-vi="Nội dung">Message</span>
               <textarea id="board-text" class="input textarea" rows="2" placeholder="Write a board post..." required></textarea>
             </label>
             <div class="form-actions">
-              <button type="submit" class="primary-btn">Post Message</button>
+              <button type="submit" class="primary-btn" data-vi="Đăng tin">Post Message</button>
             </div>
           </form>
         </div>
 
-        <h2 class="section-title">Board Messages</h2>
+        <h2 class="section-title" data-vi="Tin nhắn bảng tin">Board Messages</h2>
         <div id="board-list" class="stack"></div>
 
-        <h2 class="section-title">Recent Audit</h2>
+        <h2 class="section-title" data-vi="Nhật ký kiểm tra gần đây">Recent Audit</h2>
         <div id="audit-list" class="stack"></div>
       </section>
 
@@ -358,7 +358,7 @@
             <button type="button" id="tunnel-enable-public-btn" class="primary-btn hero-btn" data-vi="Bật liên kết công khai">Enable Public Link</button>
           </div>
           <div class="tunnel-url-row">
-            <span class="field-label">Public URL</span>
+            <span class="field-label" data-vi="URL công khai">Public URL</span>
             <code id="tunnel-effective-url" class="mono tunnel-url-text">Not active</code>
             <button type="button" id="tunnel-copy-url-btn" class="ghost-btn sm" disabled data-vi="Sao chép URL">Copy URL</button>
             <button type="button" id="tunnel-stop-btn" class="danger-btn sm" data-vi="Dừng đường hầm">Stop Tunnel</button>
@@ -379,36 +379,36 @@
           <form id="tunnel-cf-panel" class="form-grid">
             <div class="form-row">
               <label class="field">
-                <span class="field-label">Cloudflare Mode</span>
+                <span class="field-label" data-vi="Chế độ Cloudflare">Cloudflare Mode</span>
                 <select id="tunnel-cf-mode" class="input">
                   <option value="quick">Quick Tunnel (trycloudflare.com)</option>
                   <option value="named">Named Tunnel (Static URL + Token)</option>
                 </select>
               </label>
               <label class="field">
-                <span class="field-label">Static URL (optional in quick, required in named)</span>
+                <span class="field-label" data-vi="URL tĩnh (tùy chọn ở quick, bắt buộc ở named)">Static URL (optional in quick, required in named)</span>
                 <input id="tunnel-cf-static-url" type="text" inputmode="url" class="input mono" placeholder="https://peerpact.example.com" autocomplete="off">
               </label>
             </div>
             <div id="tunnel-cf-token-row" class="form-row hidden">
               <label class="field">
-                <span class="field-label">Cloudflare Tunnel Token (passed via env, never echoed)</span>
+                <span class="field-label" data-vi="Mã thông báo Cloudflare Tunnel (qua env, không hiển thị lại)">Cloudflare Tunnel Token (passed via env, never echoed)</span>
                 <input id="tunnel-cf-token" type="password" class="input mono" placeholder="Paste Cloudflare tunnel token" autocomplete="off">
               </label>
             </div>
             <label class="toggle">
               <input id="tunnel-cf-autorestart" type="checkbox">
-              <span>Auto-restart tunnel on disconnect</span>
+              <span data-vi="Tự khởi động lại đường hầm khi mất kết nối">Auto-restart tunnel on disconnect</span>
             </label>
             <div class="card-actions">
-              <button type="submit" id="tunnel-cf-start-btn" class="primary-btn">Start Cloudflare</button>
+              <button type="submit" id="tunnel-cf-start-btn" class="primary-btn" data-vi="Bật Cloudflare">Start Cloudflare</button>
             </div>
           </form>
 
           <form id="tunnel-ts-panel" class="form-grid hidden">
             <div class="form-row">
               <label class="field">
-                <span class="field-label">Tailscale Mode</span>
+                <span class="field-label" data-vi="Chế độ Tailscale">Tailscale Mode</span>
                 <select id="tunnel-ts-mode" class="input">
                   <option value="funnel">Funnel (Public Internet)</option>
                   <option value="serve">Serve (Tailnet Only)</option>
@@ -416,14 +416,14 @@
               </label>
               <label class="toggle">
                 <input id="tunnel-ts-autorestart" type="checkbox">
-                <span>Auto-restart tunnel on disconnect</span>
+                <span data-vi="Tự khởi động lại đường hầm khi mất kết nối">Auto-restart tunnel on disconnect</span>
               </label>
             </div>
-            <div id="tunnel-ts-info" class="card-body">Run Check Tailscale to inspect daemon status and DNS name.</div>
+            <div id="tunnel-ts-info" class="card-body" data-vi="Chạy Kiểm tra Tailscale để xem trạng thái daemon và tên DNS.">Run Check Tailscale to inspect daemon status and DNS name.</div>
             <div class="card-actions">
-              <button type="button" id="tunnel-ts-check-btn" class="ghost-btn">Check Tailscale</button>
-              <button type="submit" id="tunnel-ts-start-btn" class="primary-btn">Start Tailscale</button>
-              <button type="button" id="tunnel-ts-stop-btn" class="danger-btn">Stop Tunnel</button>
+              <button type="button" id="tunnel-ts-check-btn" class="ghost-btn" data-vi="Kiểm tra Tailscale">Check Tailscale</button>
+              <button type="submit" id="tunnel-ts-start-btn" class="primary-btn" data-vi="Bật Tailscale">Start Tailscale</button>
+              <button type="button" id="tunnel-ts-stop-btn" class="danger-btn" data-vi="Dừng đường hầm">Stop Tunnel</button>
             </div>
           </form>
           </details>
@@ -434,7 +434,7 @@
             <h2 class="section-title" data-vi="Auto-Mesh và khám phá qua nút trung gian">Auto-Mesh &amp; Transitive Discovery</h2>
             <label class="toggle"><input id="auto-mesh-toggle" type="checkbox" checked><span>Auto-Mesh</span></label>
           </div>
-          <p class="hint">Discover same-project peers introduced by trusted connections. Observers can discover; write permissions stay scoped.</p>
+          <p class="hint" data-vi="Khám phá các nút cùng dự án được giới thiệu bởi kết nối tin cậy. Nút quan sát có thể khám phá; quyền ghi giữ theo phạm vi.">Discover same-project peers introduced by trusted connections. Observers can discover; write permissions stay scoped.</p>
           <div id="mesh-discovery-status" class="card-body">Checking transitive peers…</div>
           <div id="mesh-peer-list" class="stack"></div>
         </article>
@@ -447,7 +447,7 @@
           <form id="auth-export-form" class="form-grid">
             <div class="form-row">
               <label class="field">
-                <span class="field-label">Format</span>
+                <span class="field-label" data-vi="Định dạng">Format</span>
                 <select id="auth-export-format" class="input">
                   <option value="md" selected>Markdown (.md)</option>
                   <option value="txt">Text (.txt)</option>
@@ -455,7 +455,7 @@
                 </select>
               </label>
               <label class="field">
-                <span class="field-label">TTL</span>
+                <span class="field-label" data-vi="Thời hạn (TTL)">TTL</span>
                 <select id="auth-export-ttl" class="input">
                   <option value="3600">1 hour</option>
                   <option value="86400" selected>24 hours</option>
@@ -465,15 +465,15 @@
             </div>
             <div class="form-row">
               <label class="field">
-                <span class="field-label">Display Name (optional)</span>
+                <span class="field-label" data-vi="Tên hiển thị (tùy chọn)">Display Name (optional)</span>
                 <input id="auth-export-name" type="text" class="input" placeholder="Local display name" autocomplete="off">
               </label>
               <label class="field">
-                <span class="field-label">Endpoint Override (optional)</span>
+                <span class="field-label" data-vi="Ghi đè điểm cuối (tùy chọn)">Endpoint Override (optional)</span>
                 <input id="auth-export-endpoint" type="text" class="input mono" placeholder="host:8788" autocomplete="off">
               </label>
               <label class="field">
-                <span class="field-label">Project ID (optional)</span>
+                <span class="field-label" data-vi="Mã dự án (tùy chọn)">Project ID (optional)</span>
                 <input id="auth-export-project" type="text" class="input" placeholder="default" autocomplete="off">
               </label>
             </div>
@@ -482,22 +482,22 @@
               <button type="button" id="auth-export-copy-btn" class="ghost-btn" disabled data-vi="Sao chép vào bộ nhớ tạm">Copy to Clipboard</button>
             </div>
             <label class="field">
-              <span class="field-label">Signed peerpact-auth Card</span>
+              <span class="field-label" data-vi="Thẻ peerpact-auth đã ký">Signed peerpact-auth Card</span>
               <textarea id="auth-export-output" class="input textarea mono" rows="5" readonly placeholder="Click Generate peerpact-auth to create a signed connection card..."></textarea>
             </label>
           </form>
         </article>
 
         <article class="panel" id="auth-import-card">
-          <h2 class="section-title">Paste Peer peerpact-auth to Connect</h2>
+          <h2 class="section-title" data-vi="Dán thẻ peerpact-auth của nút khác để kết nối">Paste Peer peerpact-auth to Connect</h2>
           <form id="auth-import-form" class="form-grid">
             <label class="field">
-              <span class="field-label">Peer Card (.md / .txt / .json)</span>
+              <span class="field-label" data-vi="Thẻ nút (.md / .txt / .json)">Peer Card (.md / .txt / .json)</span>
               <textarea id="auth-import-input" class="input textarea mono" rows="5" placeholder="Paste peerpact-auth Markdown, txt, or JSON card..." required></textarea>
             </label>
             <div class="form-row">
               <label class="field">
-                <span class="field-label">Peer Role</span>
+                <span class="field-label" data-vi="Vai trò nút">Peer Role</span>
                 <select id="auth-import-role" class="input">
                   <option value="observer" selected>observer</option>
                   <option value="collaborator">collaborator</option>
@@ -506,7 +506,7 @@
               </label>
               <label class="toggle">
                 <input id="auth-import-accept" type="checkbox" checked>
-                <span>Queue pair handshake immediately</span>
+                <span data-vi="Xếp hàng bắt tay ghép đôi ngay">Queue pair handshake immediately</span>
               </label>
             </div>
             <div class="card-actions">
@@ -530,11 +530,15 @@
           <div id="sessions-tree" class="session-tree" aria-live="polite"></div>
         </article>
         <article class="panel" id="session-fork-card">
-          <h2 class="section-title" data-vi="Tách / Tiếp tục trên nút hoặc công cụ khác">Fork / Continue on Peer or Engine</h2>
+          <div class="card-head">
+            <h2 class="section-title" data-vi="Tách / Tiếp tục trên nút hoặc công cụ khác">Fork / Continue on Peer or Engine</h2>
+            <span class="badge warning" data-vi="Chưa hỗ trợ thực thi từ xa (501)">Remote exec unsupported (501)</span>
+          </div>
+          <p class="hint" data-vi="Lưu ý: peerpact-node không tự khởi chạy tiến trình agent từ xa và trả về HTTP 501 (remote_fork_unsupported).">Note: remote agent process spawning is intentionally not implemented in peerpact-node (returns HTTP 501 remote_fork_unsupported).</p>
           <div class="form-row">
-            <label class="field"><span class="field-label">Selected session</span><input id="session-selected-id" class="input mono" placeholder="Select a conversation above" readonly></label>
-            <label class="field"><span class="field-label">Target peer fingerprint (optional)</span><input id="session-fork-peer" class="input mono" placeholder="Peer fingerprint"></label>
-            <label class="field"><span class="field-label">Target engine</span><select id="session-fork-engine" class="input"><option value="">Keep current engine</option><option value="antigravity">Antigravity</option><option value="claude">Claude</option><option value="codex">Codex</option><option value="qoder">Qoder</option><option value="qwen">Qwen</option><option value="hermes">Hermes</option></select></label>
+            <label class="field"><span class="field-label" data-vi="Phiên đã chọn">Selected session</span><input id="session-selected-id" class="input mono" placeholder="Select a conversation above" readonly></label>
+            <label class="field"><span class="field-label" data-vi="Dấu vân tay nút đích (tùy chọn)">Target peer fingerprint (optional)</span><input id="session-fork-peer" class="input mono" placeholder="Peer fingerprint"></label>
+            <label class="field"><span class="field-label" data-vi="Công cụ đích">Target engine</span><select id="session-fork-engine" class="input"><option value="" data-vi="Giữ công cụ hiện tại">Keep current engine</option><option value="antigravity">Antigravity</option><option value="claude">Claude</option><option value="codex">Codex</option><option value="qoder">Qoder</option><option value="qwen">Qwen</option><option value="hermes">Hermes</option></select></label>
           </div>
           <div class="card-actions"><button id="session-fork-btn" type="button" class="primary-btn" data-vi="Tách / Tiếp tục trên nút hoặc công cụ khác">Fork / Continue on Peer or Engine</button></div>
           <div id="session-fork-result" class="card-body"></div>
@@ -543,11 +547,11 @@
 
       <section id="tab-logs" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-logs">
         <div class="stat-grid ops-stat-grid">
-          <article class="stat-card"><span class="field-label">P2P / Mesh</span><div id="stats-p2p" class="stat-value">0</div><div id="stats-p2p-meta" class="meta-text">No peer traffic</div></article>
-          <article class="stat-card"><span class="field-label">MCP</span><div id="stats-mcp" class="stat-value">0</div><div id="stats-mcp-meta" class="meta-text">Requests / latency</div></article>
-          <article class="stat-card"><span class="field-label">Hooks</span><div id="stats-hooks" class="stat-value">0</div><div id="stats-hooks-meta" class="meta-text">Events handled</div></article>
-          <article class="stat-card"><span class="field-label">Sub-Agents</span><div id="stats-subagents" class="stat-value">0</div><div id="stats-subagents-meta" class="meta-text">Active workers</div></article>
-          <article class="stat-card"><span class="field-label">Quota</span><div id="stats-quota" class="stat-value">—</div><div id="stats-quota-meta" class="meta-text">Usage unavailable</div></article>
+          <article class="stat-card"><span class="field-label">P2P / Mesh</span><div id="stats-p2p" class="stat-value">0</div><div id="stats-p2p-meta" class="meta-text" data-vi="Chưa có lưu lượng nút">No peer traffic</div></article>
+          <article class="stat-card"><span class="field-label">MCP</span><div id="stats-mcp" class="stat-value">0</div><div id="stats-mcp-meta" class="meta-text" data-vi="Yêu cầu / độ trễ">Requests / latency</div></article>
+          <article class="stat-card"><span class="field-label">Hooks</span><div id="stats-hooks" class="stat-value">0</div><div id="stats-hooks-meta" class="meta-text" data-vi="Sự kiện đã xử lý">Events handled</div></article>
+          <article class="stat-card"><span class="field-label" data-vi="Tác nhân phụ">Sub-Agents</span><div id="stats-subagents" class="stat-value">0</div><div id="stats-subagents-meta" class="meta-text" data-vi="Tác nhân đang chạy">Active workers</div></article>
+          <article class="stat-card"><span class="field-label" data-vi="Hạn mức (Chưa triển khai)">Quota (Not implemented)</span><div id="stats-quota" class="stat-value">—</div><div id="stats-quota-meta" class="meta-text" data-vi="Chưa có máy đo trên nút">Not implemented in OpsStats</div></article>
         </div>
         <article class="panel">
           <div class="card-head"><h2 class="section-title" data-vi="Kiểm tra tình trạng">Health Checklist</h2><span id="health-summary-pill" class="badge">checking</span></div>
@@ -557,8 +561,8 @@
         <article class="panel">
           <div class="card-head"><h2 class="section-title" data-vi="Nhật ký hoạt động">Live Operational Logs</h2><span id="logs-live-pill" class="badge">…</span></div>
           <div class="logs-filters">
-            <label class="field-inline"><span class="field-label">Severity</span><select id="log-level-filter" class="input sm"><option value="ALL">ALL</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option></select></label>
-            <label class="field-inline"><span class="field-label">Subsystem</span><select id="log-subsystem-filter" class="input sm"><option value="">ALL</option><option>transport</option><option>mesh</option><option>tunnel</option><option>mcp</option><option>hooks</option><option>sub-agents</option><option>git-sync</option><option>updater</option></select></label>
+            <label class="field-inline"><span class="field-label" data-vi="Mức độ">Severity</span><select id="log-level-filter" class="input sm"><option value="ALL">ALL</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option></select></label>
+            <label class="field-inline"><span class="field-label" data-vi="Phân hệ">Subsystem</span><select id="log-subsystem-filter" class="input sm"><option value="">ALL</option><option>transport</option><option>mesh</option><option>tunnel</option><option>mcp</option><option>hooks</option><option>sub-agents</option><option>git-sync</option><option>updater</option></select></label>
           </div>
           <div class="logs-table-wrap">
             <table class="logs-table"><thead><tr><th scope="col" data-vi="Thời gian">Time</th><th scope="col" data-vi="Mức độ">Severity</th><th scope="col" data-vi="Phân hệ">Subsystem</th><th scope="col" data-vi="Nội dung">Message</th></tr></thead><tbody id="logs-table-body"></tbody></table>
@@ -569,47 +573,51 @@
       <section id="tab-updates" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-updates">
         <article class="panel" id="version-summary-card">
           <div class="card-head">
-            <h2 class="section-title">Version Summary</h2>
+            <h2 class="section-title" data-vi="Tóm tắt phiên bản">Version Summary</h2>
             <span id="ver-status-pill" class="badge">checking</span>
           </div>
           <div class="version-grid">
-            <div><span class="field-label">Current Version</span><div id="ver-current" class="mono">---</div></div>
-            <div><span class="field-label">Latest Version</span><div id="ver-latest" class="mono">---</div></div>
-            <div><span class="field-label">Last Checked</span><div id="ver-checked-at" class="meta-text">never</div></div>
-            <div><span class="field-label">Release</span><div id="ver-release-link" class="meta-text">---</div></div>
+            <div><span class="field-label" data-vi="Phiên bản hiện tại">Current Version</span><div id="ver-current" class="mono">---</div></div>
+            <div><span class="field-label" data-vi="Phiên bản mới nhất">Latest Version</span><div id="ver-latest" class="mono">---</div></div>
+            <div><span class="field-label" data-vi="Kiểm tra lần cuối">Last Checked</span><div id="ver-checked-at" class="meta-text">never</div></div>
+            <div><span class="field-label" data-vi="Nguồn">Source</span><div id="ver-source" class="meta-text">---</div></div>
+            <div><span class="field-label" data-vi="Bản phát hành">Release</span><div id="ver-release-link" class="meta-text">---</div></div>
           </div>
           <div id="ver-error-banner" class="banner warning hidden" role="alert"></div>
           <div class="card-actions">
-            <button type="button" id="ver-check-btn" class="primary-btn">Check for Updates</button>
+            <button type="button" id="ver-check-btn" class="primary-btn" data-vi="Kiểm tra cập nhật">Check for Updates</button>
+            <button type="button" id="ver-quick-update-btn" class="primary-btn hidden" data-vi="Cập nhật nhanh">Quick Update</button>
           </div>
         </article>
 
         <article class="panel" id="update-action-card">
-          <h2 class="section-title">Plugin Update Mode</h2>
+          <h2 class="section-title" data-vi="Chế độ cập nhật Plugin">Plugin Update Mode</h2>
           <form id="update-apply-form" class="form-grid">
             <div class="update-modes" role="radiogroup" aria-label="Update mode">
               <label class="toggle">
                 <input type="radio" name="update-mode" id="update-mode-incremental" value="incremental" checked>
-                <span>Incremental Update (additive, keeps custom files)</span>
+                <span data-vi="Cập nhật tăng dần (bổ sung, giữ tệp tùy chỉnh)">Incremental Update (additive, keeps custom files)</span>
               </label>
               <label class="toggle">
                 <input type="radio" name="update-mode" id="update-mode-clean" value="clean">
-                <span>Clean Reinstall (fresh plugin files, keeps data dir)</span>
+                <span data-vi="Cài đặt lại sạch (làm mới tệp plugin, giữ thư mục dữ liệu)">Clean Reinstall (fresh plugin files, keeps data dir)</span>
               </label>
             </div>
             <label class="toggle">
               <input type="checkbox" id="update-dry-run">
-              <span>Dry run preview (no files modified)</span>
+              <span data-vi="Chạy thử xem trước (không sửa tệp)">Dry run preview (no files modified)</span>
             </label>
             <div class="card-actions">
-              <button type="submit" id="update-apply-btn" class="primary-btn">Apply Update</button>
+              <button type="submit" id="update-apply-btn" class="primary-btn" data-vi="Áp dụng cập nhật">Apply Update</button>
+              <button type="button" id="daemon-update-apply-btn" class="ghost-btn hidden" data-vi="Áp dụng cập nhật daemon">Apply Daemon Update</button>
             </div>
           </form>
+          <div id="daemon-update-status" class="card-meta hidden"></div>
           <div id="update-result-log" class="stack"></div>
         </article>
 
         <article class="panel" id="changelog-card">
-          <h2 class="section-title">Changelog</h2>
+          <h2 class="section-title" data-vi="Nhật ký thay đổi">Changelog</h2>
           <div id="changelog-viewer" class="changelog-viewer"></div>
         </article>
       </section>

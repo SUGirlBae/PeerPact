@@ -15,6 +15,21 @@ pub const VERSION_CACHE_TTL_MS: i64 = 300_000;
 pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
     "https://api.github.com/repos/SUGirlBae/PeerPact/releases/latest";
 
+/// Default GitHub Releases list API endpoint probed when `/releases/latest` returns 404.
+pub const DEFAULT_GITHUB_RELEASES_URL: &str =
+    "https://api.github.com/repos/SUGirlBae/PeerPact/releases?per_page=10";
+
+/// Default raw `Cargo.toml` URL on `main` used when no GitHub Releases exist yet.
+pub const DEFAULT_RAW_CARGO_URL: &str =
+    "https://raw.githubusercontent.com/SUGirlBae/PeerPact/main/Cargo.toml";
+
+/// Default raw `CHANGELOG.md` URL on `main` used when no GitHub Releases exist yet.
+pub const DEFAULT_RAW_CHANGELOG_URL: &str =
+    "https://raw.githubusercontent.com/SUGirlBae/PeerPact/main/CHANGELOG.md";
+
+/// Default GitHub Releases web URL returned alongside `github-main` fallback reports.
+pub const DEFAULT_GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/SUGirlBae/PeerPact/releases";
+
 /// One subsection (e.g. `Added`, `Changed`, `Fixed`) inside a [`ChangelogRelease`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangelogSection {
@@ -62,6 +77,9 @@ pub struct VersionCheckReport {
     pub checked_at_ms: i64,
     /// Non-fatal diagnostic message if remote lookup failed.
     pub error: Option<String>,
+    /// Snapshot of the node's workload-drain update coordinator.
+    #[serde(default)]
+    pub update_coordinator: UpdateSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,9 +283,95 @@ fn read_changelog_file(path: &Path) -> Vec<ChangelogRelease> {
     }
 }
 
+/// Extract `[workspace.package]` `version = "..."` from `Cargo.toml` without a full TOML parser.
+#[must_use]
+pub fn parse_workspace_package_version(cargo_toml: &str) -> Option<String> {
+    let mut in_workspace_package = false;
+    for raw_line in cargo_toml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let section = trimmed.split('#').next().unwrap_or(trimmed).trim();
+            in_workspace_package = section == "[workspace.package]";
+            continue;
+        }
+        if !in_workspace_package {
+            continue;
+        }
+        let Some((key, rest)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "version" {
+            continue;
+        }
+        let val = rest.trim();
+        if let Some(quoted) = val.strip_prefix('"') {
+            if let Some((ver, _)) = quoted.split_once('"') {
+                let ver = ver.trim();
+                if !ver.is_empty() {
+                    return Some(ver.to_owned());
+                }
+            }
+        } else if let Some(quoted) = val.strip_prefix('\'') {
+            if let Some((ver, _)) = quoted.split_once('\'') {
+                let ver = ver.trim();
+                if !ver.is_empty() {
+                    return Some(ver.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Remote endpoints queried during update checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateEndpoints {
+    /// Primary release manifest URL (defaults to [`DEFAULT_UPDATE_MANIFEST_URL`]).
+    pub manifest_url: String,
+    /// GitHub releases list fallback URL (defaults to [`DEFAULT_GITHUB_RELEASES_URL`]).
+    pub releases_list_url: String,
+    /// Raw `Cargo.toml` fallback URL (defaults to [`DEFAULT_RAW_CARGO_URL`]).
+    pub raw_cargo_url: String,
+    /// Raw `CHANGELOG.md` fallback URL (defaults to [`DEFAULT_RAW_CHANGELOG_URL`]).
+    pub raw_changelog_url: String,
+}
+
+impl Default for UpdateEndpoints {
+    fn default() -> Self {
+        Self {
+            manifest_url: DEFAULT_UPDATE_MANIFEST_URL.to_owned(),
+            releases_list_url: DEFAULT_GITHUB_RELEASES_URL.to_owned(),
+            raw_cargo_url: DEFAULT_RAW_CARGO_URL.to_owned(),
+            raw_changelog_url: DEFAULT_RAW_CHANGELOG_URL.to_owned(),
+        }
+    }
+}
+
+impl UpdateEndpoints {
+    /// Construct custom remote update endpoints (primarily for offline mock HTTP tests).
+    #[must_use]
+    pub fn new(
+        manifest_url: impl Into<String>,
+        releases_list_url: impl Into<String>,
+        raw_cargo_url: impl Into<String>,
+        raw_changelog_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            manifest_url: manifest_url.into(),
+            releases_list_url: releases_list_url.into(),
+            raw_cargo_url: raw_cargo_url.into(),
+            raw_changelog_url: raw_changelog_url.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CacheKey {
-    manifest_url: String,
+    endpoints: UpdateEndpoints,
+    allow_github_fallback: bool,
     offline: bool,
     changelog_path: Option<String>,
 }
@@ -302,12 +406,33 @@ struct GithubReleaseManifest {
     body: Option<String>,
     #[serde(default)]
     published_at: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+fn select_github_release(
+    releases: Vec<GithubReleaseManifest>,
+    current_version: &str,
+) -> Option<GithubReleaseManifest> {
+    let allow_prerelease = current_version.contains('-');
+    releases.into_iter().find(|rel| {
+        !rel.draft
+            && (!rel.prerelease || allow_prerelease)
+            && rel
+                .tag_name
+                .as_deref()
+                .is_some_and(|tag| !tag.trim().is_empty())
+    })
 }
 
 /// Thread-safe cached update & changelog checker owned by [`crate::tools::Node`].
 #[derive(Debug, Default)]
 pub struct VersionChecker {
     cache: tokio::sync::Mutex<Option<CachedVersionCheck>>,
+    coordinator: std::sync::Arc<UpdateCoordinator>,
+    endpoints: std::sync::Mutex<Option<UpdateEndpoints>>,
 }
 
 impl VersionChecker {
@@ -317,12 +442,38 @@ impl VersionChecker {
         Self::default()
     }
 
+    /// Create a [`VersionChecker`] configured with explicit remote endpoints.
+    #[must_use]
+    pub fn with_endpoints(endpoints: UpdateEndpoints) -> Self {
+        Self {
+            cache: tokio::sync::Mutex::new(None),
+            coordinator: std::sync::Arc::new(UpdateCoordinator::new()),
+            endpoints: std::sync::Mutex::new(Some(endpoints)),
+        }
+    }
+
+    /// Override (or clear) remote endpoints at runtime (primarily for loopback HTTP tests).
+    pub fn set_endpoints(&self, endpoints: Option<UpdateEndpoints>) {
+        let mut guard = match self.endpoints.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = endpoints;
+    }
+
+    /// Return the workload-drain [`UpdateCoordinator`] shared with this checker.
+    #[must_use]
+    pub fn coordinator(&self) -> &std::sync::Arc<UpdateCoordinator> {
+        &self.coordinator
+    }
+
     /// Check current vs. latest version and load local/remote changelogs.
     ///
     /// Uses a 300-second cache unless `force` is `true` or environment overrides
     /// (`PEERPACT_UPDATE_MANIFEST_URL`, `PEERPACT_UPDATE_OFFLINE`,
     /// `PEERPACT_CHANGELOG_PATH`) changed. Network failures degrade softly to
-    /// `offline: true` without returning an error.
+    /// `offline: true` without returning an error and are cached for `VERSION_CACHE_TTL_MS`
+    /// when `force` is `false`.
     pub async fn check(&self, force: bool) -> VersionCheckReport {
         let changelog_path = std::env::var("PEERPACT_CHANGELOG_PATH")
             .ok()
@@ -336,19 +487,34 @@ impl VersionChecker {
                     "1" | "true" | "yes" | "on"
                 )
             });
-        let manifest_url = std::env::var("PEERPACT_UPDATE_MANIFEST_URL")
+        let configured_endpoints = match self.endpoints.lock() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let env_manifest_url = std::env::var("PEERPACT_UPDATE_MANIFEST_URL")
             .ok()
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_UPDATE_MANIFEST_URL.to_owned());
+            .filter(|s| !s.is_empty());
+
+        let (endpoints, allow_github_fallback) = match env_manifest_url {
+            Some(url) => {
+                let is_default = url == DEFAULT_UPDATE_MANIFEST_URL;
+                let mut ep = configured_endpoints.unwrap_or_default();
+                ep.manifest_url = url;
+                (ep, is_default)
+            }
+            None => (configured_endpoints.unwrap_or_default(), true),
+        };
 
         let key = CacheKey {
-            manifest_url: manifest_url.clone(),
+            endpoints: endpoints.clone(),
+            allow_github_fallback,
             offline: offline_env,
             changelog_path: changelog_path.clone(),
         };
 
         let now = peerpact_store::now_ms();
+        let update_coordinator = self.coordinator.snapshot();
         if !force {
             let guard = self.cache.lock().await;
             if let Some(ref cached) = *guard {
@@ -359,6 +525,7 @@ impl VersionChecker {
                     if out.source != "offline" {
                         out.source = "cache".to_owned();
                     }
+                    out.update_coordinator = update_coordinator;
                     return out;
                 }
             }
@@ -383,6 +550,7 @@ impl VersionChecker {
                 local_changelog,
                 checked_at_ms: now,
                 error: None,
+                update_coordinator,
             };
             let mut guard = self.cache.lock().await;
             *guard = Some(CachedVersionCheck {
@@ -392,7 +560,7 @@ impl VersionChecker {
             return report;
         }
 
-        match fetch_remote_manifest(&manifest_url).await {
+        match fetch_remote_manifest_with_endpoints(&endpoints, allow_github_fallback).await {
             Ok((latest_raw, release_url, published_at, changelog_md, source)) => {
                 let normalized_latest = latest_raw
                     .trim()
@@ -422,6 +590,7 @@ impl VersionChecker {
                     local_changelog,
                     checked_at_ms: peerpact_store::now_ms(),
                     error: None,
+                    update_coordinator,
                 };
                 let mut guard = self.cache.lock().await;
                 *guard = Some(CachedVersionCheck {
@@ -430,19 +599,28 @@ impl VersionChecker {
                 });
                 report
             }
-            Err(err_msg) => VersionCheckReport {
-                current_version: CURRENT_VERSION.to_owned(),
-                latest_version: None,
-                has_update: false,
-                offline: true,
-                release_url: None,
-                published_at: None,
-                source: "offline".to_owned(),
-                changelog: local_changelog.clone(),
-                local_changelog,
-                checked_at_ms: peerpact_store::now_ms(),
-                error: Some(err_msg),
-            },
+            Err(err_msg) => {
+                let report = VersionCheckReport {
+                    current_version: CURRENT_VERSION.to_owned(),
+                    latest_version: None,
+                    has_update: false,
+                    offline: true,
+                    release_url: None,
+                    published_at: None,
+                    source: "offline".to_owned(),
+                    changelog: local_changelog.clone(),
+                    local_changelog,
+                    checked_at_ms: peerpact_store::now_ms(),
+                    error: Some(err_msg),
+                    update_coordinator,
+                };
+                let mut guard = self.cache.lock().await;
+                *guard = Some(CachedVersionCheck {
+                    key,
+                    report: report.clone(),
+                });
+                report
+            }
         }
     }
 }
@@ -479,10 +657,41 @@ pub struct UpdateSnapshot {
     pub outbox_pending: usize,
 }
 
+/// Outcome of attempting to apply a staged daemon binary via [`UpdateCoordinator::apply_staged_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyStagedOutcome {
+    /// No verified staged binary or matching pending update is ready.
+    NoReadyUpdate,
+    /// A verified staged binary exists, but node workloads have not drained yet.
+    QueuedUntilIdle(UpdateSnapshot),
+    /// The staged binary replaced the current executable; the prior binary was preserved.
+    Applied {
+        /// Version that was applied.
+        version: String,
+        /// Path to the `.old` backup executable.
+        backup_path: PathBuf,
+        /// Updated coordinator snapshot after clearing the pending update.
+        snapshot: UpdateSnapshot,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct StagedBinary {
+    version: String,
+    current: Option<PathBuf>,
+    staged: PathBuf,
+}
+
+#[derive(Debug, Default)]
+struct CoordinatorInner {
+    snapshot: UpdateSnapshot,
+    staged: Option<StagedBinary>,
+}
+
 /// Task-safe update queue that makes an update ready only after all work drains.
 #[derive(Debug, Default)]
 pub struct UpdateCoordinator {
-    state: std::sync::Mutex<UpdateSnapshot>,
+    inner: std::sync::Mutex<CoordinatorInner>,
 }
 
 impl UpdateCoordinator {
@@ -495,16 +704,50 @@ impl UpdateCoordinator {
     /// Queue `version`, immediately marking it ready if the node is idle.
     pub fn queue_update(&self, version: impl Into<String>) -> UpdateSnapshot {
         let version = version.into();
-        let mut state = self.lock_state();
-        state.pending_update = Some(PendingUpdate {
+        let mut inner = self.lock_inner();
+        let idle = is_idle(&inner.snapshot);
+        inner.staged = None;
+        inner.snapshot.pending_update = Some(PendingUpdate {
             version,
-            state: if is_idle(&state) {
+            state: if idle {
                 PendingUpdateState::ReadyToApply
             } else {
                 PendingUpdateState::QueuedUntilIdle
             },
         });
-        state.clone()
+        inner.snapshot.clone()
+    }
+
+    /// Register a locally staged binary candidate for `version` alongside workload tracking.
+    pub fn stage_update(
+        &self,
+        version: impl Into<String>,
+        current: Option<PathBuf>,
+        staged: PathBuf,
+    ) -> UpdateSnapshot {
+        let version = version.into();
+        let mut inner = self.lock_inner();
+        let idle = is_idle(&inner.snapshot);
+        inner.staged = Some(StagedBinary {
+            version: version.clone(),
+            current,
+            staged,
+        });
+        inner.snapshot.pending_update = Some(PendingUpdate {
+            version,
+            state: if idle {
+                PendingUpdateState::ReadyToApply
+            } else {
+                PendingUpdateState::QueuedUntilIdle
+            },
+        });
+        inner.snapshot.clone()
+    }
+
+    /// Return `true` when all tracked workload counters are zero.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        is_idle(&self.lock_inner().snapshot)
     }
 
     /// Replace active workload counters and transition a queued update as needed.
@@ -514,25 +757,70 @@ impl UpdateCoordinator {
         active_leases: usize,
         outbox_pending: usize,
     ) -> UpdateSnapshot {
-        let mut state = self.lock_state();
-        state.active_tasks = active_tasks;
-        state.active_leases = active_leases;
-        state.outbox_pending = outbox_pending;
-        let idle = is_idle(&state);
-        if let Some(pending) = state.pending_update.as_mut() {
+        let mut inner = self.lock_inner();
+        inner.snapshot.active_tasks = active_tasks;
+        inner.snapshot.active_leases = active_leases;
+        inner.snapshot.outbox_pending = outbox_pending;
+        let idle = is_idle(&inner.snapshot);
+        if let Some(pending) = inner.snapshot.pending_update.as_mut() {
             pending.state = if idle {
                 PendingUpdateState::ReadyToApply
             } else {
                 PendingUpdateState::QueuedUntilIdle
             };
         }
-        state.clone()
+        inner.snapshot.clone()
     }
 
     /// Return a consistent snapshot of update and workload state.
     #[must_use]
     pub fn snapshot(&self) -> UpdateSnapshot {
-        self.lock_state().clone()
+        self.lock_inner().snapshot.clone()
+    }
+
+    /// Verify that a staged regular non-symlink binary is present and apply it when idle.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if resolving the current executable or swapping files fails.
+    pub fn apply_staged_update(
+        &self,
+        requested_version: Option<&str>,
+    ) -> std::io::Result<ApplyStagedOutcome> {
+        let mut inner = self.lock_inner();
+        let (Some(pending), Some(staged)) =
+            (inner.snapshot.pending_update.clone(), inner.staged.clone())
+        else {
+            return Ok(ApplyStagedOutcome::NoReadyUpdate);
+        };
+        if staged.version != pending.version
+            || requested_version.is_some_and(|v| v.trim() != pending.version)
+        {
+            return Ok(ApplyStagedOutcome::NoReadyUpdate);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&staged.staged) else {
+            return Ok(ApplyStagedOutcome::NoReadyUpdate);
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            return Ok(ApplyStagedOutcome::NoReadyUpdate);
+        }
+        if !is_idle(&inner.snapshot) {
+            if let Some(pending_mut) = inner.snapshot.pending_update.as_mut() {
+                pending_mut.state = PendingUpdateState::QueuedUntilIdle;
+            }
+            return Ok(ApplyStagedOutcome::QueuedUntilIdle(inner.snapshot.clone()));
+        }
+        let current = match staged.current {
+            Some(path) => path,
+            None => std::env::current_exe()?,
+        };
+        let backup_path = swap_executable_with_old(&current, &staged.staged)?;
+        inner.snapshot.pending_update = None;
+        inner.staged = None;
+        Ok(ApplyStagedOutcome::Applied {
+            version: pending.version,
+            backup_path,
+            snapshot: inner.snapshot.clone(),
+        })
     }
 
     /// Install an already verified, locally staged binary for `version`.
@@ -549,42 +837,49 @@ impl UpdateCoordinator {
         current: &Path,
         staged: &Path,
     ) -> std::io::Result<Option<PathBuf>> {
-        let mut state = self.lock_state();
-        if !is_idle(&state)
-            || !state.pending_update.as_ref().is_some_and(|pending| {
-                pending.state == PendingUpdateState::ReadyToApply && pending.version == version
-            })
+        let mut inner = self.lock_inner();
+        if !is_idle(&inner.snapshot)
+            || !inner
+                .snapshot
+                .pending_update
+                .as_ref()
+                .is_some_and(|pending| {
+                    pending.state == PendingUpdateState::ReadyToApply && pending.version == version
+                })
         {
             return Ok(None);
         }
         let old = swap_executable_with_old(current, staged)?;
-        state.pending_update = None;
+        inner.snapshot.pending_update = None;
+        inner.staged = None;
         Ok(Some(old))
     }
 
     /// Take and clear a ready update; queued updates remain untouched.
     /// Prefer [`Self::apply_ready_update`] for a local binary swap.
     pub fn take_ready_update(&self) -> Option<PendingUpdate> {
-        let mut state = self.lock_state();
-        if !is_idle(&state) {
-            if let Some(pending) = state.pending_update.as_mut() {
+        let mut inner = self.lock_inner();
+        if !is_idle(&inner.snapshot) {
+            if let Some(pending) = inner.snapshot.pending_update.as_mut() {
                 pending.state = PendingUpdateState::QueuedUntilIdle;
             }
             return None;
         }
-        if state
+        if inner
+            .snapshot
             .pending_update
             .as_ref()
             .is_some_and(|pending| pending.state == PendingUpdateState::ReadyToApply)
         {
-            state.pending_update.take()
+            inner.staged = None;
+            inner.snapshot.pending_update.take()
         } else {
             None
         }
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, UpdateSnapshot> {
-        match self.state.lock() {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, CoordinatorInner> {
+        match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
@@ -658,8 +953,13 @@ pub fn swap_executable_with_old(current: &Path, staged: &Path) -> std::io::Resul
     Ok(old)
 }
 
-async fn fetch_remote_manifest(
-    url: &str,
+/// Fetch remote release metadata using explicit endpoints and optional GitHub fallback.
+///
+/// # Errors
+/// Returns a human-readable diagnostic string when remote resolution fails.
+pub async fn fetch_remote_manifest_with_endpoints(
+    endpoints: &UpdateEndpoints,
+    allow_github_fallback: bool,
 ) -> Result<
     (
         String,
@@ -677,13 +977,16 @@ async fn fetch_remote_manifest(
         .map_err(|e| format!("http client init failed: {e}"))?;
 
     let resp = client
-        .get(url)
+        .get(&endpoints.manifest_url)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
         .map_err(|e| format!("version manifest fetch failed: {e}"))?;
 
     let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND && allow_github_fallback {
+        return fetch_github_fallback(&client, endpoints).await;
+    }
     if !status.is_success() {
         return Err(format!("version manifest returned HTTP {status}"));
     }
@@ -711,22 +1014,106 @@ async fn fetch_remote_manifest(
     }
 
     if let Ok(gh) = serde_json::from_str::<GithubReleaseManifest>(&body) {
-        if let Some(tag) = gh
-            .tag_name
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-        {
-            return Ok((
-                tag,
-                gh.html_url.filter(|s| !s.trim().is_empty()),
-                gh.published_at.filter(|s| !s.trim().is_empty()),
-                gh.body.filter(|s| !s.trim().is_empty()),
-                "github".to_owned(),
-            ));
+        if !gh.draft {
+            if let Some(tag) = gh
+                .tag_name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                return Ok((
+                    tag,
+                    gh.html_url.filter(|s| !s.trim().is_empty()),
+                    gh.published_at.filter(|s| !s.trim().is_empty()),
+                    gh.body.filter(|s| !s.trim().is_empty()),
+                    "github".to_owned(),
+                ));
+            }
         }
     }
 
     Err("version manifest JSON missing latest_version or tag_name".to_owned())
+}
+
+async fn fetch_github_fallback(
+    client: &reqwest::Client,
+    endpoints: &UpdateEndpoints,
+) -> Result<
+    (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    ),
+    String,
+> {
+    let rel_resp = client
+        .get(&endpoints.releases_list_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("github releases list fetch failed: {e}"))?;
+
+    let rel_status = rel_resp.status();
+    if rel_status.is_success() {
+        let rel_body = rel_resp
+            .text()
+            .await
+            .map_err(|e| format!("github releases list read failed: {e}"))?;
+        let releases = serde_json::from_str::<Vec<GithubReleaseManifest>>(&rel_body)
+            .map_err(|e| format!("github releases list JSON parse failed: {e}"))?;
+        if let Some(gh) = select_github_release(releases, CURRENT_VERSION) {
+            if let Some(tag) = gh
+                .tag_name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                return Ok((
+                    tag,
+                    gh.html_url.filter(|s| !s.trim().is_empty()),
+                    gh.published_at.filter(|s| !s.trim().is_empty()),
+                    gh.body.filter(|s| !s.trim().is_empty()),
+                    "github".to_owned(),
+                ));
+            }
+        }
+    } else if rel_status != reqwest::StatusCode::NOT_FOUND {
+        return Err(format!("github releases list returned HTTP {rel_status}"));
+    }
+
+    let cargo_resp = client
+        .get(&endpoints.raw_cargo_url)
+        .send()
+        .await
+        .map_err(|e| format!("raw Cargo.toml fetch failed: {e}"))?;
+    let cargo_status = cargo_resp.status();
+    if !cargo_status.is_success() {
+        return Err(format!("raw Cargo.toml returned HTTP {cargo_status}"));
+    }
+    let cargo_body = cargo_resp
+        .text()
+        .await
+        .map_err(|e| format!("raw Cargo.toml read failed: {e}"))?;
+    let version = parse_workspace_package_version(&cargo_body)
+        .ok_or_else(|| "raw Cargo.toml missing [workspace.package] version".to_owned())?;
+
+    let changelog_opt = match client.get(&endpoints.raw_changelog_url).send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .text()
+            .await
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    };
+
+    Ok((
+        version,
+        Some(DEFAULT_GITHUB_RELEASES_PAGE_URL.to_owned()),
+        None,
+        changelog_opt,
+        "github-main".to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -872,5 +1259,125 @@ mod tests {
         std::fs::write(&staged, b"third").unwrap();
         let missing_current = dir.path().join("missing.exe");
         assert!(swap_executable_with_old(&missing_current, &staged).is_err());
+    }
+
+    #[test]
+    fn workspace_package_version_parser_extracts_only_workspace_package() {
+        let toml = r#"
+[workspace]
+members = ["crates/peerpact-node"]
+
+[workspace.package]
+# comment
+version = "0.2.5" # inline comment
+edition = "2021"
+
+[package]
+name = "other"
+version = "9.9.9"
+"#;
+        assert_eq!(
+            parse_workspace_package_version(toml).as_deref(),
+            Some("0.2.5")
+        );
+        assert_eq!(
+            parse_workspace_package_version("[package]\nversion = \"1.0.0\"\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn github_release_selector_skips_drafts_and_prereleases_for_stable() {
+        let releases = vec![
+            GithubReleaseManifest {
+                tag_name: Some("v0.3.0-draft".into()),
+                html_url: None,
+                body: None,
+                published_at: None,
+                draft: true,
+                prerelease: false,
+            },
+            GithubReleaseManifest {
+                tag_name: Some("v0.2.0-rc.1".into()),
+                html_url: None,
+                body: None,
+                published_at: None,
+                draft: false,
+                prerelease: true,
+            },
+            GithubReleaseManifest {
+                tag_name: Some("v0.1.5".into()),
+                html_url: Some("https://example.test/v0.1.5".into()),
+                body: None,
+                published_at: None,
+                draft: false,
+                prerelease: false,
+            },
+        ];
+        let stable_pick = select_github_release(releases, "0.1.0").unwrap();
+        assert_eq!(stable_pick.tag_name.as_deref(), Some("v0.1.5"));
+
+        let pre_releases = vec![
+            GithubReleaseManifest {
+                tag_name: Some("v0.3.0-draft".into()),
+                html_url: None,
+                body: None,
+                published_at: None,
+                draft: true,
+                prerelease: true,
+            },
+            GithubReleaseManifest {
+                tag_name: Some("v0.2.0-rc.1".into()),
+                html_url: None,
+                body: None,
+                published_at: None,
+                draft: false,
+                prerelease: true,
+            },
+        ];
+        let pre_pick = select_github_release(pre_releases, "0.2.0-alpha.1").unwrap();
+        assert_eq!(pre_pick.tag_name.as_deref(), Some("v0.2.0-rc.1"));
+    }
+
+    #[test]
+    fn staged_update_requires_verified_regular_file_and_idle_workload() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("peerpact-node.exe");
+        let staged = dir.path().join("staged.exe");
+        std::fs::write(&current, b"current-bin").unwrap();
+        std::fs::write(&staged, b"new-bin").unwrap();
+
+        let coordinator = UpdateCoordinator::new();
+        coordinator.queue_update("0.2.0");
+        assert_eq!(
+            coordinator.apply_staged_update(None).unwrap(),
+            ApplyStagedOutcome::NoReadyUpdate
+        );
+
+        coordinator.update_activity(1, 0, 0);
+        coordinator.stage_update("0.2.0", Some(current.clone()), staged.clone());
+        assert!(matches!(
+            coordinator.apply_staged_update(None).unwrap(),
+            ApplyStagedOutcome::QueuedUntilIdle(_)
+        ));
+
+        coordinator.update_activity(0, 0, 0);
+        assert_eq!(
+            coordinator.apply_staged_update(Some("0.9.9")).unwrap(),
+            ApplyStagedOutcome::NoReadyUpdate
+        );
+        match coordinator.apply_staged_update(Some("0.2.0")).unwrap() {
+            ApplyStagedOutcome::Applied {
+                version,
+                backup_path,
+                snapshot,
+            } => {
+                assert_eq!(version, "0.2.0");
+                assert!(snapshot.pending_update.is_none());
+                assert_eq!(std::fs::read(&current).unwrap(), b"new-bin");
+                assert_eq!(std::fs::read(&backup_path).unwrap(), b"current-bin");
+            }
+            other => panic!("unexpected apply outcome: {other:?}"),
+        }
     }
 }

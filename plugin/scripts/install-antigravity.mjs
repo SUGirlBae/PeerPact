@@ -133,7 +133,20 @@ function safeAsset(target, rel) {
   return stat(current);
 }
 
-function inspect(target) {
+function isLegacyPeerPactCopy(target) {
+  if (path.basename(target).toLowerCase() !== 'peerpact') return false;
+  const manifestPath = path.join(target, 'plugin.json');
+  const info = stat(manifestPath);
+  if (!info || !info.isFile() || info.isSymbolicLink() || info.nlink !== 1) return false;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    return Boolean(manifest && typeof manifest === 'object' && !Array.isArray(manifest) && manifest.name === 'PeerPact');
+  } catch {
+    return false;
+  }
+}
+
+function inspect(target, { allowLegacyPeerPact = false } = {}) {
   const info = stat(target);
   if (!info) return { mode: null, empty: true, record: null };
   if (info.isSymbolicLink()) {
@@ -147,6 +160,9 @@ function inspect(target) {
   }
   if (!info.isDirectory()) throw new Error('Conflicting target file: expected directory');
   if (fs.readdirSync(target).length === 0) return { mode: null, empty: true, record: null };
+  if (allowLegacyPeerPact && !stat(path.join(target, markerName)) && isLegacyPeerPactCopy(target)) {
+    return { mode: 'copy', empty: false, record: null };
+  }
   return { mode: 'copy', empty: false, record: ownership(target) };
 }
 
@@ -208,7 +224,7 @@ try {
   const options = parseArgs(process.argv.slice(2));
   const target = validateTarget(options.target);
   const assets = inventory();
-  let state = inspect(target);
+  let state = inspect(target, { allowLegacyPeerPact: Boolean(options.updateMode) && !options.check });
   const mode = options.check && !options.apply && !options.explicitMode ? state.mode ?? options.mode : options.mode;
   let updateResult = null;
   if (options.apply) {

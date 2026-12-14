@@ -467,9 +467,14 @@ test('proxy mapping preserves namespaces and rejects traversal', async (t) => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const client = createNodeClient({ port: server.address().port, token: 'test-token' });
-  const handler = createPeerUiHandler({ nodeClient: client });
+  const handler = createPeerUiHandler({
+    nodeClient: client,
+    indexSessions: async () => ({ sessions: [{ id: 'local-1', title: 'Local Session', workspace: 'D:\\work' }] }),
+  });
   const get = await handler.dispatch({ url: '/api/sessions/tree?project_id=a%20b&workspace=D%3A%5Cwork' });
   assert.equal(get.status, 200);
+  assert.equal(get.body.data.sessions.length, 1);
+  assert.equal(get.body.data.sessions[0].session_id, 'local-1');
   const post = await handler.dispatch({ method: 'POST', url: '/api/harness/permissions', body: { mode: 'read_only' } });
   assert.equal(post.status, 200);
   assert.equal(seen[0].url, '/v1/sessions/tree?project_id=a+b&workspace=D%3A%5Cwork');

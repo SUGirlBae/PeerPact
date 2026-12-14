@@ -5,6 +5,8 @@ All notable changes to PeerPact are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
 ### Added
 
 - **Node handshake probe** — adds `peerpact_probe` plus `GET /v1/probe/status` and `POST /v1/probe`. Status codes are HTTP-style: `200` ok, `404` not paired/unknown peer, `408` timeout, and `5xx` peer error. Each end records an ops-log entry; probes never wake an agent.

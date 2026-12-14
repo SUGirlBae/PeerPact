@@ -1931,3 +1931,516 @@ fn sanitize_branch_suffix(raw: &str) -> String {
         trimmed.to_owned()
     }
 }
+
+/// Summary of a Git worktree attached to the bound workspace repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHarnessWorktreeInfo {
+    /// Workspace-relative POSIX path when inside the workspace root, or display path.
+    pub path: String,
+    /// Absolute filesystem path reported by Git.
+    pub abs_path: String,
+    /// Short branch name (`refs/heads/` stripped), if attached to a branch.
+    pub branch: Option<String>,
+    /// Commit OID at the worktree `HEAD`, if any.
+    pub head: Option<String>,
+    /// Whether the worktree is in detached-HEAD state.
+    pub detached: bool,
+    /// Whether the worktree is locked.
+    pub locked: bool,
+    /// Whether the worktree is prunable.
+    pub prunable: bool,
+    /// Human-readable status label (`"active"`, `"detached"`, `"locked"`, `"prunable"`).
+    pub status: String,
+}
+
+/// Result of reviewing or integrating an isolated Git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHarnessIntegrateResult {
+    /// Action executed (`"review"` or `"integrate"`).
+    pub action: String,
+    /// Workspace-relative worktree path.
+    pub worktree_path: String,
+    /// Attached branch name, if any.
+    pub branch: Option<String>,
+    /// Worktree `HEAD` commit OID, if any.
+    pub head: Option<String>,
+    /// Whether the worktree is clean and eligible for integration.
+    pub can_integrate: bool,
+    /// Whether integration into the workspace branch was completed.
+    pub integrated: bool,
+    /// Bounded unified diff against workspace `HEAD`.
+    pub diff: String,
+    /// Short human-readable summary.
+    pub summary: String,
+    /// Status or outcome message for UI display.
+    pub message: String,
+}
+
+/// Validate a harness worktree relative path strictly inside `root` (no symlinks,
+/// no traversal, no `.git` or `.peerpact` internal directories, no trailing dots).
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::PathEscape`], [`ErrorCode::PathConflict`], or
+/// [`ErrorCode::SymlinkRefused`] on invalid or escaping paths.
+pub fn validate_harness_worktree_path(
+    root: &Path,
+    raw_rel: &str,
+) -> Result<(String, PathBuf), ProtoError> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "worktree path must be a non-empty relative path (<= 4096 chars)",
+        ));
+    }
+    if trimmed.contains('%') {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "worktree path must not contain '%'",
+        ));
+    }
+    let policy = peerpact_sync::PathPolicy {
+        refuse_symlinks: true,
+        trim_trailing: false,
+    };
+    let abs = peerpact_sync::validate_rel_path_with(root, trimmed, &policy)?;
+    let rel_resolved = abs.strip_prefix(root).map_err(|_| {
+        ProtoError::new(
+            ErrorCode::PathEscape,
+            format!("worktree path '{trimmed}' escapes workspace root"),
+        )
+    })?;
+    if is_git_internal_path(rel_resolved)
+        || rel_resolved.components().next().is_some_and(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".peerpact")
+        })
+    {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "worktree path cannot target .git or .peerpact",
+        ));
+    }
+    let norm_posix = rel_resolved
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok((norm_posix, abs))
+}
+
+fn parse_porcelain_worktrees(root: &Path, raw: &[u8]) -> Vec<GitHarnessWorktreeInfo> {
+    let text = String::from_utf8_lossy(raw);
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut records = Vec::new();
+    let mut current_abs: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut detached = false;
+    let mut locked = false;
+    let mut prunable = false;
+
+    let flush = |records: &mut Vec<GitHarnessWorktreeInfo>,
+                 abs_opt: &mut Option<String>,
+                 head: &mut Option<String>,
+                 branch: &mut Option<String>,
+                 detached: &mut bool,
+                 locked: &mut bool,
+                 prunable: &mut bool| {
+        if let Some(abs_path) = abs_opt.take() {
+            let abs_pb = PathBuf::from(&abs_path);
+            let abs_canon = abs_pb.canonicalize().unwrap_or_else(|_| abs_pb.clone());
+            let rel_display = if abs_canon == root_canon {
+                ".".to_owned()
+            } else if let Ok(rel) = abs_canon.strip_prefix(&root_canon) {
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            } else {
+                abs_path.replace('\\', "/")
+            };
+            let status = if *locked {
+                "locked"
+            } else if *prunable {
+                "prunable"
+            } else if *detached {
+                "detached"
+            } else {
+                "active"
+            };
+            records.push(GitHarnessWorktreeInfo {
+                path: rel_display,
+                abs_path,
+                branch: branch.take(),
+                head: head.take(),
+                detached: *detached,
+                locked: *locked,
+                prunable: *prunable,
+                status: status.to_owned(),
+            });
+            *detached = false;
+            *locked = false;
+            *prunable = false;
+        }
+    };
+
+    let entries: Vec<&str> = if text.contains('\0') {
+        text.split('\0').collect()
+    } else {
+        text.lines().collect()
+    };
+
+    for line in entries {
+        if line.is_empty() {
+            flush(
+                &mut records,
+                &mut current_abs,
+                &mut head,
+                &mut branch,
+                &mut detached,
+                &mut locked,
+                &mut prunable,
+            );
+            continue;
+        }
+        let (key, val) = match line.split_once(' ') {
+            Some((k, v)) => (k, v),
+            None => (line, ""),
+        };
+        match key {
+            "worktree" => {
+                flush(
+                    &mut records,
+                    &mut current_abs,
+                    &mut head,
+                    &mut branch,
+                    &mut detached,
+                    &mut locked,
+                    &mut prunable,
+                );
+                current_abs = Some(val.to_owned());
+            }
+            "HEAD" if current_abs.is_some() => {
+                head = Some(val.to_owned());
+            }
+            "branch" if current_abs.is_some() => {
+                let short = val.strip_prefix("refs/heads/").unwrap_or(val);
+                branch = Some(short.to_owned());
+            }
+            "detached" if current_abs.is_some() => detached = true,
+            "locked" if current_abs.is_some() => locked = true,
+            "prunable" if current_abs.is_some() => prunable = true,
+            _ => {}
+        }
+    }
+    flush(
+        &mut records,
+        &mut current_abs,
+        &mut head,
+        &mut branch,
+        &mut detached,
+        &mut locked,
+        &mut prunable,
+    );
+    records
+}
+
+/// List registered Git worktrees for the workspace repository (`shell = false`).
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::PathEscape`] or [`ErrorCode::PathConflict`] when `root`
+/// is not a valid Git repository or `git worktree list` fails.
+pub fn git_harness_list_worktrees(root: &Path) -> Result<Vec<GitHarnessWorktreeInfo>, ProtoError> {
+    ensure_git_repo(root)?;
+    let out = run_git(root, &["worktree", "list", "--porcelain", "-z"])?;
+    if !out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git worktree list failed: {}", out.stderr),
+        ));
+    }
+    Ok(parse_porcelain_worktrees(root, &out.stdout))
+}
+
+/// Create an isolated Git worktree inside `root` (`shell = false`).
+///
+/// # Errors
+///
+/// Returns [`ProtoError`] on path escape/symlink/conflict, invalid branch or base
+/// reference, or Git execution failure.
+pub fn git_harness_create_worktree(
+    root: &Path,
+    rel_path: &str,
+    branch: Option<&str>,
+    base: Option<&str>,
+) -> Result<GitHarnessWorktreeInfo, ProtoError> {
+    ensure_git_repo(root)?;
+    let (norm_rel, abs_path) = validate_harness_worktree_path(root, rel_path)?;
+    if abs_path.exists() {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("worktree path '{norm_rel}' already exists"),
+        ));
+    }
+    let clean_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => {
+            validate_branch_name(b)?;
+            Some(b)
+        }
+        None => None,
+    };
+    let clean_base = match base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => {
+            validate_rev_expr(r)?;
+            r
+        }
+        None => "HEAD",
+    };
+    if let Some(parent) = abs_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("failed to create worktree parent directory: {err}"),
+            )
+        })?;
+    }
+    let abs_str = abs_path.to_str().map(str::to_owned).ok_or_else(|| {
+        ProtoError::new(ErrorCode::PathConflict, "worktree path is not valid UTF-8")
+    })?;
+
+    let out = if let Some(b) = clean_branch {
+        let ref_name = format!("refs/heads/{b}");
+        let exists = run_git(root, &["show-ref", "--verify", "--quiet", &ref_name])?.status_ok;
+        if exists {
+            run_git(root, &["worktree", "add", "--", &abs_str, b])?
+        } else {
+            run_git(
+                root,
+                &["worktree", "add", "-b", b, "--", &abs_str, clean_base],
+            )?
+        }
+    } else {
+        run_git(
+            root,
+            &["worktree", "add", "--detach", "--", &abs_str, clean_base],
+        )?
+    };
+
+    if !out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git worktree add failed: {}", out.stderr),
+        ));
+    }
+
+    let abs_canon = abs_path.canonicalize().unwrap_or(abs_path);
+    let list = git_harness_list_worktrees(root)?;
+    if let Some(found) = list.into_iter().find(|wt| {
+        let p = PathBuf::from(&wt.abs_path);
+        p.canonicalize().unwrap_or(p) == abs_canon || wt.path == norm_rel
+    }) {
+        return Ok(found);
+    }
+
+    Ok(GitHarnessWorktreeInfo {
+        path: norm_rel,
+        abs_path: abs_str,
+        branch: clean_branch.map(str::to_owned),
+        head: None,
+        detached: clean_branch.is_none(),
+        locked: false,
+        prunable: false,
+        status: if clean_branch.is_some() {
+            "active".to_owned()
+        } else {
+            "detached".to_owned()
+        },
+    })
+}
+
+/// Review or integrate a registered isolated Git worktree back into `root` (`shell = false`).
+///
+/// # Errors
+///
+/// Returns [`ProtoError`] on path/branch validation failure, unregistered worktree,
+/// dirty repository state during `integrate`, or Git command failure.
+pub fn git_harness_review_or_integrate(
+    root: &Path,
+    action: &str,
+    rel_path: &str,
+    branch: Option<&str>,
+    strategy: Option<&str>,
+) -> Result<GitHarnessIntegrateResult, ProtoError> {
+    ensure_git_repo(root)?;
+    let action_clean = action.trim();
+    if action_clean != "review" && action_clean != "integrate" {
+        return Err(ProtoError::new(
+            ErrorCode::ConsentRequired,
+            "harness integrate action must be 'review' or 'integrate'",
+        ));
+    }
+    let (norm_rel, abs_path) = validate_harness_worktree_path(root, rel_path)?;
+    let clean_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => {
+            validate_branch_name(b)?;
+            Some(b)
+        }
+        None => None,
+    };
+    let abs_canon = abs_path.canonicalize().unwrap_or_else(|_| abs_path.clone());
+    let worktrees = git_harness_list_worktrees(root)?;
+    let entry = worktrees
+        .into_iter()
+        .find(|wt| {
+            let p = PathBuf::from(&wt.abs_path);
+            p.canonicalize().unwrap_or(p) == abs_canon || wt.path == norm_rel
+        })
+        .ok_or_else(|| {
+            ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("path '{norm_rel}' is not a registered git worktree"),
+            )
+        })?;
+    if let Some(expected_branch) = clean_branch {
+        if entry.branch.as_deref() != Some(expected_branch) {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "registered worktree branch does not match requested branch",
+            ));
+        }
+    }
+    let head = entry
+        .head
+        .clone()
+        .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            ProtoError::new(
+                ErrorCode::PathConflict,
+                "worktree does not have a valid commit head",
+            )
+        })?;
+
+    let dest_status = run_git(root, &["status", "--porcelain"])?;
+    let wt_top = norm_rel.split('/').next().unwrap_or(&norm_rel);
+    let dest_dirty = String::from_utf8_lossy(&dest_status.stdout)
+        .lines()
+        .any(|line| {
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if let Some(untracked) = trimmed.strip_prefix("?? ") {
+                let clean = untracked.trim().trim_matches('"').trim_end_matches('/');
+                if clean == norm_rel
+                    || clean == wt_top
+                    || norm_rel.starts_with(&format!("{clean}/"))
+                {
+                    return false;
+                }
+            }
+            true
+        });
+    let wt_status = run_git(&abs_path, &["status", "--porcelain"])?;
+    let wt_dirty = !String::from_utf8_lossy(&wt_status.stdout).trim().is_empty();
+
+    let range = format!("HEAD..{head}");
+    let ahead_out = run_git(root, &["rev-list", "--count", &range])?;
+    let ahead_commits: usize = if ahead_out.status_ok {
+        String::from_utf8_lossy(&ahead_out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let diff_out = run_git(root, &["diff", "--no-ext-diff", "HEAD", &head])?;
+    let raw_diff = String::from_utf8_lossy(&diff_out.stdout);
+    let (diff, truncated) = truncate_utf8(&raw_diff, DEFAULT_DIFF_MAX_BYTES);
+    let diff_text = if truncated {
+        format!("{diff}\n... [diff truncated]")
+    } else {
+        diff
+    };
+    let can_integrate = !dest_dirty && !wt_dirty && (ahead_commits > 0 || !diff_text.is_empty());
+
+    if action_clean == "review" {
+        let mut notes = Vec::new();
+        notes.push(format!("{ahead_commits} commit(s) ahead of HEAD"));
+        if wt_dirty {
+            notes.push("worktree has uncommitted changes".to_owned());
+        }
+        if dest_dirty {
+            notes.push("destination workspace has uncommitted changes".to_owned());
+        }
+        let summary = notes.join(" · ");
+        let message = if diff_text.is_empty() {
+            summary.clone()
+        } else {
+            format!("{summary}\n\n{diff_text}")
+        };
+        return Ok(GitHarnessIntegrateResult {
+            action: "review".to_owned(),
+            worktree_path: norm_rel,
+            branch: entry.branch,
+            head: Some(head),
+            can_integrate,
+            integrated: false,
+            diff: diff_text,
+            summary,
+            message,
+        });
+    }
+
+    if dest_dirty {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "destination worktree is dirty; commit or stash changes before integration",
+        ));
+    }
+    if wt_dirty {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            "isolated worktree has uncommitted changes; commit them before integration",
+        ));
+    }
+    let strat = strategy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("merge");
+    if strat != "merge" && strat != "ff-only" {
+        return Err(ProtoError::new(
+            ErrorCode::ConsentRequired,
+            "strategy must be 'merge' or 'ff-only'",
+        ));
+    }
+    let merge_flag = if strat == "ff-only" {
+        "--ff-only"
+    } else {
+        "--no-ff"
+    };
+    let merge_out = run_git(root, &["merge", merge_flag, "--no-edit", "--", &head])?;
+    if !merge_out.status_ok {
+        return Err(ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("git merge failed: {}", merge_out.stderr),
+        ));
+    }
+    let short_head = &head[..head.len().min(8)];
+    let branch_label = entry.branch.as_deref().unwrap_or(short_head);
+    let message = format!("Integrated {branch_label} ({short_head}) via {strat}");
+    Ok(GitHarnessIntegrateResult {
+        action: "integrate".to_owned(),
+        worktree_path: norm_rel,
+        branch: entry.branch,
+        head: Some(head),
+        can_integrate,
+        integrated: true,
+        diff: diff_text,
+        summary: message.clone(),
+        message,
+    })
+}
