@@ -308,4 +308,9 @@ places: files under `docs/` and the guard file itself.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+PeerPact is owned by **SUGirlBae** (`Copyright (c) 2026 SUGirlBae`) and, effective from this release forward, is licensed under the **PolyForm Strict License 1.0.0** (`LicenseRef-PolyForm-Strict-1.0.0`).
+
+- **Permitted:** Personal, research, educational, and noncommercial use only.
+- **Prohibited without written permission from SUGirlBae:** Commercial use, redistribution, and distributing modifications or derivative works.
+
+See [LICENSE](LICENSE) for the full license text, [NOTICE](NOTICE) for copyright and attribution notices, and [CONTRIBUTING.md](CONTRIBUTING.md) for the upstream contribution policy and inbound contributor license grant (developers proposing changes or customizations must contribute them upstream via Pull Request; commercial licenses require contacting **SUGirlBae**).

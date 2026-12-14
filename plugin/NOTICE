@@ -1,0 +1,30 @@
+PeerPact
+https://github.com/SUGirlBae/PeerPact
+
+Copyright (c) 2026 SUGirlBae. All rights reserved.
+
+PolyForm Strict License 1.0.0 <https://polyformproject.org/licenses/strict/1.0.0>
+Required Notice: Copyright (c) 2026 SUGirlBae (https://github.com/SUGirlBae/PeerPact)
+
+License Notice
+--------------
+Effective from this revision forward, PeerPact is licensed under the PolyForm
+Strict License 1.0.0 (SPDX custom identifier: LicenseRef-PolyForm-Strict-1.0.0;
+full text in LICENSE), superseding the prior MIT license on earlier revisions.
+
+Brand & Mark Ownership
+----------------------
+The "PeerPact" name and the "<◆>" Sovereign Clasp mark are owned by SUGirlBae.
+No trademark or brand license is granted beyond accurate attribution required
+by the license.
+
+Restrictions & Upstream Contributions
+-------------------------------------
+Commercial use, redistribution of the software, and distribution of modified
+versions or derivative works are prohibited without prior written permission or
+a separate commercial license from SUGirlBae.
+
+Any developer who creates fixes, customizations, or extensions for PeerPact and
+wishes them to be legally usable or distributed must contribute those changes
+upstream to https://github.com/SUGirlBae/PeerPact in accordance with
+CONTRIBUTING.md.

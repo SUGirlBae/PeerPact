@@ -5,6 +5,12 @@ All notable changes to PeerPact are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Transitioned project licensing from MIT to **PolyForm Strict License 1.0.0** (`LicenseRef-PolyForm-Strict-1.0.0`) effective from this revision forward across the workspace (`Cargo.toml` and all 7 workspace crates using `license-file = "LICENSE"`), root `LICENSE`, `NOTICE`, and `CONTRIBUTING.md`, `README.md`, and packaged Antigravity plugin assets (`plugin/LICENSE`, `plugin/NOTICE`).
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
