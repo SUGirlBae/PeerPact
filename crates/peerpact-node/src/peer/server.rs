@@ -18,7 +18,6 @@
 //! two nodes through it, which is what the two-node E2E test does.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use peerpact_proto::ErrorCode;
@@ -125,7 +124,7 @@ pub trait FrameSink: Send + Sync + std::fmt::Debug {
 pub struct InProcessRelaySink {
     relay: Relay,
     from: String,
-    watermark: AtomicU64,
+    watermark: std::sync::Mutex<u64>,
 }
 
 impl InProcessRelaySink {
@@ -135,7 +134,7 @@ impl InProcessRelaySink {
         Self {
             relay,
             from: from.into(),
-            watermark: AtomicU64::new(0),
+            watermark: std::sync::Mutex::new(0),
         }
     }
 
@@ -148,17 +147,21 @@ impl InProcessRelaySink {
     /// The highest watermark this sink has used.
     #[must_use]
     pub fn watermark(&self) -> u64 {
-        self.watermark.load(Ordering::SeqCst)
+        self.watermark.lock().map(|guard| *guard).unwrap_or(0)
     }
 }
 
 #[async_trait::async_trait]
 impl FrameSink for InProcessRelaySink {
     async fn submit(&self, project_id: &str, to: &str, frame: &[u8]) -> Result<(), ErrorCode> {
-        let watermark = self.watermark.fetch_add(1, Ordering::SeqCst) + 1;
-        self.relay
-            .submit(project_id, &self.from, to, watermark, frame)
-            .map(|_forwarded| ())
+        let mut watermark_guard = self.watermark.lock().map_err(|_| ErrorCode::NotPaired)?;
+        *watermark_guard = watermark_guard.saturating_add(1);
+        let watermark = *watermark_guard;
+        let res = self
+            .relay
+            .submit(project_id, &self.from, to, watermark, frame);
+        drop(watermark_guard);
+        res.map(|_forwarded| ())
             // A replay or an unregistered mailbox is a routing failure. It is
             // reported as `NotPaired` so the caller keeps the frame queued
             // instead of discarding it: the mailbox may exist a moment later.
