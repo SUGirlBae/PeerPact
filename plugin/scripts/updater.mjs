@@ -8,7 +8,7 @@ import { copyFileAtomic, writeFileAtomic } from './lib/atomic-write.mjs';
 
 export const INSTALL_MARKER_NAME = '.peerpact-install.json';
 export const MANAGED_SUBDIRS = ['scripts', 'adapters', 'rules', 'skills', 'sidecars'];
-export const MANAGED_ROOT_FILES = ['plugin.json', 'hooks.json', 'mcp_config.json', 'icon.svg'];
+export const MANAGED_ROOT_FILES = ['plugin.json', 'hooks.json', 'mcp_config.json', 'icon.svg', 'LICENSE', 'NOTICE'];
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
