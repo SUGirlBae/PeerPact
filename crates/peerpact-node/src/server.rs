@@ -12,9 +12,10 @@
 //! The peer listener on `0.0.0.0:8788` is a different surface with its own
 //! authentication and is not part of this module.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
@@ -71,6 +72,124 @@ impl Metrics {
     }
 }
 
+const UI_COOKIE_NAME: &str = "peerpact_ui";
+const UI_TICKET_TTL_MS: i64 = 60_000;
+const UI_SESSION_TTL_MS: i64 = 12 * 3_600_000;
+const UI_AUTH_MAX_ENTRIES: usize = 256;
+
+const PEER_UI_INDEX_HTML: &str = include_str!("../../../plugin/sidecars/peer_ui/index.html");
+const PEER_UI_STYLES_CSS: &str = include_str!("../../../plugin/sidecars/peer_ui/styles.css");
+const PEER_UI_HIVE_JS: &str = include_str!("../../../plugin/sidecars/peer_ui/hive.js");
+const PEER_UI_APP_JS: &str = include_str!("../../../plugin/sidecars/peer_ui/app.js");
+const PEER_UI_PRELOAD_JS: &str = r#"(() => {
+  window.sidecar = {
+    fetch(url, init = {}) {
+      const raw = String(url || '');
+      const target = raw.startsWith('/api/') ? '/ui' + raw : raw;
+      return window.fetch(target, { ...init, credentials: 'same-origin' });
+    },
+  };
+})();
+"#;
+
+#[derive(Debug, Default)]
+struct UiAuthInner {
+    tickets: HashMap<String, i64>,
+    sessions: HashMap<String, i64>,
+}
+
+#[derive(Debug, Default)]
+struct UiAuthStore {
+    inner: Mutex<UiAuthInner>,
+}
+
+impl UiAuthStore {
+    fn random_hex_32() -> String {
+        let bytes = peerpact_crypto::Identity::generate().signing_secret_bytes();
+        hex::encode(bytes)
+    }
+
+    fn is_hex_64(raw: &str) -> bool {
+        raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    fn evict_and_bound(map: &mut HashMap<String, i64>, now_ms: i64) {
+        map.retain(|_, exp| *exp > now_ms);
+        while map.len() >= UI_AUTH_MAX_ENTRIES {
+            let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_key);
+        }
+    }
+
+    fn mint_ticket(&self, now_ms: i64) -> (String, i64) {
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Self::evict_and_bound(&mut inner.tickets, now_ms);
+        let ticket = Self::random_hex_32();
+        let expires_at = now_ms.saturating_add(UI_TICKET_TTL_MS);
+        inner.tickets.insert(ticket.clone(), expires_at);
+        (ticket, expires_at)
+    }
+
+    fn exchange_ticket(&self, raw_ticket: &str, now_ms: i64) -> Option<String> {
+        let trimmed = raw_ticket.trim();
+        if !Self::is_hex_64(trimmed) {
+            return None;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let expires_at = inner.tickets.remove(&key)?;
+        Self::evict_and_bound(&mut inner.tickets, now_ms);
+        if expires_at <= now_ms {
+            return None;
+        }
+        Self::evict_and_bound(&mut inner.sessions, now_ms);
+        let cookie_tok = Self::random_hex_32();
+        inner
+            .sessions
+            .insert(cookie_tok.clone(), now_ms.saturating_add(UI_SESSION_TTL_MS));
+        Some(cookie_tok)
+    }
+
+    fn verify_cookie_headers(&self, headers: &axum::http::HeaderMap, now_ms: i64) -> bool {
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.sessions.retain(|_, exp| *exp > now_ms);
+        for hv in headers.get_all(header::COOKIE) {
+            let Ok(raw) = hv.to_str() else {
+                continue;
+            };
+            for part in raw.split(';') {
+                let Some((name, val)) = part.trim().split_once('=') else {
+                    continue;
+                };
+                if name.trim() == UI_COOKIE_NAME {
+                    let cand = val.trim().to_ascii_lowercase();
+                    if Self::is_hex_64(&cand)
+                        && inner.sessions.get(&cand).is_some_and(|exp| *exp > now_ms)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// State shared by every handler.
 #[derive(Debug, Clone)]
 pub struct ApiState {
@@ -82,6 +201,8 @@ pub struct ApiState {
     pub armed: Arc<std::sync::atomic::AtomicBool>,
     /// Optional bearer token required on the loopback control surface.
     pub control_token: Option<String>,
+    /// Single-use browser launch tickets and cookie sessions for `/ui`.
+    ui_auth: Arc<UiAuthStore>,
 }
 
 impl ApiState {
@@ -101,13 +222,14 @@ impl ApiState {
             control_token: control_token
                 .map(|t| t.trim().to_owned())
                 .filter(|t| !t.is_empty()),
+            ui_auth: Arc::new(UiAuthStore::default()),
         }
     }
 }
 
 /// Build the loopback control router.
 pub fn control_router(state: ApiState) -> Router {
-    Router::new()
+    let protected = Router::new()
         .route("/mcp", post(mcp_handler))
         .route("/v1/events/arm", post(arm_handler))
         .route("/v1/events/pending", get(pending_handler))
@@ -126,6 +248,8 @@ pub fn control_router(state: ApiState) -> Router {
             "/v1/node/profile",
             get(get_node_profile_handler).post(set_node_profile_handler),
         )
+        .route("/v1/probe/status", get(probe_status_handler))
+        .route("/v1/probe", post(probe_handler))
         .route("/v1/tunnel/status", get(tunnel_status_handler))
         .route("/v1/tunnel/enable", post(tunnel_enable_handler))
         .route("/v1/tunnel/disable", post(tunnel_disable_handler))
@@ -141,9 +265,114 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/auth/import", post(auth_import_handler))
         .route("/v1/version", get(version_get_handler))
         .route("/v1/version/check", post(version_check_handler))
+        .route("/v1/version/apply", post(version_apply_handler))
+        .route("/v1/ops/logs", get(ops_logs_handler))
+        .route("/v1/ops/stats", get(ops_stats_handler))
+        .route("/v1/ops/debug-bundle", get(ops_debug_bundle_handler))
+        .route("/v1/mesh/status", get(mesh_status_handler))
+        .route("/v1/mesh/settings", post(mesh_settings_handler))
+        .route("/v1/harness/state", get(harness_state_handler))
+        .route("/v1/harness/worktree", post(harness_worktree_handler))
+        .route("/v1/harness/integrate", post(harness_integrate_handler))
+        .route("/v1/harness/permissions", post(harness_permissions_handler))
+        .route("/v1/sessions/tree", get(sessions_tree_handler))
+        .route("/v1/sessions/sync", post(sessions_sync_handler))
+        .route("/v1/sessions/fork", post(sessions_fork_handler))
+        .route("/v1/ui/ticket", post(ui_ticket_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_control_request,
+        ))
+        .with_state(state.clone());
+
+    protected.merge(ui_router(state))
+}
+
+fn ui_router(state: ApiState) -> Router {
+    Router::new()
+        .route("/ui", get(ui_index_handler))
+        .route("/ui/", get(ui_index_handler))
+        .route("/ui/index.html", get(ui_index_asset_handler))
+        .route("/ui/styles.css", get(ui_styles_handler))
+        .route("/ui/hive.js", get(ui_hive_handler))
+        .route("/ui/app.js", get(ui_app_handler))
+        .route("/ui/preload.js", get(ui_preload_handler))
+        .route("/ui/api/state", get(deck_handler))
+        .route("/ui/api/graph", get(graph_handler))
+        .route("/ui/api/sync-settings", get(get_sync_settings_handler))
+        .route("/ui/api/tunnel/status", get(tunnel_status_handler))
+        .route(
+            "/ui/api/tunnel/tailscale-check",
+            get(tunnel_tailscale_check_handler),
+        )
+        .route("/ui/api/node/profile", get(get_node_profile_handler))
+        .route("/ui/api/actions/probe-status", get(probe_status_handler))
+        .route("/ui/api/version", get(version_get_handler))
+        .route("/ui/api/ops/logs", get(ops_logs_handler))
+        .route("/ui/api/ops/stats", get(ops_stats_handler))
+        .route("/ui/api/ops/debug-bundle", get(ops_debug_bundle_handler))
+        .route("/ui/api/mesh/status", get(mesh_status_handler))
+        .route("/ui/api/sessions/tree", get(sessions_tree_handler))
+        .route("/ui/api/harness/state", get(harness_state_handler))
+        .route("/ui/api/hot-reload/check", get(ui_hot_reload_check_handler))
+        .route("/ui/api/actions/task-pause", post(ui_task_pause_handler))
+        .route("/ui/api/actions/task-resume", post(ui_task_resume_handler))
+        .route("/ui/api/actions/probe", post(probe_handler))
+        .route("/ui/api/actions/kill-switch", post(ui_kill_switch_handler))
+        .route("/ui/api/actions/board-post", post(ui_board_post_handler))
+        .route(
+            "/ui/api/actions/workflow-run",
+            post(ui_workflow_run_handler),
+        )
+        .route("/ui/api/actions/member-tags", post(members_tags_handler))
+        .route(
+            "/ui/api/actions/sync-settings",
+            post(set_sync_settings_handler),
+        )
+        .route(
+            "/ui/api/actions/tunnel-cloudflare",
+            post(tunnel_enable_handler),
+        )
+        .route(
+            "/ui/api/actions/tunnel-tailscale",
+            post(tunnel_tailscale_enable_handler),
+        )
+        .route(
+            "/ui/api/actions/tunnel-disable",
+            post(tunnel_disable_handler),
+        )
+        .route(
+            "/ui/api/actions/node-profile",
+            post(set_node_profile_handler),
+        )
+        .route("/ui/api/actions/auth-export", post(auth_export_handler))
+        .route("/ui/api/actions/auth-import", post(auth_import_handler))
+        .route("/ui/api/actions/version-check", post(version_check_handler))
+        .route("/ui/api/actions/hot-reload", post(ui_hot_reload_handler))
+        .route(
+            "/ui/api/actions/update-apply",
+            post(ui_update_apply_handler),
+        )
+        .route(
+            "/ui/api/actions/clipboard-copy",
+            post(ui_clipboard_copy_handler),
+        )
+        .route(
+            "/ui/api/actions/browser-launch",
+            post(ui_browser_launch_handler),
+        )
+        .route("/ui/api/mesh/settings", post(mesh_settings_handler))
+        .route("/ui/api/sessions/sync", post(sessions_sync_handler))
+        .route("/ui/api/sessions/fork", post(sessions_fork_handler))
+        .route("/ui/api/harness/worktree", post(harness_worktree_handler))
+        .route("/ui/api/harness/integrate", post(harness_integrate_handler))
+        .route(
+            "/ui/api/harness/permissions",
+            post(harness_permissions_handler),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_ui_request,
         ))
         .with_state(state)
 }
@@ -171,6 +400,44 @@ fn is_allowed_origin_value(raw: &str) -> bool {
     is_allowed_host_value(host_port)
 }
 
+fn is_allowed_referer_value(raw: &str) -> bool {
+    let Some(rest) = raw.trim().strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    is_allowed_host_value(authority)
+}
+
+fn validate_loopback_host_origin(headers: &axum::http::HeaderMap) -> Option<Response> {
+    let mut host_headers = headers.get_all(header::HOST).iter();
+    let Some(first_host) = host_headers.next() else {
+        return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_host"));
+    };
+    if host_headers.next().is_some() {
+        return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_host"));
+    }
+    let Ok(host_str) = first_host.to_str() else {
+        return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_host"));
+    };
+    if !is_allowed_host_value(host_str) {
+        return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_host"));
+    }
+
+    let mut origin_headers = headers.get_all(header::ORIGIN).iter();
+    if let Some(first_origin) = origin_headers.next() {
+        if origin_headers.next().is_some() {
+            return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_origin"));
+        }
+        let Ok(origin_str) = first_origin.to_str() else {
+            return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_origin"));
+        };
+        if !is_allowed_origin_value(origin_str) {
+            return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_origin"));
+        }
+    }
+    None
+}
+
 fn guard_error(status: StatusCode, error: &'static str) -> Response {
     (status, Json(json!({"ok": false, "error": error}))).into_response()
 }
@@ -180,31 +447,8 @@ async fn guard_control_request(
     req: Request,
     next: Next,
 ) -> Response {
-    let mut host_headers = req.headers().get_all(header::HOST).iter();
-    let Some(first_host) = host_headers.next() else {
-        return guard_error(StatusCode::FORBIDDEN, "forbidden_host");
-    };
-    if host_headers.next().is_some() {
-        return guard_error(StatusCode::FORBIDDEN, "forbidden_host");
-    }
-    let Ok(host_str) = first_host.to_str() else {
-        return guard_error(StatusCode::FORBIDDEN, "forbidden_host");
-    };
-    if !is_allowed_host_value(host_str) {
-        return guard_error(StatusCode::FORBIDDEN, "forbidden_host");
-    }
-
-    let mut origin_headers = req.headers().get_all(header::ORIGIN).iter();
-    if let Some(first_origin) = origin_headers.next() {
-        if origin_headers.next().is_some() {
-            return guard_error(StatusCode::FORBIDDEN, "forbidden_origin");
-        }
-        let Ok(origin_str) = first_origin.to_str() else {
-            return guard_error(StatusCode::FORBIDDEN, "forbidden_origin");
-        };
-        if !is_allowed_origin_value(origin_str) {
-            return guard_error(StatusCode::FORBIDDEN, "forbidden_origin");
-        }
+    if let Some(err_resp) = validate_loopback_host_origin(req.headers()) {
+        return err_resp;
     }
 
     if let Some(expected) = state.control_token.as_deref() {
@@ -227,6 +471,67 @@ async fn guard_control_request(
         }
         if blake3::hash(provided.as_bytes()) != blake3::hash(expected.as_bytes()) {
             return guard_error(StatusCode::FORBIDDEN, "invalid_control_token");
+        }
+    }
+
+    if *req.method() == Method::POST {
+        let mut ct_headers = req.headers().get_all(header::CONTENT_TYPE).iter();
+        let Some(first_ct) = ct_headers.next() else {
+            return guard_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+        };
+        if ct_headers.next().is_some() {
+            return guard_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+        }
+        let Ok(ct_str) = first_ct.to_str() else {
+            return guard_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+        };
+        let essence = ct_str.split(';').next().map(str::trim).unwrap_or("");
+        if !essence.eq_ignore_ascii_case("application/json") {
+            return guard_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+        }
+    }
+
+    next.run(req).await
+}
+
+fn has_ticket_query(uri: &axum::http::Uri) -> bool {
+    uri.query().is_some_and(|q| {
+        q.split('&')
+            .any(|pair| pair == "ticket" || pair.starts_with("ticket="))
+    })
+}
+
+async fn guard_ui_request(State(state): State<ApiState>, req: Request, next: Next) -> Response {
+    if let Some(err_resp) = validate_loopback_host_origin(req.headers()) {
+        return err_resp;
+    }
+    let mut referer_headers = req.headers().get_all(header::REFERER).iter();
+    if let Some(first_ref) = referer_headers.next() {
+        if referer_headers.next().is_some() {
+            return guard_error(StatusCode::FORBIDDEN, "forbidden_referer");
+        }
+        let Ok(ref_str) = first_ref.to_str() else {
+            return guard_error(StatusCode::FORBIDDEN, "forbidden_referer");
+        };
+        if !is_allowed_referer_value(ref_str) {
+            return guard_error(StatusCode::FORBIDDEN, "forbidden_referer");
+        }
+    }
+
+    let path = req.uri().path();
+    let is_ticket_landing = *req.method() == Method::GET
+        && (path == "/ui" || path == "/ui/")
+        && has_ticket_query(req.uri());
+
+    if !is_ticket_landing {
+        let now_ms = peerpact_store::now_ms();
+        if !state.ui_auth.verify_cookie_headers(req.headers(), now_ms) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({"ok": false, "error": "unauthorized"})),
+            )
+                .into_response();
         }
     }
 
@@ -918,6 +1223,55 @@ async fn set_node_profile_handler(State(state): State<ApiState>, body: Bytes) ->
     }
 }
 
+async fn probe_handler(state: State<ApiState>, body: Bytes) -> impl IntoResponse {
+    tool_call_handler(state, Path("peerpact_probe".to_owned()), body).await
+}
+
+async fn probe_status_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    use crate::ops_log::{OpsLogFilter, OpsSubsystem};
+
+    // The peer list already joins live transport state with the persisted probe.last.* rows.
+    let listing = state.node.call("peerpact_peer_list", &json!({})).await;
+    let Some(rows) = listing["data"]["peers"].as_array() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(listing));
+    };
+    let peers: Vec<_> = rows
+        .iter()
+        .map(|peer| {
+            json!({
+                "project_id": peer["project_id"],
+                "fingerprint": peer["fingerprint"],
+                "display_name": peer["display_name"],
+                "online": peer["online"],
+                "transport_path": peer["transport_path"],
+                "last_probe_status": peer["last_probe_status"],
+                "last_probe_at_ms": peer["last_probe_at_ms"],
+                "last_probe_detail": peer["last_probe_detail"],
+                "last_probe_latency_ms": peer["last_probe_latency_ms"],
+            })
+        })
+        .collect();
+    let logs = match state.node.ops_logger().await {
+        Ok(logger) => logger.recent(&OpsLogFilter {
+            subsystem: Some(OpsSubsystem::Probe),
+            ..OpsLogFilter::default()
+        }),
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    err.to_string(),
+                )),
+            );
+        }
+    };
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({"peers": peers, "logs": logs}))),
+    )
+}
+
 fn status_for_tunnel_error(err: &crate::tunnel::TunnelError) -> StatusCode {
     match err {
         crate::tunnel::TunnelError::InvalidInput(_)
@@ -1202,7 +1556,9 @@ async fn auth_import_handler(State(state): State<ApiState>, body: Bytes) -> impl
 }
 
 async fn version_get_handler(State(state): State<ApiState>) -> impl IntoResponse {
-    let report = state.node.version_checker().check(false).await;
+    let snapshot = state.node.refresh_update_coordinator_activity().await;
+    let mut report = state.node.version_checker().check(false).await;
+    report.update_coordinator = snapshot;
     (
         StatusCode::OK,
         Json(mcp::ok(
@@ -1212,12 +1568,1396 @@ async fn version_get_handler(State(state): State<ApiState>) -> impl IntoResponse
 }
 
 async fn version_check_handler(State(state): State<ApiState>) -> impl IntoResponse {
-    let report = state.node.version_checker().check(true).await;
+    let snapshot = state.node.refresh_update_coordinator_activity().await;
+    let mut report = state.node.version_checker().check(true).await;
+    report.update_coordinator = snapshot;
     (
         StatusCode::OK,
         Json(mcp::ok(
             serde_json::to_value(report).unwrap_or_else(|_| json!({})),
         )),
+    )
+}
+
+async fn version_apply_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        format!("invalid version apply payload: {err}"),
+                    )),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let Some(obj) = payload.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "invalid_params"})),
+        )
+            .into_response();
+    };
+    for forbidden_key in ["source_dir", "sourceDir", "target_dir", "targetDir"] {
+        if obj.get(forbidden_key).is_some_and(|v| !v.is_null()) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": "forbidden",
+                    "message": "Custom update paths are disabled",
+                })),
+            )
+                .into_response();
+        }
+    }
+    let requested_version = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let snapshot = state.node.refresh_update_coordinator_activity().await;
+    match state
+        .node
+        .version_coordinator()
+        .apply_staged_update(requested_version)
+    {
+        Ok(crate::version_check::ApplyStagedOutcome::NoReadyUpdate) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "no_ready_update",
+                "message": "No verified staged daemon binary is ready; run get.ps1 or get.sh to upgrade peerpact-node.",
+                "update_coordinator": snapshot,
+            })),
+        )
+            .into_response(),
+        Ok(crate::version_check::ApplyStagedOutcome::QueuedUntilIdle(snap)) => (
+            StatusCode::ACCEPTED,
+            Json(mcp::ok(json!({
+                "queued": true,
+                "state": "queuedUntilIdle",
+                "update_coordinator": snap,
+            }))),
+        )
+            .into_response(),
+        Ok(crate::version_check::ApplyStagedOutcome::Applied {
+            version,
+            backup_path,
+            snapshot,
+        }) => (
+            StatusCode::OK,
+            Json(mcp::ok(json!({
+                "applied": true,
+                "version": version,
+                "backup_path": backup_path.display().to_string(),
+                "update_coordinator": snapshot,
+            }))),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::HashMismatch,
+                format!("staged daemon update failed: {err}"),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpsLogsQuery {
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(default)]
+    subsystem: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn ops_logs_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<OpsLogsQuery>,
+) -> impl IntoResponse {
+    use std::str::FromStr;
+
+    let level = match query
+        .level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
+    {
+        Some(raw) => match crate::ops_log::OpsLogLevel::from_str(raw) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        err.to_string(),
+                    )),
+                );
+            }
+        },
+        None => None,
+    };
+    let subsystem = match query
+        .subsystem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::ops_log::OpsSubsystem::from_str(raw) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        err.to_string(),
+                    )),
+                );
+            }
+        },
+        None => None,
+    };
+    let limit = query
+        .limit
+        .unwrap_or(200)
+        .clamp(1, crate::ops_log::OPS_SQLITE_RETENTION);
+
+    let logger = match state.node.ops_logger().await {
+        Ok(l) => l,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    err.to_string(),
+                )),
+            );
+        }
+    };
+    match logger
+        .query(&crate::ops_log::OpsLogFilter {
+            subsystem,
+            level,
+            limit,
+        })
+        .await
+    {
+        Ok(logs) => (StatusCode::OK, Json(mcp::ok(json!({ "logs": logs })))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::HashMismatch,
+                err.to_string(),
+            )),
+        ),
+    }
+}
+
+async fn ops_stats_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let logger = match state.node.ops_logger().await {
+        Ok(l) => l,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    err.to_string(),
+                )),
+            );
+        }
+    };
+    match logger.stats().await {
+        Ok(stats) => (StatusCode::OK, Json(mcp::ok(json!({ "stats": stats })))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::HashMismatch,
+                err.to_string(),
+            )),
+        ),
+    }
+}
+
+async fn ops_debug_bundle_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let logger = match state.node.ops_logger().await {
+        Ok(l) => l,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    err.to_string(),
+                )),
+            );
+        }
+    };
+    match logger.build_redacted_debug_bundle().await {
+        Ok(bundle_raw) => {
+            let bundle =
+                serde_json::from_str::<Value>(&bundle_raw).unwrap_or(Value::String(bundle_raw));
+            (
+                StatusCode::OK,
+                Json(mcp::ok(json!({
+                    "redacted": true,
+                    "bundle": bundle,
+                }))),
+            )
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::HashMismatch,
+                err.to_string(),
+            )),
+        ),
+    }
+}
+
+const MESH_AUTO_MESH_KEY: &str = "mesh.auto_mesh";
+
+async fn read_auto_mesh(store: &peerpact_store::Store, project_id: Option<&str>) -> bool {
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let scoped_key = format!("{MESH_AUTO_MESH_KEY}.{pid}");
+        match store.get_local(&scoped_key).await {
+            Ok(Some(val)) => return parse_bool_setting(&val).unwrap_or(false),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    match store.get_local(MESH_AUTO_MESH_KEY).await {
+        Ok(Some(val)) => parse_bool_setting(&val).unwrap_or(false),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshStatusQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn mesh_status_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<MeshStatusQuery>,
+) -> impl IntoResponse {
+    let project_id = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let auto_mesh = read_auto_mesh(&state.node.store, project_id.as_deref()).await;
+    let profile = state.node.get_node_profile().await;
+    let peer_profiles = crate::node_profile::load_all_peer_profiles(&state.node.store)
+        .await
+        .unwrap_or_default();
+
+    let now_ms = peerpact_store::now_ms();
+    let own_fp = state.node.device_fp.to_ascii_lowercase();
+    let mut best_by_fp: HashMap<String, Value> = HashMap::new();
+    let mut best_ts: HashMap<String, i64> = HashMap::new();
+    for (introducer_fp, prof) in peer_profiles {
+        for voucher in prof.mesh_vouchers {
+            if voucher.fp.trim().eq_ignore_ascii_case(&own_fp) {
+                continue;
+            }
+            if project_id
+                .as_deref()
+                .is_some_and(|pid| voucher.claims.project_id != pid)
+            {
+                continue;
+            }
+            if voucher.verify(now_ms).is_err() {
+                continue;
+            }
+            let fp_low = voucher.fp.trim().to_ascii_lowercase();
+            if best_ts
+                .get(&fp_low)
+                .is_some_and(|prev| *prev >= voucher.ts_ms)
+            {
+                continue;
+            }
+            best_ts.insert(fp_low.clone(), voucher.ts_ms);
+            best_by_fp.insert(
+                fp_low,
+                json!({
+                    "fingerprint": voucher.fp,
+                    "peer_fp": voucher.fp,
+                    "display_name": voucher.claims.display_name,
+                    "role_callsign": voucher.claims.role_callsign,
+                    "project_id": voucher.claims.project_id,
+                    "via": introducer_fp,
+                    "endpoint": voucher.claims.endpoint,
+                    "relay_url": voucher.claims.relay_url,
+                    "proto_caps": voucher.claims.proto_caps,
+                    "ts_ms": voucher.ts_ms,
+                }),
+            );
+        }
+    }
+    let mut transitive_peers: Vec<Value> = best_by_fp.into_values().collect();
+    transitive_peers.sort_by(|a, b| {
+        a.get("fingerprint")
+            .and_then(Value::as_str)
+            .cmp(&b.get("fingerprint").and_then(Value::as_str))
+    });
+
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({
+            "settings": {
+                "auto_mesh": auto_mesh,
+                "role_callsign": profile.role_callsign,
+                "project_id": project_id,
+            },
+            "transitive_peers": transitive_peers,
+        }))),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshSettingsBody {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    auto_mesh: Option<bool>,
+    #[serde(default)]
+    role_callsign: Option<String>,
+}
+
+async fn mesh_settings_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let req = match serde_json::from_slice::<MeshSettingsBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    format!("invalid mesh settings payload: {err}"),
+                )),
+            );
+        }
+    };
+    if req.auto_mesh.is_none() && req.role_callsign.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "at least one of auto_mesh or role_callsign must be provided",
+            )),
+        );
+    }
+    let project_id = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(ref raw_callsign) = req.role_callsign {
+        if let Err(err) = state.node.update_role_callsign(raw_callsign).await {
+            let status = match err.code {
+                peerpact_proto::ErrorCode::ConsentRequired => StatusCode::BAD_REQUEST,
+                peerpact_proto::ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return (status, Json(mcp::err(err.code, err.detail)));
+        }
+    }
+
+    if let Some(auto_mesh) = req.auto_mesh {
+        let key = match project_id.as_deref() {
+            Some(pid) if pid != "default" => format!("{MESH_AUTO_MESH_KEY}.{pid}"),
+            _ => MESH_AUTO_MESH_KEY.to_owned(),
+        };
+        let stored_val = if auto_mesh { "on" } else { "off" };
+        if let Err(err) = state.node.store.set_local(&key, stored_val).await {
+            let status = if err.is_busy() {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return (
+                status,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    err.to_string(),
+                )),
+            );
+        }
+    }
+
+    let auto_mesh = read_auto_mesh(&state.node.store, project_id.as_deref()).await;
+    let profile = state.node.get_node_profile().await;
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({
+            "settings": {
+                "auto_mesh": auto_mesh,
+                "role_callsign": profile.role_callsign,
+                "project_id": project_id,
+            }
+        }))),
+    )
+}
+
+const HARNESS_PERMISSIONS_KEY: &str = "harness.permissions";
+
+fn harness_permissions_key(project_id: Option<&str>) -> String {
+    match project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) if pid != "default" => format!("{HARNESS_PERMISSIONS_KEY}.{pid}"),
+        _ => HARNESS_PERMISSIONS_KEY.to_owned(),
+    }
+}
+
+async fn read_harness_permissions(
+    store: &peerpact_store::Store,
+    project_id: Option<&str>,
+) -> (String, bool) {
+    let candidates = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) if pid != "default" => vec![
+            format!("{HARNESS_PERMISSIONS_KEY}.{pid}"),
+            HARNESS_PERMISSIONS_KEY.to_owned(),
+        ],
+        _ => vec![HARNESS_PERMISSIONS_KEY.to_owned()],
+    };
+    for key in candidates {
+        if let Ok(Some(raw)) = store.get_local(&key).await {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                let mode = val
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|m| {
+                        matches!(*m, "auto" | "accept_edits" | "read_only" | "strict_lease")
+                    })
+                    .unwrap_or("auto")
+                    .to_owned();
+                let hooks_enabled = val
+                    .get("hooks_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                return (mode, hooks_enabled);
+            }
+        }
+    }
+    ("auto".to_owned(), true)
+}
+
+fn normalize_path_cmp(raw: &std::path::Path) -> String {
+    let canon = raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf());
+    let s = canon.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn check_harness_workspace(node: &Node, supplied: Option<&str>) -> Result<(), Response> {
+    let Some(raw) = supplied.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(bound) = node.workspace_root() else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "forbidden",
+                "message": "Workspace override is forbidden when no workspace is bound",
+            })),
+        )
+            .into_response());
+    };
+    if normalize_path_cmp(std::path::Path::new(raw)) != normalize_path_cmp(&bound) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "forbidden",
+                "message": "workspace does not match bound workspace_root",
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct HarnessStateQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+async fn harness_state_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<HarnessStateQuery>,
+) -> impl IntoResponse {
+    if let Err(err_resp) = check_harness_workspace(&state.node, query.workspace.as_deref()) {
+        return err_resp;
+    }
+    let project_id = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (permission_mode, hooks_enabled) =
+        read_harness_permissions(&state.node.store, project_id.as_deref()).await;
+    let bound_root = state.node.workspace_root();
+    let workspace_bound = bound_root.is_some();
+    let worktrees = match bound_root {
+        Some(ref root) => crate::git_collab::git_harness_list_worktrees(root).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({
+            "project_id": project_id,
+            "workspace_bound": workspace_bound,
+            "worktrees": worktrees,
+            "permission_mode": permission_mode,
+            "hooks_enabled": hooks_enabled,
+            "permissions": {
+                "mode": permission_mode,
+                "hooks_enabled": hooks_enabled,
+            },
+        }))),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HarnessPermissionsBody {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+    mode: String,
+    #[serde(default)]
+    hooks_enabled: Option<bool>,
+}
+
+async fn harness_permissions_handler(
+    State(state): State<ApiState>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req = match serde_json::from_slice::<HarnessPermissionsBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    format!("invalid harness permissions payload: {err}"),
+                )),
+            )
+                .into_response();
+        }
+    };
+    if let Err(err_resp) = check_harness_workspace(&state.node, req.workspace.as_deref()) {
+        return err_resp;
+    }
+    let mode = req.mode.trim();
+    if !matches!(mode, "auto" | "accept_edits" | "read_only" | "strict_lease") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "mode must be one of: auto, accept_edits, read_only, strict_lease",
+            )),
+        )
+            .into_response();
+    }
+    let hooks_enabled = req.hooks_enabled.unwrap_or(true);
+    let project_id = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let key = harness_permissions_key(project_id.as_deref());
+    let encoded = json!({
+        "mode": mode,
+        "hooks_enabled": hooks_enabled,
+    })
+    .to_string();
+    if let Err(err) = state.node.store.set_local(&key, &encoded).await {
+        let status = if err.is_busy() {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return (
+            status,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::HashMismatch,
+                err.to_string(),
+            )),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({
+            "project_id": project_id,
+            "mode": mode,
+            "hooks_enabled": hooks_enabled,
+            "permission_mode": mode,
+            "permissions": {
+                "mode": mode,
+                "hooks_enabled": hooks_enabled,
+            },
+        }))),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HarnessWorktreeBody {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    worktree_path: Option<String>,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+async fn harness_worktree_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let req = match serde_json::from_slice::<HarnessWorktreeBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    format!("invalid worktree payload: {err}"),
+                )),
+            )
+                .into_response();
+        }
+    };
+    if let Err(err_resp) = check_harness_workspace(&state.node, req.workspace.as_deref()) {
+        return err_resp;
+    }
+    let Some(root) = state.node.workspace_root() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "No workspace is bound; bind a workspace first",
+            )),
+        )
+            .into_response();
+    };
+    let rel_path = req
+        .path
+        .as_deref()
+        .or(req.worktree_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(rel_path) = rel_path else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::PathConflict,
+                "worktree path is required",
+            )),
+        )
+            .into_response();
+    };
+    let branch = req.branch.clone();
+    let base = req.base.clone();
+    let rel_owned = rel_path.to_owned();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::git_collab::git_harness_create_worktree(
+            &root,
+            &rel_owned,
+            branch.as_deref(),
+            base.as_deref(),
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(info)) => (
+            StatusCode::OK,
+            Json(mcp::ok(json!({
+                "project_id": req.project_id,
+                "worktree": info,
+            }))),
+        )
+            .into_response(),
+        Ok(Err(err)) => {
+            let status = match err.code {
+                peerpact_proto::ErrorCode::PathEscape
+                | peerpact_proto::ErrorCode::PathConflict
+                | peerpact_proto::ErrorCode::SymlinkRefused
+                | peerpact_proto::ErrorCode::ConsentRequired => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(mcp::err(err.code, err.detail))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::HashMismatch,
+                err.to_string(),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HarnessIntegrateBody {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    worktree_path: Option<String>,
+    #[serde(default)]
+    strategy: Option<String>,
+}
+
+async fn harness_integrate_handler(
+    State(state): State<ApiState>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req = match serde_json::from_slice::<HarnessIntegrateBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    format!("invalid harness integrate payload: {err}"),
+                )),
+            )
+                .into_response();
+        }
+    };
+    if let Err(err_resp) = check_harness_workspace(&state.node, req.workspace.as_deref()) {
+        return err_resp;
+    }
+    let Some(root) = state.node.workspace_root() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "No workspace is bound; bind a workspace first",
+            )),
+        )
+            .into_response();
+    };
+    let rel_path = req
+        .worktree_path
+        .as_deref()
+        .or(req.path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(rel_path) = rel_path else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::PathConflict,
+                "worktree_path is required",
+            )),
+        )
+            .into_response();
+    };
+    let action = req
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("review")
+        .to_owned();
+    let project_id = req.project_id.clone();
+    let rel_owned = rel_path.to_owned();
+    let branch = req.branch.clone();
+    let strategy = req.strategy.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::git_collab::git_harness_review_or_integrate(
+            &root,
+            &action,
+            &rel_owned,
+            branch.as_deref(),
+            strategy.as_deref(),
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(outcome)) => {
+            let mut val = serde_json::to_value(outcome).unwrap_or_else(|_| json!({}));
+            if let (Some(pid), Some(obj)) = (project_id, val.as_object_mut()) {
+                obj.insert("project_id".to_owned(), json!(pid));
+            }
+            (StatusCode::OK, Json(mcp::ok(val))).into_response()
+        }
+        Ok(Err(err)) => {
+            let status = match err.code {
+                peerpact_proto::ErrorCode::PathEscape
+                | peerpact_proto::ErrorCode::PathConflict
+                | peerpact_proto::ErrorCode::SymlinkRefused
+                | peerpact_proto::ErrorCode::ConsentRequired => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(mcp::err(err.code, err.detail))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::HashMismatch,
+                err.to_string(),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionsTreeQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    workspace: Option<String>,
+}
+
+async fn sessions_tree_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<SessionsTreeQuery>,
+) -> impl IntoResponse {
+    let project_id = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| state.node.active_project(), str::to_owned);
+
+    let mut sessions: Vec<Value> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::<String>::new();
+
+    let tree_key = format!("sessions.tree.{project_id}");
+    if let Ok(Some(raw)) = state.node.store.get_local(&tree_key).await {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
+            for item in items {
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    if seen_ids.insert(id.to_owned()) {
+                        sessions.push(item);
+                    }
+                }
+            }
+        }
+    }
+
+    let handoff_channel_id = format!("{project_id}:handoff");
+    if let Ok(rows) = sqlx::query(
+        "SELECT msg_id, author_fp, body_json, created_at
+         FROM messages
+         WHERE project_id = ?
+           AND (channel_id = ? OR CASE WHEN json_valid(body_json) THEN (
+                (json_type(body_json, '$.markers') = 'array'
+                 AND EXISTS (SELECT 1 FROM json_each(body_json, '$.markers') AS m
+                        WHERE m.type = 'object'
+                          AND CASE WHEN m.type = 'object'
+                                   THEN json_extract(m.value, '$.kind') END = 'context_handoff'))
+                OR (json_type(body_json, '$.tags') = 'array'
+                    AND EXISTS (SELECT 1 FROM json_each(body_json, '$.tags') AS t
+                                WHERE t.type = 'text' AND t.atom = 'auto-stop'))
+              ) ELSE 0 END)
+         ORDER BY created_at DESC, rowid DESC LIMIT 50",
+    )
+    .bind(&project_id)
+    .bind(&handoff_channel_id)
+    .fetch_all(state.node.store.pool())
+    .await
+    {
+        for row in rows {
+            let msg_id = row.try_get::<String, _>("msg_id").unwrap_or_default();
+            if msg_id.is_empty() || !seen_ids.insert(msg_id.clone()) {
+                continue;
+            }
+            let author_fp = row.try_get::<String, _>("author_fp").unwrap_or_default();
+            let body_json = row.try_get::<String, _>("body_json").unwrap_or_default();
+            let created_at = row.try_get::<i64, _>("created_at").unwrap_or(0);
+            let text = crate::tools::extract_board_text(&body_json);
+            let summary = if author_fp == state.node.device_fp {
+                text
+            } else {
+                crate::tools::wrap_peer_content(&author_fp, &text)
+            };
+            sessions.push(json!({
+                "id": msg_id,
+                "project_id": project_id,
+                "title": format!("Handoff capsule ({author_fp})"),
+                "kind": "handoff_capsule",
+                "source": "board",
+                "author_fp": author_fp,
+                "created_at": created_at,
+                "summary": summary,
+            }));
+        }
+    }
+
+    if let Ok(profiles) = crate::node_profile::load_all_peer_profiles(&state.node.store).await {
+        for (fp, prof) in profiles {
+            if let Some(capsule) = prof.session_capsule {
+                let id = format!("capsule:{fp}:{}", prof.updated_at_ms);
+                if seen_ids.insert(id.clone()) {
+                    sessions.push(json!({
+                        "id": id,
+                        "project_id": project_id,
+                        "title": format!("Mesh capsule ({fp})"),
+                        "kind": "mesh_capsule",
+                        "source": capsule.format,
+                        "role_callsign": prof.role_callsign,
+                        "author_fp": fp,
+                        "created_at": prof.updated_at_ms,
+                    }));
+                }
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({
+            "project_id": project_id,
+            "sessions": sessions,
+        }))),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SessionsSyncBody {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    sessions: Option<Vec<Value>>,
+    #[serde(default)]
+    capsule: Option<crate::mesh::MeshSessionCapsule>,
+}
+
+async fn sessions_sync_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let req = if body.is_empty() {
+        SessionsSyncBody::default()
+    } else {
+        match serde_json::from_slice::<SessionsSyncBody>(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        format!("invalid sessions sync payload: {err}"),
+                    )),
+                );
+            }
+        }
+    };
+    let project_id = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| state.node.active_project(), str::to_owned);
+
+    if let Some(ref capsule) = req.capsule {
+        if let Err(code) = capsule.validate() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(code, "invalid session capsule")),
+            );
+        }
+        let capsule_key = format!("sessions.capsule.{project_id}");
+        let encoded = serde_json::to_string(capsule).unwrap_or_default();
+        if let Err(err) = state.node.store.set_local(&capsule_key, &encoded).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    err.to_string(),
+                )),
+            );
+        }
+    }
+
+    let mut sessions_count = 0usize;
+    if let Some(sessions) = req.sessions {
+        let encoded = serde_json::to_string(&sessions).unwrap_or_default();
+        if encoded.len() > 64 * 1024 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    "sessions payload exceeds 64 KiB cap",
+                )),
+            );
+        }
+        sessions_count = sessions.len();
+        let tree_key = format!("sessions.tree.{project_id}");
+        if let Err(err) = state.node.store.set_local(&tree_key, &encoded).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    err.to_string(),
+                )),
+            );
+        }
+    }
+
+    let detail = json!({
+        "project_id": project_id,
+        "sessions_count": sessions_count,
+        "has_capsule": req.capsule.is_some(),
+    })
+    .to_string();
+    let _audit = state
+        .node
+        .store
+        .audit(
+            "user",
+            "sessions.sync",
+            Some(&project_id),
+            peerpact_store::AuditResult::Ok,
+            Some(&detail),
+        )
+        .await;
+
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({
+            "project_id": project_id,
+            "synced": true,
+            "sessions_count": sessions_count,
+        }))),
+    )
+}
+
+async fn sessions_fork_handler() -> impl IntoResponse {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "error": "remote_fork_unsupported",
+            "message": "Cross-peer remote session fork/spawn is not implemented in peerpact-node; use local handoff capsules via POST /v1/sessions/sync instead.",
+        })),
+    )
+}
+
+fn port_from_host_header(headers: &axum::http::HeaderMap, fallback_port: u16) -> u16 {
+    if let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let trimmed = host_val.trim();
+        let port_str = if let Some(rest) = trimmed.strip_prefix("[::1]") {
+            rest.strip_prefix(':')
+        } else {
+            trimmed.split_once(':').map(|(_, p)| p)
+        };
+        if let Some(Ok(p)) = port_str.map(str::parse::<u16>) {
+            if p > 0 {
+                return p;
+            }
+        }
+    }
+    if fallback_port > 0 {
+        fallback_port
+    } else {
+        8787
+    }
+}
+
+async fn ui_ticket_handler(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let port = port_from_host_header(&headers, state.node.ports.mcp);
+    let now_ms = peerpact_store::now_ms();
+    let (ticket, expires_at) = state.ui_auth.mint_ticket(now_ms);
+    let url = format!("http://127.0.0.1:{port}/ui?ticket={ticket}");
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(mcp::ok(json!({
+            "expires_at": expires_at,
+            "url": url,
+        }))),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct UiTicketQuery {
+    #[serde(default)]
+    ticket: Option<String>,
+}
+
+fn render_ui_index_html() -> String {
+    PEER_UI_INDEX_HTML
+        .replace("src=\"/preload.js\"", "src=\"/ui/preload.js\"")
+        .replace("href=\"/styles.css\"", "href=\"/ui/styles.css\"")
+        .replace("src=\"/hive.js\"", "src=\"/ui/hive.js\"")
+        .replace("src=\"/app.js\"", "src=\"/ui/app.js\"")
+}
+
+async fn ui_index_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<UiTicketQuery>,
+) -> Response {
+    if let Some(raw_ticket) = query.ticket.as_deref() {
+        let now_ms = peerpact_store::now_ms();
+        let Some(cookie_tok) = state.ui_auth.exchange_ticket(raw_ticket, now_ms) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({"ok": false, "error": "invalid_ui_ticket"})),
+            )
+                .into_response();
+        };
+        let cookie_header =
+            format!("{UI_COOKIE_NAME}={cookie_tok}; HttpOnly; SameSite=Strict; Path=/ui");
+        return (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, "/ui".to_owned()),
+                (header::SET_COOKIE, cookie_header),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+            ],
+            (),
+        )
+            .into_response();
+    }
+    ui_index_asset_handler().await.into_response()
+}
+
+async fn ui_index_asset_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        render_ui_index_html(),
+    )
+}
+
+async fn ui_styles_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        PEER_UI_STYLES_CSS,
+    )
+}
+
+async fn ui_hive_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        PEER_UI_HIVE_JS,
+    )
+}
+
+async fn ui_app_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        PEER_UI_APP_JS,
+    )
+}
+
+async fn ui_preload_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        PEER_UI_PRELOAD_JS,
+    )
+}
+
+fn coordinator_status_json(snap: &crate::version_check::UpdateSnapshot) -> Value {
+    let state_str = snap.pending_update.as_ref().map(|p| match p.state {
+        crate::version_check::PendingUpdateState::ReadyToApply => "readyToApply",
+        crate::version_check::PendingUpdateState::QueuedUntilIdle => "queuedUntilIdle",
+    });
+    let busy = snap.active_tasks > 0 || snap.active_leases > 0 || snap.outbox_pending > 0;
+    let ready = state_str == Some("readyToApply") && !busy;
+    let queued = state_str == Some("queuedUntilIdle") || (snap.pending_update.is_some() && !ready);
+    json!({
+        "ok": true,
+        "ui_changed": false,
+        "sidecar_changed": false,
+        "changed_assets": [],
+        "changed_sidecar_modules": [],
+        "daemon_update_pending": snap.pending_update.is_some(),
+        "queued": queued,
+        "ready": ready,
+        "update_coordinator": snap,
+    })
+}
+
+async fn ui_hot_reload_check_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let snap = state.node.refresh_update_coordinator_activity().await;
+    (StatusCode::OK, Json(coordinator_status_json(&snap)))
+}
+
+async fn ui_hot_reload_handler(state: State<ApiState>, body: Bytes) -> Response {
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": "invalid_json"})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    if payload.get("apply_daemon_update").and_then(Value::as_bool) == Some(true) {
+        return version_apply_handler(state, body).await.into_response();
+    }
+    let snap = state.node.refresh_update_coordinator_activity().await;
+    let mut out = coordinator_status_json(&snap);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("restarting".to_owned(), json!(false));
+    }
+    (StatusCode::OK, Json(out)).into_response()
+}
+
+async fn ui_task_pause_handler(state: State<ApiState>, body: Bytes) -> Response {
+    let mut payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": "invalid_json"})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("state".to_owned(), json!("blocked"));
+    }
+    let rewritten = Bytes::from(payload.to_string());
+    tool_call_handler(state, Path("peerpact_task_update".to_owned()), rewritten)
+        .await
+        .into_response()
+}
+
+async fn ui_task_resume_handler(state: State<ApiState>, body: Bytes) -> Response {
+    let mut payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": "invalid_json"})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("state".to_owned(), json!("active"));
+    }
+    let rewritten = Bytes::from(payload.to_string());
+    tool_call_handler(state, Path("peerpact_task_update".to_owned()), rewritten)
+        .await
+        .into_response()
+}
+
+async fn ui_kill_switch_handler(state: State<ApiState>, body: Bytes) -> impl IntoResponse {
+    tool_call_handler(state, Path("peerpact_kill_switch".to_owned()), body).await
+}
+
+async fn ui_board_post_handler(state: State<ApiState>, body: Bytes) -> impl IntoResponse {
+    tool_call_handler(state, Path("peerpact_board_post".to_owned()), body).await
+}
+
+async fn ui_workflow_run_handler(state: State<ApiState>, body: Bytes) -> impl IntoResponse {
+    tool_call_handler(state, Path("peerpact_workflow_run".to_owned()), body).await
+}
+
+async fn ui_update_apply_handler() -> impl IntoResponse {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "error": {
+                "code": "unavailable",
+                "message": "Plugin file updates require the PeerUI sidecar or get.ps1 / get.sh.",
+            }
+        })),
+    )
+}
+
+async fn ui_clipboard_copy_handler() -> impl IntoResponse {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"ok": false, "error": "clipboard_unavailable"})),
+    )
+}
+
+async fn ui_browser_launch_handler() -> impl IntoResponse {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"ok": false, "error": "already_in_browser"})),
     )
 }
 
@@ -1858,6 +3598,93 @@ mod tests {
         assert!(!is_allowed_origin_value("http://user@localhost"));
         assert!(!is_allowed_origin_value("http://localhost/path"));
         assert!(!is_allowed_origin_value("null"));
+    }
+
+    #[tokio::test]
+    async fn probe_routes_require_auth_and_report_persisted_results_without_events() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = peerpact_store::Store::open_in_memory().await.unwrap();
+        store.upsert_project("other", "other", None).await.unwrap();
+        sqlx::query(
+            "INSERT INTO peers (project_id, fingerprint, display_name, os_arch, role, pubkey, paired_at, trust_state)
+             VALUES ('other', 'AABB', 'Remote', 'linux', 'observer', zeroblob(32), 1, 'pinned')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        store
+            .set_local(
+                "probe.last.aabb",
+                r#"{"status":200,"at_ms":123,"detail":"received","latency_ms":7}"#,
+            )
+            .await
+            .unwrap();
+        let node = Arc::new(
+            Node::new(
+                store,
+                crate::tools::Ports::default(),
+                "aabbccdd",
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let app = control_router(ApiState::with_control_token(
+            Arc::clone(&node),
+            Some("test-token".into()),
+        ));
+        let mut responses = Vec::new();
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/v1/probe",
+                r#"{"project_id":"other","to":"deadbeef","timeout_ms":100}"#,
+            ),
+            ("GET", "/v1/probe/status", ""),
+        ] {
+            let request = || {
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+            };
+            let unauth = app
+                .clone()
+                .oneshot(request().body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+            let req = request()
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let result: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["ok"], true);
+            responses.push(result);
+        }
+        let probe = &responses[0]["data"]["probes"][0];
+        assert_eq!(probe["to"], "deadbeef");
+        assert_eq!(probe["project_id"], "other");
+        assert_eq!(probe["status"], 404);
+        let data = &responses[1]["data"];
+        let peer = &data["peers"][0];
+        assert_eq!(peer["fingerprint"], "AABB");
+        assert_eq!(peer["last_probe_status"], 200);
+        assert_eq!(peer["last_probe_at_ms"], 123);
+        assert_eq!(peer["last_probe_detail"], "received");
+        assert_eq!(peer["last_probe_latency_ms"], 7);
+        assert_eq!(data["logs"].as_array().unwrap().len(), 1);
+        assert_eq!(data["logs"][0]["subsystem"], "probe");
+        assert_eq!(data["logs"][0]["level"], "WARN");
+        assert_eq!(node.events.len(), 0);
     }
 
     #[tokio::test]

@@ -98,6 +98,9 @@ pub struct LocalNodeInfo {
     /// Active host agent adapter label configured on this node, if any.
     #[serde(default)]
     pub adapter: Option<String>,
+    /// Active `@role(Agent)` callsign configured on this node, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_callsign: Option<String>,
 }
 
 /// One node (self or paired peer) in [`GraphSnapshot`].
@@ -148,6 +151,9 @@ pub struct GraphNode {
     /// Reported host agent adapter label for this node, if known.
     #[serde(default)]
     pub adapter: Option<String>,
+    /// Reported `@role(Agent)` callsign for this node, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_callsign: Option<String>,
 }
 
 /// Channel cluster membership in [`GraphGroups`].
@@ -335,6 +341,9 @@ pub struct GraphMemberSummary {
     pub ai_provider: Option<String>,
     /// Active agent adapter label, if known.
     pub adapter: Option<String>,
+    /// Active `@role(Agent)` callsign, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_callsign: Option<String>,
     /// Active transport kind (`"direct_tcp"`, `"relay_ws_http"`, or `"offline_outbox"`).
     pub transport_kind: String,
     /// Latest seen timestamp (epoch ms), if known.
@@ -1240,21 +1249,28 @@ pub async fn load_deck_and_graph(
         (!local_profile.ai_model.trim().is_empty()).then(|| local_profile.ai_model.clone());
     let local_ai_provider = local_profile.ai_provider.clone();
     let local_adapter = local_profile.adapter.clone();
+    let local_role_callsign = local_profile.role_callsign.clone();
 
     let mut model_by_fp: HashMap<String, Option<String>> = HashMap::new();
     let mut provider_by_fp: HashMap<String, Option<String>> = HashMap::new();
     let mut adapter_by_fp: HashMap<String, Option<String>> = HashMap::new();
+    let mut callsign_by_fp: HashMap<String, Option<String>> = HashMap::new();
     model_by_fp.insert(node.device_fp.to_ascii_lowercase(), local_ai_model.clone());
     provider_by_fp.insert(
         node.device_fp.to_ascii_lowercase(),
         local_ai_provider.clone(),
     );
     adapter_by_fp.insert(node.device_fp.to_ascii_lowercase(), local_adapter.clone());
+    callsign_by_fp.insert(
+        node.device_fp.to_ascii_lowercase(),
+        local_role_callsign.clone(),
+    );
     for (fp_low, prof) in &peer_profiles {
         let model_opt = (!prof.ai_model.trim().is_empty()).then(|| prof.ai_model.clone());
         model_by_fp.insert(fp_low.clone(), model_opt);
         provider_by_fp.insert(fp_low.clone(), prof.ai_provider.clone());
         adapter_by_fp.insert(fp_low.clone(), prof.adapter.clone());
+        callsign_by_fp.insert(fp_low.clone(), prof.role_callsign.clone());
     }
     let resolve_model = |fp: &str| -> Option<String> {
         model_by_fp.get(&fp.to_ascii_lowercase()).cloned().flatten()
@@ -1418,6 +1434,7 @@ pub async fn load_deck_and_graph(
         ai_model: local_ai_model.clone(),
         ai_provider: local_ai_provider.clone(),
         adapter: local_adapter.clone(),
+        role_callsign: local_role_callsign.clone(),
     };
 
     let online_sessions: HashSet<(String, String)> = node
@@ -1473,6 +1490,7 @@ pub async fn load_deck_and_graph(
         let peer_model = model_by_fp.get(&fp_low).cloned().flatten();
         let peer_provider = provider_by_fp.get(&fp_low).cloned().flatten();
         let peer_adapter = adapter_by_fp.get(&fp_low).cloned().flatten();
+        let peer_role_callsign = callsign_by_fp.get(&fp_low).cloned().flatten();
 
         deck_peers.push(json!({
             "fingerprint": p.fingerprint,
@@ -1499,6 +1517,7 @@ pub async fn load_deck_and_graph(
             "ai_model": peer_model,
             "ai_provider": peer_provider,
             "adapter": peer_adapter,
+            "role_callsign": peer_role_callsign,
         }));
 
         if p.trust_state != "revoked" {
@@ -1588,6 +1607,7 @@ pub async fn load_deck_and_graph(
                     ai_model: peer_model,
                     ai_provider: peer_provider,
                     adapter: peer_adapter,
+                    role_callsign: peer_role_callsign,
                 },
             );
         }
@@ -1616,6 +1636,7 @@ pub async fn load_deck_and_graph(
         ai_model: local_ai_model.clone(),
         ai_provider: local_ai_provider.clone(),
         adapter: local_adapter.clone(),
+        role_callsign: local_role_callsign.clone(),
     });
     graph_nodes.extend(graph_peers_by_fp.into_values());
 
@@ -2440,6 +2461,7 @@ pub async fn load_deck_and_graph(
                 ai_model: gn.ai_model.clone(),
                 ai_provider: gn.ai_provider.clone(),
                 adapter: gn.adapter.clone(),
+                role_callsign: gn.role_callsign.clone(),
                 transport_kind: gn.transport_path.clone(),
                 last_seen_ms: gn.last_seen_at,
             }

@@ -6,7 +6,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node
 import path from 'node:path';
 
 import {
-  CANONICAL_50_TOOLS, PLUGIN_ROOT, buildIsolatedEnv, createTempDir,
+  CANONICAL_51_TOOLS, PLUGIN_ROOT, buildIsolatedEnv, createTempDir,
   findOrgViewToggle, removeTempDir, runHookScript, waitFor,
 } from './lib/harness.mjs';
 import {
@@ -338,8 +338,8 @@ async function installationJourney(mode) {
     assert.deepEqual(await hook(host, target, 'SessionStart', { conversationId, invocationNum: 0 }), {});
     const descriptors = jsonFile(path.join(target, 'adapters', 'deepseek', 'tools-openai.json'));
     const names = descriptors.map((entry) => entry.function?.name);
-    assert.equal(names.length, 50);
-    assert.deepEqual([...names].sort(), [...CANONICAL_50_TOOLS].sort());
+    assert.equal(names.length, 51);
+    assert.deepEqual([...names].sort(), [...CANONICAL_51_TOOLS].sort());
     const bridge = await installedBridge(host, target, [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
       { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
@@ -348,7 +348,7 @@ async function installationJourney(mode) {
     ]);
     const tools = bridge.get(2)?.result?.tools;
     assert.ok(Array.isArray(tools));
-    assert.deepEqual(tools.map((t) => t.name), [...CANONICAL_50_TOOLS]);
+    assert.deepEqual(tools.map((t) => t.name), [...CANONICAL_51_TOOLS]);
     toolEnvelope(bridge.get(3));
     toolEnvelope(bridge.get(4));
     for (const descriptor of descriptors) {

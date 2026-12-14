@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Node handshake probe** — adds `peerpact_probe` plus `GET /v1/probe/status` and `POST /v1/probe`. Status codes are HTTP-style: `200` ok, `404` not paired/unknown peer, `408` timeout, and `5xx` peer error. Each end records an ops-log entry; probes never wake an agent.
+
 ### Changed
 
 - Transitioned project licensing from MIT to **PolyForm Strict License 1.0.0** (`LicenseRef-PolyForm-Strict-1.0.0`) effective from this revision forward across the workspace (`Cargo.toml` and all 7 workspace crates using `license-file = "LICENSE"`), root `LICENSE`, `NOTICE`, and `CONTRIBUTING.md`, `README.md`, and packaged Antigravity plugin assets (`plugin/LICENSE`, `plugin/NOTICE`).
@@ -41,4 +45,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Enforced `validate_publish_port` guardrail so external tunnels can never target `127.0.0.1:8787` (MCP/Control), `8788` (Peer TCP), or `127.0.0.1:8790` (Metrics).
 - Passed Cloudflare named-tunnel tokens via `TUNNEL_TOKEN` environment variable (never CLI argv), redacted tokens from logs/SQLite/status responses (`has_token: bool`), and verified `cloudflared` process identity before reaping stale PIDs.
-- Maintained closed contracts (`50` MCP tools, `12` `FrameKind`s, `12` `ErrorCode`s, `13` STRICT SQLite tables, `4`-field `plugin/plugin.json`), zero-`innerHTML` `PeerUI` DOM construction, `control.token` Node-only isolation, and `tos_guard` compliance.
+- Maintained closed contracts (`51` MCP tools, `12` `FrameKind`s, `12` `ErrorCode`s, `13` STRICT SQLite tables, `4`-field `plugin/plugin.json`), zero-`innerHTML` `PeerUI` DOM construction, `control.token` Node-only isolation, and `tos_guard` compliance.

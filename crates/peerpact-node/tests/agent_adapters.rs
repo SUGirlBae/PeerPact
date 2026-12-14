@@ -511,7 +511,7 @@ async fn loopback_http_tools_and_r2_r3_r4_round_trip() {
     assert_eq!(tools_resp.status(), reqwest::StatusCode::OK);
     let tools_json: Value = tools_resp.json().await.expect("parse /v1/tools JSON");
     let tools_arr = tools_json["tools"].as_array().expect("tools array");
-    assert_eq!(tools_arr.len(), 50);
+    assert_eq!(tools_arr.len(), 51);
     for (idx, spec) in TOOLS.iter().enumerate() {
         assert_eq!(tools_arr[idx]["name"].as_str(), Some(spec.name));
     }
@@ -683,7 +683,7 @@ fn mcp_stdio_round_trips_r2_r3_r4_tools_cleanly() {
 
     let list_resp: Value = serde_json::from_str(&lines[1]).expect("tools/list JSON");
     assert_eq!(list_resp["id"], 2);
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 50);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 51);
 
     let goal_payload = parse_tool_payload(&lines[2], 3);
     assert_eq!(goal_payload["ok"], true);

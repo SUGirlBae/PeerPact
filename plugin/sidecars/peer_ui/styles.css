@@ -1159,7 +1159,8 @@ button:disabled {
   background: var(--pp-card);
   box-shadow: 0 6px 24px rgb(0 0 0 / 18%);
 }
-#hot-reload-pill { padding: 3px 8px; border-color: currentColor; }
+#hot-reload-pill { padding: 3px 8px; border-color: currentColor; cursor: pointer; }
+#hot-reload-pill:hover { background: var(--pp-hover); }
 .org-node-head { flex-wrap: wrap; }
 
 .public-link-hero, .sessions-toolbar, .logs-filters {

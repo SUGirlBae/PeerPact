@@ -707,6 +707,24 @@
   {
     "type": "function",
     "function": {
+      "name": "peerpact_probe",
+      "description": "Check peer reachability without waking an agent. Returns HTTP-style status codes (200 OK, 404 not paired/unknown peer, 408 timeout, 5xx peer error) and writes an ops-log entry per probe.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "to": { "type": "string", "description": "Target peer fingerprint (omit for every pinned peer)" },
+          "project_id": { "type": "string", "description": "Limit to this project (omit for all matching projects; fallback: default)" },
+          "timeout_ms": { "type": "integer", "description": "Acknowledgement timeout in milliseconds (default 5000)" },
+          "args": { "type": "object", "description": "tool-specific extra arguments" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "peerpact_goal_create",
       "description": "Create a persistent goal and optionally dispatch it to paired peers",
       "parameters": {

@@ -189,6 +189,31 @@ pub enum PeerFrame {
         #[serde(default)]
         bytes_hex: String,
     },
+    /// A node-only reachability check that does not wake an agent.
+    Probe {
+        /// Project bound to the authenticated peer session.
+        project_id: String,
+        /// Correlation id chosen by the probing node.
+        probe_id: String,
+        /// Whether the recipient should return a single acknowledgment.
+        #[serde(default)]
+        reply_requested: bool,
+        /// Sender clock, milliseconds since the Unix epoch.
+        sent_at_ms: i64,
+    },
+    /// A node-only response to a reachability check.
+    ProbeAck {
+        /// Project of the original probe.
+        project_id: String,
+        /// Correlation id echoed from the original probe.
+        probe_id: String,
+        /// HTTP-style result code reported by the peer.
+        status: u16,
+        /// Human-readable explanation of the result.
+        detail: String,
+        /// Time the peer received the probe, milliseconds since the Unix epoch.
+        received_at_ms: i64,
+    },
     /// Ephemeral X25519 re-key announcement between pinned peers.
     Hello {
         /// Project the session belongs to.
@@ -300,6 +325,7 @@ impl PeerFrame {
                 FrameKind::Telemetry
             }
             Self::Blob { .. } | Self::GitSync { .. } => FrameKind::Chunk,
+            Self::Probe { .. } | Self::ProbeAck { .. } => FrameKind::Heartbeat,
             Self::Hello { .. } => FrameKind::Hello,
         }
     }
@@ -313,6 +339,8 @@ impl PeerFrame {
             | Self::Boost { project_id, .. }
             | Self::Telemetry { project_id, .. }
             | Self::Blob { project_id, .. }
+            | Self::Probe { project_id, .. }
+            | Self::ProbeAck { project_id, .. }
             | Self::Hello { project_id, .. }
             | Self::Goal { project_id, .. }
             | Self::GitSync { project_id, .. }

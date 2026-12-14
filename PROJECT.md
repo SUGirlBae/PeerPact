@@ -4,7 +4,7 @@
 
 PeerPact is a local-first, cross-machine E2EE collaboration system built on a 7-crate Rust backend (`crates/peerpact-{proto,crypto,store,transport,sync,relay,node}`), an Antigravity plugin (`plugin/`), a `sidecar_sdk` aux-pane UI (`plugin/sidecars/peer_ui/`), and 7 agent host adapters (`plugin/adapters/`).
 
-This initiative upgrades four tightly coordinated layers while preserving all PeerPact security/ToS invariants (`I1`–`I4`, `crates/peerpact-node/tests/tos_guard.rs`) and closed protocol/schema/manifest contracts (`50` MCP tools, `12` `ErrorCode`s, `12` `FrameKind`s, `13` STRICT SQLite tables, `4`-field `plugin/plugin.json`):
+This initiative upgrades four tightly coordinated layers while preserving all PeerPact security/ToS invariants (`I1`–`I4`, `crates/peerpact-node/tests/tos_guard.rs`) and closed protocol/schema/manifest contracts (`51` MCP tools, `12` `ErrorCode`s, `12` `FrameKind`s, `13` STRICT SQLite tables, `4`-field `plugin/plugin.json`):
 
 1. **Rust Backend (`crates/peerpact-node`)**:
    - **Member Tags**: Stored in `local_device` KV (`member_tags.<project_id>.<fp>`, `local_member_tags.<project_id>`, zero 13-table schema breakage), validated cleanly (`ns:val` / slug format), synchronized peer-to-peer via `PeerFrame::MemberTags` mapped to `FrameKind::Telemetry` (`PROTOCOL_VERSION = 1`), resolved in `@tag:<tag>` board mentions and workflow targeting, and surfaced via `peerpact_peer_list`, `peerpact_status`, `GET /v1/deck`, `GET /v1/graph`, and `POST /v1/members/tags`.
@@ -30,7 +30,7 @@ This initiative upgrades four tightly coordinated layers while preserving all Pe
 - `crates/peerpact-transport/` — `DirectTcpTransport`, `RelayHttpWsTransport`, `HeartbeatMonitor`, `CircuitBreaker`.
 - `crates/peerpact-sync/` — Cross-OS workspace manifest, conflict sidecars, `peerpact-env.toml` bootstrap.
 - `crates/peerpact-relay/` — Opaque ciphertext relay binary.
-- `crates/peerpact-node/` — `Node` state, `50` MCP tools (`mcp.rs`, `tools.rs`), loopback HTTP `127.0.0.1:8787` & `8790` (`server.rs`), `workflow.rs`, `events.rs`, `peer/{frame,sync,server,pairing,exchange,github}.rs`, and contract/ToS/E2E tests (`tests/`).
+- `crates/peerpact-node/` — `Node` state, `51` MCP tools (`mcp.rs`, `tools.rs`), loopback HTTP `127.0.0.1:8787` & `8790` (`server.rs`), `workflow.rs`, `events.rs`, `peer/{frame,sync,server,pairing,exchange,github}.rs`, and contract/ToS/E2E tests (`tests/`).
 - `plugin/` — Antigravity plugin root (`plugin.json` 4 keys, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/`, `scripts/`, `adapters/`, `sidecars/peer_ui/`).
 - `docs/` — Architecture, protocol, security specs (top-level `docs/` exempted from `tos_guard.rs`; `.agents/` is NOT exempted).
 - Verified native plugin target: [peerpact](file:///C:/Users/Administrator/.gemini/config/plugins/peerpact). WSL E2E uses explicitly configured target-cache binaries and isolated temporary data homes, not a live host binary deployment.
@@ -43,13 +43,13 @@ Every feature discovered in Step 0 Survey is assigned a milestone below:
 |---|---------|-------------|-----------|--------|
 | F1 | Member Tags Data Model & Persistence | Validated member tags (`ns:val`/slug, `<=16`) for self-node and peers persisted in `local_device` KV (zero SQLite 13-table breakage) | M1 | User Request, Survey `explorer_survey_1` |
 | F2 | Cross-Node Member Tag Sync | `PeerFrame::MemberTags` over `FrameKind::Telemetry` (`PROTOCOL_VERSION = 1`), sender-bound auth (`author_fp == fingerprint`), `EventQueue` push, session/hello sync | M1 | User Request, Survey `explorer_survey_1` |
-| F3 | `@tag:<tag>` Resolution & MCP Exposure | `@tag:<tag>` mention resolution in `board_post`, workflow peer filtering, enriched `peerpact_peer_list` / `peerpact_status` (preserving 50 `SPEC_NAMES` + `tools-openai.json` parity) | M1 | User Request, Survey `explorer_survey_1` & `spec_miner` |
+| F3 | `@tag:<tag>` Resolution & MCP Exposure | `@tag:<tag>` mention resolution in `board_post`, workflow peer filtering, enriched `peerpact_peer_list` / `peerpact_status` (preserving 51 `SPEC_NAMES` + `tools-openai.json` parity) | M1 | User Request, Survey `explorer_survey_1` & `spec_miner` |
 | F4 | Swarm-like Node Graph Backend | `GET /v1/graph`, additive `GET /v1/deck` (`local_node`, enriched `peers`, `board_messages` author/meta join, `channels`, `boost_sessions`, `telemetry_events`, `graph`), `POST /v1/members/tags`, bounded `FlowEvent` ring buffer, `Event.author_name` resolution | M1 | User Request, Survey `explorer_survey_1` & `explorer_survey_2` |
 | F5 | Authenticated Plugin MCP Transport | Fix `plugin/mcp_config.json` `401` failure against `peerpact-node serve` by routing via `mcp-stdio-bridge.mjs` (`control.token` Bearer injection) + test parity | M2 | Survey `explorer_survey_2` |
 | F6 | Antigravity Hook Lifecycle & `Stop` Fix | Parse Antigravity `stdin` JSON in `wait-event.mjs`; add `--stop` mode emitting valid `StopHookResult` (`decision`/`reason`) with unread race lock; scope `PreInvocation`/`SessionStart` per `conversationId` | M2 | Survey `explorer_survey_2` & `spec_miner` |
 | F7 | Fail-Open `PreToolUse` Lease Guard | Guard file-edit tool calls (`write_to_file`, `replace_file_content`, `multi_replace_file_content`) against active peer file leases via `/v1/deck` (fail-open on offline node) | M2 | Survey `explorer_survey_2` & `spec_miner` |
 | F8 | Cold-Start & Adapter Wakeup Upgrades | `@tag:<tag>` & `member.tags` wakeup routing in `coldstart-daemon.mjs`, plus worker-blindspot mitigation & CLI instruction framing in `agent-dispatch.mjs` | M2 | Survey `spec_miner` & `explorer_survey_2` |
-| F9 | Modular Core `peerpact` Skill & References | Refactor `plugin/skills/peerpact/SKILL.md` with progressive-disclosure `references/` (`tools-reference.md` all 50 tools, `workflows.md`, `security-and-tos.md`) & Vietnamese C5 conventions | M3 | User Request, Survey `spec_miner` & `explorer_survey_2` |
+| F9 | Modular Core `peerpact` Skill & References | Refactor `plugin/skills/peerpact/SKILL.md` with progressive-disclosure `references/` (`tools-reference.md` all 51 tools, `workflows.md`, `security-and-tos.md`) & Vietnamese C5 conventions | M3 | User Request, Survey `spec_miner` & `explorer_survey_2` |
 | F10 | PeerPact Teamwork Harness Skill | Create `plugin/skills/peerpact-teamwork/SKILL.md` adapting Gemini `/teamwork`: scoping template, 3-tier roles, disjoint `owned_paths`, `depends_on` DAG, 4 adversarial gates, integrity modes, anti-Goodhart rules | M3 | User Request, Survey `spec_miner` |
 | F11 | PeerPact Swarm Harness Skill | Create `plugin/skills/peerpact-swarm/SKILL.md` adapting Gemini `/swarm`: `@#channel`, `@role:`, `@tag:`, `#seq` pointers, `[done]`/`[stall]`, `monitor`/`narrator` playbooks, zero-idle wait/stop race discipline, quota handoff, worker blindspot mitigation | M3 | User Request, Survey `spec_miner` |
 | F12 | PeerPact Boost Harness Skill | Create `plugin/skills/peerpact-boost/SKILL.md` adapting Gemini `/boost`: `Orchestrator` -> `DeepCoder` / `DeepInvestigator` rubrics, `max_rounds <= 8` / `turn_budget <= 30`, `context_refs`, challenge-fix-verify rounds | M3 | User Request, Survey `spec_miner` |
@@ -76,7 +76,7 @@ Every feature discovered in Step 0 Survey is assigned a milestone below:
 
 ### 1. Closed Contract & ToS Guardrails (ALL Milestones)
 - **ToS Invariants**: `crates/peerpact-node/tests/tos_guard.rs:25-35` scans all repo files (INCLUDING `.agents/**`) except top-level `docs/`, `target/`, `scratch/`, `.git/`, `node_modules/`, `.peerpact/`. NEVER write any of the 9 literal forbidden patterns anywhere in source, plugin, or `.agents/`.
-- **Closed Counts**: Keep `50` `peerpact_*` MCP tools in `SPEC_NAMES` order (`mcp.rs` <-> `plugin/adapters/deepseek/tools-openai.json`), `12` `ErrorCode`s, `12` `FrameKind`s (`PROTOCOL_VERSION = 1`), `13` `STRICT` SQLite tables (`schema.sql`), and exact `4` fields in `plugin/plugin.json` (`author`, `homepage`, `name`, `repository`).
+- **Closed Counts**: Keep `51` `peerpact_*` MCP tools in `SPEC_NAMES` order (`mcp.rs` <-> `plugin/adapters/deepseek/tools-openai.json`), `12` `ErrorCode`s, `12` `FrameKind`s (`PROTOCOL_VERSION = 1`), `13` `STRICT` SQLite tables (`schema.sql`), and exact `4` fields in `plugin/plugin.json` (`author`, `homepage`, `name`, `repository`).
 - **Rust Lints**: `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` on library crates, Clippy denials (`unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro`, `let_underscore_must_use`).
 
 ### 2. M1 ↔ M2 / M4 — Member Tags & Graph Contracts (`127.0.0.1:8787` + MCP)

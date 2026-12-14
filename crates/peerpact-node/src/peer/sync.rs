@@ -4,7 +4,8 @@
 //! hands it to the node, which seals it and enqueues it. Inbound, an opened frame
 //! becomes rows in `messages`, `tasks`, `boost_sessions`, `telemetry_events` or
 //! `artifact_blobs`, and then an [`Event`] on the queue so a waiting
-//! `peerpact_wait` returns immediately instead of after its timeout.
+//! `peerpact_wait` returns immediately instead of after its timeout. Node-only
+//! probes and their acknowledgments go to the ops log, never the event queue.
 //!
 //! The ordering matters and is not incidental: the row is written *before* the
 //! event is pushed. A host that wakes on the event and reads the board must find
@@ -18,6 +19,7 @@ use peerpact_proto::ErrorCode;
 use peerpact_store::{AuditResult, NewMessage};
 
 use crate::events::Event;
+use crate::ops_log::{NewOpsLogEntry, OpsLogLevel, OpsSubsystem};
 use crate::peer::frame::{BoardAttachment, BoardMarker, PeerFrame};
 use crate::tools::Node;
 
@@ -103,6 +105,25 @@ pub(crate) async fn apply_with_prev_hello(
     apply_with_prev_hello_locked(node, author_fp, body, opened_via_prev_id, None).await
 }
 
+async fn log_inbound_probe(node: &Node, level: OpsLogLevel, message: String) {
+    let result = match node.ops_logger().await {
+        Ok(logger) => {
+            logger
+                .log(NewOpsLogEntry {
+                    subsystem: OpsSubsystem::Probe,
+                    level,
+                    message,
+                    latency_ms: None,
+                })
+                .await
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = result {
+        tracing::warn!(error = %err, "failed to log inbound probe traffic");
+    }
+}
+
 pub(crate) async fn apply_with_prev_hello_locked(
     node: &Node,
     author_fp: &str,
@@ -111,6 +132,61 @@ pub(crate) async fn apply_with_prev_hello_locked(
     enqueue_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
 ) -> Result<InboundOutcome, ErrorCode> {
     match body {
+        PeerFrame::Probe {
+            project_id,
+            probe_id,
+            reply_requested,
+            ..
+        } => {
+            let received_at_ms = peerpact_store::now_ms();
+            log_inbound_probe(
+                node,
+                OpsLogLevel::Info,
+                format!("probe received from {author_fp} probe_id={probe_id}"),
+            )
+            .await;
+            if *reply_requested {
+                let ack = PeerFrame::ProbeAck {
+                    project_id: project_id.clone(),
+                    probe_id: probe_id.clone(),
+                    status: 200,
+                    detail: "received".into(),
+                    received_at_ms,
+                };
+                // TCP and relay handlers flush after apply. Flushing inline could
+                // re-enter the outbox flush lock during simultaneous probes.
+                if let Some(guard) = enqueue_guard {
+                    node.enqueue_frame_to_locked(guard, project_id, author_fp, &ack)
+                        .await?;
+                } else {
+                    node.enqueue_frame_to(project_id, author_fp, &ack).await?;
+                }
+            }
+            Ok(InboundOutcome::ignored("probe received"))
+        }
+        PeerFrame::ProbeAck {
+            project_id,
+            probe_id,
+            status,
+            detail,
+            ..
+        } => {
+            // The requester logs a matched ack with its measured latency.
+            if !node.complete_probe(project_id, author_fp, probe_id, *status, detail) {
+                let level = match status {
+                    200..=299 => OpsLogLevel::Info,
+                    500..=599 => OpsLogLevel::Error,
+                    _ => OpsLogLevel::Warn,
+                };
+                log_inbound_probe(
+                    node,
+                    level,
+                    format!("probe ack from {author_fp} probe_id={probe_id} status={status} detail={detail}"),
+                )
+                .await;
+            }
+            Ok(InboundOutcome::ignored("probe ack received"))
+        }
         PeerFrame::Board {
             project_id,
             channel,
@@ -2396,6 +2472,63 @@ mod tests {
         (node, dir)
     }
 
+    #[tokio::test]
+    async fn probe_frames_log_without_waking_agents_or_triggering_reply_loops() {
+        use crate::ops_log::OpsLogFilter;
+
+        let (node, _dir) = test_node().await;
+        let probe = PeerFrame::decode(
+            br#"{"type":"probe","project_id":"p","probe_id":"id","sent_at_ms":1}"#,
+        )
+        .unwrap();
+        assert_eq!(probe.project_id(), "p");
+        assert_eq!(probe.kind(), peerpact_proto::FrameKind::Heartbeat);
+        let received = apply(&node, "peer", &probe).await.unwrap();
+        assert_eq!(received.written, 0);
+        assert!(received.event.is_none());
+        let levels = [
+            (200, OpsLogLevel::Info),
+            (408, OpsLogLevel::Warn),
+            (503, OpsLogLevel::Error),
+        ];
+        for (status, _) in levels {
+            let ack = PeerFrame::ProbeAck {
+                project_id: "p".into(),
+                probe_id: "id".into(),
+                status,
+                detail: "test".into(),
+                received_at_ms: 2,
+            };
+            assert_eq!(ack.project_id(), "p");
+            assert_eq!(ack.kind(), peerpact_proto::FrameKind::Heartbeat);
+            let outcome = apply(&node, "peer", &ack).await.unwrap();
+            assert_eq!(outcome.written, 0);
+            assert!(outcome.event.is_none());
+        }
+        assert!(node.events.is_empty());
+        assert_eq!(node.store.pending_count().await.unwrap(), 0);
+        let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(messages, 0);
+        let logger = node.ops_logger().await.unwrap();
+        let rows = logger.recent(&OpsLogFilter {
+            subsystem: Some("probe".parse().unwrap()),
+            ..OpsLogFilter::default()
+        });
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3].level, OpsLogLevel::Info);
+        assert_eq!(rows[3].message, "probe received from peer probe_id=id");
+        for (row, (status, level)) in rows.iter().zip(levels.into_iter().rev()) {
+            assert_eq!(row.level, level);
+            assert_eq!(
+                row.message,
+                format!("probe ack from peer probe_id=id status={status} detail=test")
+            );
+        }
+    }
+
     async fn review_seed_task(
         node: &Node,
         id: &str,
@@ -2845,9 +2978,13 @@ mod tests {
         assert_eq!(node.events.pending(e_b.seq).len(), 2);
     }
 
-    #[tokio::test]
-    async fn hello_v2_rekeys_ephemerally_persists_snapshot_and_avoids_reply_loop() {
-        use crate::peer::frame::SealedFrame;
+    async fn paired_relay_nodes() -> (
+        peerpact_relay::Relay,
+        Node,
+        Node,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
         use crate::peer::server::{FrameSink, InProcessRelaySink};
         use peerpact_crypto::Identity;
         use peerpact_relay::Relay;
@@ -2918,6 +3055,82 @@ mod tests {
             )
             .await;
         assert!(crate::mcp::is_ok(&imp_b), "{imp_b}");
+        (relay, node_a, node_b, dir_a, dir_b)
+    }
+
+    #[tokio::test]
+    async fn probe_roundtrip_completes_waiter_without_agent_events() {
+        use crate::ops_log::OpsLogFilter;
+        use crate::peer::frame::SealedFrame;
+        use serde_json::json;
+
+        let (relay, node_a, node_b, _dir_a, _dir_b) = paired_relay_nodes().await;
+        let mut activity = relay.subscribe();
+        let args = json!({"project_id": "p-hello", "to": node_b.device_fp});
+        let deliver = async {
+            // Drive the same post-apply flush as the relay server, one frame each way.
+            for node in [&node_b, &node_a] {
+                let (project_id, to) = activity.recv().await.unwrap();
+                assert_eq!(project_id, "p-hello");
+                assert_eq!(to, node.device_fp);
+                let frames = relay.drain_in(&project_id, &to).unwrap();
+                assert_eq!(frames.len(), 1);
+                let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).unwrap();
+                assert_eq!(sealed.header.kind, peerpact_proto::FrameKind::Heartbeat);
+                let outcome = node.handle_inbound_frame(&sealed).await.unwrap();
+                assert!(outcome.event.is_none());
+                assert_eq!(outcome.written, 0);
+                relay
+                    .ack_in(&project_id, &to, frames[0].delivery_seq)
+                    .unwrap();
+                node.flush_outbox().await;
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(node_a.call("peerpact_probe", &args), deliver)
+        })
+        .await
+        .expect("probe and reply should not deadlock");
+        let probe = &result["data"]["probes"][0];
+        assert_eq!(probe["status"], 200, "{result}");
+        assert_eq!(probe["detail"], "received");
+        let saved = node_a
+            .store
+            .get_local(&format!("probe.last.{}", node_b.device_fp))
+            .await
+            .unwrap()
+            .expect("probe result persisted");
+        let last: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(last["status"], 200);
+        assert_eq!(last["detail"], "received");
+        for node in [&node_a, &node_b] {
+            assert!(node.events.is_empty());
+            assert!(relay
+                .drain_in("p-hello", &node.device_fp)
+                .unwrap()
+                .is_empty());
+            let rows = node.ops_logger().await.unwrap().recent(&OpsLogFilter {
+                subsystem: Some(OpsSubsystem::Probe),
+                ..OpsLogFilter::default()
+            });
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].level, OpsLogLevel::Info);
+            assert!(rows[0]
+                .message
+                .contains(probe["probe_id"].as_str().unwrap()));
+        }
+        let unknown = node_a
+            .call("peerpact_probe", &json!({"to": "ff".repeat(32)}))
+            .await;
+        assert_eq!(unknown["data"]["probes"][0]["status"], 404, "{unknown}");
+        assert!(node_a.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hello_v2_rekeys_ephemerally_persists_snapshot_and_avoids_reply_loop() {
+        use crate::peer::frame::SealedFrame;
+
+        let (relay, node_a, node_b, _dir_a, _dir_b) = paired_relay_nodes().await;
 
         // 1. Tampered signature on Hello must fail with HashMismatch.
         let bad_hello = PeerFrame::Hello {

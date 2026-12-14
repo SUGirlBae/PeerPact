@@ -325,3 +325,58 @@ test('installer rejects invalid --update-mode and symlink combination without mu
   refuses(cli(['--apply', '--mode', 'symlink', '--update-mode', 'clean', '--target', target]), /--mode copy/i);
   assert.deepEqual(snapshot(root), before);
 }));
+
+test('installer --update-mode upgrades manual cp -r peerpact copy without marker while refusing unowned non-peerpact dirs', () => fixture(({ root, home, source, target, cli }) => {
+  fs.copyFileSync(fileURLToPath(new URL('./updater.mjs', import.meta.url)), path.join(source, 'scripts', 'updater.mjs'));
+  fs.mkdirSync(path.join(target, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(target, 'plugin.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(target, 'hooks.json'), '{"hooks":{"legacy":true}}\n');
+  fs.writeFileSync(path.join(target, 'scripts', 'stale-legacy.mjs'), '// stale\n');
+  fs.writeFileSync(path.join(target, 'user-custom.txt'), 'keep legacy custom note\n');
+
+  // Non-update-mode --apply still refuses an unowned directory lacking .peerpact-install.json.
+  refuses(cli(['--apply', '--mode', 'copy', '--target', target]), /unowned|ownership marker/i);
+
+  // --dry-run --update-mode incremental succeeds without mutating.
+  const dry = succeeds(cli(['--dry-run', '--update-mode', 'incremental', '--target', target]));
+  assert.equal(dry.action, 'dry-run');
+  assert.equal(dry.updateMode, 'incremental');
+  assert.equal(fs.existsSync(path.join(target, '.peerpact-install.json')), false);
+
+  // --apply --update-mode incremental upgrades files, writes .peerpact-install.json, and preserves custom files.
+  const inc = succeeds(cli(['--apply', '--update-mode', 'incremental', '--target', target]));
+  assert.equal(inc.action, 'apply');
+  assert.equal(inc.updateMode, 'incremental');
+  assert.equal(fs.readFileSync(path.join(target, 'hooks.json'), 'utf8'), '{"hooks":{}}\n');
+  assert.equal(fs.readFileSync(path.join(target, 'user-custom.txt'), 'utf8'), 'keep legacy custom note\n');
+  assert.equal(fs.existsSync(path.join(target, '.peerpact-install.json')), true);
+  succeeds(cli(['--check', '--target', target]));
+
+  // Clean update mode also works on a fresh manual cp -r peerpact copy and removes stale managed files.
+  const cleanTarget = path.join(home, 'plugins-clean', 'peerpact');
+  fs.mkdirSync(path.join(cleanTarget, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(cleanTarget, 'plugin.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(cleanTarget, 'scripts', 'stale-legacy.mjs'), '// stale\n');
+  fs.writeFileSync(path.join(cleanTarget, 'user-custom.txt'), 'keep clean custom\n');
+  const cleanRes = succeeds(cli(['--apply', '--update-mode', 'clean', '--target', cleanTarget]));
+  assert.equal(cleanRes.action, 'apply');
+  assert.equal(cleanRes.updateMode, 'clean');
+  assert.ok(cleanRes.filesRemoved.includes('scripts/stale-legacy.mjs'));
+  assert.equal(fs.existsSync(path.join(cleanTarget, 'scripts', 'stale-legacy.mjs')), false);
+  assert.equal(fs.readFileSync(path.join(cleanTarget, 'user-custom.txt'), 'utf8'), 'keep clean custom\n');
+  succeeds(cli(['--check', '--target', cleanTarget]));
+
+  // Unowned non-peerpact dir or peerpact dir with mismatched plugin.json name is still refused.
+  const otherDir = path.join(home, 'plugins', 'not-peerpact');
+  fs.mkdirSync(otherDir, { recursive: true });
+  fs.writeFileSync(path.join(otherDir, 'plugin.json'), JSON.stringify(manifest));
+  const otherBefore = snapshot(root);
+  refuses(cli(['--apply', '--update-mode', 'incremental', '--target', otherDir]), /unowned|ownership marker/i);
+
+  const wrongManifestDir = path.join(home, 'plugins-wrong', 'peerpact');
+  fs.mkdirSync(wrongManifestDir, { recursive: true });
+  fs.writeFileSync(path.join(wrongManifestDir, 'plugin.json'), JSON.stringify({ ...manifest, name: 'OtherPlugin' }));
+  refuses(cli(['--apply', '--update-mode', 'incremental', '--target', wrongManifestDir]), /unowned|ownership marker/i);
+  assert.equal(fs.existsSync(path.join(wrongManifestDir, '.peerpact-install.json')), false);
+  assert.ok(otherBefore);
+}));

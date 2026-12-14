@@ -75,7 +75,7 @@ The source [installer](file:///D:/AI-Community/plugin/scripts/install-antigravit
 
 ## Protected boundaries and next delivery actions
 
-Protected paths remain unchanged versus both `53bb7c09` and `3db538ee`: [proto crate](file:///D:/AI-Community/crates/peerpact-proto), [store crate](file:///D:/AI-Community/crates/peerpact-store), [plugin manifest](file:///D:/AI-Community/plugin/plugin.json). Closed counts remain 50 tools, 12 error codes, 12 frame kinds, protocol v1, 13 STRICT tables, four manifest keys.
+Protected paths remain unchanged versus both `53bb7c09` and `3db538ee`: [proto crate](file:///D:/AI-Community/crates/peerpact-proto), [store crate](file:///D:/AI-Community/crates/peerpact-store), [plugin manifest](file:///D:/AI-Community/plugin/plugin.json). Closed counts remain 51 tools, 12 error codes, 12 frame kinds, protocol v1, 13 STRICT tables, four manifest keys.
 
 Protected refs: `main=942b79eb3678474a358de2b4756d7f2a37ca035c`, `backup/local-aicomm-v2-2026-12-11=38b6374d2bbeb748dfbcc96fb20ad668835e2e1e`; other worktree HEAD `3d29095116e68dbb44fd92a619ed32cfaeed2ded`.
 

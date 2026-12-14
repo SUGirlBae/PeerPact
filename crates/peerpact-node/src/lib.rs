@@ -3,7 +3,7 @@
 //! The binary in `main.rs` is a thin shell around this crate so that everything
 //! the node does is reachable from a test without spawning a process:
 //!
-//! * [`mcp`] — the declared tool surface, exactly 50 `peerpact_*` tools.
+//! * [`mcp`] — the declared tool surface, exactly 51 `peerpact_*` tools.
 //! * [`tools`] — their behaviour, over a [`peerpact_store::Store`].
 //! * [`workflow`] — autonomous `teamwork` / `swarm` / `boost` goal coordination.
 //! * [`git_collab`] — safe local Git operations and patch synchronization.
@@ -55,10 +55,11 @@ pub use blob::BlobStore;
 pub use egress_guard::{inspect_and_redact, EgressMode, EgressOutcome, EgressViolation};
 pub use events::{Event, EventQueue, EVENT_QUEUE_CAPACITY};
 pub use git_collab::{
-    apply_inbound_git_sync, git_branch, git_commit, git_diff, git_status, git_sync,
-    GitBranchAction, GitBranchOpts, GitBranchResult, GitCommitOpts, GitCommitResult, GitDiff,
-    GitDiffOpts, GitStatus, GitSyncApplyResult, GitSyncMode, GitSyncOpts, GitSyncResult,
-    InboundGitSync,
+    apply_inbound_git_sync, git_branch, git_commit, git_diff, git_harness_create_worktree,
+    git_harness_list_worktrees, git_harness_review_or_integrate, git_status, git_sync,
+    validate_harness_worktree_path, GitBranchAction, GitBranchOpts, GitBranchResult, GitCommitOpts,
+    GitCommitResult, GitDiff, GitDiffOpts, GitHarnessIntegrateResult, GitHarnessWorktreeInfo,
+    GitStatus, GitSyncApplyResult, GitSyncMode, GitSyncOpts, GitSyncResult, InboundGitSync,
 };
 pub use graph::{
     build_graph_snapshot, load_deck_and_graph, DeckSnapshot, FlowEvent, GraphChannelGroup,
@@ -101,7 +102,9 @@ pub use tunnel::{
     DEFAULT_TUNNEL_INGRESS_PORT,
 };
 pub use version_check::{
-    is_newer_version, parse_changelog, parse_semver, ChangelogRelease, ChangelogSection,
+    fetch_remote_manifest_with_endpoints, is_newer_version, parse_changelog, parse_semver,
+    parse_workspace_package_version, ApplyStagedOutcome, ChangelogRelease, ChangelogSection,
+    PendingUpdate, PendingUpdateState, UpdateCoordinator, UpdateEndpoints, UpdateSnapshot,
     VersionCheckReport, VersionChecker, CURRENT_VERSION,
 };
 pub use workflow::{

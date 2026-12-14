@@ -558,6 +558,24 @@ export function createNodeClient(options = {}) {
       return requestJson('GET', '/v1/tunnel/status');
     },
 
+    /** Fetch persisted node probe status from `GET /v1/probe/status`. */
+    probeStatus() {
+      return requestJson('GET', '/v1/probe/status');
+    },
+
+    /** Send a diagnostic probe through `POST /v1/probe`. */
+    probe(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const to = nonEmptyString(params?.to);
+      const timeoutMs = Number(params?.timeout_ms);
+      const body = {};
+      if (to) body.to = to;
+      if (Number.isInteger(timeoutMs) && timeoutMs > 0) body.timeout_ms = timeoutMs;
+      const projectId = nonEmptyString(params?.project_id);
+      if (projectId) body.project_id = projectId;
+      return requestJson('POST', '/v1/probe', body);
+    },
+
     /**
      * Enable Cloudflare Tunnel via `POST /v1/tunnel/enable`.
      *

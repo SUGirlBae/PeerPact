@@ -402,6 +402,140 @@ impl Node {
         Ok(profile)
     }
 
+    /// Validate and persist the local node's `@role(Agent)` callsign inside
+    /// `LOCAL_NODE_PROFILE_KEY`, broadcasting `PeerFrame::NodeProfile` when
+    /// `ai_model` is already configured (since wire `NodeProfile` validation
+    /// requires a non-empty `ai_model`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::ConsentRequired`] on malformed or secret-leaking
+    /// callsigns, or [`ErrorCode::RateLimited`] / [`ErrorCode::HashMismatch`] on
+    /// storage failures.
+    pub async fn update_role_callsign(
+        &self,
+        raw_callsign: &str,
+    ) -> Result<NodeProfile, ProtoError> {
+        let parsed = crate::mesh::RoleCallsign::parse(raw_callsign)
+            .map_err(|code| ProtoError::new(code, "role_callsign must match @role(Agent)"))?;
+        let callsign_str = validate_single_field("role_callsign", &parsed.to_string())?;
+
+        let mut conn = self
+            .store
+            .pool()
+            .acquire()
+            .await
+            .map_err(|e| store_to_proto(StoreError::Sqlx(e)))?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| store_to_proto(StoreError::Sqlx(e)))?;
+
+        let tx_res: Result<NodeProfile, ProtoError> = async {
+            let existing_raw: Option<String> =
+                sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                    .bind(LOCAL_NODE_PROFILE_KEY)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(|e| store_to_proto(StoreError::Sqlx(e)))?;
+            let previous = existing_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<NodeProfile>(raw).ok())
+                .or_else(|| env_default_profile(&self.device_fp));
+            let prev_ts = previous.as_ref().map_or(0, |profile| profile.updated_at_ms);
+            let updated_at_ms = peerpact_store::now_ms()
+                .max(prev_ts.saturating_add(1))
+                .max(1);
+            let mut profile = previous.unwrap_or_else(|| NodeProfile {
+                fingerprint: self.device_fp.clone(),
+                ai_model: String::new(),
+                ai_provider: None,
+                adapter: None,
+                updated_at_ms,
+                proto_caps: default_proto_caps(),
+                role_callsign: None,
+                mesh_vouchers: Vec::new(),
+                session_capsule: None,
+            });
+            profile.fingerprint.clone_from(&self.device_fp);
+            profile.updated_at_ms = updated_at_ms;
+            if profile.proto_caps.is_empty() {
+                profile.proto_caps = default_proto_caps();
+            }
+            profile.role_callsign = Some(callsign_str);
+
+            let encoded = serde_json::to_string(&profile)
+                .map_err(|e| ProtoError::new(ErrorCode::HashMismatch, e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO local_device (k, v) VALUES (?, ?)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            )
+            .bind(LOCAL_NODE_PROFILE_KEY)
+            .bind(&encoded)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| store_to_proto(StoreError::Sqlx(e)))?;
+            Ok(profile)
+        }
+        .await;
+
+        let profile = match tx_res {
+            Ok(profile) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| store_to_proto(StoreError::Sqlx(e)))?;
+                profile
+            }
+            Err(err) => {
+                let _rb = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(err);
+            }
+        };
+
+        let detail = serde_json::to_string(&profile).unwrap_or_default();
+        let _audit = self
+            .store
+            .audit(
+                "user",
+                "node.role_callsign_update",
+                Some(&self.device_fp),
+                AuditResult::Ok,
+                Some(&detail),
+            )
+            .await;
+
+        // Wire `PeerFrame::NodeProfile` validation (`peer::sync::apply_node_profile`)
+        // requires non-empty `ai_model`; local persistence always succeeds even
+        // when `ai_model` is not yet configured.
+        if !self.kill_switch.is_engaged() && !profile.ai_model.trim().is_empty() {
+            let targets = self.established_sessions_summary();
+            let mut any_queued = false;
+            for (peer_fp, project_id) in targets {
+                let frame = PeerFrame::NodeProfile {
+                    project_id: project_id.clone(),
+                    fingerprint: self.device_fp.clone(),
+                    ai_model: profile.ai_model.clone(),
+                    ai_provider: profile.ai_provider.clone(),
+                    adapter: profile.adapter.clone(),
+                    updated_at_ms: profile.updated_at_ms,
+                    proto_caps: profile.proto_caps.clone(),
+                    role_callsign: profile.role_callsign.clone(),
+                    mesh_vouchers: profile.mesh_vouchers.clone(),
+                    session_capsule: profile.session_capsule.clone(),
+                };
+                if let Ok(true) = self.enqueue_frame_to(&project_id, &peer_fp, &frame).await {
+                    any_queued = true;
+                }
+            }
+            if any_queued {
+                let _flushed = self.flush_outbox().await;
+            }
+        }
+
+        Ok(profile)
+    }
+
     pub(crate) async fn enqueue_local_node_profile_to_locked(
         &self,
         enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,

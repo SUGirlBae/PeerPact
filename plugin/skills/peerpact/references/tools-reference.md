@@ -5,7 +5,7 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 ## 1. Calling Conventions & Closed Contract Counts
 
 - **Closed Surface Counts (`mcp_contract.rs`, `agent_adapters.rs`):**
-  - **50** `peerpact_*` MCP tools in exact `SPEC_NAMES` order (`6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 4 + 4 + 5 + 2`), mirrored 1:1 in `plugin/adapters/deepseek/tools-openai.json`.
+  - **51** `peerpact_*` MCP tools in exact `SPEC_NAMES` order (`6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2`), mirrored 1:1 in `plugin/adapters/deepseek/tools-openai.json`.
   - **12** `ErrorCode` variants, **12** `FrameKind` variants (`PROTOCOL_VERSION = 1`), **8** `TelemetryKind` variants, **13** `STRICT` SQLite tables (`schema.sql`), **4**-field `plugin/plugin.json` (`author`, `homepage`, `name`, `repository`).
 - **Argument Passing:** Pass **top-level JSON parameters** as canonical. While `Node::call` checks `required` arguments in both top-level fields and nested `args: { ... }`, three handlers bypass `*_arg` helpers and read top-level fields only — **silently ignoring nested `args: { ... }`**: `peerpact_kill_switch` (`engage`, defaults to `true` so nested `{"args":{"engage":false}}` fails to release), `peerpact_task_propose` (`owned_paths`, `acceptance` silently drop to `[]`), and `peerpact_telemetry_report` (`detail` silently drops to `""`). Missing required arguments fail with `error.code = "consent_required"`.
 - **Response Envelope:**
@@ -15,7 +15,7 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 
 ---
 
-## 2. All 50 `peerpact_*` MCP Tools (`SPEC_NAMES` Order)
+## 2. All 51 `peerpact_*` MCP Tools (`SPEC_NAMES` Order)
 
 ### Group 1 — Lifecycle & Pairing (6 tools)
 
@@ -92,7 +92,7 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 | 34 | `peerpact_env_doctor` | — | `project_id?: string` (`"default"`) | Allowed | `DoctorReport` (`project_id`, `overall: "ready"\|"mismatch"`, `os_arch`, `os_family`, `tools`, `packages_missing`, `packages_unverified`, `verify`, `plan`, `plan_sha256`, `plan_steps`, `consent_required`, `manifest_source`, `warnings`, `note`) |
 | 35 | `peerpact_env_bootstrap` | `plan_sha256`, `consent_token` | `project_id?: string` (`"default"`) | Blocked | `BootstrapOutcome` (`status: "ready"\|"mismatch"`, `ready: bool`, `telemetry`, `plan_sha256`, `steps`, `verify`, `failed_step`, `failed_verify`) |
 
-### Group 9 — Operations (4 tools)
+### Group 9 — Operations (5 tools)
 
 | # | Tool Name | Required Args | Optional Args (Type & Default) | Kill-Switch | Key Return Fields (`data`) |
 |---:|---|---|---|---|---|
@@ -100,32 +100,34 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 | 37 | `peerpact_diagnostics` | — | — | Allowed | `health`, `killed`, `queue_depth`, `dropped_events`, `blobs`, `peers_online`, `transport`, `transport_state`, `transport_history`, `telemetry`, `telemetry_count`, `env_doctor`, `pending_plans`, `limits` |
 | 38 | `peerpact_audit_tail` | — | `limit?: integer` (`1..1000`, default `50`) | Allowed | `entries: [{ entry_id, actor, action, target, result, detail, created_at }]` |
 | 39 | `peerpact_kill_switch` | — | `engage?: boolean` (`true`) | Allowed | `killed: bool` |
+| 40 | `peerpact_probe` | — | `to?: string`, `project_id?: string`, `timeout_ms?: integer` (`5000`) | Allowed | `project_id`, `probes: [{ project_id, to, probe_id, status, detail, latency_ms }]` — HTTP-style `200` ok, `404` not paired/unknown peer, `408` timeout, `5xx` peer error; writes ops-log entries on both ends and never wakes an agent. |
+| 40 | `peerpact_probe` | — | `to?: string`, `project_id?: string`, `timeout_ms?: integer` (`5000`) | Allowed | `project_id`, `probes: [{ project_id, to, probe_id, status, detail, latency_ms }]` — status is HTTP-style: `200` ack ok, `404` not paired/unknown peer, `408` timeout, `403` revoked, `429` rate-limited, `409` hash mismatch, `503` killed. Writes one ops-log row per probe (`probe` subsystem) and never enqueues an Event, so no agent is woken. |
 
 ### Group 10 — Autonomous Goals & Workflows (4 tools)
 
 | # | Tool Name | Required Args | Optional Args (Type & Default) | Kill-Switch | Key Return Fields (`data`) |
 |---:|---|---|---|---|---|
-| 40 | `peerpact_goal_create` | `title` | `project_id?: string` (`"default"`), `description?: string`, `workflow_mode?: string` (`"teamwork"` \| `"swarm"` \| `"boost"`), `parent_goal_id?: string`, `subtasks?: object[]`, `assigned_to?: string`, `dispatch?: boolean` (`false`) | **Blocked** *(unconditional in `workflow::goal_create`, even if `dispatch: false`)* | `GoalRecord`: `goal_id`, `project_id`, `parent_goal_id`, `workflow_mode`, `title`, `description`, `subtasks`, `state: "open"`, `assigned_to`, `author_fp`, `workflow_id`, `created_at`, `updated_at` |
-| 41 | `peerpact_goal_list` | — | `project_id?: string`, `state?: string` | Allowed | `goals: GoalRecord[]`, `count` |
-| 42 | `peerpact_workflow_run` | `mode`, `goal` | `project_id?: string` (`"default"`), `peers?: string[]`, `owned_paths?: string[]`, `subtasks?: object[]`, `max_rounds?: integer` (`1..8`, default `4`), `turn_budget?: integer` (`1..30`, default `12`), `channel?: string` (`"general"`) | Blocked | `WorkflowStatus`: `workflow_id`, `project_id`, `mode`, `goal_id`, `goal_title`, `state`, `peers`, `channel`, `subtasks`, `leases`, `boost`, `done_markers`, `stall_markers`, `created_at`, `updated_at` |
-| 43 | `peerpact_workflow_status` | `workflow_id` | `project_id?: string` | Allowed | `WorkflowStatus` *(coordinator-local only: reads `workflow.<workflow_id>` in the **initiating coordinator's local KV only** and runs `reconcile_workflow`; calling it on any remote worker, monitor, or auditor peer returns `not_paired`, so remote peers must use `peerpact_goal_list` (`subtasks[].assigned_to`, `state`), `GET /v1/deck` (`tasks[].assignee_fp`), and `peerpact_board_read`. Note `WorkflowStatus.subtasks[]` exposes `assigned_to`, NOT `assignee_fp`)* |
+| 41 | `peerpact_goal_create` | `title` | `project_id?: string` (`"default"`), `description?: string`, `workflow_mode?: string` (`"teamwork"` \| `"swarm"` \| `"boost"`), `parent_goal_id?: string`, `subtasks?: object[]`, `assigned_to?: string`, `dispatch?: boolean` (`false`) | **Blocked** *(unconditional in `workflow::goal_create`, even if `dispatch: false`)* | `GoalRecord`: `goal_id`, `project_id`, `parent_goal_id`, `workflow_mode`, `title`, `description`, `subtasks`, `state: "open"`, `assigned_to`, `author_fp`, `workflow_id`, `created_at`, `updated_at` |
+| 42 | `peerpact_goal_list` | — | `project_id?: string`, `state?: string` | Allowed | `goals: GoalRecord[]`, `count` |
+| 43 | `peerpact_workflow_run` | `mode`, `goal` | `project_id?: string` (`"default"`), `peers?: string[]`, `owned_paths?: string[]`, `subtasks?: object[]`, `max_rounds?: integer` (`1..8`, default `4`), `turn_budget?: integer` (`1..30`, default `12`), `channel?: string` (`"general"`) | Blocked | `WorkflowStatus`: `workflow_id`, `project_id`, `mode`, `goal_id`, `goal_title`, `state`, `peers`, `channel`, `subtasks`, `leases`, `boost`, `done_markers`, `stall_markers`, `created_at`, `updated_at` |
+| 44 | `peerpact_workflow_status` | `workflow_id` | `project_id?: string` | Allowed | `WorkflowStatus` *(coordinator-local only: reads `workflow.<workflow_id>` in the **initiating coordinator's local KV only** and runs `reconcile_workflow`; calling it on any remote worker, monitor, or auditor peer returns `not_paired`, so remote peers must use `peerpact_goal_list` (`subtasks[].assigned_to`, `state`), `GET /v1/deck` (`tasks[].assignee_fp`), and `peerpact_board_read`. Note `WorkflowStatus.subtasks[]` exposes `assigned_to`, NOT `assignee_fp`)* |
 
 ### Group 11 — Local Git Collaboration (5 tools)
 
 | # | Tool Name | Required Args | Optional Args (Type & Default) | Kill-Switch | Key Return Fields (`data`) |
 |---:|---|---|---|---|---|
-| 44 | `peerpact_git_status` | — | `project_id?: string` | Allowed | `is_repo`, `branch`, `head_oid`, `ahead`, `behind`, `staged`, `unstaged`, `untracked` |
-| 45 | `peerpact_git_diff` | — | `staged?: boolean` (`false`), `base_ref?: string`, `head_ref?: string`, `paths?: string[]`, `max_bytes?: integer` (default `262_144`, max `1_048_576`) | Allowed | `diff`, `truncated`, `total_bytes` |
-| 46 | `peerpact_git_branch` | `action` (`"list"`\|`"create"`\|`"switch"`\|`"delete"`) | `name?: string`, `start_point?: string`, `force?: boolean` | Allowed | `action`, `current_branch`, `branches: [{ name, current, oid }]` |
-| 47 | `peerpact_git_commit` | `message` | `paths?: string[]` (defaults `-u`), `author_name?: string`, `author_email?: string`, `allow_secret_consent?: boolean` | Allowed | `commit_oid`, `branch`, `committed_paths` |
-| 48 | `peerpact_git_sync` | — | `project_id?: string` (`active_project`), `mode?: string` (`"push"` default \| `"inbox"` \| `"apply"`), `target_branch?: string` *(`mode: "push"` only; `"apply"` derives `peerpact/peer-<sender_fp>-<frame.branch>`)*, `base_ref?: string`, `to?: string`, `apply_patch?: boolean` (`true`), `bundle_hash?: string` *(required for `"apply"`)* | `push` Blocked; `inbox`/`apply` Allowed | `mode`, `project_id`, `branch`, `head_commit`, `base_commit`, `bundle_hash` *(`"inbox"` sets `null`; obtain from sender `"push"` output, `GET /v1/graph` `ref_id`, BLAKE3 of staged `.peerpact/git-inbox/*.patch`, or `peerpact_blob_list`)*, `patch_bytes`, `inline_patch`, `frames_queued`, `staged_patches`, `applied` *(`v0.1.0` wire reality: only `<= 64 KiB` patches (`inline_patch: true`) deliver over the wire, and `.peerpact/git-inbox/*.patch` stages **only** if receiver has a bound workspace via `peerpact_workspace_bind`; `> 64 KiB` (`inline_patch: false`) stays in sender `node.blobs` while `Chunk`/`ChunkAck` transfer is `[planned / P2]`, so receiver `"apply"` fails `hash_mismatch` — split commits/paths via `peerpact_git_commit(paths)` + `peerpact_git_sync(base_ref)` `<= 64 KiB`, or sync via Git remote / out-of-band patch)* |
+| 45 | `peerpact_git_status` | — | `project_id?: string` | Allowed | `is_repo`, `branch`, `head_oid`, `ahead`, `behind`, `staged`, `unstaged`, `untracked` |
+| 46 | `peerpact_git_diff` | — | `staged?: boolean` (`false`), `base_ref?: string`, `head_ref?: string`, `paths?: string[]`, `max_bytes?: integer` (default `262_144`, max `1_048_576`) | Allowed | `diff`, `truncated`, `total_bytes` |
+| 47 | `peerpact_git_branch` | `action` (`"list"`\|`"create"`\|`"switch"`\|`"delete"`) | `name?: string`, `start_point?: string`, `force?: boolean` | Allowed | `action`, `current_branch`, `branches: [{ name, current, oid }]` |
+| 48 | `peerpact_git_commit` | `message` | `paths?: string[]` (defaults `-u`), `author_name?: string`, `author_email?: string`, `allow_secret_consent?: boolean` | Allowed | `commit_oid`, `branch`, `committed_paths` |
+| 49 | `peerpact_git_sync` | — | `project_id?: string` (`active_project`), `mode?: string` (`"push"` default \| `"inbox"` \| `"apply"`), `target_branch?: string` *(`mode: "push"` only; `"apply"` derives `peerpact/peer-<sender_fp>-<frame.branch>`)*, `base_ref?: string`, `to?: string`, `apply_patch?: boolean` (`true`), `bundle_hash?: string` *(required for `"apply"`)* | `push` Blocked; `inbox`/`apply` Allowed | `mode`, `project_id`, `branch`, `head_commit`, `base_commit`, `bundle_hash` *(`"inbox"` sets `null`; obtain from sender `"push"` output, `GET /v1/graph` `ref_id`, BLAKE3 of staged `.peerpact/git-inbox/*.patch`, or `peerpact_blob_list`)*, `patch_bytes`, `inline_patch`, `frames_queued`, `staged_patches`, `applied` *(`v0.1.0` wire reality: only `<= 64 KiB` patches (`inline_patch: true`) deliver over the wire, and `.peerpact/git-inbox/*.patch` stages **only** if receiver has a bound workspace via `peerpact_workspace_bind`; `> 64 KiB` (`inline_patch: false`) stays in sender `node.blobs` while `Chunk`/`ChunkAck` transfer is `[planned / P2]`, so receiver `"apply"` fails `hash_mismatch` — split commits/paths via `peerpact_git_commit(paths)` + `peerpact_git_sync(base_ref)` `<= 64 KiB`, or sync via Git remote / out-of-band patch)* |
 
 ### Group 12 — Manual Out-of-Band Peer Auth (2 tools)
 
 | # | Tool Name | Required Args | Optional Args (Type & Default) | Kill-Switch | Key Return Fields (`data`) |
 |---:|---|---|---|---|---|
-| 49 | `peerpact_auth_export` | `format` (`"md"` \| `"txt"` \| `"json"`) | `project_id?: string` (`active_project`), `path?: string`, `display_name?: string`, `endpoint?: string`, `relay_url?: string`, `github_username?: string`, `include_pair_code?: boolean`, `ttl_secs?: integer` | Allowed | `format`, `card` (`peerpact-peer-auth-v1`), `content`, `path` |
-| 50 | `peerpact_auth_import` | — *(requires `content` or `path`)* | `content?: string`, `path?: string`, `format?: string`, `role?: string` (`"observer"` default; `owner\|collaborator\|observer` only), `accept_pair?: boolean` (`false`) | Allowed if `accept_pair: false`; Blocked if `true` | `fingerprint`, `project_id`, `role`, `trust_state: "pinned"`, `display_name`, `peer_endpoint`, `relay_url`, `session_established`, `pair_hello_queued` |
+| 50 | `peerpact_auth_export` | `format` (`"md"` \| `"txt"` \| `"json"`) | `project_id?: string` (`active_project`), `path?: string`, `display_name?: string`, `endpoint?: string`, `relay_url?: string`, `github_username?: string`, `include_pair_code?: boolean`, `ttl_secs?: integer` | Allowed | `format`, `card` (`peerpact-peer-auth-v1`), `content`, `path` |
+| 51 | `peerpact_auth_import` | — *(requires `content` or `path`)* | `content?: string`, `path?: string`, `format?: string`, `role?: string` (`"observer"` default; `owner\|collaborator\|observer` only), `accept_pair?: boolean` (`false`) | Allowed if `accept_pair: false`; Blocked if `true` | `fingerprint`, `project_id`, `role`, `trust_state: "pinned"`, `display_name`, `peer_endpoint`, `relay_url`, `session_established`, `pair_hello_queued` |
 
 ---
 
@@ -156,8 +158,10 @@ Middleware `guard_control_request` validates in order: `Host` loopback (`403 for
 | `GET /v1/events/pending` | `wait-event.mjs --drain` / `--stop` | Read unacked events (`?since=N` or `?cursor=auto&consumer=<name>`) |
 | `GET /v1/events/next` | `coldstart-daemon.mjs`, `--block` | Long-poll (`?since=N&timeout=240`) |
 | `POST /v1/events/ack` | Hooks & daemon (`PEERPACT_ACK_CURSOR`) | Monotonic `MAX` cursor checkpoint (`{ seq, consumer }`) |
-| `GET /v1/tools` | REST adapters (`deepseek/adapter.mjs`) | List all 50 tool schemas |
+| `GET /v1/tools` | REST adapters (`deepseek/adapter.mjs`) | List all 51 tool schemas |
 | `POST /v1/tools/:name` | REST adapters, `PeerUI` proxy | Invoke any `peerpact_*` tool directly |
+| `GET /v1/probe/status` | `PeerUI` | Read persisted peer probe status and recent probe logs |
+| `POST /v1/probe` | `PeerUI` | Run `peerpact_probe`; statuses are `200` ok, `404` not paired/unknown, `408` timeout, `5xx` peer error; records ops logs without waking an agent |
 | `GET /v1/deck` | `PeerUI`, `PreToolUse --lease-guard`, SessionStart digest | Full control-deck snapshot (`project_id` query): `local_node`, `peers`, `channels`, `goals`, `workflows`, `tasks`, `leases`, `board_messages`, `boost_sessions`, `telemetry_events`, `graph`, `pending_events`, `dropped_events`, `audit_tail` |
 | `GET /v1/graph` | Operators / `PeerUI` `Graph` tab *(`[planned / M4]`)* | Live M1 `GraphSnapshot` (`?project_id=&window_ms=&limit=`): `nodes`, `groups` (`channels`, `tags`, `roles`, `goals`), `edges` (12 kinds), chronological `flows`, `stats` |
 | `POST /v1/members/tags` | Operators / `PeerUI` tag editor *(`[planned / M4]`)* | Live M1 self or local coordinator peer tag editor (`{ project_id?, fingerprint?, tags?, add?, remove?, sync? }`; pass `"sync": false` to edit self tags locally while killed) |

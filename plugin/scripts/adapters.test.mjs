@@ -44,8 +44,8 @@ import {
 } from '../adapters/deepseek/adapter.mjs';
 import { buildCreateConversationRequest } from './coldstart-daemon.mjs';
 
-const EXPECTED_50_TOOLS = [
-  // 0..39 from crates/peerpact-node/src/mcp.rs
+const EXPECTED_51_TOOLS = [
+  // The exact 51 names in `peerpact-node/src/mcp.rs`, index 0..50.
   'peerpact_status',
   'peerpact_pair_create',
   'peerpact_pair_join',
@@ -85,7 +85,8 @@ const EXPECTED_50_TOOLS = [
   'peerpact_diagnostics',
   'peerpact_audit_tail',
   'peerpact_kill_switch',
-  // 39..50 from SPEC.md §3.2
+  'peerpact_probe',
+  // 40..50 from SPEC.md §3.2
   'peerpact_goal_create',
   'peerpact_goal_list',
   'peerpact_workflow_run',
@@ -224,16 +225,16 @@ test('registry_and_all_concrete_adapter_configs_are_structurally_valid', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. DeepSeek OpenAI function-calling schema (50 tools)
+// 2. DeepSeek OpenAI function-calling schema (51 tools)
 // ---------------------------------------------------------------------------
 
-test('tools_openai_json_contains_all_50_tools_with_valid_openai_schemas', () => {
+test('tools_openai_json_contains_all_51_tools_with_valid_openai_schemas', () => {
   const tools = loadOpenAiTools();
   assert.ok(Array.isArray(tools));
-  assert.equal(tools.length, 50);
+  assert.equal(tools.length, 51);
 
   const names = tools.map((item) => item?.function?.name);
-  assert.deepEqual(names, EXPECTED_50_TOOLS);
+  assert.deepEqual(names, EXPECTED_51_TOOLS);
 
   for (const item of tools) {
     assert.equal(item.type, 'function');
@@ -247,7 +248,7 @@ test('tools_openai_json_contains_all_50_tools_with_valid_openai_schemas', () => 
     }
   }
 
-  // Spot-check typed optional parameters on new 39..50 tools (including F5 fields)
+  // Spot-check typed optional parameters on new 40..50 tools (including F5 fields and probe)
   const goalCreate = tools.find((t) => t.function.name === 'peerpact_goal_create').function.parameters;
   assert.equal(goalCreate.properties.assigned_to.type, 'string');
   const workflowRun = tools.find((t) => t.function.name === 'peerpact_workflow_run').function.parameters;
@@ -265,14 +266,14 @@ test('tools_openai_json_contains_all_50_tools_with_valid_openai_schemas', () => 
   assert.equal(authImport.properties.format.type, 'string');
 });
 
-test('tools_openai_json_descriptions_match_mcp_rs_tool_summaries_for_all_50_tools', () => {
+test('tools_openai_json_descriptions_match_mcp_rs_tool_summaries_for_all_51_tools', () => {
   const src = readFileSync(path.join(REPO_ROOT, 'crates', 'peerpact-node', 'src', 'mcp.rs'), 'utf8');
   const summaries = new Map();
   const re = /name:\s*"(peerpact_[a-z0-9_]+)",\s*group:[^\n]*\n\s*summary:\s*"((?:[^"\\]|\\.)*)"/g;
   for (const m of src.matchAll(re)) summaries.set(m[1], JSON.parse(`"${m[2]}"`));
-  assert.equal(summaries.size, 50, 'parsed one ToolSpec summary per tool');
+  assert.equal(summaries.size, 51, 'parsed one ToolSpec summary per tool');
   const tools = loadOpenAiTools();
-  assert.equal(tools.length, 50);
+  assert.equal(tools.length, 51);
   for (const item of tools) {
     assert.equal(item.function.description, summaries.get(item.function.name), `description drift: ${item.function.name}`);
   }
@@ -744,7 +745,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
 
   try {
     const listed = await fetchNodeTools(server.url, { env: { PEERPACT_CONTROL_TOKEN: '' } });
-    assert.equal(listed.tools.length, 50);
+    assert.equal(listed.tools.length, 51);
 
     const callRes = await dispatchOpenAiToolCall(
       { function: { name: 'peerpact_status', arguments: JSON.stringify({ verbose: true }) } },
@@ -756,7 +757,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
 
     const req = framedRequest('review diff');
     const chatPayload = buildDeepSeekChatPayload(req);
-    assert.equal(chatPayload.tools.length, 50);
+    assert.equal(chatPayload.tools.length, 51);
     assert.throws(() => buildDeepSeekChatPayload('unwrapped prompt'), /unwrapped-prompt/);
 
     await assert.rejects(

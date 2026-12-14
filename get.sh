@@ -40,6 +40,7 @@ case "$BIN_DIR" in
     /*) ;;
     *) die "Use an absolute installation directory." ;;
 esac
+command -v node >/dev/null 2>&1 || die "Node.js 22+ is required for the Antigravity plugin."
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)' \
     || die "Node.js 22+ is required for the Antigravity plugin."
 

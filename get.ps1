@@ -63,8 +63,9 @@ function Expand-PeerPactArchive([string]$Archive, [string]$Destination) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $Zip = [IO.Compression.ZipFile]::OpenRead($Archive)
     try {
+        if ($Zip.Entries.Count -eq 0) { throw "Empty binary archive: $Archive" }
         foreach ($Entry in $Zip.Entries) {
-            if ($Entry.FullName -cnotmatch '^bin[\\/](peerpact-(node|relay)\.exe)?\z') {
+            if ($Entry.FullName -cnotmatch '^bin([\\/](peerpact-(node|relay)\.exe)?)?\z') {
                 throw "Unexpected binary archive entry: $($Entry.FullName)"
             }
         }
@@ -76,14 +77,14 @@ function Expand-PeerPactArchive([string]$Archive, [string]$Destination) {
 
 function Expand-Plugin([string]$Archive, [string]$Destination) {
     $Entries = & tar.exe -tzf $Archive
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot read the plugin archive.' }
+    if ($LASTEXITCODE -ne 0 -or -not $Entries) { throw 'Cannot read the plugin archive.' }
     foreach ($Entry in $Entries) {
         if ($Entry -cnotmatch '^plugin(/|$)' -or $Entry -match '[\\:]|/\.\.(/|$)|[. ](/|$)') {
             throw "Unsafe plugin entry: $Entry"
         }
     }
     $Details = & tar.exe -tvzf $Archive
-    if ($LASTEXITCODE -ne 0 -or ($Details -notmatch '^[-d]')) { throw 'Unsafe or unreadable plugin archive.' }
+    if ($LASTEXITCODE -ne 0 -or -not $Details -or ($Details -notmatch '^[-d]')) { throw 'Unsafe or unreadable plugin archive.' }
     & tar.exe -xzf $Archive -C $Destination
     if ($LASTEXITCODE -ne 0) { throw 'Could not extract the plugin archive.' }
 }
@@ -122,6 +123,7 @@ function Install-Binary([string]$SourceFile, [string]$Name) {
 $Headers = @{ 'User-Agent' = 'PeerPact-Installer' }
 $Staging = $null
 try {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw 'Node.js 22+ is required.' }
     $NodeVersion = & node --version
     if ($LASTEXITCODE -ne 0 -or $NodeVersion -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 22) { throw 'Node.js 22+ is required.' }
     if (-not $Source -and -not $Version) {
@@ -138,7 +140,8 @@ try {
         }
     }
     if ($Version -and $Version -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') { throw 'Invalid release tag.' }
-    Write-Host "==> Installing PeerPact ($Version, $Platform; plugin update: $UpdateMode)"
+    $DisplayVersion = if ($Version) { $Version } else { 'source' }
+    Write-Host "==> Installing PeerPact ($DisplayVersion, $Platform; plugin update: $UpdateMode)"
     New-Item -ItemType Directory -Path $WorkDir | Out-Null
     if (-not $Source) {
         $BaseUrl = "https://github.com/$Repo/releases/download/$Version"

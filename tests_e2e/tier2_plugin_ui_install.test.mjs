@@ -21,7 +21,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import {
-  CANONICAL_50_TOOLS,
+  CANONICAL_51_TOOLS,
   FORBIDDEN_TOS_MATCHERS,
   PEER_UI_DIR,
   PLUGIN_ROOT,
@@ -585,7 +585,7 @@ test('tier2_area4_agents_md_under_24kb_and_skills_stay_modular', () => {
 });
 
 test('tier2_area4_zero_legacy_branding_or_nonexistent_peerpact_tool_names', () => {
-  const canonicalSet = new Set(CANONICAL_50_TOOLS);
+  const canonicalSet = new Set(CANONICAL_51_TOOLS);
   const mdFiles = [
     path.join(PLUGIN_ROOT, 'rules', 'AGENTS.md'),
     ...collectFilesRecursive(path.join(PLUGIN_ROOT, 'skills')).filter((f) => f.endsWith('.md')),
