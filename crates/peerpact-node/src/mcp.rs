@@ -1,4 +1,4 @@
-//! The 50 `peerpact_*` tools (spec §9.6 + M5 §3.2).
+//! The 51 `peerpact_*` tools (spec §9.6 + M5 §3.2).
 //!
 //! The list is the contract: the tool names, their order and their grouping are
 //! fixed by the spec, and `tests/mcp_contract.rs` asserts all three. Each spec is
@@ -90,8 +90,8 @@ pub struct ToolSpec {
 }
 
 /// The complete tool surface, in spec §9.6 + M5 §3.2 order:
-/// 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 4 + 4 + 5 + 2 = 50.
-pub const TOOLS: [ToolSpec; 50] = [
+/// 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2 = 51.
+pub const TOOLS: [ToolSpec; 51] = [
     // Lifecycle and pairing (6).
     ToolSpec {
         name: "peerpact_status",
@@ -825,7 +825,7 @@ pub const TOOLS: [ToolSpec; 50] = [
             description: "Project identifier",
         }],
     },
-    // Operations (4).
+    // Operations (5).
     ToolSpec {
         name: "peerpact_telemetry_report",
         group: ToolGroup::Ops,
@@ -877,6 +877,29 @@ pub const TOOLS: [ToolSpec; 50] = [
             json_type: "boolean",
             description: "true to engage, false to release",
         }],
+    },
+    ToolSpec {
+        name: "peerpact_probe",
+        group: ToolGroup::Ops,
+        summary: "Check peer reachability without waking an agent. Returns HTTP-style status codes (200 OK, 404 not paired/unknown peer, 408 timeout, 5xx peer error) and writes an ops-log entry per probe.",
+        required: &[],
+        optional: &[
+            ToolArgSpec {
+                name: "to",
+                json_type: "string",
+                description: "Target peer fingerprint (omit for every pinned peer)",
+            },
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Limit to this project (omit for all matching projects; fallback: default)",
+            },
+            ToolArgSpec {
+                name: "timeout_ms",
+                json_type: "integer",
+                description: "Acknowledgement timeout in milliseconds (default 5000)",
+            },
+        ],
     },
     // Autonomous goals and workflows (4).
     ToolSpec {
@@ -1361,8 +1384,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn there_are_fifty_tools() {
-        assert_eq!(TOOLS.len(), 50);
+    fn there_are_fifty_one_tools() {
+        assert_eq!(TOOLS.len(), 51);
     }
 
     #[test]
@@ -1383,7 +1406,7 @@ mod tests {
         assert_eq!(count(ToolGroup::File), 4);
         assert_eq!(count(ToolGroup::Workspace), 7);
         assert_eq!(count(ToolGroup::Env), 2);
-        assert_eq!(count(ToolGroup::Ops), 4);
+        assert_eq!(count(ToolGroup::Ops), 5);
         assert_eq!(count(ToolGroup::Goal), 4);
         assert_eq!(count(ToolGroup::Git), 5);
         assert_eq!(count(ToolGroup::Auth), 2);
@@ -1391,6 +1414,12 @@ mod tests {
 
     #[test]
     fn typed_optional_schema_emits_real_json_types() {
+        let probe = input_schema(find("peerpact_probe").expect("probe tool"));
+        assert_eq!(probe["required"], json!([]));
+        assert_eq!(probe["properties"]["to"]["type"], "string");
+        assert_eq!(probe["properties"]["project_id"]["type"], "string");
+        assert_eq!(probe["properties"]["timeout_ms"]["type"], "integer");
+
         let wf = find("peerpact_workflow_run").expect("peerpact_workflow_run");
         let schema = input_schema(wf);
         assert_eq!(schema["properties"]["mode"]["type"], "string");

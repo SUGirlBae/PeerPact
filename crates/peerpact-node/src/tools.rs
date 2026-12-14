@@ -1,4 +1,4 @@
-//! Tool behaviour: the 50 handlers, plus the node state they share.
+//! Tool behaviour: the 51 handlers, plus the node state they share.
 //!
 //! Every handler here follows the same shape: validate arguments, take the guards
 //! in a fixed order (kill switch, then rate limit, then wall-clock, then subject),
@@ -42,6 +42,7 @@ use crate::graph::{FlowEvent, FLOW_RING_CAPACITY};
 use crate::killswitch::KillSwitch;
 use crate::manual_auth::{self, AuthExportOptions, AuthFormat, AuthImportOptions};
 use crate::mcp::{self, TOOLS};
+use crate::ops_log::{NewOpsLogEntry, OpsLogError, OpsLogLevel, OpsLogger, OpsSubsystem};
 use crate::peer::exchange;
 use crate::peer::exchange::{GithubCheckWire, PairingProof, PairingRequest, PairingResponse};
 use crate::peer::frame::{
@@ -414,6 +415,33 @@ impl PeerSession {
     }
 }
 
+fn probe_error_status(code: ErrorCode) -> u16 {
+    match code {
+        ErrorCode::NotPaired => 404,
+        ErrorCode::PeerRevoked => 403,
+        ErrorCode::RateLimited => 429,
+        ErrorCode::HashMismatch => 409,
+        ErrorCode::Killed => 503,
+        _ => 500,
+    }
+}
+
+type ProbeKey = (String, String, String); // project, lowercase peer fingerprint, probe ID
+
+/// Remove the waiter on timeout, send failure, or cancellation of the caller.
+struct ProbeWaiter<'a> {
+    peer: &'a PeerCell,
+    key: ProbeKey,
+}
+
+impl Drop for ProbeWaiter<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.peer.state.lock() {
+            state.probe_waiters.remove(&self.key);
+        }
+    }
+}
+
 /// The mutable half of a node's peer state, behind one lock.
 #[derive(Debug)]
 struct PeerState {
@@ -440,6 +468,8 @@ struct PeerState {
     pending_hello: HashMap<(String, String), PendingHelloEntry>,
     /// Completion waiters for `initiate_hello_rekey`, keyed by `waiter_id`.
     hello_waiters: HashMap<u64, tokio::sync::oneshot::Sender<()>>,
+    /// Diagnostics are correlated here, never through the agent event queue.
+    probe_waiters: HashMap<ProbeKey, tokio::sync::oneshot::Sender<(u16, String)>>,
     /// Recently observed `Hello` nonces to prevent replay or reply loops.
     seen_hello_nonces: HashSet<String>,
 }
@@ -458,6 +488,7 @@ impl Default for PeerState {
             pairing_response: None,
             pending_hello: HashMap::new(),
             hello_waiters: HashMap::new(),
+            probe_waiters: HashMap::new(),
             seen_hello_nonces: HashSet::new(),
         }
     }
@@ -504,6 +535,8 @@ struct OutboxMeta {
 struct PeerCell {
     /// Sessions, pairing exchanges and the code table.
     state: Mutex<PeerState>,
+    /// One operational log ring per node, initialized on first use.
+    ops_logger: tokio::sync::OnceCell<OpsLogger>,
     /// The outbound sink, once a transport is up.
     sink: Mutex<Option<Arc<dyn FrameSink>>>,
     /// Direct TCP sink populated from persisted `peer_endpoint.*` entries.
@@ -571,6 +604,7 @@ impl Default for PeerCell {
     fn default() -> Self {
         Self {
             state: Mutex::new(PeerState::default()),
+            ops_logger: tokio::sync::OnceCell::new(),
             sink: Mutex::new(None),
             direct_sink: Arc::new(DirectTcpSink::new()),
             transport: Mutex::new((TransportState::OfflineOutbox, None)),
@@ -1428,6 +1462,7 @@ impl Node {
             "peerpact_diagnostics" => self.diagnostics().await,
             "peerpact_audit_tail" => self.audit_tail(args).await,
             "peerpact_kill_switch" => self.kill_switch(args).await,
+            "peerpact_probe" => self.probe(args).await,
             "peerpact_goal_create" => self.goal_create_tool(args).await,
             "peerpact_goal_list" => self.goal_list_tool(args).await,
             "peerpact_workflow_run" => self.workflow_run_tool(args).await,
@@ -2022,6 +2057,222 @@ impl Node {
         }
     }
 
+    /// Share the same durable logger and in-memory ring across all node handles.
+    pub(crate) async fn ops_logger(&self) -> Result<&OpsLogger, OpsLogError> {
+        self.peer
+            .ops_logger
+            .get_or_try_init(|| OpsLogger::new(self.store.clone()))
+            .await
+    }
+
+    /// Deliver one authenticated reply. Unmatched or late acks are logged by the receiver.
+    pub(crate) fn complete_probe(
+        &self,
+        project_id: &str,
+        author_fp: &str,
+        probe_id: &str,
+        status: u16,
+        detail: &str,
+    ) -> bool {
+        let key = (
+            project_id.to_owned(),
+            author_fp.to_ascii_lowercase(),
+            probe_id.to_owned(),
+        );
+        let sender = self
+            .peer
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.probe_waiters.remove(&key));
+        sender.is_some_and(|tx| tx.send((status, detail.to_owned())).is_ok())
+    }
+
+    async fn probe(&self, args: &Value) -> Value {
+        let to = str_arg(args, "to").map(str::trim);
+        let project = str_arg(args, "project_id").map(str::trim);
+        let timeout = value_arg(args, "timeout_ms").map_or(Some(5000), |v| v.as_u64());
+        let valid = args.is_object()
+            && args.get("args").is_none_or(Value::is_object)
+            && ["to", "project_id"].iter().all(|key| {
+                value_arg(args, key).is_none_or(|v| {
+                    v.as_str()
+                        .is_some_and(|s| !s.trim().is_empty() && !s.contains(char::is_control))
+                })
+            })
+            && timeout.is_some_and(|ms| ms > 0);
+        let project_id = project.unwrap_or("default");
+        if !valid {
+            return mcp::ok(json!({
+                "project_id": project_id,
+                "probes": [{
+                    "project_id": project_id, "to": to, "probe_id": null, "status": 400,
+                    "detail": "Expected nonempty string to/project_id and a positive integer timeout_ms",
+                    "latency_ms": 0,
+                }],
+            }));
+        }
+
+        // A fleet check includes pinned rows only. An explicit target also reports
+        // revoked/pending pairings instead of silently omitting their diagnostics.
+        let rows = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT project_id, fingerprint, trust_state FROM peers
+             WHERE (?1 IS NULL OR project_id = ?1)
+               AND ((?2 IS NULL AND trust_state = 'pinned') OR LOWER(fingerprint) = LOWER(?2))
+             ORDER BY project_id, fingerprint",
+        )
+        .bind(project)
+        .bind(to)
+        .fetch_all(self.store.pool())
+        .await;
+        let mut targets = match rows {
+            Ok(rows) => rows,
+            Err(err) => return store_error(StoreError::Sqlx(err)),
+        };
+        if let Some(fp) = to.filter(|_| targets.is_empty()) {
+            // An unknown target must return 404, not an empty successful sweep.
+            targets.push((project_id.to_owned(), fp.to_owned(), "unknown".to_owned()));
+        }
+
+        // Wait in parallel: one unreachable peer should not delay all other peers
+        // by another full timeout. Preserve the deterministic project/peer order.
+        let mut pending = tokio::task::JoinSet::new();
+        let mut probes = vec![Value::Null; targets.len()];
+        let timeout = std::time::Duration::from_millis(timeout.unwrap_or(5000));
+        for (i, (pid, fp, trust)) in targets.into_iter().enumerate() {
+            let node = self.clone();
+            pending.spawn(async move { (i, node.probe_one(&pid, &fp, &trust, timeout).await) });
+        }
+        while let Some(result) = pending.join_next().await {
+            match result {
+                Ok((index, row)) => probes[index] = row,
+                Err(err) => return mcp::err(ErrorCode::HashMismatch, err.to_string()),
+            }
+        }
+        mcp::ok(json!({"project_id": project_id, "probes": probes}))
+    }
+
+    async fn probe_one(
+        &self,
+        project_id: &str,
+        to: &str,
+        trust: &str,
+        timeout: std::time::Duration,
+    ) -> Value {
+        let start = tokio::time::Instant::now();
+        let sent_at_ms = peerpact_store::now_ms();
+        let seq = self.local_id_seq.fetch_add(1, Ordering::Relaxed);
+        let probe_id = format!("{}-{sent_at_ms}-{seq}", self.device_fp);
+        let result = self
+            .exchange_probe(project_id, to, trust, &probe_id, sent_at_ms, timeout)
+            .await;
+        let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (source, status, detail) = match result {
+            Ok(Some((status, detail))) => ("ack from", status, detail),
+            Ok(None) => ("to", 408, "timeout".to_owned()),
+            Err(code) => ("to", probe_error_status(code), code.as_str().to_owned()),
+        };
+        let last = json!({
+            "status": status, "at_ms": peerpact_store::now_ms(),
+            "detail": detail, "latency_ms": latency_ms,
+        });
+        let key = format!("probe.last.{}", to.to_ascii_lowercase());
+        if let Err(err) = self.store.set_local(&key, &last.to_string()).await {
+            tracing::warn!(error = %err, "failed to persist last peer probe");
+        }
+        let entry = NewOpsLogEntry {
+            subsystem: OpsSubsystem::Probe,
+            level: match status {
+                200..=299 => OpsLogLevel::Info,
+                400..=499 => OpsLogLevel::Warn,
+                _ => OpsLogLevel::Error,
+            },
+            message: format!(
+                "probe {source} {to} probe_id={probe_id} status={status} detail={detail} latency_ms={latency_ms}"
+            ),
+            latency_ms: Some(latency_ms),
+        };
+        let logged = match self.ops_logger().await {
+            Ok(logger) => logger.log(entry).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = logged {
+            tracing::warn!(error = %err, "failed to log peer probe");
+        }
+        json!({
+            "project_id": project_id, "to": to, "probe_id": probe_id,
+            "status": status, "detail": detail, "latency_ms": latency_ms,
+        })
+    }
+
+    async fn exchange_probe(
+        &self,
+        project_id: &str,
+        to: &str,
+        trust: &str,
+        probe_id: &str,
+        sent_at_ms: i64,
+        timeout: std::time::Duration,
+    ) -> Result<Option<(u16, String)>, ErrorCode> {
+        self.kill_switch.guard()?;
+        match trust {
+            "revoked" => return Err(ErrorCode::PeerRevoked),
+            "pending" => return Err(ErrorCode::NotPaired),
+            _ => self.ensure_unicast_session(project_id, to)?,
+        }
+        let frame = PeerFrame::Probe {
+            project_id: project_id.to_owned(),
+            probe_id: probe_id.to_owned(),
+            reply_requested: true,
+            sent_at_ms,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let waiter = ProbeWaiter {
+            peer: &self.peer,
+            key: (
+                project_id.to_owned(),
+                to.to_ascii_lowercase(),
+                probe_id.to_owned(),
+            ),
+        };
+        let msg_id = {
+            let guard = self.peer.outbox_enqueue_lock.lock().await;
+            self.kill_switch.guard()?;
+            self.peer
+                .state
+                .lock()
+                .map_err(|_| ErrorCode::NotPaired)?
+                .probe_waiters
+                .insert(waiter.key.clone(), tx);
+            self.enqueue_frame_to_locked(&guard, project_id, to, &frame)
+                .await?
+                .ok_or(ErrorCode::NotPaired)?
+        };
+        // A timeout must not cancel a flush in the middle of another row's send.
+        // The durable outbox preserves frame counter order even for late replies.
+        let node = self.clone();
+        let flush = tokio::spawn(async move { node.flush_outbox().await });
+        let reply = async {
+            tokio::pin!(rx);
+            tokio::select! {
+                biased;
+                ack = &mut rx => return ack.map_err(|_| ErrorCode::NotPaired),
+                flushed = flush => { flushed.map_err(|_| ErrorCode::HashMismatch)?; }
+            }
+            if let Some(code) = self
+                .peer
+                .outbox_last_error
+                .lock()
+                .ok()
+                .and_then(|errors| errors.get(&msg_id).copied())
+            {
+                return Err(code);
+            }
+            rx.await.map_err(|_| ErrorCode::NotPaired)
+        };
+        tokio::time::timeout(timeout, reply).await.ok().transpose()
+    }
+
     async fn peer_list(&self, args: &Value) -> Value {
         use sqlx::Row;
 
@@ -2071,8 +2322,9 @@ impl Node {
         let rows = if let Some(pid) = filter_project {
             sqlx::query(
                 "SELECT fingerprint, display_name, role, trust_state, os_arch, github_username,
-                        project_id, paired_at, last_seen_at
-                 FROM peers WHERE project_id = ? ORDER BY fingerprint",
+                        project_id, paired_at, last_seen_at, probe.v AS last_probe
+                 FROM peers LEFT JOIN local_device probe ON probe.k = 'probe.last.' || LOWER(fingerprint)
+                 WHERE project_id = ? ORDER BY fingerprint",
             )
             .bind(pid)
             .fetch_all(self.store.pool())
@@ -2080,8 +2332,9 @@ impl Node {
         } else {
             sqlx::query(
                 "SELECT fingerprint, display_name, role, trust_state, os_arch, github_username,
-                        project_id, paired_at, last_seen_at
-                 FROM peers ORDER BY fingerprint",
+                        project_id, paired_at, last_seen_at, probe.v AS last_probe
+                 FROM peers LEFT JOIN local_device probe ON probe.k = 'probe.last.' || LOWER(fingerprint)
+                 ORDER BY fingerprint",
             )
             .fetch_all(self.store.pool())
             .await
@@ -2247,6 +2500,11 @@ impl Node {
             let project_id: String = row.try_get("project_id").unwrap_or_default();
             let paired_at: i64 = row.try_get("paired_at").unwrap_or(0);
             let db_last_seen: Option<i64> = row.try_get("last_seen_at").ok().flatten();
+            let last_probe = row
+                .try_get::<String, _>("last_probe")
+                .ok()
+                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+                .unwrap_or(Value::Null);
 
             let fp_low = fingerprint.to_ascii_lowercase();
             let proj_fp = (project_id.clone(), fp_low.clone());
@@ -2297,6 +2555,10 @@ impl Node {
                 "local_tags": tag_rec.local_tags,
                 "paired_at": paired_at,
                 "last_seen_at": last_seen_at,
+                "last_probe_status": last_probe["status"],
+                "last_probe_at_ms": last_probe["at_ms"],
+                "last_probe_detail": last_probe["detail"],
+                "last_probe_latency_ms": last_probe["latency_ms"],
                 "endpoint": endpoint,
                 "channels": channels,
                 "outbox_pending": outbox_pending,
@@ -13420,7 +13682,10 @@ pub fn authorize(
     if role == PeerRole::Observer
         && !matches!(
             frame,
-            PeerFrame::Hello { .. } | PeerFrame::NodeProfile { .. }
+            PeerFrame::Hello { .. }
+                | PeerFrame::NodeProfile { .. }
+                | PeerFrame::Probe { .. }
+                | PeerFrame::ProbeAck { .. }
         )
     {
         return Err(ErrorCode::ConsentRequired);
@@ -13617,6 +13882,22 @@ fn frame_flow_meta(
             format!("blob ({size_bytes} bytes)"),
             Vec::new(),
         ),
+        PeerFrame::Probe { probe_id, .. } => (
+            "probe",
+            None,
+            Some(probe_id.clone()),
+            "peer probe".to_owned(),
+            Vec::new(),
+        ),
+        PeerFrame::ProbeAck {
+            probe_id, status, ..
+        } => (
+            "probe_ack",
+            None,
+            Some(probe_id.clone()),
+            format!("peer probe ack ({status})"),
+            Vec::new(),
+        ),
         PeerFrame::Hello { .. } => (
             "hello",
             None,
@@ -13770,6 +14051,98 @@ mod tests {
         let blobs = dir.path().join("blobs");
         std::mem::forget(dir);
         Node::new(store, Ports::default(), "aabbccdd", None, blobs).expect("node")
+    }
+
+    #[test]
+    fn probe_protocol_status_codes() {
+        for (code, expected) in [
+            (ErrorCode::NotPaired, 404),
+            (ErrorCode::PeerRevoked, 403),
+            (ErrorCode::RateLimited, 429),
+            (ErrorCode::HashMismatch, 409),
+            (ErrorCode::Killed, 503),
+            (ErrorCode::VersionUnsupported, 500),
+        ] {
+            assert_eq!(probe_error_status(code), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_matches_only_scoped_acks_and_records_each_result_once() {
+        use crate::ops_log::OpsLogFilter;
+
+        let node = node().await;
+        let peer = Identity::generate();
+        let fp = peer.fingerprint().to_hex();
+        let init = InitiatorHandshake::start(&node.identity, &peer.fingerprint());
+        let resp =
+            ResponderHandshake::answer(&peer, &node.fingerprint(), init.public_key()).unwrap();
+        let session = init.finish(resp.public_key()).unwrap();
+        node.install_persisted_session(&peer.public(), "p", "observer", session);
+        node.record_peer("p", &peer.public(), "pinned", "observer", None, None)
+            .await;
+
+        let args = json!({"to":fp.to_ascii_uppercase()});
+        let ack = async {
+            let id = loop {
+                let key = node
+                    .peer
+                    .state
+                    .lock()
+                    .unwrap()
+                    .probe_waiters
+                    .keys()
+                    .next()
+                    .cloned();
+                if let Some((_, _, id)) = key {
+                    break id;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert!(!node.complete_probe("other", &fp, &id, 200, "wrong project"));
+            assert!(!node.complete_probe("p", "other", &id, 200, "wrong peer"));
+            assert!(!node.complete_probe("p", &fp, "other", 200, "wrong id"));
+            assert!(node.complete_probe("p", &fp, &id, 200, "received"));
+            assert!(!node.complete_probe("p", &fp, &id, 200, "duplicate"));
+        };
+        let (ok, ()) = tokio::join!(node.call("peerpact_probe", &args), async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+                .await
+                .unwrap()
+        });
+        let timeout = node
+            .call("peerpact_probe", &json!({"timeout_ms": 10}))
+            .await;
+        node.kill_switch.engage();
+        let killed = node.call("peerpact_probe", &args).await;
+        let logs = node
+            .ops_logger()
+            .await
+            .unwrap()
+            .query(&OpsLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 3);
+        for (log, (out, status, level)) in logs.iter().zip([
+            (killed, 503, OpsLogLevel::Error),
+            (timeout, 408, OpsLogLevel::Warn),
+            (ok, 200, OpsLogLevel::Info),
+        ]) {
+            let probe = &out["data"]["probes"][0];
+            assert_eq!(probe["project_id"], "p");
+            assert_eq!(probe["status"], status);
+            assert_eq!(log.subsystem, OpsSubsystem::Probe);
+            assert_eq!(log.level, level);
+            assert_eq!(log.latency_ms, probe["latency_ms"].as_u64());
+            assert!(log.message.contains(probe["probe_id"].as_str().unwrap()));
+        }
+        let listing = node.call("peerpact_peer_list", &json!({})).await;
+        let peer = &listing["data"]["peers"][0];
+        assert_eq!(peer["last_probe_status"], 503);
+        assert_eq!(peer["last_probe_detail"], "killed");
+        assert!(peer["last_probe_at_ms"].is_i64());
+        assert!(node.peer.state.lock().unwrap().probe_waiters.is_empty());
+        assert_eq!(node.events.len(), 0);
     }
 
     #[tokio::test]

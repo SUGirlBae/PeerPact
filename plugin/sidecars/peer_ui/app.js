@@ -552,6 +552,7 @@
     language: 'en',
     callsign: '',
     meshRevision: 0,
+    probeRows: [],
     sessionRevision: 0,
     opsRevision: 0,
     harnessRevision: 0,
@@ -1072,6 +1073,7 @@
     const peersContainer = $('peers-list');
     const peers = Array.isArray(deck?.peers) ? deck.peers : [];
     $('count-peers').textContent = String(peers.length);
+    renderProbePanel(peers);
 
     let local = null;
     if (deck?.local_node && typeof deck.local_node === 'object') {
@@ -1102,6 +1104,120 @@
       const frag = document.createDocumentFragment();
       for (const member of members) frag.appendChild(buildMemberCard(member));
       peersContainer.replaceChildren(frag);
+    }
+  }
+
+  function renderProbePanel(peers) {
+    const selector = $('probe-peer');
+    if (!selector) return;
+    const selected = selector.value;
+    const fragment = document.createDocumentFragment();
+    const allOption = el('option', '', tr('All paired peers', 'Tất cả nút đã ghép đôi'));
+    allOption.value = '';
+    fragment.appendChild(allOption);
+    for (const peer of peers) {
+      const fingerprint = String(peer?.fingerprint || '');
+      if (!fingerprint) continue;
+      const projectId = String(peer?.project_id || '');
+      const option = el('option', '', `${peer.display_name || fingerprint} · ${fingerprint.slice(0, 12)}${projectId ? ` · ${projectId}` : ''}`);
+      option.value = fingerprint;
+      option.dataset.projectId = projectId;
+      fragment.appendChild(option);
+    }
+    selector.replaceChildren(fragment);
+    if (peers.some((peer) => String(peer?.fingerprint || '') === selected)) selector.value = selected;
+    renderProbeResults(peers);
+  }
+
+  function probeStatusClass(status) {
+    const code = Number(status);
+    if (code >= 200 && code <= 299) return 'ok';
+    if (code >= 400 && code <= 499) return 'warning';
+    if (code >= 500 && code <= 599) return 'error';
+    return '';
+  }
+
+  function renderProbeResults(peers) {
+    const body = $('probe-table-body');
+    if (!body) return;
+    const rows = Array.isArray(uiState.probeRows) && uiState.probeRows.length > 0
+      ? uiState.probeRows
+      : peers.filter((peer) => peer?.last_probe_status != null);
+    if (!rows.length) {
+      const row = el('tr');
+      const cell = el('td', 'empty-state', tr('No probe results yet.', 'Chưa có kết quả kiểm tra.'));
+      cell.colSpan = 4;
+      row.appendChild(cell);
+      body.replaceChildren(row);
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    for (const row of rows) {
+      const peer = peers.find((item) => item.fingerprint === row.fingerprint && item.project_id === row.project_id) || row;
+      const trEl = el('tr');
+      trEl.appendChild(el('td', 'mono', peer.display_name || peer.fingerprint || row.to || '—'));
+      const status = row.status ?? row.last_probe_status;
+      const statusCell = el('td');
+      statusCell.appendChild(el('span', `badge ${probeStatusClass(status)}`, status == null ? '—' : String(status)));
+      trEl.appendChild(statusCell);
+      trEl.appendChild(el('td', '', row.detail ?? row.last_probe_detail ?? '—'));
+      const latency = row.latency_ms ?? row.last_probe_latency_ms;
+      trEl.appendChild(el('td', 'mono', latency == null ? '—' : `${latency} ms`));
+      fragment.appendChild(trEl);
+    }
+    body.replaceChildren(fragment);
+  }
+
+  async function refreshProbeStatus() {
+    try {
+      const reply = await apiGet('/api/actions/probe-status');
+      if (!reply.ok) return;
+      const data = unwrapDeck(reply.body) || {};
+      const peers = Array.isArray(data.peers) ? data.peers : (uiState.deck?.peers || []);
+      uiState.probeRows = peers.filter((peer) => peer?.last_probe_status != null).map((peer) => ({
+        ...peer,
+        status: peer.last_probe_status,
+        detail: peer.last_probe_detail,
+        latency_ms: peer.last_probe_latency_ms,
+      }));
+      renderProbeResults(peers);
+    } catch {
+      // Keep the last known results visible when the node is temporarily unavailable.
+    }
+  }
+
+  async function submitProbe() {
+    const selector = $('probe-peer');
+    const button = $('probe-btn');
+    if (!selector || !button || button.disabled) return;
+    const option = selector.selectedOptions[0];
+    const to = selector.value;
+    const payload = { timeout_ms: 5000 };
+    if (to) {
+      payload.to = to;
+      if (option?.dataset.projectId) payload.project_id = option.dataset.projectId;
+    }
+    button.disabled = true;
+    try {
+      const reply = await apiPost('/api/actions/probe', payload);
+      if (!reply.ok) {
+        showToast(tr(`Probe failed: ${formatErrorReply(reply)}`, `Kiểm tra thất bại: ${formatErrorReply(reply)}`));
+        return;
+      }
+      const data = unwrapDeck(reply.body) || {};
+      const results = Array.isArray(data.probes) ? data.probes : (data.status !== undefined ? [data] : []);
+      uiState.probeRows = results.map((result) => ({
+        ...result,
+        status: result.status ?? result.last_probe_status,
+        detail: result.detail ?? result.last_probe_detail,
+        latency_ms: result.latency_ms ?? result.last_probe_latency_ms,
+      }));
+      renderProbeResults(uiState.deck?.peers || []);
+      showToast(tr('Probe completed', 'Đã hoàn tất kiểm tra'));
+    } catch (error) {
+      showToast(tr(`Probe failed: ${error?.message || error}`, `Kiểm tra thất bại: ${error?.message || error}`));
+    } finally {
+      button.disabled = false;
     }
   }
 
@@ -1325,6 +1441,7 @@
 
   async function refreshActivePanel() {
     if (uiState.tab === 'sessions') await refreshSessions();
+    if (uiState.tab === 'peers') await refreshProbeStatus();
     if (uiState.tab === 'logs') await refreshOps();
     if (uiState.tab === 'connect') await Promise.all([refreshTunnelStatus(), refreshMeshStatus()]);
     if (uiState.tab === 'workflow') await refreshHarnessState();
@@ -2418,6 +2535,8 @@
       toggle.disabled = false;
     }
   });
+
+  $('probe-btn')?.addEventListener('click', () => { void submitProbe(); });
 
   $('board-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();

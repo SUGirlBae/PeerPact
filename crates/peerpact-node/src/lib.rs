@@ -3,7 +3,7 @@
 //! The binary in `main.rs` is a thin shell around this crate so that everything
 //! the node does is reachable from a test without spawning a process:
 //!
-//! * [`mcp`] — the declared tool surface, exactly 50 `peerpact_*` tools.
+//! * [`mcp`] — the declared tool surface, exactly 51 `peerpact_*` tools.
 //! * [`tools`] — their behaviour, over a [`peerpact_store::Store`].
 //! * [`workflow`] — autonomous `teamwork` / `swarm` / `boost` goal coordination.
 //! * [`git_collab`] — safe local Git operations and patch synchronization.

@@ -181,6 +181,17 @@
 
         <div id="peers-list" class="stack"></div>
 
+        <article class="panel" id="node-probe-card">
+          <div class="card-head"><h2 class="section-title" data-vi="Kiểm tra nút">Node probe</h2></div>
+          <div class="form-row">
+            <label class="field"><span class="field-label" data-vi="Nút">Peer</span><select id="probe-peer" class="input"><option value="" data-vi="Tất cả nút đã ghép đôi">All paired peers</option></select></label>
+            <button id="probe-btn" type="button" class="primary-btn" data-vi="Kiểm tra">Probe</button>
+          </div>
+          <div class="logs-table-wrap">
+            <table class="logs-table"><thead><tr><th scope="col" data-vi="Nút">Peer</th><th scope="col" data-vi="Mã trạng thái">Status</th><th scope="col" data-vi="Chi tiết">Detail</th><th scope="col" data-vi="Độ trễ">Latency</th></tr></thead><tbody id="probe-table-body"></tbody></table>
+          </div>
+        </article>
+
         <h2 class="section-title">Active File Leases</h2>
         <div id="leases-list" class="stack"></div>
       </section>

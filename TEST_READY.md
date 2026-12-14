@@ -49,7 +49,7 @@ The six Tier 4 journeys collectively cover the areas in [TEST_INFRA.md](file:///
 | Member Tags & Sync | Three-node onboarding, live UI tag mutation, encrypted tag sync, tag-targeted workflow assignment; broadcast task visibility retains the selected assignee. |
 | Swarm Graph & Deck | Task dependency lifecycle and independent verification, active counters, local advisory lease acquisition/release, boost conclusion, graph edges and chronological replay. |
 | MCP Auth & Hooks | Wired SessionStart → PreInvocation → PreToolUse → Stop lifecycle; framed peer text, continuation handling and no redelivery; installed MCP bridge and remote reply wakeup. |
-| Skills, Rules & Manifest | Installed asset integrity, canonical 50-tool order, **exact DeepSeek/live inputSchema equality**, rule/reference catalog checks and installed Hermes hook execution. |
+| Skills, Rules & Manifest | Installed asset integrity, canonical 51-tool order, **exact DeepSeek/live inputSchema equality**, rule/reference catalog checks and installed Hermes hook execution. |
 | PeerUI Sidecar | Real proxy plus frontend harness: team communications, tag organization clusters and inspectors, workflow/task/lease views and replay controls. |
 | Installer & Trial | Isolated copy and symlink dry-run/apply/check/idempotency, installed-path hooks and MCP invocation, adapter and asset parity. |
 

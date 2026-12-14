@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import {
-  CANONICAL_50_TOOLS,
+  CANONICAL_51_TOOLS,
   PLUGIN_ROOT,
   REPO_ROOT,
   buildIsolatedEnv,
@@ -182,8 +182,8 @@ test('tier1_area3_stdio_bridge_round_trips_against_authenticated_node', async ()
 
     assert.equal(res.responses[1].id, 2);
     const listedTools = res.responses[1].result?.tools || [];
-    assert.equal(listedTools.length, 50);
-    assert.deepEqual(listedTools.map((t) => t.name), [...CANONICAL_50_TOOLS]);
+    assert.equal(listedTools.length, 51);
+    assert.deepEqual(listedTools.map((t) => t.name), [...CANONICAL_51_TOOLS]);
 
     assert.equal(res.responses[2].id, 3);
     assert.equal(res.responses[2].result?.isError, false);
@@ -468,21 +468,21 @@ test('tier1_area4_plugin_json_preserves_exact_four_required_keys', () => {
   }
 });
 
-test('tier1_area4_tools_openai_json_50_tool_parity_and_m1_args_match_live_node', async () => {
+test('tier1_area4_tools_openai_json_51_tool_parity_and_m1_args_match_live_node', async () => {
   let node = null;
   try {
     node = await startNode({ name: 'ToolsParityNode' });
     const liveToolsRes = await node.httpJson('GET', '/v1/tools');
     assert.equal(liveToolsRes.status, 200, liveToolsRes.text);
     const liveTools = liveToolsRes.json?.tools || [];
-    assert.equal(liveTools.length, 50);
-    assert.deepEqual(liveTools.map((t) => t.name), [...CANONICAL_50_TOOLS]);
+    assert.equal(liveTools.length, 51);
+    assert.deepEqual(liveTools.map((t) => t.name), [...CANONICAL_51_TOOLS]);
 
     const openAiTools = JSON.parse(
       readFileSync(path.join(PLUGIN_ROOT, 'adapters', 'deepseek', 'tools-openai.json'), 'utf8'),
     );
-    assert.equal(openAiTools.length, 50);
-    assert.deepEqual(openAiTools.map((t) => t.function?.name), [...CANONICAL_50_TOOLS]);
+    assert.equal(openAiTools.length, 51);
+    assert.deepEqual(openAiTools.map((t) => t.function?.name), [...CANONICAL_51_TOOLS]);
 
     // Check M1 optional args on peerpact_peer_list and peerpact_status in BOTH live node & tools-openai.json.
     const livePeerListProps = liveTools.find((t) => t.name === 'peerpact_peer_list')?.inputSchema?.properties || {};
@@ -501,7 +501,7 @@ test('tier1_area4_tools_openai_json_50_tool_parity_and_m1_args_match_live_node',
   }
 });
 
-test('tier1_area4_modular_core_peerpact_skill_and_references_exist_with_all_50_tools', () => {
+test('tier1_area4_modular_core_peerpact_skill_and_references_exist_with_all_51_tools', () => {
   const skillDir = path.join(PLUGIN_ROOT, 'skills', 'peerpact');
   const skillMdPath = path.join(skillDir, 'SKILL.md');
   assert.ok(existsSync(skillMdPath), 'Missing plugin/skills/peerpact/SKILL.md');
@@ -515,7 +515,7 @@ test('tier1_area4_modular_core_peerpact_skill_and_references_exist_with_all_50_t
   }
 
   const toolsRef = readFileSync(path.join(skillDir, 'references', 'tools-reference.md'), 'utf8');
-  for (const toolName of CANONICAL_50_TOOLS) {
+  for (const toolName of CANONICAL_51_TOOLS) {
     assert.ok(toolsRef.includes(toolName), `tools-reference.md missing tool '${toolName}'`);
   }
 });

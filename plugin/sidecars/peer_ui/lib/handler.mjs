@@ -37,12 +37,14 @@ const GET_ROUTES = {
   '/api/tunnel/status': (client) => client.tunnelStatus(),
   '/api/tunnel/tailscale-check': (client) => client.tailscaleCheck(),
   '/api/node/profile': (client) => client.getNodeProfile(),
+  '/api/actions/probe-status': (client) => client.probeStatus(),
   '/api/version': (client) => client.getVersion(),
 };
 
 const ACTION_ROUTES = {
   '/api/actions/task-pause': (client, data) => client.pauseTask(data),
   '/api/actions/task-resume': (client, data) => client.resumeTask(data),
+  '/api/actions/probe': (client, data) => client.probe(data),
   '/api/actions/kill-switch': (client, data) => client.setKillSwitch(data),
   '/api/actions/board-post': (client, data) => client.postBoard(data),
   '/api/actions/workflow-run': (client, data) => client.runWorkflow(data),

@@ -23,7 +23,7 @@
     <rect x="192" y="130" width="68" height="24" rx="6" fill="#083344" stroke="#155E75"/>
     <text x="226" y="146" fill="#67E8F9" text-anchor="middle">E2EE</text>
     <rect x="268" y="130" width="96" height="24" rx="6" fill="#1E1B4B" stroke="#3730A3"/>
-    <text x="316" y="146" fill="#A5B4FC" text-anchor="middle">50 MCP TOOLS</text>
+    <text x="316" y="146" fill="#A5B4FC" text-anchor="middle">51 MCP TOOLS</text>
     <rect x="372" y="130" width="88" height="24" rx="6" fill="#0F172A" stroke="#334155"/>
     <text x="416" y="146" fill="#CBD5E1" text-anchor="middle">GIT SYNC</text>
     <rect x="468" y="130" width="128" height="24" rx="6" fill="#0F172A" stroke="#334155"/>

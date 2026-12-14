@@ -126,6 +126,8 @@ pub fn control_router(state: ApiState) -> Router {
             "/v1/node/profile",
             get(get_node_profile_handler).post(set_node_profile_handler),
         )
+        .route("/v1/probe/status", get(probe_status_handler))
+        .route("/v1/probe", post(probe_handler))
         .route("/v1/tunnel/status", get(tunnel_status_handler))
         .route("/v1/tunnel/enable", post(tunnel_enable_handler))
         .route("/v1/tunnel/disable", post(tunnel_disable_handler))
@@ -916,6 +918,55 @@ async fn set_node_profile_handler(State(state): State<ApiState>, body: Bytes) ->
             (status, Json(mcp::err(err.code, err.detail)))
         }
     }
+}
+
+async fn probe_handler(state: State<ApiState>, body: Bytes) -> impl IntoResponse {
+    tool_call_handler(state, Path("peerpact_probe".to_owned()), body).await
+}
+
+async fn probe_status_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    use crate::ops_log::{OpsLogFilter, OpsSubsystem};
+
+    // The peer list already joins live transport state with the persisted probe.last.* rows.
+    let listing = state.node.call("peerpact_peer_list", &json!({})).await;
+    let Some(rows) = listing["data"]["peers"].as_array() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(listing));
+    };
+    let peers: Vec<_> = rows
+        .iter()
+        .map(|peer| {
+            json!({
+                "project_id": peer["project_id"],
+                "fingerprint": peer["fingerprint"],
+                "display_name": peer["display_name"],
+                "online": peer["online"],
+                "transport_path": peer["transport_path"],
+                "last_probe_status": peer["last_probe_status"],
+                "last_probe_at_ms": peer["last_probe_at_ms"],
+                "last_probe_detail": peer["last_probe_detail"],
+                "last_probe_latency_ms": peer["last_probe_latency_ms"],
+            })
+        })
+        .collect();
+    let logs = match state.node.ops_logger().await {
+        Ok(logger) => logger.recent(&OpsLogFilter {
+            subsystem: Some(OpsSubsystem::Probe),
+            ..OpsLogFilter::default()
+        }),
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    err.to_string(),
+                )),
+            );
+        }
+    };
+    (
+        StatusCode::OK,
+        Json(mcp::ok(json!({"peers": peers, "logs": logs}))),
+    )
 }
 
 fn status_for_tunnel_error(err: &crate::tunnel::TunnelError) -> StatusCode {
@@ -1858,6 +1909,93 @@ mod tests {
         assert!(!is_allowed_origin_value("http://user@localhost"));
         assert!(!is_allowed_origin_value("http://localhost/path"));
         assert!(!is_allowed_origin_value("null"));
+    }
+
+    #[tokio::test]
+    async fn probe_routes_require_auth_and_report_persisted_results_without_events() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = peerpact_store::Store::open_in_memory().await.unwrap();
+        store.upsert_project("other", "other", None).await.unwrap();
+        sqlx::query(
+            "INSERT INTO peers (project_id, fingerprint, display_name, os_arch, role, pubkey, paired_at, trust_state)
+             VALUES ('other', 'AABB', 'Remote', 'linux', 'observer', zeroblob(32), 1, 'pinned')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        store
+            .set_local(
+                "probe.last.aabb",
+                r#"{"status":200,"at_ms":123,"detail":"received","latency_ms":7}"#,
+            )
+            .await
+            .unwrap();
+        let node = Arc::new(
+            Node::new(
+                store,
+                crate::tools::Ports::default(),
+                "aabbccdd",
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let app = control_router(ApiState::with_control_token(
+            Arc::clone(&node),
+            Some("test-token".into()),
+        ));
+        let mut responses = Vec::new();
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/v1/probe",
+                r#"{"project_id":"other","to":"deadbeef","timeout_ms":100}"#,
+            ),
+            ("GET", "/v1/probe/status", ""),
+        ] {
+            let request = || {
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+            };
+            let unauth = app
+                .clone()
+                .oneshot(request().body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+            let req = request()
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let result: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["ok"], true);
+            responses.push(result);
+        }
+        let probe = &responses[0]["data"]["probes"][0];
+        assert_eq!(probe["to"], "deadbeef");
+        assert_eq!(probe["project_id"], "other");
+        assert_eq!(probe["status"], 404);
+        let data = &responses[1]["data"];
+        let peer = &data["peers"][0];
+        assert_eq!(peer["fingerprint"], "AABB");
+        assert_eq!(peer["last_probe_status"], 200);
+        assert_eq!(peer["last_probe_at_ms"], 123);
+        assert_eq!(peer["last_probe_detail"], "received");
+        assert_eq!(peer["last_probe_latency_ms"], 7);
+        assert_eq!(data["logs"].as_array().unwrap().len(), 1);
+        assert_eq!(data["logs"][0]["subsystem"], "probe");
+        assert_eq!(data["logs"][0]["level"], "WARN");
+        assert_eq!(node.events.len(), 0);
     }
 
     #[tokio::test]

@@ -877,8 +877,42 @@ async fn serve_direct_outbox_retry(node: SharedNode) {
     }
 }
 
+fn probe_interval(value: Option<&str>) -> Option<std::time::Duration> {
+    let seconds = value
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(60);
+    (seconds != 0).then(|| std::time::Duration::from_secs(u64::from(seconds)))
+}
+
+async fn probe_once(node: &crate::tools::Node) {
+    if node.kill_switch.is_engaged() {
+        return;
+    }
+    // With no target or project the tool visits every pinned peer, logging and
+    // persisting each result once. No board post or agent event is needed.
+    let result = node
+        .call("peerpact_probe", &serde_json::json!({"timeout_ms": 2_000}))
+        .await;
+    if let Some(code) = crate::mcp::error_code(&result) {
+        tracing::warn!(code = code.as_str(), "background peer probe failed");
+    }
+}
+
+async fn serve_probe_beat(node: SharedNode, period: std::time::Duration) {
+    // Let the transports start before the first tick. Never overlap batches or
+    // burst through missed ticks after the machine resumes from sleep.
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        probe_once(&node).await;
+    }
+}
+
 /// Start the peer listener, dynamic per-peer / embedded tunnel relay clients,
 /// and (when `PEERPACT_RELAY_URL` is set) the shared relay client.
+/// Periodically check pinned peers every `PEERPACT_PROBE_INTERVAL_S` seconds
+/// (default 60; zero disables the check).
 ///
 /// Always installs a [`CompositeSink`] on `node` so direct TCP, per-peer
 /// `peer_relay.<fp>`, optional `PEERPACT_RELAY_URL`, and embedded tunnel ingress
@@ -954,6 +988,10 @@ pub async fn spawn(node: SharedNode) -> PeerHandles {
 
     node.set_listening(listener_bound);
     node.set_transport_state(state);
+    if let Some(period) = probe_interval(std::env::var("PEERPACT_PROBE_INTERVAL_S").ok().as_deref())
+    {
+        tasks.push(tokio::spawn(serve_probe_beat(node, period)));
+    }
     PeerHandles {
         tasks,
         state,
@@ -1510,6 +1548,237 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_interval_defaults_to_one_minute_and_zero_disables() {
+        use std::time::Duration;
+
+        assert_eq!(probe_interval(None), Some(Duration::from_secs(60)));
+        assert_eq!(probe_interval(Some("invalid")), probe_interval(None));
+        assert_eq!(probe_interval(Some(" 7 ")), Some(Duration::from_secs(7)));
+        assert_eq!(probe_interval(Some("0")), None);
+    }
+
+    #[tokio::test]
+    async fn probe_beat_respects_kill_switch_and_records_only_pinned_peers() {
+        use crate::ops_log::{OpsLogFilter, OpsSubsystem};
+        use crate::tools::{Node, Ports};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = peerpact_store::Store::open_in_memory().await.unwrap();
+        store.upsert_project("other", "other", None).await.unwrap();
+        sqlx::query(
+            "INSERT INTO peers (project_id, fingerprint, display_name, os_arch, role, pubkey, paired_at, trust_state)
+             VALUES ('other', 'aabb', 'Pinned', 'linux', 'observer', zeroblob(32), 1, 'pinned'),
+                    ('other', 'ccdd', 'Revoked', 'linux', 'observer', zeroblob(32), 1, 'revoked')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "11223344",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+        let logger = node.ops_logger().await.unwrap();
+        let filter = OpsLogFilter {
+            subsystem: Some(OpsSubsystem::Probe),
+            ..OpsLogFilter::default()
+        };
+        node.kill_switch.engage();
+        probe_once(&node).await;
+        assert!(logger.recent(&filter).is_empty());
+        node.kill_switch.release();
+        probe_once(&node).await;
+        assert_eq!(logger.recent(&filter).len(), 1);
+        assert!(node
+            .store
+            .get_local("probe.last.aabb")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(node
+            .store
+            .get_local("probe.last.ccdd")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(node.events.len(), 0);
+        let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(messages, 0);
+    }
+
+    /// A node whose only peers are pinned rows in the store, so a probe has a
+    /// target but no live session — the exact shape of the beat's normal case.
+    async fn probe_test_node(pinned: &[&str]) -> (Arc<crate::tools::Node>, tempfile::TempDir) {
+        use crate::tools::{Node, Ports};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = peerpact_store::Store::open_in_memory().await.unwrap();
+        store.upsert_project("other", "other", None).await.unwrap();
+        for fingerprint in pinned {
+            sqlx::query(
+                "INSERT INTO peers (project_id, fingerprint, display_name, os_arch, role, pubkey, paired_at, trust_state)
+                 VALUES ('other', ?, 'Pinned', 'linux', 'observer', zeroblob(32), 1, 'pinned')",
+            )
+            .bind(fingerprint)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        let node = Arc::new(
+            Node::new(
+                store,
+                Ports::default(),
+                "11223344",
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        (node, dir)
+    }
+
+    fn probe_filter() -> crate::ops_log::OpsLogFilter {
+        crate::ops_log::OpsLogFilter {
+            subsystem: Some(crate::ops_log::OpsSubsystem::Probe),
+            ..crate::ops_log::OpsLogFilter::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_beat_writes_one_row_per_pinned_peer_per_tick_without_waking_agents() {
+        use crate::ops_log::OpsLogLevel;
+
+        let (node, _dir) = probe_test_node(&["aabb", "bbcc"]).await;
+        let logger = node.ops_logger().await.unwrap();
+
+        // Each iteration is one beat of the loop `serve_probe_beat` drives.
+        const TICKS: usize = 3;
+        for _ in 0..TICKS {
+            probe_once(&node).await;
+        }
+
+        let rows = logger.recent(&probe_filter());
+        assert_eq!(
+            rows.len(),
+            TICKS * 2,
+            "one row per peer per tick, and no more"
+        );
+        // Pinned but unpaired reports 404 (`NotPaired`) -> Warn, never an error storm.
+        assert!(rows.iter().all(|row| row.level == OpsLogLevel::Warn));
+        assert!(rows.iter().all(|row| row.latency_ms.is_some()));
+
+        // The latest status survives in KV, so a restart is not blind again.
+        let stored = node
+            .store
+            .get_local("probe.last.aabb")
+            .await
+            .unwrap()
+            .unwrap();
+        let latest: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(latest["status"], 404);
+
+        // A health beat must not wake an agent: empty queue, empty long poll.
+        assert_eq!(node.events.len(), 0);
+        let inbox = node.call("peerpact_inbox", &serde_json::json!({})).await;
+        assert_eq!(inbox["data"]["count"], 0);
+        let waited = node
+            .call("peerpact_wait", &serde_json::json!({"timeout_s": 0}))
+            .await;
+        assert!(waited["data"]["event"].is_null());
+
+        // And it is not a conversation: nothing was written to the board.
+        let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(messages, 0);
+    }
+
+    #[tokio::test]
+    async fn spawned_beat_ticks_on_a_short_interval_and_stays_silent() {
+        let (node, _dir) = probe_test_node(&["aabb"]).await;
+        let logger = node.ops_logger().await.unwrap();
+
+        let beat = tokio::spawn(serve_probe_beat(
+            Arc::clone(&node),
+            std::time::Duration::from_millis(25),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        beat.abort();
+
+        // Several ticks fired on the timer; the exact per-tick arithmetic is
+        // pinned deterministically in the test above.
+        assert!(logger.recent(&probe_filter()).len() >= 2);
+        assert_eq!(node.events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn probe_beat_with_no_pinned_peers_writes_nothing_at_all() {
+        let (node, _dir) = probe_test_node(&[]).await;
+        let logger = node.ops_logger().await.unwrap();
+
+        for _ in 0..3 {
+            probe_once(&node).await;
+        }
+
+        // No targets means no log spam and nothing to await.
+        assert!(logger.recent(&probe_filter()).is_empty());
+        assert_eq!(node.events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn inbound_probe_from_an_unpinned_sender_is_refused_without_sessions_or_events() {
+        let (node, _dir) = probe_test_node(&["aabb"]).await;
+
+        // A frame naming a sender with no session is rejected before it is opened.
+        let frame = SealedFrame {
+            header: crate::peer::frame::FrameHeader {
+                version: peerpact_proto::PROTOCOL_VERSION,
+                sender: "deadbeef".to_owned(),
+                recipient: node.fingerprint().to_hex(),
+                kind: peerpact_proto::FrameKind::Heartbeat,
+                seq: 1,
+                sent_at_ms: 0,
+                project_id: "other".to_owned(),
+            },
+            direction_tag: 0,
+            counter: 1,
+            signature: String::new(),
+            ciphertext: Vec::new(),
+        };
+        assert!(matches!(
+            node.handle_inbound_frame(&frame).await,
+            Err(ErrorCode::NotPaired)
+        ));
+        assert!(node.established_peers().is_empty());
+        assert!(node.established_peers_for("other").is_empty());
+        assert_eq!(node.events.len(), 0);
+
+        // The apply path is equally silent for a body that reaches it: it logs and
+        // ignores, creating no session and no Event.
+        let outcome = crate::peer::sync::apply(
+            &node,
+            "aabb",
+            &crate::peer::frame::PeerFrame::Probe {
+                project_id: "other".to_owned(),
+                probe_id: "probe-1".to_owned(),
+                reply_requested: false,
+                sent_at_ms: 0,
+            },
+        )
+        .await;
+        assert!(outcome.is_ok());
+        assert!(node.established_peers().is_empty());
+        assert_eq!(node.events.len(), 0);
+    }
 
     #[test]
     fn a_ws_url_is_rewritten_for_the_http_calls() {

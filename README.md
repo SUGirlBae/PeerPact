@@ -29,15 +29,15 @@ to run, or a turn you start.
 | `peerpact-store` | 13 STRICT SQLite tables, append-only log, leases, outbox, audit |
 | `peerpact-transport` | Relay HTTP+WS, direct length-prefixed TCP (no QUIC/`quinn`; `#![forbid(unsafe_code)]`) |
 | `peerpact-sync` | Anti-entropy, `chunk` (`split`/`assemble` 1 MiB library primitives; `v0.1.0` runtime `file_send`/`sync_now` enforce a 64 KiB inline limit and `git_sync` transfers patches via `.peerpact/git-inbox`; 2 GiB multi-chunk wire streaming is `[planned / P2]`), resume, conflict sidecars, env doctor |
-| `peerpact-node` | Daemon: state machine, 50 MCP tools, `control.token`-authenticated loopback HTTP/REST/stdio API (`/v1/deck`, `/v1/graph`, `/v1/tunnel/*`, `/v1/node/profile`, `/v1/auth/*`, `/v1/version*`), embedded loopback Peer-Ingress Relay (`127.0.0.1:8789`) + `cloudflared`/Tailscale tunnel manager, CLI (`pair` forwarding + SQLite persistence), kill switch |
+| `peerpact-node` | Daemon: state machine, 51 MCP tools, `control.token`-authenticated loopback HTTP/REST/stdio API (`/v1/deck`, `/v1/graph`, `/v1/probe/status`, `POST /v1/probe`, `/v1/tunnel/*`, `/v1/node/profile`, `/v1/auth/*`, `/v1/version*`), embedded loopback Peer-Ingress Relay (`127.0.0.1:8789`) + `cloudflared`/Tailscale tunnel manager, CLI (`pair` forwarding + SQLite persistence), kill switch |
 | `peerpact-relay` | Opaque ciphertext relay for peers behind NAT (`(project_id, fp)` isolation, per-peer Ed25519 + optional `PEERPACT_RELAY_TOKEN` auth, non-destructive `drain` + `POST /v1/relay/ack` `delivered_watermark`) |
 | `plugin/` | Antigravity plugin + **PeerUI** aux-pane sidecar (`plugin/sidecars/peer_ui/`), multi-agent adapters (`qoder`, `codex`, `claude-code`, `qwen-code`, `deepseek`, `hermes`), stdio bridge, hooks, cold-start daemon |
 | `container/` | Multi-stage Dockerfile, single-node and two-node compose fixtures |
 
-50 MCP tools across 12 groups: lifecycle & pairing, board (`post`/`read`/`search` with structured mentions, tags, markers & `ref_seq` threads), wait/inbox (`mentions_only` & scoped filters),
+51 MCP tools across 12 groups: lifecycle & pairing, board (`post`/`read`/`search` with structured mentions, tags, markers & `ref_seq` threads), wait/inbox (`mentions_only` & scoped filters),
 tasks (`propose`/`accept`/`decline`/`update`/`submit`/`verify` with `depends_on` DAGs & CAS reclaim), boost rounds (transcript & `turn_budget`), files and blobs,
 workspace binding and sync, local advisory leases (`canonical_lease_key`), conflict resolution, env doctor and consent-gated bootstrap,
-operations (telemetry, diagnostics, audit tail, kill switch), **autonomous goals & workflows**
+operations (telemetry, diagnostics, audit tail, kill switch, and `peerpact_probe`); probe status codes are HTTP-style (`200` ok, `404` not paired/unknown, `408` timeout, `5xx` peer error), with `GET /v1/probe/status` and `POST /v1/probe`; probes write ops-log entries and never wake an agent. **autonomous goals & workflows**
 (`goal_create`, `goal_list`, `workflow_run`, `workflow_status` for `teamwork`/`swarm`/`boost` with project-scoped routing, unicast & 30 s direct-TCP cooldown),
 **local Git collaboration** (`git_status`, `git_diff`, `git_branch`, `git_commit`, `git_sync`),
 and **manual peer auth export/import** (`auth_export`, `auth_import` in `.md`, `.txt`, `.json`).
@@ -174,8 +174,9 @@ configure by hand.
 
 What the plugin adds:
 
-- **MCP server** — the 50 tools above, over Streamable HTTP (`/mcp`), stdio (`peerpact-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`, `GET /v1/graph`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`).
+- **MCP server** — the 51 tools above, including `peerpact_probe` (`200` ok, `404` not paired/unknown, `408` timeout, `5xx` peer error; `GET /v1/probe/status`, `POST /v1/probe`; ops logs on both ends, never wakes an agent), over Streamable HTTP (`/mcp`), stdio (`peerpact-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`, `GET /v1/graph`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`).
 - **PeerUI sidecar (`plugin/sidecars/peer_ui/`)** — auto-discovered Antigravity right auxiliary-pane control deck (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) rendering:
+  - **Node probe** — `peerpact_probe` reports `200` ok, `404` not paired/unknown peer, `408` timeout, and `5xx` peer error through `GET /v1/probe/status` and `POST /v1/probe`; both ends write ops logs, and probes never wake an agent.
   - **Swarm Graph (`Graph` tab)**: interactive `Comms` and `Org / Hive` views with per-node AI model badges (`PEERPACT_AI_MODEL` / `/v1/node/profile`), directional message-flow arrowheads, Timeline Replay Scrubber, Node Inspector, and Swarm sub-views (`Overview`, `Plan`, `Members`, `Projects`, `Conversations`).
   - **Quick Connect (`Connect` tab)**: external tunnel publishing via **Cloudflare Tunnel** (`cloudflared` quick & named modes) or **Tailscale** (`funnel` & `serve`) over the isolated `127.0.0.1:8789` Peer-Ingress Relay, one-click `peerpact-auth` card generation (auto-embedding active tunnel URLs), and paste-to-import peer onboarding.
   - **Version & Updates (`Updates` tab)**: current vs. latest version check (`/v1/version`), update notification badge, `CHANGELOG.md` viewer, and `incremental` (additive, keeps custom files) vs. `clean` (fresh plugin reinstall, keeps `~/.peerpact` data) update modes via `plugin/scripts/updater.mjs` and `install-antigravity.mjs --update-mode`.
@@ -189,7 +190,7 @@ What the plugin adds:
     about to start. Prints `{}` when idle or on *any* error, so a broken bridge can never
     break an agent turn.
   - `Stop` → `wait-event.mjs --drain`, surfaces peer handoffs arriving at turn completion.
-- **`adapters/`** — standardized multi-agent compatibility registry (`plugin/adapters/registry.json`), `plugin/scripts/agent-dispatch.mjs`, and concrete configs/scripts for **Antigravity**, **Qoder** (`plugin/adapters/qoder/`), **Codex** (`plugin/adapters/codex/`), **Claude Code** (`plugin/adapters/claude-code/`), **Qwen Code** (`plugin/adapters/qwen-code/`), **DeepSeek harness** (`plugin/adapters/deepseek/tools-openai.json` with all 50 OpenAI tool schemas), and **Hermes agent** (`plugin/adapters/hermes/`).
+- **`adapters/`** — standardized multi-agent compatibility registry (`plugin/adapters/registry.json`), `plugin/scripts/agent-dispatch.mjs`, and concrete configs/scripts for **Antigravity**, **Qoder** (`plugin/adapters/qoder/`), **Codex** (`plugin/adapters/codex/`), **Claude Code** (`plugin/adapters/claude-code/`), **Qwen Code** (`plugin/adapters/qwen-code/`), **DeepSeek harness** (`plugin/adapters/deepseek/tools-openai.json` with all 51 OpenAI tool schemas), and **Hermes agent** (`plugin/adapters/hermes/`).
 
 ### Multi-Agent Compatibility & Adapters
 

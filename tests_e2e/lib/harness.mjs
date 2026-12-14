@@ -26,8 +26,8 @@ export const REPO_ROOT = path.resolve(TESTS_E2E_DIR, '..');
 export const PLUGIN_ROOT = path.join(REPO_ROOT, 'plugin');
 export const PEER_UI_DIR = path.join(PLUGIN_ROOT, 'sidecars', 'peer_ui');
 
-/** Exact 50 canonical MCP tool names in SPEC_NAMES order (crates/peerpact-node/src/mcp.rs). */
-export const CANONICAL_50_TOOLS = Object.freeze([
+/** Exact 51 canonical MCP tool names in SPEC_NAMES order (crates/peerpact-node/src/mcp.rs). */
+export const CANONICAL_51_TOOLS = Object.freeze([
   'peerpact_status',
   'peerpact_pair_create',
   'peerpact_pair_join',
@@ -67,6 +67,7 @@ export const CANONICAL_50_TOOLS = Object.freeze([
   'peerpact_diagnostics',
   'peerpact_audit_tail',
   'peerpact_kill_switch',
+  'peerpact_probe',
   'peerpact_goal_create',
   'peerpact_goal_list',
   'peerpact_workflow_run',

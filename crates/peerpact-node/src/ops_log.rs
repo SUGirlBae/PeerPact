@@ -34,6 +34,8 @@ pub enum OpsSubsystem {
     GitSync,
     /// Version checks and updates.
     Updater,
+    /// Peer connectivity probes and acknowledgments.
+    Probe,
 }
 
 impl OpsSubsystem {
@@ -49,10 +51,11 @@ impl OpsSubsystem {
             Self::SubAgents => "sub-agents",
             Self::GitSync => "git-sync",
             Self::Updater => "updater",
+            Self::Probe => "probe",
         }
     }
 
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Transport,
         Self::Mesh,
         Self::Tunnel,
@@ -61,6 +64,7 @@ impl OpsSubsystem {
         Self::SubAgents,
         Self::GitSync,
         Self::Updater,
+        Self::Probe,
     ];
 }
 

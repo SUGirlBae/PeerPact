@@ -18,7 +18,7 @@ import {
 import path from 'node:path';
 
 import {
-  CANONICAL_50_TOOLS,
+  CANONICAL_51_TOOLS,
   PLUGIN_ROOT,
   buildIsolatedEnv,
   createMockAdapterBin,
@@ -762,7 +762,7 @@ test('tier3_skill_and_rule_tool_references_match_live_tool_catalog', async () =>
     const live = await node.httpJson('GET', '/v1/tools');
     assert.equal(live.status, 200, live.text);
     const liveNames = (live.json?.tools || []).map((t) => t.name);
-    assert.deepEqual(liveNames, [...CANONICAL_50_TOOLS], 'live /v1/tools must expose the closed 50-tool catalog in SPEC order');
+    assert.deepEqual(liveNames, [...CANONICAL_51_TOOLS], 'live /v1/tools must expose the closed 51-tool catalog in SPEC order');
 
     const ref = readFileSync(path.join(PLUGIN_ROOT, 'skills', 'peerpact', 'references', 'tools-reference.md'), 'utf8');
     for (const name of liveNames) {

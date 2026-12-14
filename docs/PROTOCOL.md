@@ -272,9 +272,9 @@ Gửi tự động, không cần agent quyết định:
 
 Nguyên tắc: **hệ thống không bao giờ tự sinh lượt gọi model.** Mọi lượt do Antigravity quyết định trong một turn của nó, hoặc do người dùng khởi xướng.
 
-## 11. MCP tool surface — 50 tool `peerpact_*` (§9.6 & mở rộng M5)
+## 11. MCP tool surface — 51 tool `peerpact_*` (§9.6 & mở rộng M5)
 
-Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` với `code` thuộc 12 mã Phụ lục A. Bề mặt hợp nhất gồm 39 tool gốc (`0..39`) cộng 11 tool mở rộng (`39..50`) cho điều phối tự chủ (`Goal`), Git cục bộ (`Git`), và xuất/nhập auth thủ công (`Auth`).
+Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` với `code` thuộc 12 mã Phụ lục A. Bề mặt hợp nhất gồm 40 tool gốc (`0..40`) cộng 11 tool mở rộng (`40..51`) cho điều phối tự chủ (`Goal`), Git cục bộ (`Git`), và xuất/nhập auth thủ công (`Auth`).
 
 ### Vòng đời & ghép cặp (6)
 
@@ -351,7 +351,7 @@ Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` v
 | `peerpact_env_doctor` | Báo cáo thiếu/hỏng + plan |
 | `peerpact_env_bootstrap` | Chạy plan đã được đồng ý (kèm `plan_sha256` + `consent_token`) |
 
-### Vận hành (4)
+### Vận hành (5)
 
 | Tool | Mục đích |
 | :--- | :--- |
@@ -359,6 +359,7 @@ Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` v
 | `peerpact_diagnostics` | Health, metrics, log gần nhất, transport history |
 | `peerpact_audit_tail` | Đọc `audit_log`, lọc theo actor/action |
 | `peerpact_kill_switch` | Dừng mọi hoạt động mạng tức thì |
+| `peerpact_probe` | Kiểm tra kết nối tới peer mà không đánh thức agent, trả mã trạng thái kiểu HTTP và ghi ops-log cho mỗi lần kiểm tra |
 
 ### Goal & Workflow tự chủ (4)
 
@@ -386,7 +387,7 @@ Mọi tool trả `{ok, data}` hoặc `{ok:false, error:{code, message, hint}}` v
 | `peerpact_auth_export` | Xuất thẻ peer P2P dạng `.md`, `.txt`, `.json` (chỉ khoá công khai + endpoint; không có secret/Google token) |
 | `peerpact_auth_import` | Kiểm tra chữ ký Ed25519 + quét secret, pin peer và thiết lập phiên an toàn |
 
-Tổng: **50 tool** (6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 4 + 4 + 5 + 2).
+Tổng: **51 tool** (6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2).
 
 ## 12. Mã lỗi — đúng 12 mã (Phụ lục A)
 
