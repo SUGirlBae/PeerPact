@@ -660,7 +660,7 @@ test('windows_cmd_and_volta_shims_resolve_safely_without_shell', async () => {
 
     const resolvedVoltaNode = resolveExecutableForExecFile('codex', ['exec', 'hi'], {
       platform: 'win32',
-      env: { PATH: `${mockBin}${path.delimiter}${voltaBin}` },
+      env: { PATH: `${mockBin};${voltaBin}` },
       execPath: process.execPath,
     });
     assert.equal(resolvedVoltaNode.binary, voltaNodeExe);
