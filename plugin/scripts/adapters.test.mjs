@@ -645,6 +645,26 @@ test('windows_cmd_and_volta_shims_resolve_safely_without_shell', async () => {
     });
     assert.equal(resolvedVolta.binary, voltaExe);
     assert.deepEqual(resolvedVolta.args, ['run', 'codex', 'exec', 'hi']);
+
+    // 7. A node.exe path containing Volta must not be mistaken for a Volta shim invocation.
+    const mockBin = path.join(dir, 'mock-bin');
+    const voltaNodeDir = path.join(dir, 'Users', 'me', 'AppData', 'Local', 'Volta', 'tools', 'image', 'node', '24.0.0');
+    mkdirSync(mockBin, { recursive: true });
+    mkdirSync(voltaNodeDir, { recursive: true });
+    const voltaNodeExe = path.join(voltaNodeDir, 'node.exe');
+    const mockEntry = path.join(mockBin, 'codex.mjs');
+    const mockCmd = path.join(mockBin, 'codex.cmd');
+    writeFileSync(voltaNodeExe, '', 'utf8');
+    writeFileSync(mockEntry, 'console.log("mock");\n', 'utf8');
+    writeFileSync(mockCmd, `@echo off\r\n"${voltaNodeExe}" "${mockEntry}" %*\r\n`, 'utf8');
+
+    const resolvedVoltaNode = resolveExecutableForExecFile('codex', ['exec', 'hi'], {
+      platform: 'win32',
+      env: { PATH: `${mockBin};${voltaBin}` },
+      execPath: process.execPath,
+    });
+    assert.equal(resolvedVoltaNode.binary, voltaNodeExe);
+    assert.deepEqual(resolvedVoltaNode.args, [mockEntry, 'exec', 'hi']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

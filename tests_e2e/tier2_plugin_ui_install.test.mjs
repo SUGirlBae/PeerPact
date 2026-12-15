@@ -496,7 +496,7 @@ test('tier2_area3_coldstart_suppresses_self_authored_tag_events_and_enforces_rat
     }, { requireOk: true });
 
     const csEnv = buildIsolatedEnv(nodeB.tempDir, {
-      PATH: `${binDir}:${process.env.PATH || ''}`,
+      PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}`,
       PEERPACT_DATA_DIR: nodeB.dataDir,
       PEERPACT_LOCAL_FP: nodeB.deviceFp,
       PEERPACT_LOCAL_NAME: 'SelfColdReceiver',

@@ -162,6 +162,17 @@ impl Watermark {
     }
 }
 
+/// Shared sender watermark allocation and submission ordering for one `(project_id, from)`.
+///
+/// The relay keys replay protection by project and sender, not by destination.
+/// Transports for different peer mailboxes in the same project must therefore share
+/// this gate; independent transports can retain the backward-compatible default.
+#[derive(Debug, Default)]
+pub struct RelaySenderGate {
+    watermark: Watermark,
+    submit_lock: Mutex<()>,
+}
+
 /// One frame as the relay wire format carries it on submission.
 #[derive(Debug, serde::Deserialize)]
 struct SubmitAck {
@@ -239,8 +250,7 @@ pub struct RelayHttpWsTransport {
     remote_fp: String,
     signing_key: Option<SigningKey>,
     bearer_token: Option<String>,
-    watermark: Watermark,
-    submit_lock: Mutex<()>,
+    sender_gate: Arc<RelaySenderGate>,
     retry: Mutex<RetryState>,
     heartbeat: Mutex<HeartbeatMonitor>,
     resume: Mutex<crate::resume::ResumeWindow>,
@@ -297,8 +307,7 @@ impl RelayHttpWsTransport {
             remote_fp,
             signing_key: None,
             bearer_token: None,
-            watermark: Watermark::default(),
-            submit_lock: Mutex::new(()),
+            sender_gate: Arc::new(RelaySenderGate::default()),
             retry: Mutex::new(RetryState::default()),
             heartbeat: Mutex::new(HeartbeatMonitor::new(now_ms())),
             resume: Mutex::new(crate::resume::ResumeWindow::new()),
@@ -311,6 +320,14 @@ impl RelayHttpWsTransport {
     #[must_use]
     pub fn with_signing_key(mut self, secret: [u8; 32]) -> Self {
         self.signing_key = Some(SigningKey::from_bytes(&secret));
+        self
+    }
+
+    /// Share watermark allocation and submit ordering with other transports for
+    /// the same `(project_id, local_fp)` sender.
+    #[must_use]
+    pub fn with_sender_gate(mut self, sender_gate: Arc<RelaySenderGate>) -> Self {
+        self.sender_gate = sender_gate;
         self
     }
 
@@ -533,7 +550,7 @@ impl RelayHttpWsTransport {
                 .get("last_watermark")
                 .and_then(serde_json::Value::as_u64)
             {
-                self.watermark.advance_to(last);
+                self.sender_gate.watermark.advance_to(last);
             }
         }
         Ok(())
@@ -542,7 +559,7 @@ impl RelayHttpWsTransport {
     /// The next watermark that will be used.
     #[must_use]
     pub fn next_watermark(&self) -> u64 {
-        self.watermark.last() + 1
+        self.sender_gate.watermark.last() + 1
     }
 
     /// How many consecutive failures have been recorded.
@@ -608,7 +625,7 @@ impl RelayHttpWsTransport {
     pub async fn submit(&self, ciphertext: &[u8]) -> Result<u64, ErrorCode> {
         // Serialize watermark allocation with HTTP submission so concurrent callers
         // never trigger out-of-order 409 Replay on the relay.
-        let _submit_guard = self.submit_lock.lock().await;
+        let _submit_guard = self.sender_gate.submit_lock.lock().await;
         let at = now_ms();
         let epoch_before = {
             let mut retry = self.retry.lock().await;
@@ -617,7 +634,7 @@ impl RelayHttpWsTransport {
             }
             retry.reset_epoch
         };
-        let mut watermark = self.watermark.next();
+        let mut watermark = self.sender_gate.watermark.next();
         let mut outcome = self.submit_once(ciphertext, watermark).await;
         if let Ok(response) = outcome {
             if response.status() == reqwest::StatusCode::CONFLICT && self.signing_key.is_some() {
@@ -628,8 +645,8 @@ impl RelayHttpWsTransport {
                     .and_then(serde_json::Value::as_u64)
                 {
                     if last >= watermark {
-                        self.watermark.advance_to(last);
-                        watermark = self.watermark.next();
+                        self.sender_gate.watermark.advance_to(last);
+                        watermark = self.sender_gate.watermark.next();
                         outcome = self.submit_once(ciphertext, watermark).await;
                     } else {
                         outcome = Err(WireError::Refused("status 409 from relay".to_owned()));

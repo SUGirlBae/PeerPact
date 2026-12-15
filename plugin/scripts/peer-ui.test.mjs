@@ -1275,6 +1275,10 @@ test('r2_r4_connect_tab_tunnel_and_peerpact_auth_export_import', async () => {
 
     // Copy URL fallback works cleanly without throwing even when navigator.clipboard is absent
     await frontend.click('#tunnel-copy-url-btn');
+    await frontend.waitForUi(() => /Tunnel URL/.test(doc.getElementById('toast').textContent), {
+      timeoutMs: 5_000,
+      message: 'Tunnel URL clipboard toast',
+    });
     assert.match(doc.getElementById('toast').textContent, /Tunnel URL/);
 
     // 2. Named mode shows token field, sends token, and clears input without echoing token

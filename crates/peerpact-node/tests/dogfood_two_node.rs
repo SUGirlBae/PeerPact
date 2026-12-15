@@ -1109,8 +1109,10 @@ for (const [token, expected] of [['', 401], ['wrong-peerui-token', 403]]) {{
 }}
 "#
     );
+    let neg_js_path = mock_bin_dir.path().join("peerui-negative.mjs");
+    std::fs::write(&neg_js_path, &neg_js).expect("write PeerUI negative JS");
     let neg_out = Command::new("node")
-        .args(["--input-type=module", "-e", &neg_js])
+        .arg(&neg_js_path)
         .env("PEERUI_CLIENT_PATH", &client_path)
         .env("PEERUI_HANDLER_PATH", &handler_path)
         .env("PEERUI_DATA_DIR", mock_bin_dir.path().join("missing-data"))
@@ -1144,16 +1146,21 @@ assert.equal(JSON.stringify(st.body).includes('{tok_a}'), false);
 
 const bp = await h.dispatch({{ method: 'POST', url: '/api/actions/board-post', body: JSON.stringify({{ project_id: '{PROJECT_ID}', text: 'PEERUI_BOARD_MSG' }}) }});
 assert.equal(bp.status, 200);
+assert.equal(bp.body.ok, true, JSON.stringify(bp.body));
 
 const wf = await h.dispatch({{ method: 'POST', url: '/api/actions/workflow-run', body: JSON.stringify({{ mode: 'teamwork', project_id: '{PROJECT_ID}', goal: 'PeerUI workflow', peers: ['{fp_b}'], owned_paths: ['gamma.txt'] }}) }});
 assert.equal(wf.status, 200);
+assert.equal(wf.body.ok, true, JSON.stringify(wf.body));
 
 const pause = await h.dispatch({{ method: 'POST', url: '/api/actions/task-pause', body: JSON.stringify({{ project_id: '{PROJECT_ID}', task_id: '{ui_tid}' }}) }});
 assert.equal(pause.status, 200);
+assert.equal(pause.body.ok, true, JSON.stringify(pause.body));
 "#
     );
+    let pos_js_path = mock_bin_dir.path().join("peerui-positive.mjs");
+    std::fs::write(&pos_js_path, &pos_js).expect("write PeerUI positive JS");
     let pos_out = Command::new("node")
-        .args(["--input-type=module", "-e", &pos_js])
+        .arg(&pos_js_path)
         .env("PEERUI_CLIENT_PATH", &client_path)
         .env("PEERUI_HANDLER_PATH", &handler_path)
         .env("PEERUI_DATA_DIR", dir_a.path())
@@ -1184,12 +1191,16 @@ const nc = createNodeClient({{ baseUrl: 'http://127.0.0.1:{a_mcp}', dataDir: pro
 const h = createPeerUiHandler({{ nodeClient: nc }});
 const res = await h.dispatch({{ method: 'POST', url: '/api/actions/task-resume', body: JSON.stringify({{ project_id: '{PROJECT_ID}', task_id: '{ui_tid}' }}) }});
 assert.equal(res.status, 200);
+assert.equal(res.body.ok, true, JSON.stringify(res.body));
 const ksOn = await h.dispatch({{ method: 'POST', url: '/api/actions/kill-switch', body: JSON.stringify({{ engage: true, reason: 'ui-test' }}) }});
 assert.equal(ksOn.status, 200);
+assert.equal(ksOn.body.ok, true, JSON.stringify(ksOn.body));
 "#
     );
+    let rk_js_path = mock_bin_dir.path().join("peerui-resume-kill.mjs");
+    std::fs::write(&rk_js_path, &pos_resume_kill_js).expect("write PeerUI resume+kill JS");
     let rk_out = Command::new("node")
-        .args(["--input-type=module", "-e", &pos_resume_kill_js])
+        .arg(&rk_js_path)
         .env("PEERUI_CLIENT_PATH", &client_path)
         .env("PEERUI_HANDLER_PATH", &handler_path)
         .env("PEERUI_DATA_DIR", dir_a.path())
@@ -1221,10 +1232,13 @@ const nc = createNodeClient({{ baseUrl: 'http://127.0.0.1:{a_mcp}', dataDir: pro
 const h = createPeerUiHandler({{ nodeClient: nc }});
 const ksOff = await h.dispatch({{ method: 'POST', url: '/api/actions/kill-switch', body: JSON.stringify({{ engage: false }}) }});
 assert.equal(ksOff.status, 200);
+assert.equal(ksOff.body.ok, true, JSON.stringify(ksOff.body));
 "#
     );
+    let release_js_path = mock_bin_dir.path().join("peerui-release-kill.mjs");
+    std::fs::write(&release_js_path, &release_js).expect("write PeerUI release JS");
     let rel_out = Command::new("node")
-        .args(["--input-type=module", "-e", &release_js])
+        .arg(&release_js_path)
         .env("PEERUI_CLIENT_PATH", &client_path)
         .env("PEERUI_HANDLER_PATH", &handler_path)
         .env("PEERUI_DATA_DIR", dir_a.path())

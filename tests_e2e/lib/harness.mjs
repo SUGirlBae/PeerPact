@@ -297,6 +297,7 @@ export function buildIsolatedEnv(baseDir, extraEnv = {}) {
     USERPROFILE: homeDir,
     XDG_CONFIG_HOME: xdgConfig,
     XDG_DATA_HOME: xdgData,
+    PEERPACT_HOOK_STATE_DIR: path.join(baseDir, 'hook-state'),
   });
 
   for (const [k, v] of Object.entries(extraEnv || {})) {
@@ -938,7 +939,8 @@ export function runHookScript(scriptRelPath, args = [], opts = {}) {
     ? scriptRelPath
     : path.join(PLUGIN_ROOT, 'scripts', scriptRelPath);
 
-  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const timeoutMs = opts.procTimeoutMs ?? opts.timeoutMs
+    ?? (path.basename(fullPath) === 'install-antigravity.mjs' ? 60_000 : 15_000);
   let selfTempDir = null;
   let env = opts.env;
   if (!env) {
@@ -1048,16 +1050,21 @@ export async function runStdioBridge(requests, opts = {}) {
 export function createMockAdapterBin(binDir, name) {
   mkdirSync(binDir, { recursive: true });
   const logPath = path.join(binDir, `${name}.calls.jsonl`);
-  const scriptPath = path.join(binDir, name);
+  const scriptPath = path.join(binDir, process.platform === 'win32' ? `${name}.cmd` : name);
+  const mjsPath = process.platform === 'win32' ? path.join(binDir, `${name}.mjs`) : scriptPath;
   const content = [
-    `#!${process.execPath}`,
+    ...(process.platform === 'win32' ? [] : [`#!${process.execPath}`]),
     "import { appendFileSync } from 'node:fs';",
     `appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2), ts: Date.now() }) + '\\n', 'utf8');`,
     '',
   ].join('\n');
-  writeFileSync(scriptPath, content, 'utf8');
-  chmodSync(scriptPath, 0o755);
-  return { scriptPath, logPath };
+  writeFileSync(mjsPath, content, 'utf8');
+  if (process.platform === 'win32') {
+    writeFileSync(scriptPath, `@echo off\r\n"${process.execPath}" "${mjsPath}" %*\r\n`, 'utf8');
+  } else {
+    chmodSync(scriptPath, 0o755);
+  }
+  return { scriptPath, logPath, mjsPath };
 }
 
 /**

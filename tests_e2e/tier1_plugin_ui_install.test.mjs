@@ -380,7 +380,7 @@ test('tier1_area3_coldstart_daemon_once_wakes_on_tag_mention_and_member_tags', a
 
     const mockCodex = createMockAdapterBin(binDir, 'codex');
     const csEnv = buildIsolatedEnv(nodeB.tempDir, {
-      PATH: `${binDir}:${process.env.PATH || ''}`,
+      PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}`,
       PEERPACT_DATA_DIR: nodeB.dataDir,
       PEERPACT_LOCAL_FP: nodeB.deviceFp,
       PEERPACT_LOCAL_NAME: 'ColdWorker',
@@ -2565,6 +2565,7 @@ test('tier1_area6_installer_apply_copy_copies_complete_plugin_assets', async () 
   try {
     const res = await runHookScript(installerPath, ['--apply', '--mode', 'copy', '--target', targetDir], {
       env: buildIsolatedEnv(tmpRoot),
+      procTimeoutMs: 60_000,
     });
     assert.equal(res.code, 0, `Copy install failed (${res.code}): ${res.stderr}`);
     assert.equal(lstatSync(targetDir).isSymbolicLink(), false, 'Copy mode must create real directory, not symlink');
