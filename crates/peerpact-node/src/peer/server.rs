@@ -23,7 +23,8 @@ use std::sync::Arc;
 use peerpact_proto::ErrorCode;
 use peerpact_relay::Relay;
 use peerpact_transport::wire::{
-    DirectTcpTransport, InboundFrame, RelayHttpWsTransport, RelayWsStream, WireError,
+    DirectTcpTransport, InboundFrame, RelayHttpWsTransport, RelaySenderGate, RelayWsStream,
+    WireError,
 };
 use peerpact_transport::{Transport, TransportKind, TransportState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,6 +40,33 @@ pub const MAX_PEER_FRAME_BYTES: usize = peerpact_proto::MAX_CONTROL_FRAME_BYTES 
 
 /// How long the listener waits for the rest of a frame before giving up.
 pub const PEER_READ_TIMEOUT_S: u64 = 30;
+
+/// First backoff after a failed relay registration.
+///
+/// A relay that is unreachable (Tailscale down, public Funnel stopped) must not
+/// be retried every drain tick: that costs one request per 250 ms forever and
+/// writes one `WARN` line per request, which buries every other operational
+/// signal in the log. The delay doubles from here up to
+/// [`RELAY_REGISTER_BACKOFF_MAX`], so the steady-state cost is one request per
+/// minute and one log line per minute.
+pub const RELAY_REGISTER_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Cap on the exponential backoff between relay registration attempts.
+pub const RELAY_REGISTER_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Backoff to observe after `failures` consecutive failed relay registrations.
+///
+/// Doubles from [`RELAY_REGISTER_BACKOFF_MIN`] and saturates at
+/// [`RELAY_REGISTER_BACKOFF_MAX`], so the sequence is 1s, 2s, 4s, 8s, 16s, 32s,
+/// then 60s for every further attempt.
+#[must_use]
+fn relay_register_backoff(failures: u32) -> std::time::Duration {
+    // 2^6 = 64s already exceeds the cap, so larger exponents change nothing.
+    let exponent = failures.saturating_sub(1).min(6);
+    RELAY_REGISTER_BACKOFF_MIN
+        .saturating_mul(1_u32 << exponent)
+        .min(RELAY_REGISTER_BACKOFF_MAX)
+}
 
 /// Minimum interval between periodic `flush_outbox` retry ticks in [`serve_relay_client`].
 pub const FLUSH_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_000);
@@ -180,10 +208,9 @@ impl FrameSink for InProcessRelaySink {
 /// A sink that submits to a remote relay over HTTP.
 ///
 /// One [`RelayHttpWsTransport`] per `(project_id, destination)`, created on first
-/// use, so each project and peer gets its own watermark sequence and its own
-/// circuit breaker. That matters: one peer's relay being down must not open the
-/// breaker for another, and watermarks are tracked per `(project_id, peer)` on
-/// the relay.
+/// use, so each peer gets an independent circuit breaker. Watermark allocation
+/// and HTTP submission instead share one [`RelaySenderGate`] per project because
+/// the relay keys replay protection by `(project_id, from)`, across destinations.
 #[derive(Debug)]
 pub struct RelayHttpSink {
     base_url: String,
@@ -192,6 +219,7 @@ pub struct RelayHttpSink {
     signing_key: Option<[u8; 32]>,
     bearer_token: Option<String>,
     peers: std::sync::Mutex<HashMap<(String, String), Arc<RelayHttpWsTransport>>>,
+    project_gates: std::sync::Mutex<HashMap<String, Arc<RelaySenderGate>>>,
 }
 
 impl RelayHttpSink {
@@ -222,6 +250,7 @@ impl RelayHttpSink {
             signing_key: None,
             bearer_token: None,
             peers: std::sync::Mutex::new(HashMap::new()),
+            project_gates: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -259,6 +288,13 @@ impl RelayHttpSink {
             project_id
         };
         let key = (project.to_owned(), to.to_owned());
+        let sender_gate = self
+            .project_gates
+            .lock()
+            .map_err(|_| ErrorCode::NotPaired)?
+            .entry(project.to_owned())
+            .or_insert_with(|| Arc::new(RelaySenderGate::default()))
+            .clone();
         let Ok(mut peers) = self.peers.lock() else {
             return Err(ErrorCode::NotPaired);
         };
@@ -271,7 +307,8 @@ impl RelayHttpSink {
             self.local_fp.clone(),
             to.to_owned(),
         )
-        .map_err(ErrorCode::from)?;
+        .map_err(ErrorCode::from)?
+        .with_sender_gate(sender_gate);
         if let Some(secret) = self.signing_key {
             transport = transport.with_signing_key(secret);
         }
@@ -1262,31 +1299,64 @@ async fn serve_project_relay_inbox_with_opts(
     let mut healthy = false;
     let mut ws_stream: Option<RelayWsStream> = None;
     let mut drain_ticks: u32 = 0;
+    // Exponential backoff state for failed registrations. `None` means "no
+    // backoff pending"; `Some(instant)` means "do not retry before then".
+    let mut register_failures: u32 = 0;
+    let mut next_register_attempt: Option<tokio::time::Instant> = None;
+    // The delay tier already logged at `WARN`, so a long outage produces one
+    // warning per tier instead of one per attempt.
+    let mut logged_backoff: Option<std::time::Duration> = None;
 
     if !node.kill_switch.is_engaged() {
         if let Err(err) = transport.register().await {
-            tracing::warn!(project = %project_id, error = %err, "relay refused registration; will keep trying");
+            register_failures = register_failures.saturating_add(1);
+            let delay = relay_register_backoff(register_failures);
+            next_register_attempt = Some(tokio::time::Instant::now() + delay);
+            logged_backoff = Some(delay);
+            tracing::warn!(
+                project = %project_id,
+                error = %err,
+                failures = register_failures,
+                retry_in_ms = delay.as_millis(),
+                "relay refused registration; backing off"
+            );
         } else {
             registered = true;
         }
-        ws_stream = transport.connect_ws().await.ok();
-        if ws_stream.is_some() {
-            healthy = true;
-            if update_global_transport_state {
-                node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
-            }
-            tracing::info!(project = %project_id, "relay websocket push connected");
-            if let Ok(frames) = transport.drain().await {
-                let mut max_seq = 0u64;
-                for inbound in frames {
-                    if node.kill_switch.is_engaged() {
-                        break;
-                    }
-                    apply_relay_inbound(&node, &transport, &inbound).await;
-                    max_seq = max_seq.max(inbound.delivery_seq);
+        if registered {
+            ws_stream = transport.connect_ws().await.ok();
+            if ws_stream.is_some() {
+                healthy = true;
+                if update_global_transport_state {
+                    node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
                 }
-                if max_seq > 0 && !node.kill_switch.is_engaged() {
-                    let _acked = transport.ack(max_seq).await;
+                tracing::info!(project = %project_id, "relay websocket push connected");
+                match transport.drain().await {
+                    Ok(frames) => {
+                        let mut max_seq = 0u64;
+                        for inbound in frames {
+                            if node.kill_switch.is_engaged() {
+                                break;
+                            }
+                            apply_relay_inbound(&node, &transport, &inbound).await;
+                            max_seq = max_seq.max(inbound.delivery_seq);
+                        }
+                        if max_seq > 0 && !node.kill_switch.is_engaged() {
+                            let _acked = transport.ack(max_seq).await;
+                        }
+                    }
+                    Err(code) => {
+                        if code == ErrorCode::NotPaired {
+                            registered = false;
+                            ws_stream = None;
+                            if healthy {
+                                healthy = false;
+                                if update_global_transport_state {
+                                    node.set_transport_state(TransportState::OfflineOutbox);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1308,10 +1378,49 @@ async fn serve_project_relay_inbox_with_opts(
         }
 
         if !registered {
-            if let Err(err) = transport.register().await {
-                tracing::warn!(project = %project_id, error = %err, "relay refused registration; will keep trying");
-            } else {
-                registered = true;
+            // Only attempt a registration once the backoff has elapsed. A relay
+            // that stays unreachable therefore costs one request per minute, and
+            // one log line per backoff tier, instead of one of each every 250 ms.
+            let now = tokio::time::Instant::now();
+            let may_attempt = match next_register_attempt {
+                None => true,
+                Some(at) => now >= at,
+            };
+            if may_attempt {
+                match transport.register().await {
+                    Ok(()) => {
+                        registered = true;
+                        register_failures = 0;
+                        next_register_attempt = None;
+                        logged_backoff = None;
+                    }
+                    Err(err) => {
+                        register_failures = register_failures.saturating_add(1);
+                        let delay = relay_register_backoff(register_failures);
+                        next_register_attempt = Some(tokio::time::Instant::now() + delay);
+                        if logged_backoff != Some(delay) {
+                            logged_backoff = Some(delay);
+                            tracing::warn!(
+                                project = %project_id,
+                                error = %err,
+                                failures = register_failures,
+                                retry_in_ms = delay.as_millis(),
+                                "relay refused registration; backing off"
+                            );
+                        } else {
+                            tracing::debug!(
+                                project = %project_id,
+                                error = %err,
+                                failures = register_failures,
+                                "relay registration retry failed; still backing off"
+                            );
+                        }
+                    }
+                }
+            }
+            if !registered {
+                tokio::time::sleep(peerpact_transport::wire::DRAIN_POLL_INTERVAL).await;
+                continue;
             }
             if ws_stream.is_none() {
                 ws_stream = transport.connect_ws().await.ok();
@@ -1323,21 +1432,40 @@ async fn serve_project_relay_inbox_with_opts(
                         ));
                     }
                     tracing::info!(project = %project_id, "relay websocket push connected");
-                    if let Ok(frames) = transport.drain().await {
-                        let mut max_seq = 0u64;
-                        for inbound in frames {
-                            if node.kill_switch.is_engaged() {
-                                break;
+                    match transport.drain().await {
+                        Ok(frames) => {
+                            let mut max_seq = 0u64;
+                            for inbound in frames {
+                                if node.kill_switch.is_engaged() {
+                                    break;
+                                }
+                                apply_relay_inbound(&node, &transport, &inbound).await;
+                                max_seq = max_seq.max(inbound.delivery_seq);
                             }
-                            apply_relay_inbound(&node, &transport, &inbound).await;
-                            max_seq = max_seq.max(inbound.delivery_seq);
+                            if max_seq > 0 && !node.kill_switch.is_engaged() {
+                                let _acked = transport.ack(max_seq).await;
+                            }
                         }
-                        if max_seq > 0 && !node.kill_switch.is_engaged() {
-                            let _acked = transport.ack(max_seq).await;
+                        Err(code) => {
+                            if code == ErrorCode::NotPaired {
+                                registered = false;
+                                ws_stream = None;
+                                if healthy {
+                                    healthy = false;
+                                    if update_global_transport_state {
+                                        node.set_transport_state(TransportState::OfflineOutbox);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+
+        if !registered {
+            tokio::time::sleep(peerpact_transport::wire::DRAIN_POLL_INTERVAL).await;
+            continue;
         }
 
         if let Some(stream) = ws_stream.as_mut() {
@@ -1412,7 +1540,8 @@ async fn serve_project_relay_inbox_with_opts(
                     tracing::warn!(project = %project_id, code = code.as_str(), "relay unreachable; queueing");
                 }
                 if code == ErrorCode::NotPaired {
-                    let _reg = transport.register().await;
+                    registered = false;
+                    ws_stream = None;
                 }
             }
         }
@@ -1557,6 +1686,22 @@ mod tests {
         assert_eq!(probe_interval(Some("invalid")), probe_interval(None));
         assert_eq!(probe_interval(Some(" 7 ")), Some(Duration::from_secs(7)));
         assert_eq!(probe_interval(Some("0")), None);
+    }
+
+    #[test]
+    fn relay_register_backoff_doubles_saturates_and_handles_overflow() {
+        let observed = (1..=8)
+            .map(relay_register_backoff)
+            .collect::<Vec<std::time::Duration>>();
+        assert_eq!(
+            observed,
+            [1, 2, 4, 8, 16, 32, 60, 60]
+                .into_iter()
+                .map(std::time::Duration::from_secs)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(relay_register_backoff(0), RELAY_REGISTER_BACKOFF_MIN);
+        assert_eq!(relay_register_backoff(u32::MAX), RELAY_REGISTER_BACKOFF_MAX);
     }
 
     #[tokio::test]
@@ -1711,7 +1856,12 @@ mod tests {
             Arc::clone(&node),
             std::time::Duration::from_millis(25),
         ));
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if logger.recent(&probe_filter()).len() >= 2 {
+                break;
+            }
+        }
         beat.abort();
 
         // Several ticks fired on the timer; the exact per-tick arithmetic is
@@ -1801,6 +1951,151 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn relay_registration_backoff_blocks_unregistered_io_and_resets_after_recovery() {
+        #[derive(Clone, Default)]
+        struct MockRelay {
+            paths: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl MockRelay {
+            fn paths(&self) -> Vec<String> {
+                self.paths.lock().unwrap().clone()
+            }
+        }
+
+        use axum::response::IntoResponse;
+
+        let mock = MockRelay::default();
+        let handler_mock = mock.clone();
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |ws: Option<axum::extract::ws::WebSocketUpgrade>, req: axum::extract::Request| {
+                let mock = handler_mock.clone();
+                async move {
+                    let path = req.uri().path().to_owned();
+                    let (registrations, drains) = {
+                        let mut paths = mock.paths.lock().unwrap();
+                        paths.push(path.clone());
+                        (
+                            paths
+                                .iter()
+                                .filter(|path| path.as_str() == "/v1/relay/register")
+                                .count(),
+                            paths
+                                .iter()
+                                .filter(|path| path.as_str() == "/v1/relay/drain")
+                                .count(),
+                        )
+                    };
+                    if path == "/v1/relay/register" && registrations == 4 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+                    }
+                    if path == "/v1/relay/ws" {
+                        if let Some(ws) = ws {
+                            return ws.on_upgrade(|mut socket| async move {
+                                while let Some(Ok(_message)) = socket.recv().await {}
+                            });
+                        }
+                    }
+                    let (status, body) = match path.as_str() {
+                        "/v1/relay/register" if registrations <= 2 || registrations == 4 => (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            serde_json::json!({"ok": false, "error": "unavailable"}),
+                        ),
+                        "/v1/relay/register" => (
+                            axum::http::StatusCode::OK,
+                            serde_json::json!({"ok": true, "last_watermark": 0}),
+                        ),
+                        "/v1/relay/drain" if drains <= 2 => (
+                            axum::http::StatusCode::NOT_FOUND,
+                            serde_json::json!({"ok": false, "error": "unknown mailbox"}),
+                        ),
+                        "/v1/relay/drain" => (
+                            axum::http::StatusCode::OK,
+                            serde_json::json!({"frames": []}),
+                        ),
+                        _ => (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            serde_json::json!({"ok": false}),
+                        ),
+                    };
+                    (status, axum::Json(body)).into_response()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (node, _dir) = probe_test_node(&[]).await;
+        let client = tokio::spawn(serve_project_relay_inbox_with_opts(
+            Arc::clone(&node),
+            format!("http://{addr}"),
+            "other".to_owned(),
+            None,
+            true,
+        ));
+
+        let wait_for_count = |count| {
+            let mock = mock.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                    loop {
+                        if mock.paths().len() >= count {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        wait_for_count(1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert_eq!(mock.paths(), ["/v1/relay/register"]);
+        wait_for_count(2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert_eq!(mock.paths(), ["/v1/relay/register", "/v1/relay/register"]);
+        wait_for_count(4).await;
+        let paths = mock.paths();
+        assert_eq!(paths[2], "/v1/relay/register");
+        assert_eq!(paths[3], "/v1/relay/ws");
+        wait_for_count(6).await;
+        let paths = mock.paths();
+        assert_eq!(paths[4], "/v1/relay/drain");
+        assert_eq!(paths[5], "/v1/relay/register");
+        tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+        assert_eq!(mock.paths().len(), 6);
+        assert_eq!(node.transport_state().0, TransportState::OfflineOutbox);
+        wait_for_count(12).await;
+        assert_eq!(node.transport_state().0, TransportState::RelayWsHttp);
+        client.abort();
+        server.abort();
+
+        let paths = mock.paths();
+        let registers = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| path.as_str() == "/v1/relay/register")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert_eq!(registers.len(), 6);
+        for failed in [registers[0], registers[1], registers[3]] {
+            assert_eq!(paths[failed + 1], "/v1/relay/register");
+        }
+        let not_paired_drains = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| path.as_str() == "/v1/relay/drain")
+            .map(|(index, _)| index)
+            .take(2)
+            .collect::<Vec<_>>();
+        assert_eq!(not_paired_drains.len(), 2);
+        for drain in not_paired_drains {
+            assert_eq!(paths[drain + 1], "/v1/relay/register");
+        }
+        assert_eq!(paths[registers[5] + 1], "/v1/relay/ws");
+    }
+
     #[test]
     fn a_sink_records_a_monotonic_watermark() {
         let relay = Relay::new();
@@ -1816,6 +2111,85 @@ mod tests {
         let t1_again = sink.transport_for("proj-a", "11223344").unwrap();
         assert!(Arc::ptr_eq(&t1, &t1_again));
         assert!(!Arc::ptr_eq(&t1, &t2));
+    }
+
+    async fn relay_http_sink_delivers_to_two_mailboxes_without_replays(signed: bool) {
+        let identity = signed.then(peerpact_crypto::Identity::generate);
+        let secret = identity
+            .as_ref()
+            .map_or([91u8; 32], peerpact_crypto::Identity::signing_secret_bytes);
+        let local_fp = identity.as_ref().map_or_else(
+            || "aabbccdd".to_owned(),
+            |identity| identity.fingerprint().to_hex(),
+        );
+        let relay = if signed {
+            Relay::with_auth(peerpact_relay::RelayAuthConfig {
+                require_peer_auth: true,
+                bearer_token: None,
+            })
+        } else {
+            Relay::new()
+        };
+        relay.register_in("p1", "peer-a").unwrap();
+        relay.register_in("p1", "peer-b").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_relay = relay.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, peerpact_relay::relay_router(server_relay)).await
+        });
+        let mut sink = RelayHttpSink::new(format!("http://{addr}"), "p1", local_fp).unwrap();
+        if signed {
+            sink = sink.with_signing_key(secret);
+        }
+        sink.submit("p1", "peer-a", b"sequential-a").await.unwrap();
+        sink.submit("p1", "peer-b", b"sequential-b").await.unwrap();
+
+        let sink = Arc::new(sink);
+        let mut submissions = tokio::task::JoinSet::new();
+        for index in 0..8 {
+            let sink = Arc::clone(&sink);
+            submissions.spawn(async move {
+                let peer = if index % 2 == 0 { "peer-a" } else { "peer-b" };
+                let payload = format!("concurrent-{index}").into_bytes();
+                sink.submit("p1", peer, &payload).await
+            });
+        }
+        while let Some(result) = submissions.join_next().await {
+            result.unwrap().unwrap();
+        }
+        server.abort();
+
+        let delivered_a = relay.drain_in("p1", "peer-a").unwrap();
+        let delivered_b = relay.drain_in("p1", "peer-b").unwrap();
+        assert_eq!(delivered_a.len(), 5);
+        assert_eq!(delivered_b.len(), 5);
+        let mut watermarks = delivered_a
+            .iter()
+            .chain(&delivered_b)
+            .map(|frame| frame.watermark)
+            .collect::<Vec<_>>();
+        watermarks.sort_unstable();
+        assert_eq!(watermarks, (1..=10).collect::<Vec<_>>());
+        assert!(relay.log().iter().all(|entry| entry.event != "replay"));
+        assert_eq!(
+            relay
+                .log()
+                .iter()
+                .filter(|entry| entry.event == "accept")
+                .count(),
+            10
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_http_sink_shares_watermark_across_mailboxes_unsigned() {
+        relay_http_sink_delivers_to_two_mailboxes_without_replays(false).await;
+    }
+
+    #[tokio::test]
+    async fn relay_http_sink_shares_watermark_across_mailboxes_signed() {
+        relay_http_sink_delivers_to_two_mailboxes_without_replays(true).await;
     }
 
     #[tokio::test]

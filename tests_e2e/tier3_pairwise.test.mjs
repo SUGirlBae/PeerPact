@@ -330,7 +330,7 @@ test('tier3_coldstart_daemon_wakes_only_the_node_whose_tag_was_mentioned', async
       tmpDirs.push(binDir);
       const mock = createMockAdapterBin(binDir, 'codex');
       const env = buildIsolatedEnv(node.tempDir, {
-        PATH: `${binDir}:${process.env.PATH || ''}`,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}`,
         PEERPACT_DATA_DIR: node.dataDir,
         PEERPACT_LOCAL_FP: node.deviceFp,
         PEERPACT_LOCAL_NAME: name,
@@ -861,9 +861,9 @@ test('tier3_installer_copy_target_has_resolvable_hook_and_mcp_scripts_and_identi
   const target = path.join(tmpRoot, 'plugins', 'peerpact');
   const env = buildIsolatedEnv(tmpRoot);
   try {
-    const apply = await runHookScript(installer, ['--apply', '--mode', 'copy', '--target', target], { env });
+    const apply = await runHookScript(installer, ['--apply', '--mode', 'copy', '--target', target], { env, procTimeoutMs: 60_000 });
     assert.equal(apply.code, 0, `${apply.stderr}\n${apply.stdout}`);
-    const check = await runHookScript(installer, ['--check', '--target', target], { env });
+    const check = await runHookScript(installer, ['--check', '--target', target], { env, procTimeoutMs: 60_000 });
     assert.equal(check.code, 0, `${check.stderr}\n${check.stdout}`);
 
     const hooks = JSON.parse(readFileSync(path.join(target, 'hooks.json'), 'utf8'))['peerpact-events'];

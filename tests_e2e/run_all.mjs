@@ -194,7 +194,7 @@ function installSignalTraps() {
 
 function runTestFile(file, filter) {
   return new Promise((resolve) => {
-    const args = ['--test-reporter=tap'];
+    const args = ['--test', '--test-reporter=tap'];
     if (filter !== '') {
       args.push(`--test-name-pattern=${escapeRegExp(filter)}`);
     }

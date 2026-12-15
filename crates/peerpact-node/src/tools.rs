@@ -427,17 +427,67 @@ fn probe_error_status(code: ErrorCode) -> u16 {
 }
 
 type ProbeKey = (String, String, String); // project, lowercase peer fingerprint, probe ID
+const COMPLETED_PROBE_ACK_TTL_MS: i64 = 30_000;
+const COMPLETED_PROBE_ACK_CAP: usize = 64;
 
-/// Remove the waiter on timeout, send failure, or cancellation of the caller.
+/// Prune closed senders on timeout, send failure, or caller cancellation.
 struct ProbeWaiter<'a> {
     peer: &'a PeerCell,
     key: ProbeKey,
 }
 
-impl Drop for ProbeWaiter<'_> {
+/// Marks a caller looking up an existing probe so an ack racing the lookup is cached.
+struct ProbeLookupGuard<'a> {
+    peer: &'a PeerCell,
+    key: (String, String),
+}
+
+impl<'a> ProbeLookupGuard<'a> {
+    fn new(peer: &'a PeerCell, project_id: &str, to: &str) -> Result<Self, ErrorCode> {
+        let key = (project_id.to_owned(), to.to_ascii_lowercase());
+        let mut state = peer.state.lock().map_err(|_| ErrorCode::NotPaired)?;
+        *state.probe_lookups.entry(key.clone()).or_insert(0) += 1;
+        drop(state);
+        Ok(Self { peer, key })
+    }
+
+    fn finish(self, state: &mut PeerState) {
+        self.remove(state);
+        std::mem::forget(self);
+    }
+
+    fn remove(&self, state: &mut PeerState) {
+        if let Some(count) = state.probe_lookups.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.probe_lookups.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Drop for ProbeLookupGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.peer.state.lock() {
-            state.probe_waiters.remove(&self.key);
+            self.remove(&mut state);
+        }
+    }
+}
+
+impl Drop for ProbeWaiter<'_> {
+    /// Prune only this caller's closed sender; concurrent probes remain subscribed.
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.peer.state.lock() {
+            let remove_entry = state
+                .probe_waiters
+                .get_mut(&self.key)
+                .is_some_and(|senders| {
+                    senders.retain(|sender| !sender.is_closed());
+                    senders.is_empty()
+                });
+            if remove_entry {
+                state.probe_waiters.remove(&self.key);
+            }
         }
     }
 }
@@ -469,7 +519,13 @@ struct PeerState {
     /// Completion waiters for `initiate_hello_rekey`, keyed by `waiter_id`.
     hello_waiters: HashMap<u64, tokio::sync::oneshot::Sender<()>>,
     /// Diagnostics are correlated here, never through the agent event queue.
-    probe_waiters: HashMap<ProbeKey, tokio::sync::oneshot::Sender<(u16, String)>>,
+    probe_waiters: HashMap<ProbeKey, Vec<tokio::sync::oneshot::Sender<(u16, String)>>>,
+    /// Briefly retains unmatched acks so a reused probe cannot miss an early reply.
+    completed_probe_acks: HashMap<ProbeKey, (i64, u16, String)>,
+    /// Recently delivered probe IDs used to suppress duplicate-ack caching.
+    delivered_probe_acks: HashMap<ProbeKey, i64>,
+    /// Number of callers currently resolving an existing `(project, peer)` probe.
+    probe_lookups: HashMap<(String, String), usize>,
     /// Recently observed `Hello` nonces to prevent replay or reply loops.
     seen_hello_nonces: HashSet<String>,
 }
@@ -489,6 +545,9 @@ impl Default for PeerState {
             pending_hello: HashMap::new(),
             hello_waiters: HashMap::new(),
             probe_waiters: HashMap::new(),
+            completed_probe_acks: HashMap::new(),
+            delivered_probe_acks: HashMap::new(),
+            probe_lookups: HashMap::new(),
             seen_hello_nonces: HashSet::new(),
         }
     }
@@ -2115,13 +2174,57 @@ impl Node {
             author_fp.to_ascii_lowercase(),
             probe_id.to_owned(),
         );
-        let sender = self
-            .peer
-            .state
-            .lock()
-            .ok()
-            .and_then(|mut state| state.probe_waiters.remove(&key));
-        sender.is_some_and(|tx| tx.send((status, detail.to_owned())).is_ok())
+        let Ok(mut state) = self.peer.state.lock() else {
+            return false;
+        };
+        let senders = state.probe_waiters.remove(&key);
+        let mut completed = false;
+        if let Some(senders) = senders {
+            for sender in senders {
+                completed |= sender.send((status, detail.to_owned())).is_ok();
+            }
+        }
+        let lookup_pending = state
+            .probe_lookups
+            .get(&(project_id.to_owned(), author_fp.to_ascii_lowercase()))
+            .is_some_and(|count| *count > 0);
+        let now = peerpact_store::now_ms();
+        state
+            .delivered_probe_acks
+            .retain(|_, at_ms| now.saturating_sub(*at_ms) <= COMPLETED_PROBE_ACK_TTL_MS);
+        let previously_delivered = state.delivered_probe_acks.contains_key(&key);
+        if completed {
+            if state.delivered_probe_acks.len() >= COMPLETED_PROBE_ACK_CAP {
+                let oldest = state
+                    .delivered_probe_acks
+                    .iter()
+                    .min_by_key(|(_, at_ms)| *at_ms)
+                    .map(|(key, _)| key.clone());
+                if let Some(oldest) = oldest {
+                    state.delivered_probe_acks.remove(&oldest);
+                }
+            }
+            state.delivered_probe_acks.insert(key.clone(), now);
+        }
+        if !previously_delivered && (!completed || lookup_pending) {
+            state.completed_probe_acks.retain(|_, (at_ms, _, _)| {
+                now.saturating_sub(*at_ms) <= COMPLETED_PROBE_ACK_TTL_MS
+            });
+            if state.completed_probe_acks.len() >= COMPLETED_PROBE_ACK_CAP {
+                let oldest = state
+                    .completed_probe_acks
+                    .iter()
+                    .min_by_key(|(_, (at_ms, _, _))| *at_ms)
+                    .map(|(key, _)| key.clone());
+                if let Some(oldest) = oldest {
+                    state.completed_probe_acks.remove(&oldest);
+                }
+            }
+            state
+                .completed_probe_acks
+                .insert(key, (now, status, detail.to_owned()));
+        }
+        completed
     }
 
     async fn probe(&self, args: &Value) -> Value {
@@ -2241,6 +2344,88 @@ impl Node {
         })
     }
 
+    async fn find_pending_probe_locked(
+        &self,
+        _enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        to: &str,
+    ) -> Result<Option<(String, String)>, ErrorCode> {
+        use sqlx::Row;
+
+        let rows = sqlx::query(
+            "SELECT msg_id, frame_blob FROM outbox
+             WHERE acked_at IS NULL AND project_id = ? AND LOWER(peer_fp) = LOWER(?)
+             ORDER BY rowid ASC",
+        )
+        .bind(project_id)
+        .bind(to)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+        let metadata = self
+            .peer
+            .outbox_meta
+            .lock()
+            .map_err(|_| ErrorCode::NotPaired)?;
+        let probe_ids = metadata
+            .iter()
+            .filter(|(_, meta)| meta.kind == "probe")
+            .filter_map(|(msg_id, meta)| {
+                meta.ref_id
+                    .as_ref()
+                    .map(|probe_id| (msg_id.clone(), probe_id.clone()))
+            })
+            .collect::<HashMap<_, _>>();
+        drop(metadata);
+        let snapshots = self
+            .peer
+            .state
+            .lock()
+            .map_err(|_| ErrorCode::NotPaired)?
+            .find_session(to)
+            .map(|session| {
+                let mut snapshots = Vec::new();
+                if let Some(current) = &session.session {
+                    snapshots.push(current.snapshot());
+                }
+                if let Some(rollback) = &session.probe_rollback {
+                    snapshots.push(rollback.snapshot.clone());
+                }
+                for previous in &session.previous_sessions {
+                    snapshots.push(previous.session.snapshot());
+                }
+                for candidate in &session.candidate_sessions {
+                    snapshots.push(candidate.session.snapshot());
+                }
+                snapshots.extend(session.pending_outbox_reseal_snapshots.iter().cloned());
+                snapshots
+            })
+            .unwrap_or_default();
+        let own_pub = self.public_identity();
+        for row in rows {
+            let msg_id = row
+                .try_get::<String, _>("msg_id")
+                .map_err(|_| ErrorCode::HashMismatch)?;
+            if let Some(probe_id) = probe_ids.get(&msg_id) {
+                return Ok(Some((msg_id, probe_id.clone())));
+            }
+            let blob = row
+                .try_get::<Vec<u8>, _>("frame_blob")
+                .map_err(|_| ErrorCode::HashMismatch)?;
+            let Ok(sealed) = serde_json::from_slice::<SealedFrame>(&blob) else {
+                continue;
+            };
+            for snapshot in &snapshots {
+                if let Some(PeerFrame::Probe { probe_id, .. }) =
+                    crate::peer::frame::recover_own_sealed_frame(snapshot, &own_pub, &sealed)
+                {
+                    return Ok(Some((msg_id, probe_id)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn exchange_probe(
         &self,
         project_id: &str,
@@ -2256,14 +2441,7 @@ impl Node {
             "pending" => return Err(ErrorCode::NotPaired),
             _ => self.ensure_unicast_session(project_id, to)?,
         }
-        let frame = PeerFrame::Probe {
-            project_id: project_id.to_owned(),
-            probe_id: probe_id.to_owned(),
-            reply_requested: true,
-            sent_at_ms,
-        };
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let waiter = ProbeWaiter {
+        let mut waiter = ProbeWaiter {
             peer: &self.peer,
             key: (
                 project_id.to_owned(),
@@ -2271,18 +2449,78 @@ impl Node {
                 probe_id.to_owned(),
             ),
         };
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let msg_id = {
             let guard = self.peer.outbox_enqueue_lock.lock().await;
             self.kill_switch.guard()?;
-            self.peer
-                .state
-                .lock()
-                .map_err(|_| ErrorCode::NotPaired)?
-                .probe_waiters
-                .insert(waiter.key.clone(), tx);
-            self.enqueue_frame_to_locked(&guard, project_id, to, &frame)
-                .await?
-                .ok_or(ErrorCode::NotPaired)?
+            let lookup = ProbeLookupGuard::new(&self.peer, project_id, to)?;
+            let existing = self
+                .find_pending_probe_locked(&guard, project_id, to)
+                .await?;
+            if let Some((_, existing_probe_id)) = &existing {
+                waiter.key.2 = existing_probe_id.clone();
+            }
+            // Cache lookup and subscription share one state lock with ack
+            // completion, closing the lookup-to-subscribe early-ack window.
+            let early_ack = {
+                let mut state = self.peer.state.lock().map_err(|_| ErrorCode::NotPaired)?;
+                let now = peerpact_store::now_ms();
+                state.completed_probe_acks.retain(|_, (at_ms, _, _)| {
+                    now.saturating_sub(*at_ms) <= COMPLETED_PROBE_ACK_TTL_MS
+                });
+                let early_ack = if let Some((_, status, detail)) =
+                    state.completed_probe_acks.get(&waiter.key)
+                {
+                    Some((*status, detail.clone()))
+                } else {
+                    state
+                        .probe_waiters
+                        .entry(waiter.key.clone())
+                        .or_default()
+                        .push(tx);
+                    None
+                };
+                lookup.finish(&mut state);
+                early_ack
+            };
+            if let Some(ack) = early_ack {
+                return Ok(Some(ack));
+            }
+            let msg_id = if let Some((msg_id, _existing_probe_id)) = existing {
+                // Reuse the durable frame and its AEAD counter. Retrying must never
+                // seal another probe while this one remains unacknowledged.
+                sqlx::query(
+                    "UPDATE outbox SET next_attempt_at = ?
+                     WHERE msg_id = ? AND acked_at IS NULL",
+                )
+                .bind(peerpact_store::now_ms())
+                .bind(&msg_id)
+                .execute(self.store.pool())
+                .await
+                .map_err(|_| ErrorCode::HashMismatch)?;
+                if let Ok(mut errors) = self.peer.outbox_last_error.lock() {
+                    errors.remove(&msg_id);
+                }
+                let peer_key = to.trim().to_ascii_lowercase();
+                if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+                    cooldowns.remove(&peer_key);
+                }
+                if let Ok(mut failed) = self.peer.delivery_failed_peers.lock() {
+                    failed.remove(&peer_key);
+                }
+                msg_id
+            } else {
+                let frame = PeerFrame::Probe {
+                    project_id: project_id.to_owned(),
+                    probe_id: waiter.key.2.clone(),
+                    reply_requested: true,
+                    sent_at_ms,
+                };
+                self.enqueue_frame_to_locked(&guard, project_id, to, &frame)
+                    .await?
+                    .ok_or(ErrorCode::NotPaired)?
+            };
+            msg_id
         };
         // A timeout must not cancel a flush in the middle of another row's send.
         // The durable outbox preserves frame counter order even for late replies.
@@ -2304,9 +2542,56 @@ impl Node {
             {
                 return Err(code);
             }
+            {
+                // Another concurrent probe may clear the shared last-error slot
+                // and reset retry timing before this caller reads either. Any
+                // recorded failed delivery on a still-unacked row must complete
+                // as NotPaired rather than waiting for an ack that cannot come.
+                // A row never attempted preserves ordinary no-sink timeout behavior.
+                let attempts = sqlx::query_scalar::<_, i64>(
+                    "SELECT attempts FROM outbox
+                     WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
+                )
+                .bind(&msg_id)
+                .fetch_optional(self.store.pool())
+                .await
+                .map_err(|_| ErrorCode::HashMismatch)?;
+                if attempts.is_some_and(|attempts| attempts > 0) {
+                    return Err(ErrorCode::NotPaired);
+                }
+            }
             rx.await.map_err(|_| ErrorCode::NotPaired)
         };
-        tokio::time::timeout(timeout, reply).await.ok().transpose()
+        match tokio::time::timeout(timeout, reply).await {
+            Ok(result) => result.map(Some),
+            Err(_elapsed) => {
+                // A concurrent flush may finish its failure bookkeeping only
+                // after this caller's own flush returned. Reconcile once more at
+                // the deadline instead of hiding a durable delivery failure.
+                if let Some(code) = self
+                    .peer
+                    .outbox_last_error
+                    .lock()
+                    .ok()
+                    .and_then(|errors| errors.get(&msg_id).copied())
+                {
+                    return Err(code);
+                }
+                let attempts = sqlx::query_scalar::<_, i64>(
+                    "SELECT attempts FROM outbox
+                     WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
+                )
+                .bind(&msg_id)
+                .fetch_optional(self.store.pool())
+                .await
+                .map_err(|_| ErrorCode::HashMismatch)?;
+                if attempts.is_some_and(|attempts| attempts > 0) {
+                    Err(ErrorCode::NotPaired)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     async fn peer_list(&self, args: &Value) -> Value {
@@ -14179,6 +14464,334 @@ mod tests {
         assert!(peer["last_probe_at_ms"].is_i64());
         assert!(node.peer.state.lock().unwrap().probe_waiters.is_empty());
         assert_eq!(node.events.len(), 0);
+    }
+
+    async fn paired_probe_nodes() -> (Node, Node, tempfile::TempDir, tempfile::TempDir) {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let init = InitiatorHandshake::start(&id_a, &id_b.fingerprint());
+        let response =
+            ResponderHandshake::answer(&id_b, &id_a.fingerprint(), init.public_key()).unwrap();
+        let session_a = init.finish(response.public_key()).unwrap();
+        let session_b = response.finish().unwrap();
+        let node_a = Node::with_identity(
+            Store::open(&dir_a.path().join("a.db")).await.unwrap(),
+            Ports::default(),
+            id_a,
+            None,
+            dir_a.path().join("blobs"),
+        )
+        .unwrap();
+        let node_b = Node::with_identity(
+            Store::open(&dir_b.path().join("b.db")).await.unwrap(),
+            Ports::default(),
+            id_b,
+            None,
+            dir_b.path().join("blobs"),
+        )
+        .unwrap();
+        node_a.install_persisted_session(&node_b.identity.public(), "p", "collaborator", session_a);
+        node_b.install_persisted_session(&node_a.identity.public(), "p", "collaborator", session_b);
+        node_a
+            .record_peer(
+                "p",
+                &node_b.identity.public(),
+                "pinned",
+                "collaborator",
+                None,
+                None,
+            )
+            .await;
+        node_b
+            .record_peer(
+                "p",
+                &node_a.identity.public(),
+                "pinned",
+                "collaborator",
+                None,
+                None,
+            )
+            .await;
+        (node_a, node_b, dir_a, dir_b)
+    }
+
+    #[tokio::test]
+    async fn failed_probes_reuse_one_sealed_row_then_recover_and_decrypt_board_post() {
+        #[derive(Debug, Default)]
+        struct FailingSink {
+            calls: AtomicU64,
+        }
+        #[async_trait::async_trait]
+        impl FrameSink for FailingSink {
+            async fn submit(
+                &self,
+                _project_id: &str,
+                _to: &str,
+                _frame: &[u8],
+            ) -> Result<(), ErrorCode> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(ErrorCode::NotPaired)
+            }
+        }
+
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        let sink = Arc::new(FailingSink::default());
+        node_a.set_sink(Arc::clone(&sink) as Arc<dyn FrameSink>);
+        let args = json!({"project_id": "p", "to": node_b.device_fp, "timeout_ms": 25});
+        for _ in 0..5 {
+            let result = node_a.call("peerpact_probe", &args).await;
+            assert_eq!(result["data"]["probes"][0]["status"], 404);
+        }
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 1);
+        let outbox_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox")
+            .fetch_one(node_a.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(outbox_rows, 1, "retries must not seal or enqueue new rows");
+        let logs = node_a
+            .ops_logger()
+            .await
+            .unwrap()
+            .query(&crate::ops_log::OpsLogFilter {
+                subsystem: Some(OpsSubsystem::Probe),
+                ..crate::ops_log::OpsLogFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 5);
+        assert!(logs.iter().all(|entry| entry.level == OpsLogLevel::Warn));
+        assert_eq!(node_a.events.len(), 0);
+        assert_eq!(node_b.events.len(), 0);
+        assert!(node_a.peer.state.lock().unwrap().probe_waiters.is_empty());
+
+        let relay = peerpact_relay::Relay::new();
+        relay.register_in("p", &node_a.device_fp).unwrap();
+        relay.register_in("p", &node_b.device_fp).unwrap();
+        node_a.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
+            relay.clone(),
+            node_a.device_fp.clone(),
+        )));
+        node_b.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
+            relay.clone(),
+            node_b.device_fp.clone(),
+        )));
+        node_a.clear_peer_backoff(&node_b.device_fp).await;
+        node_a.flush_outbox().await;
+        let probe_frames = relay.drain_in("p", &node_b.device_fp).unwrap();
+        assert_eq!(probe_frames.len(), 1);
+        if let Some(max_seq) = probe_frames.iter().map(|frame| frame.delivery_seq).max() {
+            relay.ack_in("p", &node_b.device_fp, max_seq).unwrap();
+        }
+        for frame in probe_frames {
+            let sealed: SealedFrame = serde_json::from_slice(&frame.ciphertext).unwrap();
+            node_b.handle_inbound_frame(&sealed).await.unwrap();
+        }
+        node_b.flush_outbox().await;
+        let ack_frames = relay.drain_in("p", &node_a.device_fp).unwrap();
+        assert_eq!(ack_frames.len(), 1);
+        if let Some(max_seq) = ack_frames.iter().map(|frame| frame.delivery_seq).max() {
+            relay.ack_in("p", &node_a.device_fp, max_seq).unwrap();
+        }
+        for frame in ack_frames {
+            let sealed: SealedFrame = serde_json::from_slice(&frame.ciphertext).unwrap();
+            node_a.handle_inbound_frame(&sealed).await.unwrap();
+        }
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 0);
+        assert_eq!(node_b.store.pending_count().await.unwrap(), 0);
+
+        let posted = node_a
+            .call(
+                "peerpact_board_post",
+                &json!({"project_id": "p", "text": "probe-recovery-ok"}),
+            )
+            .await;
+        assert!(mcp::is_ok(&posted), "{posted}");
+        let board_frames = relay.drain_in("p", &node_b.device_fp).unwrap();
+        assert_eq!(board_frames.len(), 1);
+        let sealed: SealedFrame = serde_json::from_slice(&board_frames[0].ciphertext).unwrap();
+        let outcome = node_b.handle_inbound_frame(&sealed).await.unwrap();
+        assert_eq!(outcome.event.unwrap().body, "probe-recovery-ok");
+    }
+
+    #[tokio::test]
+    async fn concurrent_probes_share_one_row_and_one_ack() {
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        let node_a = Arc::new(node_a);
+        let peer_fp = node_b.device_fp.clone();
+        let args = json!({"project_id": "p", "to": peer_fp, "timeout_ms": 1000});
+        let ack_node = Arc::clone(&node_a);
+        let ack_fp = peer_fp.clone();
+        let ack = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async move {
+                loop {
+                    let probe_id = ack_node
+                        .peer
+                        .state
+                        .lock()
+                        .unwrap()
+                        .probe_waiters
+                        .iter()
+                        .find(|(_, senders)| senders.len() == 2)
+                        .map(|((_, _, probe_id), _)| probe_id.clone());
+                    if let Some(probe_id) = probe_id {
+                        assert!(ack_node.complete_probe("p", &ack_fp, &probe_id, 200, "shared"));
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let (first, second, ack_result) = tokio::join!(
+            node_a.call("peerpact_probe", &args),
+            node_a.call("peerpact_probe", &args),
+            ack
+        );
+        ack_result.unwrap();
+        assert_eq!(first["data"]["probes"][0]["status"], 200);
+        assert_eq!(second["data"]["probes"][0]["status"], 200);
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 1);
+        assert!(node_a.peer.state.lock().unwrap().probe_waiters.is_empty());
+        assert_eq!(node_a.events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn late_probe_ack_is_replayed_to_a_reused_waiter() {
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        let args = json!({"project_id": "p", "to": node_b.device_fp, "timeout_ms": 10});
+        let first = node_a.call("peerpact_probe", &args).await;
+        assert_eq!(first["data"]["probes"][0]["status"], 408);
+        let probe_id = node_a
+            .peer
+            .outbox_meta
+            .lock()
+            .unwrap()
+            .values()
+            .find(|meta| meta.kind == "probe")
+            .and_then(|meta| meta.ref_id.clone())
+            .unwrap();
+        assert!(!node_a.complete_probe("p", &node_b.device_fp, &probe_id, 200, "late"));
+
+        let second = node_a.call("peerpact_probe", &args).await;
+        assert_eq!(second["data"]["probes"][0]["status"], 200);
+        assert_eq!(second["data"]["probes"][0]["detail"], "late");
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 1);
+        assert!(node_a.peer.state.lock().unwrap().probe_waiters.is_empty());
+        assert_eq!(node_a.events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_failing_probes_observe_the_same_delivery_failure() {
+        #[derive(Debug, Default)]
+        struct FailingSink {
+            calls: AtomicU64,
+        }
+        #[async_trait::async_trait]
+        impl FrameSink for FailingSink {
+            async fn submit(
+                &self,
+                _project_id: &str,
+                _to: &str,
+                _frame: &[u8],
+            ) -> Result<(), ErrorCode> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(ErrorCode::NotPaired)
+            }
+        }
+
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        let sink = Arc::new(FailingSink::default());
+        node_a.set_sink(Arc::clone(&sink) as Arc<dyn FrameSink>);
+        let node_a = Arc::new(node_a);
+        let args = json!({"project_id": "p", "to": node_b.device_fp, "timeout_ms": 1000});
+        let (first, second) = tokio::join!(
+            node_a.call("peerpact_probe", &args),
+            node_a.call("peerpact_probe", &args)
+        );
+        let rows = sqlx::query_as::<_, (String, i64, Option<i64>)>(
+            "SELECT msg_id, attempts, acked_at FROM outbox",
+        )
+        .fetch_all(node_a.store.pool())
+        .await
+        .unwrap();
+        let errors = node_a.peer.outbox_last_error.lock().unwrap().clone();
+        assert_eq!(
+            first["data"]["probes"][0]["status"],
+            404,
+            "first={first} second={second} rows={rows:?} errors={errors:?} calls={}",
+            sink.calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            second["data"]["probes"][0]["status"],
+            404,
+            "first={first} second={second} rows={rows:?} errors={errors:?} calls={}",
+            sink.calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 1);
+        assert!(node_a.peer.state.lock().unwrap().probe_waiters.is_empty());
+        assert_eq!(node_a.events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn mixed_delivery_and_failed_probe_uses_durable_attempt_history() {
+        #[derive(Debug, Default)]
+        struct MixedSink {
+            calls: AtomicU64,
+        }
+        #[async_trait::async_trait]
+        impl FrameSink for MixedSink {
+            async fn submit(
+                &self,
+                _project_id: &str,
+                _to: &str,
+                _frame: &[u8],
+            ) -> Result<(), ErrorCode> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err(ErrorCode::NotPaired)
+                }
+            }
+        }
+
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        node_a
+            .store
+            .enqueue_to("prior-row", "p", Some(&node_b.device_fp), b"{}")
+            .await
+            .unwrap();
+        let sink = Arc::new(MixedSink::default());
+        node_a.set_sink(Arc::clone(&sink) as Arc<dyn FrameSink>);
+        let node_a = Arc::new(node_a);
+        let args = json!({"project_id": "p", "to": node_b.device_fp, "timeout_ms": 1000});
+        let (first, second) = tokio::join!(
+            node_a.call("peerpact_probe", &args),
+            node_a.call("peerpact_probe", &args)
+        );
+        let rows = sqlx::query_as::<_, (String, i64, Option<i64>)>(
+            "SELECT msg_id, attempts, acked_at FROM outbox",
+        )
+        .fetch_all(node_a.store.pool())
+        .await
+        .unwrap();
+        let errors = node_a.peer.outbox_last_error.lock().unwrap().clone();
+        assert_eq!(
+            first["data"]["probes"][0]["status"],
+            404,
+            "first={first} second={second} rows={rows:?} errors={errors:?} calls={}",
+            sink.calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            second["data"]["probes"][0]["status"],
+            404,
+            "first={first} second={second} rows={rows:?} errors={errors:?} calls={}",
+            sink.calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 1);
+        assert!(node_a.peer.state.lock().unwrap().probe_waiters.is_empty());
     }
 
     #[tokio::test]

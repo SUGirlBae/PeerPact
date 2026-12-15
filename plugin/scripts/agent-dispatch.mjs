@@ -1741,7 +1741,11 @@ function unwrapWindowsCmdShim(shimPath, args, options = {}, depth = 0, visited =
     ? siblingVolta
     : (voltaHomeBin && isFile(voltaHomeBin) ? voltaHomeBin : voltaOnPath);
 
-  if (voltaExe && (/\bvolta(?:\.exe)?\b/i.test(text) || /[\\/]Volta[\\/]bin$/i.test(shimDir))) {
+  const invokesVolta = text.split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^@?echo\b/i.test(line) && !/^rem\b/i.test(line) && !line.startsWith('::'))
+    .some((line) => tokenizeCmdLine(line).some((tok) => /(?:^|[\\/])volta(?:-shim)?(?:\.exe)?$/i.test(tok)));
+  if (voltaExe && (invokesVolta || /[\\/]Volta[\\/]bin$/i.test(shimDir))) {
     return { binary: voltaExe, args: ['run', cmdName, ...args] };
   }
 

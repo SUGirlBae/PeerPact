@@ -250,6 +250,25 @@ impl ChildGuard {
 
     fn terminate(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(windows)]
+            {
+                let tree_status = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID"])
+                    .arg(self.pid.to_string())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                match tree_status {
+                    Ok(status) if !status.success() => {
+                        tracing::warn!(pid = self.pid, %status, "failed to terminate process tree");
+                    }
+                    Err(error) => {
+                        tracing::warn!(pid = self.pid, %error, "failed to launch taskkill");
+                    }
+                    Ok(_) => {}
+                }
+            }
             let _kill = child.kill();
             let _wait = child.wait();
         }
@@ -969,6 +988,10 @@ fn normalize_cloudflare_fields(
         req.mode = Some("named".to_owned());
     } else if requested_mode == "named" && has_saved_token && req.static_url.is_some() {
         req.mode = Some("named".to_owned());
+    } else if requested_mode == "named" && matches!(proxy_policy, QuickProxyPolicy::RequireOrigin) {
+        return Err(TunnelError::InvalidInput(
+            "explicit named cloudflare tunnel requires a token and non-empty static_url".to_owned(),
+        ));
     } else {
         req.mode = Some("quick".to_owned());
     }
@@ -2132,6 +2155,45 @@ mod tests {
             auto_restart: None,
         };
         assert!(normalize_cloudflare_request(missing_url, false).is_err());
+    }
+
+    #[test]
+    fn activation_requires_complete_explicit_named_tunnel_configuration() {
+        let missing_token = CloudflareEnableRequest {
+            mode: Some("named".to_owned()),
+            token: None,
+            static_url: Some("relay.example.com".to_owned()),
+            auto_restart: None,
+        };
+        assert!(matches!(
+            normalize_cloudflare_fields(missing_token, false, QuickProxyPolicy::RequireOrigin),
+            Err(TunnelError::InvalidInput(_))
+        ));
+
+        let missing_url = CloudflareEnableRequest {
+            mode: Some("named".to_owned()),
+            token: None,
+            static_url: None,
+            auto_restart: None,
+        };
+        assert!(matches!(
+            normalize_cloudflare_fields(missing_url, true, QuickProxyPolicy::RequireOrigin),
+            Err(TunnelError::InvalidInput(_))
+        ));
+
+        let complete = CloudflareEnableRequest {
+            mode: Some("named".to_owned()),
+            token: None,
+            static_url: Some("relay.example.com/accidental/path".to_owned()),
+            auto_restart: None,
+        };
+        let normalized =
+            normalize_cloudflare_fields(complete, true, QuickProxyPolicy::RequireOrigin).unwrap();
+        assert_eq!(normalized.mode.as_deref(), Some("named"));
+        assert_eq!(
+            normalized.static_url.as_deref(),
+            Some("https://relay.example.com")
+        );
     }
 
     #[cfg(unix)]
