@@ -1006,8 +1006,9 @@ pub async fn import_peer_auth(
 
     if keep_existing {
         if live_status.is_some() {
-            let _updated =
-                node.update_established_peer_metadata(&peer_pub, &card.project_id, &role);
+            let _updated = node
+                .update_established_peer_metadata(&peer_pub, &card.project_id, &role)
+                .await;
         } else if let Some(persisted) = existing_session {
             if let Some(snap) = persisted.snapshot {
                 let restored = Session::from_snapshot(&snap);
@@ -1023,7 +1024,8 @@ pub async fn import_peer_auth(
                     persisted.probe_rollback.clone(),
                     persisted.rotated_by_reply,
                     &persisted.pending_reseal_snapshots,
-                );
+                )
+                .await;
             }
         }
 
@@ -1101,7 +1103,7 @@ pub async fn import_peer_auth(
                     }
                 }
             }
-            node.prepend_peer_candidates(&peer_fp_hex, candidates);
+            node.prepend_peer_candidates(&peer_fp_hex, candidates).await;
             record_peer_salt_list(
                 node,
                 &format!("auth_seen_peer_salts.{}.{peer_fp_hex}", card.project_id),
@@ -1169,7 +1171,8 @@ pub async fn import_peer_auth(
 
         let session = Session::establish_salted_static(identity, &peer_pub, &effective_salt)
             .map_err(|err| AuthError::Crypto(err.to_string()))?;
-        node.install_persisted_session(&peer_pub, &card.project_id, &role, session);
+        node.install_persisted_session(&peer_pub, &card.project_id, &role, session)
+            .await;
 
         let mut candidates = Vec::with_capacity(selected.fallback_own_salts.len());
         for fallback_own in selected.fallback_own_salts {
@@ -1194,7 +1197,7 @@ pub async fn import_peer_auth(
                 });
             }
         }
-        node.set_peer_candidates(&peer_fp_hex, candidates);
+        node.set_peer_candidates(&peer_fp_hex, candidates).await;
         node.save_peer_session(&peer_fp_hex)
             .await
             .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
@@ -1803,7 +1806,8 @@ async fn upgrade_unstarted_imported_sessions(
                     stored_session.probe_rollback.clone(),
                     stored_session.rotated_by_reply,
                     &stored_session.pending_reseal_snapshots,
-                );
+                )
+                .await;
             }
             let effective_salt =
                 combine_pair_salts(&own_fp, own_salt, &peer_pub.fingerprint, &peer_salt);
@@ -1823,7 +1827,8 @@ async fn upgrade_unstarted_imported_sessions(
                         send_counter: 0,
                     },
                 }],
-            );
+            )
+            .await;
             node.save_peer_session(peer_fp_hex)
                 .await
                 .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
@@ -1833,7 +1838,8 @@ async fn upgrade_unstarted_imported_sessions(
             let effective_salt_hex = hex::encode(&effective_salt);
             let session = Session::establish_salted_static(identity, &peer_pub, &effective_salt)
                 .map_err(|err| AuthError::Crypto(err.to_string()))?;
-            node.install_persisted_session(&peer_pub, project_id, role, session);
+            node.install_persisted_session(&peer_pub, project_id, role, session)
+                .await;
             node.save_peer_session(peer_fp_hex)
                 .await
                 .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
@@ -1943,7 +1949,8 @@ async fn upgrade_unstarted_imported_sessions(
                 stored_session.probe_rollback.clone(),
                 stored_session.rotated_by_reply,
                 &stored_session.pending_reseal_snapshots,
-            );
+            )
+            .await;
         }
         let mut candidates = Vec::new();
         for unconfirmed_hex in salts {
@@ -1971,7 +1978,7 @@ async fn upgrade_unstarted_imported_sessions(
             }
         }
         if !candidates.is_empty() {
-            node.append_peer_candidates(peer_fp_hex, candidates);
+            node.append_peer_candidates(peer_fp_hex, candidates).await;
             node.save_peer_session(peer_fp_hex)
                 .await
                 .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;

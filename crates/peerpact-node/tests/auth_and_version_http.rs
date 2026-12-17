@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -16,6 +17,7 @@ use peerpact_node::{mcp, Node, Ports};
 use peerpact_relay::{Relay, RelayAuthConfig};
 use peerpact_store::Store;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
@@ -89,8 +91,34 @@ async fn http_req(
     let resp = app.oneshot(builder.body(payload).unwrap()).await.unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+        panic!(
+            "{method} {uri} returned HTTP {status} with non-JSON body {:?}: {err}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
     (status, json)
+}
+
+async fn database_counts(node: &Node) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT 'projects', COUNT(*) FROM projects
+         UNION ALL SELECT 'peers', COUNT(*) FROM peers
+         UNION ALL SELECT 'workspace_bindings', COUNT(*) FROM workspace_bindings
+         UNION ALL SELECT 'channels', COUNT(*) FROM channels
+         UNION ALL SELECT 'messages', COUNT(*) FROM messages
+         UNION ALL SELECT 'tasks', COUNT(*) FROM tasks
+         UNION ALL SELECT 'boost_sessions', COUNT(*) FROM boost_sessions
+         UNION ALL SELECT 'file_leases', COUNT(*) FROM file_leases
+         UNION ALL SELECT 'artifact_blobs', COUNT(*) FROM artifact_blobs
+         UNION ALL SELECT 'outbox', COUNT(*) FROM outbox
+         UNION ALL SELECT 'telemetry_events', COUNT(*) FROM telemetry_events
+         UNION ALL SELECT 'audit_log', COUNT(*) FROM audit_log
+         UNION ALL SELECT 'local_device', COUNT(*) FROM local_device",
+    )
+    .fetch_all(node.store.pool())
+    .await
+    .expect("database counts")
 }
 
 #[cfg(unix)]
@@ -180,15 +208,37 @@ async fn auth_export_auto_injects_active_tunnel_and_import_validates_strictly() 
         .unwrap()
         .contains("https://auth-inject-99.trycloudflare.com"));
 
-    // Import validation checks (on a second node).
-    let (node_b, _dir_b) = make_node("ImporterB", 0).await;
-    let app_b = control_router(ApiState::with_control_token(
-        Arc::clone(&node_b),
+    let _ = http_req(app, "POST", "/v1/tunnel/disable", Some(tok), Some("{}")).await;
+    ingress_task.abort();
+}
+
+#[tokio::test]
+async fn auth_import_rejects_blank_invalid_role_and_tampering_on_every_platform() {
+    let (exporter, _exporter_dir) = make_node("PortableExporter", 0).await;
+    let (importer, _importer_dir) = make_node("PortableImporter", 0).await;
+    let tok = "ctrl-tok-portable-import";
+    let exporter_app = control_router(ApiState::with_control_token(
+        Arc::clone(&exporter),
+        Some(tok.to_owned()),
+    ));
+    let importer_app = control_router(ApiState::with_control_token(
+        Arc::clone(&importer),
         Some(tok.to_owned()),
     ));
 
-    let (st, _) = http_req(
-        app_b.clone(),
+    let (st, exported) = http_req(
+        exporter_app,
+        "POST",
+        "/v1/auth/export",
+        Some(tok),
+        Some(r#"{"format":"json","project_id":"proj-portable-import"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export failed: {exported}");
+    let card_text = exported["data"]["card_text"].as_str().expect("card text");
+
+    let (st, blank) = http_req(
+        importer_app.clone(),
         "POST",
         "/v1/auth/import",
         Some(tok),
@@ -196,39 +246,59 @@ async fn auth_export_auto_injects_active_tunnel_and_import_validates_strictly() 
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(blank["error"]["code"], "consent_required");
+    assert_eq!(blank["error"]["message"], "content must not be empty");
 
-    let (st, _) = http_req(
-        app_b.clone(),
+    let (st, invalid_role) = http_req(
+        importer_app.clone(),
         "POST",
         "/v1/auth/import",
         Some(tok),
-        Some(
-            &json!({
-                "content": exp_after["data"]["card_text"],
-                "role": "admin"
-            })
-            .to_string(),
-        ),
+        Some(&json!({"content": card_text, "role": "admin"}).to_string()),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_role["error"]["code"], "path_conflict");
+    assert_eq!(
+        invalid_role["error"]["message"],
+        "unknown role 'admin'; expected owner, collaborator, or observer"
+    );
 
-    let tampered = exp_after["data"]["card_text"]
+    let tampered = card_text.replace("PortableExporter", "TamperedExporter");
+    assert_ne!(
+        tampered, card_text,
+        "test must mutate the signed display name"
+    );
+    let (st, bad_signature) = http_req(
+        importer_app.clone(),
+        "POST",
+        "/v1/auth/import",
+        Some(tok),
+        Some(&json!({"content": tampered}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_signature["error"]["code"], "hash_mismatch");
+    assert!(bad_signature["error"]["message"]
         .as_str()
-        .unwrap()
-        .replace("TunnelExporter", "TamperedExporter");
-    let (st, _) = http_req(
-        app_b.clone(),
+        .expect("signature error message")
+        .starts_with("auth card signature verification failed:"));
+
+    let (st, valid) = http_req(
+        importer_app,
         "POST",
         "/v1/auth/import",
         Some(tok),
-        Some(&json!({ "content": tampered }).to_string()),
+        Some(&json!({"content": card_text, "accept_pair": false}).to_string()),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    let _ = http_req(app, "POST", "/v1/tunnel/disable", Some(tok), Some("{}")).await;
-    ingress_task.abort();
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "valid signed card was rejected: {valid}"
+    );
+    assert_eq!(valid["data"]["imported"], true);
+    assert_eq!(valid["data"]["peer_fp"], exporter.device_fp);
 }
 
 #[tokio::test]
@@ -359,8 +429,31 @@ async fn one_sided_nat_embedded_ingress_delivers_bidirectionally() {
     assert_eq!(st, StatusCode::OK, "B import A failed: {imp_b}");
     assert_eq!(imp_b["data"]["pair_queued"], true);
 
-    // Wait briefly for B to register on A's embedded ingress and complete Hello v2.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    // Poll the actual peer views with a deadline instead of assuming a fixed wall
+    // delay is enough for registration and ingress setup.
+    let peer_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let peers_a = host_a
+            .call("peerpact_peer_list", &json!({"project_id": project_id}))
+            .await;
+        let peers_b = joiner_b
+            .call("peerpact_peer_list", &json!({"project_id": project_id}))
+            .await;
+        let a_has_b = peers_a["data"]["peers"]
+            .as_array()
+            .is_some_and(|peers| peers.iter().any(|p| p["fingerprint"] == joiner_b.device_fp));
+        let b_has_a = peers_b["data"]["peers"]
+            .as_array()
+            .is_some_and(|peers| peers.iter().any(|p| p["fingerprint"] == host_a.device_fp));
+        if a_has_b && b_has_a {
+            break;
+        }
+        assert!(
+            Instant::now() < peer_deadline,
+            "timed out waiting for mutual ingress peer visibility: A={peers_a} B={peers_b}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // B -> A board post over A's embedded ingress.
     let b_post = joiner_b
@@ -525,23 +618,76 @@ async fn auth_http_rejects_unsafe_relay_urls_on_export_and_import() {
     let _guard = ENV_LOCK.lock().await;
     let _env = EnvReset::set(&[("PEERPACT_RELAY_URL", None)]);
 
-    let (node, _dir) = make_node("auth-relay-hygiene", 0).await;
+    let (exporter, _exporter_dir) = make_node("auth-relay-hygiene", 0).await;
+    let (importer, _importer_dir) = make_node("auth-relay-importer", 0).await;
     let tok = "ctrl-tok-hygiene";
-    let app = control_router(ApiState::with_control_token(
-        Arc::clone(&node),
+    let exporter_app = control_router(ApiState::with_control_token(
+        Arc::clone(&exporter),
+        Some(tok.to_owned()),
+    ));
+    let importer_app = control_router(ApiState::with_control_token(
+        Arc::clone(&importer),
         Some(tok.to_owned()),
     ));
 
-    for bad_relay in [
-        "ftp://relay.example.com",
-        "https://user:pass@relay.example.com",
-        "https://@relay.example.com",
-        "https://relay.example.com?foo=bar",
-        "https://relay.example.com?",
-        "https://relay.example.com#frag",
-        "https://relay.example.com#",
+    // Start with a genuinely signed, importable card. Each negative below changes
+    // only relay_url, so a dummy key or signature rejection cannot mask validation.
+    let (st, exported) = http_req(
+        exporter_app.clone(),
+        "POST",
+        "/v1/auth/export",
+        Some(tok),
+        Some(r#"{"format":"json","project_id":"proj-hygiene","relay_url":"https://relay.example.com"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "valid export failed: {exported}");
+    let original_card: Value = serde_json::from_str(
+        exported["data"]["card_text"]
+            .as_str()
+            .expect("signed JSON card"),
+    )
+    .expect("parse signed card");
+    let (st, baseline) = http_req(
+        importer_app.clone(),
+        "POST",
+        "/v1/auth/import",
+        Some(tok),
+        Some(&json!({"content": original_card.to_string(), "accept_pair": false}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "valid signed baseline: {baseline}");
+    assert_eq!(baseline["data"]["imported"], true);
+
+    for (bad_relay, expected_message) in [
+        (
+            "ftp://relay.example.com",
+            "relay_url must use http:// or https:// with a valid host",
+        ),
+        (
+            "https://user:pass@relay.example.com",
+            "relay_url must not contain userinfo",
+        ),
+        (
+            "https://@relay.example.com",
+            "relay_url must not contain userinfo",
+        ),
+        (
+            "https://relay.example.com?foo=bar",
+            "relay_url must not contain a query string",
+        ),
+        (
+            "https://relay.example.com?",
+            "relay_url must not contain a query string",
+        ),
+        (
+            "https://relay.example.com#frag",
+            "relay_url must not contain a fragment",
+        ),
+        (
+            "https://relay.example.com#",
+            "relay_url must not contain a fragment",
+        ),
     ] {
-        // Export must reject unsafe relay_url.
         let export_body = json!({
             "format": "json",
             "project_id": "proj-hygiene",
@@ -549,43 +695,31 @@ async fn auth_http_rejects_unsafe_relay_urls_on_export_and_import() {
         })
         .to_string();
         let (st, resp) = http_req(
-            app.clone(),
+            exporter_app.clone(),
             "POST",
             "/v1/auth/export",
             Some(tok),
             Some(&export_body),
         )
         .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "export accepted {bad_relay}");
+        assert_eq!(resp["error"]["code"], "hash_mismatch");
         assert_eq!(
-            st,
-            StatusCode::BAD_REQUEST,
-            "export should reject unsafe relay_url {bad_relay}"
+            resp["error"]["message"],
+            format!("malformed auth card: {expected_message}")
         );
-        assert_eq!(resp["ok"], false);
 
-        // Import must also reject unsafe relay_url in parsed card.
-        let card_json = json!({
-            "schema": 1,
-            "format_version": "1",
-            "project_id": "proj-hygiene",
-            "fingerprint": "0123456789abcdef",
-            "signing_key": "00".repeat(32),
-            "static_key": "11".repeat(32),
-            "display_name": "EvilPeer",
-            "os_arch": "linux/x86_64",
-            "relay_url": bad_relay,
-            "auth_epoch_salt": "22".repeat(16),
-            "signature": "33".repeat(64)
-        })
-        .to_string();
+        let mut mutated = original_card.clone();
+        mutated["relay_url"] = json!(bad_relay);
+        assert_eq!(mutated["signature"], original_card["signature"]);
         let import_body = json!({
             "format": "json",
-            "content": card_json,
+            "content": mutated.to_string(),
             "accept_pair": false
         })
         .to_string();
         let (st_imp, resp_imp) = http_req(
-            app.clone(),
+            importer_app.clone(),
             "POST",
             "/v1/auth/import",
             Some(tok),
@@ -595,10 +729,25 @@ async fn auth_http_rejects_unsafe_relay_urls_on_export_and_import() {
         assert_eq!(
             st_imp,
             StatusCode::BAD_REQUEST,
-            "import should reject unsafe relay_url {bad_relay}"
+            "import accepted {bad_relay}"
         );
-        assert_eq!(resp_imp["ok"], false);
+        assert_eq!(resp_imp["error"]["code"], "hash_mismatch");
+        assert_eq!(
+            resp_imp["error"]["message"],
+            format!("malformed auth card: {expected_message}"),
+            "relay validation was masked for {bad_relay}"
+        );
     }
+
+    let peers = importer
+        .call("peerpact_peer_list", &json!({"project_id": "proj-hygiene"}))
+        .await;
+    assert!(mcp::is_ok(&peers), "peer list failed: {peers}");
+    assert_eq!(
+        peers["data"]["peers"].as_array().expect("peers").len(),
+        1,
+        "failed imports must not add or replace peers"
+    );
 }
 
 #[tokio::test]
@@ -852,13 +1001,36 @@ async fn version_apply_and_update_coordinator_activity_lifecycle() {
         "queuedUntilIdle"
     );
 
-    // Stage a real binary while workload is busy -> 202 queuedUntilIdle.
+    // Stage through the production disk-discovery contract while workload is busy.
+    // The explicit current path is a test-safe override; the HTTP request itself
+    // carries no source/target path and must discover the same manifest again.
     let current_bin = dir.path().join("peerpact-node.exe");
-    let staged_bin = dir.path().join("peerpact-node-staged.exe");
+    let staged_dir = dir.path().join("staged-update");
+    let staged_bin = staged_dir.join("peerpact-node.exe");
+    std::fs::create_dir_all(&staged_dir).unwrap();
     std::fs::write(&current_bin, b"v0.1.0").unwrap();
     std::fs::write(&staged_bin, b"v0.2.0").unwrap();
-    node.version_coordinator()
-        .stage_update("0.2.0", Some(current_bin.clone()), staged_bin);
+    let staged_sha256 = hex::encode(Sha256::digest(b"v0.2.0"));
+    std::fs::write(
+        staged_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "version": "0.2.0",
+            "binary": "peerpact-node.exe",
+            "sha256": staged_sha256,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let staged = node
+        .version_coordinator()
+        .stage_update_from_disk(dir.path(), Some(current_bin.clone()))
+        .expect("discover disk manifest")
+        .expect("manifest must produce a pending update");
+    assert_eq!(
+        staged.pending_update.as_ref().map(|p| p.version.as_str()),
+        Some("0.2.0")
+    );
 
     let (st, body) = http_req(
         app.clone(),
@@ -906,6 +1078,28 @@ async fn version_apply_and_update_coordinator_activity_lifecycle() {
 }
 
 #[tokio::test]
+async fn version_apply_fails_closed_when_activity_store_is_closed() {
+    let (node, _dir) = make_node("ClosedPoolVersionNode", 0).await;
+    let tok = "ctrl-tok-closed-pool";
+    let app = control_router(ApiState::with_control_token(
+        Arc::clone(&node),
+        Some(tok.to_owned()),
+    ));
+
+    node.store.pool().close().await;
+    let (st, body) = http_req(app, "POST", "/v1/version/apply", Some(tok), Some("{}")).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "activity_check_failed");
+    assert!(!node.version_coordinator().snapshot().applying);
+    assert!(node
+        .version_coordinator()
+        .snapshot()
+        .pending_update
+        .is_none());
+}
+
+#[tokio::test]
 async fn ops_mesh_harness_and_sessions_http_routes() {
     let (node, dir) = make_node("RoutesNode", 0).await;
     let tok = "ctrl-tok-routes";
@@ -914,25 +1108,130 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         Some(tok.to_owned()),
     ));
 
-    // Auth required on all new /v1/* routes.
-    for (method, uri) in [
-        ("GET", "/v1/ops/logs"),
-        ("GET", "/v1/ops/stats"),
-        ("GET", "/v1/ops/debug-bundle"),
-        ("GET", "/v1/mesh/status"),
-        ("POST", "/v1/mesh/settings"),
-        ("GET", "/v1/harness/state"),
-        ("POST", "/v1/harness/permissions"),
-        ("POST", "/v1/harness/worktree"),
-        ("POST", "/v1/harness/integrate"),
-        ("GET", "/v1/sessions/tree"),
-        ("POST", "/v1/sessions/sync"),
-        ("POST", "/v1/sessions/fork"),
-        ("POST", "/v1/ui/ticket"),
+    // Every protected control route rejects both missing and wrong credentials.
+    // Use a valid signed import card and valid mutating payloads where practical,
+    // then prove the unauthorized calls did not change any persistent table.
+    let other_identity = Identity::generate();
+    let other_card = peerpact_node::manual_auth::ManualPeerAuthCard::create_signed(
+        &other_identity,
+        "proj-unauthorized",
+        "UnauthorizedPeer",
+        None,
+        "test/arch",
+        None,
+        None,
+        "22".repeat(16),
+        None,
+        None,
+    )
+    .expect("signed unauthorized-test card")
+    .render(peerpact_node::manual_auth::AuthFormat::Json)
+    .expect("render unauthorized-test card");
+    let import_body = json!({"content": other_card, "accept_pair": false}).to_string();
+    let sync_body = r#"{"project_id":"proj-unauthorized","sessions":[{"id":"s1","title":"Plan"}]}"#;
+    let counts_before = database_counts(&node).await;
+    let update_before = node.version_coordinator().snapshot();
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/mcp",
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
+        ),
+        ("POST", "/v1/events/arm", Some("{}")),
+        ("GET", "/v1/events/pending", None),
+        ("GET", "/v1/events/next?timeout=0", None),
+        ("POST", "/v1/events/ack", Some(r#"{"seq":0}"#)),
+        ("GET", "/v1/tools", None),
+        ("POST", "/v1/tools/peerpact_status", Some("{}")),
+        ("GET", "/v1/deck", None),
+        ("GET", "/v1/sync-settings", None),
+        (
+            "POST",
+            "/v1/sync-settings",
+            Some(r#"{"auto_handoff_on_stop":true}"#),
+        ),
+        ("GET", "/v1/graph", None),
+        ("POST", "/v1/members/tags", Some("{}")),
+        ("GET", "/v1/node/profile", None),
+        ("POST", "/v1/node/profile", Some("{}")),
+        ("GET", "/v1/probe/status", None),
+        (
+            "POST",
+            "/v1/probe",
+            Some(r#"{"project_id":"default","to":"deadbeef","timeout_ms":1}"#),
+        ),
+        ("GET", "/v1/tunnel/status", None),
+        ("POST", "/v1/tunnel/enable", Some(r#"{"mode":"quick"}"#)),
+        ("POST", "/v1/tunnel/disable", Some("{}")),
+        ("GET", "/v1/tunnel/tailscale-check", None),
+        ("POST", "/v1/tunnel/tailscale-enable", Some("{}")),
+        (
+            "POST",
+            "/v1/auth/export",
+            Some(r#"{"format":"json","project_id":"proj-unauthorized"}"#),
+        ),
+        ("POST", "/v1/auth/import", Some(import_body.as_str())),
+        ("GET", "/v1/version", None),
+        ("POST", "/v1/version/check", Some("{}")),
+        ("POST", "/v1/version/apply", Some("{}")),
+        ("GET", "/v1/ops/logs", None),
+        ("GET", "/v1/ops/stats", None),
+        ("GET", "/v1/ops/debug-bundle", None),
+        ("GET", "/v1/mesh/status", None),
+        (
+            "POST",
+            "/v1/mesh/settings",
+            Some(r#"{"project_id":"default","auto_mesh":false}"#),
+        ),
+        ("GET", "/v1/harness/state", None),
+        (
+            "POST",
+            "/v1/harness/permissions",
+            Some(r#"{"project_id":"proj-h","mode":"read_only"}"#),
+        ),
+        (
+            "POST",
+            "/v1/harness/worktree",
+            Some(r#"{"path":".worktrees/a","branch":"feat/a"}"#),
+        ),
+        (
+            "POST",
+            "/v1/harness/integrate",
+            Some(r#"{"action":"review","worktree_path":".worktrees/a","branch":"feat/a"}"#),
+        ),
+        ("GET", "/v1/sessions/tree", None),
+        ("POST", "/v1/sessions/sync", Some(sync_body)),
+        (
+            "POST",
+            "/v1/sessions/fork",
+            Some(r#"{"project_id":"proj-h","session_id":"s1"}"#),
+        ),
+        ("POST", "/v1/ui/ticket", Some("{}")),
     ] {
-        let (st, _) = http_req(app.clone(), method, uri, None, None).await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        for (token, expected_error) in [
+            (None, "missing_control_token"),
+            (
+                Some("definitely-wrong-control-token"),
+                "invalid_control_token",
+            ),
+        ] {
+            let (st, response) = tokio::time::timeout(
+                Duration::from_secs(2),
+                http_req(app.clone(), method, uri, token, body),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{method} {uri} hung with token {token:?}"));
+            assert_eq!(
+                st,
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri} token {token:?}: {response}"
+            );
+            assert_eq!(response["ok"], false);
+            assert_eq!(response["error"], expected_error, "{method} {uri}");
+        }
     }
+    assert_eq!(database_counts(&node).await, counts_before);
+    assert_eq!(node.version_coordinator().snapshot(), update_before);
 
     // Trigger a probe so OpsLogger records an entry.
     let (st, _) = http_req(
@@ -1011,6 +1310,8 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(mesh_get["data"]["settings"]["auto_mesh"], false);
+    assert_eq!(mesh_get["data"]["discovery_paused"], true);
+    assert_eq!(mesh_get["data"]["transitive_peers"], json!([]));
     assert_eq!(
         mesh_get["data"]["settings"]["role_callsign"],
         "@reviewer(Lan)"
@@ -1018,6 +1319,15 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
 
     let (st, deck) = http_req(app.clone(), "GET", "/v1/deck", Some(tok), None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        deck["data"]["capabilities"],
+        json!({
+            "remote_fork": false,
+            "plugin_update": false,
+            "open_in_browser": false,
+            "clipboard_backend": false,
+        })
+    );
     assert_eq!(
         deck["data"]["local_node"]["role_callsign"],
         "@reviewer(Lan)"
@@ -1112,6 +1422,41 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
+    for (mode, expected_error) in [
+        ("read_only", "harness_read_only"),
+        ("strict_lease", "strict_lease_required"),
+    ] {
+        let (st, permission) = http_req(
+            app.clone(),
+            "POST",
+            "/v1/harness/permissions",
+            Some(tok),
+            Some(&json!({"project_id":"proj-h","mode":mode,"hooks_enabled":false}).to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "set {mode}: {permission}");
+        let (st, denied) = http_req(
+            app.clone(),
+            "POST",
+            "/v1/harness/worktree",
+            Some(tok),
+            Some(r#"{"project_id":"proj-h","path":".worktrees/feat-a","branch":"feat/a"}"#),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{mode} must deny worktree");
+        assert_eq!(denied["error"], expected_error);
+        assert!(!repo_dir.join(".worktrees/feat-a").exists());
+    }
+    let (st, standard) = http_req(
+        app.clone(),
+        "POST",
+        "/v1/harness/permissions",
+        Some(tok),
+        Some(r#"{"project_id":"proj-h","mode":"accept_edits","hooks_enabled":false}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "restore standard: {standard}");
+
     let (st, wt_create) = http_req(
         app.clone(),
         "POST",
@@ -1146,12 +1491,67 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         .unwrap();
     assert!(out.status.success());
 
+    for (mode, expected_error) in [
+        ("strict_lease", "strict_lease_required"),
+        ("read_only", "harness_read_only"),
+    ] {
+        let (st, permission) = http_req(
+            app.clone(),
+            "POST",
+            "/v1/harness/permissions",
+            Some(tok),
+            Some(&json!({"project_id":"proj-h","mode":mode,"hooks_enabled":false}).to_string()),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "set {mode} before integrate: {permission}"
+        );
+
+        let (st, review) = http_req(
+            app.clone(),
+            "POST",
+            "/v1/harness/integrate",
+            Some(tok),
+            Some(r#"{"action":"review","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{mode} review is read-only: {review}");
+        assert_eq!(review["data"]["integrated"], false);
+
+        let (st, denied) = http_req(
+            app.clone(),
+            "POST",
+            "/v1/harness/integrate",
+            Some(tok),
+            Some(r#"{"action":"integrate","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{mode} must deny integrate");
+        assert_eq!(denied["error"], expected_error);
+    }
+    assert!(!repo_dir.join("feature.txt").is_file());
+    let (st, standard_integrate) = http_req(
+        app.clone(),
+        "POST",
+        "/v1/harness/permissions",
+        Some(tok),
+        Some(r#"{"project_id":"proj-h","mode":"accept_edits","hooks_enabled":false}"#),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "standard integrate: {standard_integrate}"
+    );
+
     let (st, rev) = http_req(
         app.clone(),
         "POST",
         "/v1/harness/integrate",
         Some(tok),
-        Some(r#"{"action":"review","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
+        Some(r#"{"action":"review","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "review: {rev}");
@@ -1163,7 +1563,7 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         "POST",
         "/v1/harness/integrate",
         Some(tok),
-        Some(r#"{"action":"integrate","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
+        Some(r#"{"action":"integrate","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "integrate: {merged}");
@@ -1171,6 +1571,21 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
     assert!(repo_dir.join("feature.txt").is_file());
 
     // Sessions routes.
+    // Empty sync is rejected before either sessions or capsule state is written.
+    let (st, empty_sync) = http_req(
+        app.clone(),
+        "POST",
+        "/v1/sessions/sync",
+        Some(tok),
+        Some(r#"{"project_id":"proj-h"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(empty_sync["ok"], false);
+    for key in ["sessions.tree.proj-h", "sessions.capsule.proj-h"] {
+        assert_eq!(node.store.get_local(key).await.unwrap(), None, "{key}");
+    }
+
     let (st, sess_sync) = http_req(
         app.clone(),
         "POST",

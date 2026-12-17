@@ -457,7 +457,7 @@ async fn guard_control_request(
             return guard_error(StatusCode::UNAUTHORIZED, "missing_control_token");
         };
         if auth_headers.next().is_some() {
-            return guard_error(StatusCode::FORBIDDEN, "invalid_control_token");
+            return guard_error(StatusCode::UNAUTHORIZED, "invalid_control_token");
         }
         let Ok(auth_str) = first_auth.to_str() else {
             return guard_error(StatusCode::UNAUTHORIZED, "missing_control_token");
@@ -470,7 +470,7 @@ async fn guard_control_request(
             return guard_error(StatusCode::UNAUTHORIZED, "missing_control_token");
         }
         if blake3::hash(provided.as_bytes()) != blake3::hash(expected.as_bytes()) {
-            return guard_error(StatusCode::FORBIDDEN, "invalid_control_token");
+            return guard_error(StatusCode::UNAUTHORIZED, "invalid_control_token");
         }
     }
 
@@ -1094,6 +1094,8 @@ async fn deck_handler(
     )
     .await;
 
+    let (permission_mode, hooks_enabled) =
+        read_harness_permissions(&state.node.store, Some(&project_id)).await;
     let tunnel_snap = snapshot.graph.tunnel.clone();
     let mut data = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
     if let Some(object) = data.as_object_mut() {
@@ -1102,6 +1104,17 @@ async fn deck_handler(
         object.insert("coldstart_cursor".to_owned(), json!(coldstart_cursor));
         object.insert("capsules".to_owned(), json!(capsules));
         object.insert("overview".to_owned(), overview);
+        object.insert("permission_mode".to_owned(), json!(permission_mode));
+        object.insert("hooks_enabled".to_owned(), json!(hooks_enabled));
+        object.insert(
+            "capabilities".to_owned(),
+            json!({
+                "remote_fork": false,
+                "plugin_update": false,
+                "open_in_browser": false,
+                "clipboard_backend": false,
+            }),
+        );
         object.insert("tunnel".to_owned(), json!(tunnel_snap));
         object.insert(
             "sync_settings".to_owned(),
@@ -1227,16 +1240,35 @@ async fn probe_handler(state: State<ApiState>, body: Bytes) -> impl IntoResponse
     tool_call_handler(state, Path("peerpact_probe".to_owned()), body).await
 }
 
-async fn probe_status_handler(State(state): State<ApiState>) -> impl IntoResponse {
+#[derive(Debug, Deserialize)]
+struct ProbeStatusQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn probe_status_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<ProbeStatusQuery>,
+) -> impl IntoResponse {
     use crate::ops_log::{OpsLogFilter, OpsSubsystem};
 
-    // The peer list already joins live transport state with the persisted probe.last.* rows.
-    let listing = state.node.call("peerpact_peer_list", &json!({})).await;
+    let project_filter = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let args =
+        project_filter.map_or_else(|| json!({}), |project_id| json!({"project_id": project_id}));
+    // The peer list joins live transport state with project-scoped probe history.
+    let listing = state.node.call("peerpact_peer_list", &args).await;
     let Some(rows) = listing["data"]["peers"].as_array() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(listing));
     };
     let peers: Vec<_> = rows
         .iter()
+        .filter(|peer| {
+            project_filter.is_none_or(|project_id| peer["project_id"].as_str() == Some(project_id))
+        })
         .map(|peer| {
             json!({
                 "project_id": peer["project_id"],
@@ -1268,7 +1300,11 @@ async fn probe_status_handler(State(state): State<ApiState>) -> impl IntoRespons
     };
     (
         StatusCode::OK,
-        Json(mcp::ok(json!({"peers": peers, "logs": logs}))),
+        Json(mcp::ok(json!({
+            "project_id": project_filter,
+            "peers": peers,
+            "logs": logs,
+        }))),
     )
 }
 
@@ -1555,8 +1591,29 @@ async fn auth_import_handler(State(state): State<ApiState>, body: Bytes) -> impl
     }
 }
 
+async fn refresh_update_activity(
+    node: &Node,
+) -> Result<crate::version_check::UpdateSnapshot, Response> {
+    node.refresh_update_coordinator_activity()
+        .await
+        .map_err(|err| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "error": "activity_check_failed",
+                    "message": err.to_string(),
+                })),
+            )
+                .into_response()
+        })
+}
+
 async fn version_get_handler(State(state): State<ApiState>) -> impl IntoResponse {
-    let snapshot = state.node.refresh_update_coordinator_activity().await;
+    let snapshot = match refresh_update_activity(&state.node).await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
+    };
     let mut report = state.node.version_checker().check(false).await;
     report.update_coordinator = snapshot;
     (
@@ -1565,10 +1622,14 @@ async fn version_get_handler(State(state): State<ApiState>) -> impl IntoResponse
             serde_json::to_value(report).unwrap_or_else(|_| json!({})),
         )),
     )
+        .into_response()
 }
 
 async fn version_check_handler(State(state): State<ApiState>) -> impl IntoResponse {
-    let snapshot = state.node.refresh_update_coordinator_activity().await;
+    let snapshot = match refresh_update_activity(&state.node).await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
+    };
     let mut report = state.node.version_checker().check(true).await;
     report.update_coordinator = snapshot;
     (
@@ -1577,6 +1638,7 @@ async fn version_check_handler(State(state): State<ApiState>) -> impl IntoRespon
             serde_json::to_value(report).unwrap_or_else(|_| json!({})),
         )),
     )
+        .into_response()
 }
 
 async fn version_apply_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
@@ -1623,12 +1685,63 @@ async fn version_apply_handler(State(state): State<ApiState>, body: Bytes) -> im
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let snapshot = state.node.refresh_update_coordinator_activity().await;
-    match state
-        .node
-        .version_coordinator()
-        .apply_staged_update(requested_version)
+    let _pre_discovery_snapshot = match refresh_update_activity(&state.node).await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
+    };
+    let data_dir = state.node.data_dir();
+    let discovery_coordinator = state.node.version_coordinator();
+    match tokio::task::spawn_blocking(move || {
+        discovery_coordinator.stage_update_from_disk(&data_dir, None)
+    })
+    .await
     {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    format!("staged daemon discovery failed: {err}"),
+                )),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    format!("staged daemon discovery task failed: {err}"),
+                )),
+            )
+                .into_response();
+        }
+    }
+    let snapshot = match refresh_update_activity(&state.node).await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
+    };
+    let requested_version = requested_version.map(str::to_owned);
+    let apply_coordinator = state.node.version_coordinator();
+    let apply_result = match tokio::task::spawn_blocking(move || {
+        apply_coordinator.apply_staged_update(requested_version.as_deref())
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    format!("staged daemon apply task failed: {err}"),
+                )),
+            )
+                .into_response();
+        }
+    };
+    match apply_result {
         Ok(crate::version_check::ApplyStagedOutcome::NoReadyUpdate) => (
             StatusCode::CONFLICT,
             Json(json!({
@@ -1861,6 +1974,20 @@ async fn mesh_status_handler(
         .map(str::to_owned);
     let auto_mesh = read_auto_mesh(&state.node.store, project_id.as_deref()).await;
     let profile = state.node.get_node_profile().await;
+    if !auto_mesh {
+        return (
+            StatusCode::OK,
+            Json(mcp::ok(json!({
+                "settings": {
+                    "auto_mesh": false,
+                    "role_callsign": profile.role_callsign,
+                    "project_id": project_id,
+                },
+                "discovery_paused": true,
+                "transitive_peers": [],
+            }))),
+        );
+    }
     let peer_profiles = crate::node_profile::load_all_peer_profiles(&state.node.store)
         .await
         .unwrap_or_default();
@@ -1924,6 +2051,7 @@ async fn mesh_status_handler(
                 "project_id": project_id,
             },
             "transitive_peers": transitive_peers,
+            "discovery_paused": false,
         }))),
     )
 }
@@ -2056,6 +2184,38 @@ async fn read_harness_permissions(
     ("auto".to_owned(), true)
 }
 
+async fn check_harness_mutation(node: &Node, project_id: Option<&str>) -> Result<(), Response> {
+    let project_id = project_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| node.active_project(), str::to_owned);
+    if let Err(err) = node
+        .enforce_git_mutation_permissions(Some(&project_id), &[])
+        .await
+    {
+        let detail = err.to_string();
+        let error = if detail.contains("harness_read_only") {
+            "harness_read_only"
+        } else if detail.contains("strict_lease_required") {
+            "strict_lease_required"
+        } else {
+            "permission_check_failed"
+        };
+        let status = match err.code {
+            peerpact_proto::ErrorCode::ConsentRequired | peerpact_proto::ErrorCode::LeaseHeld => {
+                StatusCode::FORBIDDEN
+            }
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        return Err((
+            status,
+            Json(json!({"ok": false, "error": error, "message": detail})),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 fn normalize_path_cmp(raw: &std::path::Path) -> String {
     let canon = raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf());
     let s = canon.to_string_lossy().replace('\\', "/");
@@ -2122,7 +2282,33 @@ async fn harness_state_handler(
     let bound_root = state.node.workspace_root();
     let workspace_bound = bound_root.is_some();
     let worktrees = match bound_root {
-        Some(ref root) => crate::git_collab::git_harness_list_worktrees(root).unwrap_or_default(),
+        Some(root) => match tokio::task::spawn_blocking(move || {
+            crate::git_collab::git_harness_list_worktrees(&root)
+        })
+        .await
+        {
+            Ok(Ok(worktrees)) => worktrees,
+            Ok(Err(err)) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::HashMismatch,
+                        format!("worktree listing failed: {err}"),
+                    )),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::HashMismatch,
+                        format!("worktree listing failed: {err}"),
+                    )),
+                )
+                    .into_response();
+            }
+        },
         None => Vec::new(),
     };
     (
@@ -2290,7 +2476,13 @@ async fn harness_worktree_handler(State(state): State<ApiState>, body: Bytes) ->
     let branch = req.branch.clone();
     let base = req.base.clone();
     let rel_owned = rel_path.to_owned();
+    let workspace_lock = state.node.git_workspace_lock(&root);
+    let workspace_guard = workspace_lock.lock_owned().await;
+    if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await {
+        return err_resp;
+    }
     let res = tokio::task::spawn_blocking(move || {
+        let _workspace_guard = workspace_guard;
         crate::git_collab::git_harness_create_worktree(
             &root,
             &rel_owned,
@@ -2404,7 +2596,16 @@ async fn harness_integrate_handler(
     let rel_owned = rel_path.to_owned();
     let branch = req.branch.clone();
     let strategy = req.strategy.clone();
+    let workspace_lock = state.node.git_workspace_lock(&root);
+    let workspace_guard = workspace_lock.lock_owned().await;
+    if action == "integrate" {
+        if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await
+        {
+            return err_resp;
+        }
+    }
     let res = tokio::task::spawn_blocking(move || {
+        let _workspace_guard = workspace_guard;
         crate::git_collab::git_harness_review_or_integrate(
             &root,
             &action,
@@ -2463,12 +2664,40 @@ async fn sessions_tree_handler(
         .filter(|s| !s.is_empty())
         .map_or_else(|| state.node.active_project(), str::to_owned);
 
+    let capsule_key = format!("sessions.capsule.{project_id}");
+    let tree_key = format!("sessions.tree.{project_id}");
+    let persisted_rows = match sqlx::query("SELECT k, v FROM local_device WHERE k IN (?, ?)")
+        .bind(&capsule_key)
+        .bind(&tree_key)
+        .fetch_all(state.node.store.pool())
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    err.to_string(),
+                )),
+            );
+        }
+    };
+    let mut persisted = HashMap::new();
+    for row in persisted_rows {
+        persisted.insert(
+            row.try_get::<String, _>("k").unwrap_or_default(),
+            row.try_get::<String, _>("v").unwrap_or_default(),
+        );
+    }
+    let capsule = persisted
+        .get(&capsule_key)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+
     let mut sessions: Vec<Value> = Vec::new();
     let mut seen_ids = std::collections::HashSet::<String>::new();
-
-    let tree_key = format!("sessions.tree.{project_id}");
-    if let Ok(Some(raw)) = state.node.store.get_local(&tree_key).await {
-        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
+    if let Some(raw) = persisted.get(&tree_key) {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
             for item in items {
                 if let Some(id) = item.get("id").and_then(Value::as_str) {
                     if seen_ids.insert(id.to_owned()) {
@@ -2553,6 +2782,7 @@ async fn sessions_tree_handler(
         Json(mcp::ok(json!({
             "project_id": project_id,
             "sessions": sessions,
+            "capsule": capsule,
         }))),
     )
 }
@@ -2584,6 +2814,15 @@ async fn sessions_sync_handler(State(state): State<ApiState>, body: Bytes) -> im
             }
         }
     };
+    if req.sessions.is_none() && req.capsule.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "sessions or capsule is required",
+            )),
+        );
+    }
     let project_id = req
         .project_id
         .as_deref()
@@ -2598,42 +2837,105 @@ async fn sessions_sync_handler(State(state): State<ApiState>, body: Bytes) -> im
                 Json(mcp::err(code, "invalid session capsule")),
             );
         }
-        let capsule_key = format!("sessions.capsule.{project_id}");
-        let encoded = serde_json::to_string(capsule).unwrap_or_default();
-        if let Err(err) = state.node.store.set_local(&capsule_key, &encoded).await {
+    }
+
+    let capsule_encoded = match req.capsule.as_ref() {
+        Some(capsule) => match serde_json::to_string(capsule) {
+            Ok(encoded) if encoded.len() <= 64 * 1024 => Some(encoded),
+            Ok(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        "capsule payload exceeds 64 KiB cap",
+                    )),
+                );
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::HashMismatch,
+                        format!("capsule serialization failed: {err}"),
+                    )),
+                );
+            }
+        },
+        None => None,
+    };
+    let sessions_encoded = match req.sessions.as_ref() {
+        Some(sessions) => match serde_json::to_string(sessions) {
+            Ok(encoded) if encoded.len() <= 64 * 1024 => Some(encoded),
+            Ok(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        "sessions payload exceeds 64 KiB cap",
+                    )),
+                );
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::HashMismatch,
+                        format!("sessions serialization failed: {err}"),
+                    )),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let sessions_count = req.sessions.as_ref().map_or(0, Vec::len);
+    let mut writes = Vec::with_capacity(2);
+    if let Some(encoded) = capsule_encoded {
+        writes.push((format!("sessions.capsule.{project_id}"), encoded));
+    }
+    if let Some(encoded) = sessions_encoded {
+        writes.push((format!("sessions.tree.{project_id}"), encoded));
+    }
+
+    let mut tx = match state.node.store.pool().begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(mcp::err(
                     peerpact_proto::ErrorCode::HashMismatch,
-                    err.to_string(),
+                    format!("session transaction failed: {err}"),
+                )),
+            );
+        }
+    };
+    for (key, encoded) in writes {
+        if let Err(err) = sqlx::query(
+            "INSERT INTO local_device (k, v) VALUES (?, ?)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        )
+        .bind(key)
+        .bind(encoded)
+        .execute(&mut *tx)
+        .await
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    format!("session write failed: {err}"),
                 )),
             );
         }
     }
-
-    let mut sessions_count = 0usize;
-    if let Some(sessions) = req.sessions {
-        let encoded = serde_json::to_string(&sessions).unwrap_or_default();
-        if encoded.len() > 64 * 1024 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(mcp::err(
-                    peerpact_proto::ErrorCode::ConsentRequired,
-                    "sessions payload exceeds 64 KiB cap",
-                )),
-            );
-        }
-        sessions_count = sessions.len();
-        let tree_key = format!("sessions.tree.{project_id}");
-        if let Err(err) = state.node.store.set_local(&tree_key, &encoded).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(mcp::err(
-                    peerpact_proto::ErrorCode::HashMismatch,
-                    err.to_string(),
-                )),
-            );
-        }
+    if let Err(err) = tx.commit().await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::HashMismatch,
+                format!("session commit failed: {err}"),
+            )),
+        );
     }
 
     let detail = json!({
@@ -2844,8 +3146,11 @@ fn coordinator_status_json(snap: &crate::version_check::UpdateSnapshot) -> Value
 }
 
 async fn ui_hot_reload_check_handler(State(state): State<ApiState>) -> impl IntoResponse {
-    let snap = state.node.refresh_update_coordinator_activity().await;
-    (StatusCode::OK, Json(coordinator_status_json(&snap)))
+    let snap = match refresh_update_activity(&state.node).await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
+    };
+    (StatusCode::OK, Json(coordinator_status_json(&snap))).into_response()
 }
 
 async fn ui_hot_reload_handler(state: State<ApiState>, body: Bytes) -> Response {
@@ -2866,7 +3171,10 @@ async fn ui_hot_reload_handler(state: State<ApiState>, body: Bytes) -> Response 
     if payload.get("apply_daemon_update").and_then(Value::as_bool) == Some(true) {
         return version_apply_handler(state, body).await.into_response();
     }
-    let snap = state.node.refresh_update_coordinator_activity().await;
+    let snap = match refresh_update_activity(&state.node).await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
+    };
     let mut out = coordinator_status_json(&snap);
     if let Some(obj) = out.as_object_mut() {
         obj.insert("restarting".to_owned(), json!(false));
@@ -3232,12 +3540,13 @@ async fn tool_call_handler(
     (StatusCode::OK, Json(result))
 }
 
-async fn mcp_handler(
-    State(state): State<ApiState>,
-    Json(request): Json<Value>,
-) -> impl IntoResponse {
+async fn mcp_handler(State(state): State<ApiState>, Json(request): Json<Value>) -> Response {
+    // Notifications never produce a response body or execute as requests.
+    if request.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
     let response = dispatch(&state, &request).await;
-    (StatusCode::OK, Json(response))
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// Serve one JSON-RPC request against the tool surface.
@@ -3260,6 +3569,11 @@ pub async fn dispatch(state: &ApiState, request: &Value) -> Value {
                 "serverInfo": {"name": "peerpact", "version": "0.1.0"},
                 "capabilities": {"tools": {"listChanged": false}},
             }
+        }),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {},
         }),
         "notifications/initialized" => json!({
             "jsonrpc": "2.0",
@@ -3892,7 +4206,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         let body: Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body, json!({"ok": false, "error": "invalid_control_token"}));

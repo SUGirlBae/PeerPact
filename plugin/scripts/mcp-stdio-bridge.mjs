@@ -7,6 +7,11 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import { spawn as spawnProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'node:readline';
 import { isMainModule } from './lib/is-main.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
@@ -14,6 +19,117 @@ import { controlAuthHeaders } from './lib/control-token.mjs';
 export const DEFAULT_MCP_URL = 'http://127.0.0.1:8787/mcp';
 export const DEFAULT_TIMEOUT_MS = 250_000;
 export const MAX_RESPONSE_BYTES = 1024 * 1024;
+export const AUTO_START_TIMEOUT_MS = 4_000;
+const AUTO_START_POLL_INTERVAL_MS = 100;
+
+function diagnostic(error, event, detail) {
+  if (!error || typeof error.write !== 'function') return;
+  error.write(`${JSON.stringify({ event, detail: String(detail) })}\n`);
+}
+
+function connectionRefused(err) {
+  return err?.code === 'ECONNREFUSED'
+    || (err instanceof Error && err.message.includes('ECONNREFUSED'));
+}
+
+/** Resolve a node executable from PATH and the two standard install locations. */
+export function resolvePeerPactNodeBinary(options = {}) {
+  const env = options.env && typeof options.env === 'object' ? options.env : process.env;
+  const platform = options.platform ?? process.platform;
+  const executable = platform === 'win32' ? 'peerpact-node.exe' : 'peerpact-node';
+  const delimiter = platform === 'win32' ? ';' : ':';
+  const pathValue = env.PATH ?? env.Path ?? env.pAtH ?? '';
+  const directories = typeof pathValue === 'string' ? pathValue.split(delimiter).filter(Boolean) : [];
+  const homeDir = typeof options.homeDir === 'string' && options.homeDir.trim() !== ''
+    ? options.homeDir.trim()
+    : os.homedir();
+  if (homeDir) directories.push(path.join(homeDir, '.cargo', 'bin'));
+  if (typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== '') {
+    directories.push(path.join(env.LOCALAPPDATA.trim(), 'PeerPact', 'bin'));
+  }
+  const seen = new Set();
+  for (const directory of directories) {
+    const candidate = path.join(directory, executable);
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (existsSync(candidate)) return candidate;
+  }
+  return executable;
+}
+
+/** Poll only the TCP listener; the initialize JSON-RPC request itself retries once. */
+export async function waitForMcpReady(url, options = {}) {
+  const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
+    ? Math.min(options.timeoutMs, AUTO_START_TIMEOUT_MS)
+    : AUTO_START_TIMEOUT_MS;
+  let target;
+  try {
+    target = new URL(url);
+  } catch {
+    return false;
+  }
+  const host = target.hostname.replace(/^\[|\]$/g, '');
+  const port = target.port !== '' ? Number(target.port) : (target.protocol === 'https:' ? 443 : 80);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    const listening = await new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const socket = net.connect({ host, port });
+      const finish = (ready) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        socket.destroy();
+        resolve(ready);
+      };
+      socket.once('connect', () => finish(true));
+      socket.once('error', () => finish(false));
+      timer = setTimeout(() => finish(false), Math.min(250, remaining));
+    });
+    if (listening) return true;
+    const delay = Math.min(AUTO_START_POLL_INTERVAL_MS, deadline - Date.now());
+    if (delay <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+  return false;
+}
+
+async function launchDefaultNode(url, options, error) {
+  const env = options.env && typeof options.env === 'object' ? options.env : process.env;
+  const binary = resolvePeerPactNodeBinary({
+    env,
+    homeDir: options.homeDir,
+    platform: options.platform,
+  });
+  const spawn = typeof options.spawn === 'function' ? options.spawn : spawnProcess;
+  try {
+    const child = spawn(binary, ['serve'], {
+      shell: false,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env,
+    });
+    if (child && typeof child.once === 'function') {
+      child.once('error', (err) => diagnostic(error, 'mcp_stdio_bridge.auto_start_error',
+        err instanceof Error ? err.message : String(err)));
+    }
+    if (child && typeof child.unref === 'function') child.unref();
+  } catch (err) {
+    diagnostic(error, 'mcp_stdio_bridge.auto_start_error', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+  diagnostic(error, 'mcp_stdio_bridge.auto_start', `started ${binary}; waiting up to ${AUTO_START_TIMEOUT_MS}ms`);
+  const wait = typeof options.waitForReady === 'function' ? options.waitForReady : waitForMcpReady;
+  try {
+    return await wait(url, { timeoutMs: AUTO_START_TIMEOUT_MS });
+  } catch (err) {
+    diagnostic(error, 'mcp_stdio_bridge.auto_start_error', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
 
 /**
  * Resolve the target MCP HTTP URL from CLI args, environment, or default.
@@ -183,8 +299,8 @@ function parseMaybeSseJson(raw) {
 /**
  * Process a single newline-delimited JSON-RPC 2.0 line.
  *
- * Returns `null` for empty lines or JSON-RPC notifications (such as
- * `notifications/initialized`) which must not emit a response.
+ * Returns `null` for empty lines and after forwarding JSON-RPC notifications
+ * (such as `notifications/initialized`), which never emit a stdio response.
  *
  * @param {string} line Raw input line.
  * @param {{ url?: string, timeoutMs?: number, post?: Function }} [options] Bridge options.
@@ -209,14 +325,13 @@ export async function handleJsonRpcLine(line, options = {}) {
 
   const hasId = Object.prototype.hasOwnProperty.call(req, 'id') && req.id !== undefined;
   const method = typeof req.method === 'string' ? req.method : '';
-
-  // JSON-RPC 2.0 notifications carry no `id` and expect no reply.
-  if (!hasId || method === 'notifications/initialized' || method.startsWith('notifications/')) {
-    if (!hasId) return null;
-  }
+  const isNotification = !hasId && method !== '';
+  if (!hasId && !isNotification) return null;
 
   const url = typeof options.url === 'string' && options.url !== '' ? options.url : DEFAULT_MCP_URL;
   const post = typeof options.post === 'function' ? options.post : postJsonRpc;
+  const error = options.error ?? process.stderr;
+  const env = options.env && typeof options.env === 'object' ? options.env : process.env;
 
   try {
     const postOpts = { timeoutMs: options.timeoutMs };
@@ -224,23 +339,48 @@ export async function handleJsonRpcLine(line, options = {}) {
     if (options.env !== undefined) postOpts.env = options.env;
     if (options.dataDir !== undefined) postOpts.dataDir = options.dataDir;
     if (options.allowNonLoopback !== undefined) postOpts.allowNonLoopback = options.allowNonLoopback;
-    const res = await post(url, req, postOpts);
+    const execute = () => post(url, req, postOpts);
+    let res;
+    try {
+      res = await execute();
+    } catch (err) {
+      const autoStart = hasId && method === 'initialize' && url === DEFAULT_MCP_URL
+        && options.autoStart !== false
+        && !(typeof env.PEERPACT_AUTO_START_NODE === 'string' && env.PEERPACT_AUTO_START_NODE.trim() === '0')
+        && connectionRefused(err);
+      if (!autoStart) throw err;
+      const ready = await launchDefaultNode(url, options, error);
+      if (!ready) throw err;
+      res = await execute();
+    }
     if (res.status < 200 || res.status > 299) {
+      if (isNotification) {
+        diagnostic(error, 'mcp_stdio_bridge.notification_error', `PeerPact MCP endpoint returned HTTP ${res.status}`);
+        return null;
+      }
       return jsonRpcError(req.id, -32000, `PeerPact MCP endpoint returned HTTP ${res.status}`, {
         url,
         status: res.status,
       });
     }
-    const parsed = parseMaybeSseJson(res.body);
+    const body = typeof res.body === 'string' ? res.body : '';
+    if (isNotification && body.trim() === '' && [200, 202, 204].includes(res.status)) return null;
+    const parsed = parseMaybeSseJson(body);
     if (!parsed || typeof parsed !== 'object') {
+      if (isNotification) return null;
       return jsonRpcError(req.id, -32000, 'PeerPact MCP endpoint returned empty response', { url });
     }
-    return parsed;
+    return isNotification ? null : parsed;
   } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    if (isNotification) {
+      diagnostic(error, 'mcp_stdio_bridge.notification_error', `PeerPact node unreachable: ${detail}`);
+      return null;
+    }
     return jsonRpcError(
       req.id,
       -32000,
-      `PeerPact node unreachable: ${err instanceof Error ? err.message : String(err)}`,
+      `PeerPact node unreachable: ${detail}`,
       { url },
     );
   }
@@ -261,7 +401,14 @@ export function createStdioBridge(options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const post = options.post ?? postJsonRpc;
 
-  const lineOpts = { url, timeoutMs, post };
+  const lineOpts = {
+    url, timeoutMs, post, error,
+    autoStart: options.autoStart,
+    spawn: options.spawn,
+    waitForReady: options.waitForReady,
+    homeDir: options.homeDir,
+    platform: options.platform,
+  };
   if (options.token !== undefined) lineOpts.token = options.token;
   if (options.env !== undefined) lineOpts.env = options.env;
   if (options.dataDir !== undefined) lineOpts.dataDir = options.dataDir;

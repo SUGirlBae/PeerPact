@@ -44,7 +44,7 @@ import {
 import {
   findLeaseConflict,
   leaseDecision,
-  leaseTargetPath,
+  leaseTargetPaths,
   toLeaseKey,
 } from './lib/lease-guard.mjs';
 import { wrapPeerContent } from './lib/peer-content.mjs';
@@ -620,14 +620,22 @@ async function headSeq(base) {
   const deadline = Date.now() + 500;
   let since = 0;
   let head = 0;
+  let completedPages = 0;
   for (let page = 0; page < 32; page += 1) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    const payload = await request('GET', `/v1/events/pending${buildQuery({ since, limit: PAGE })}`, {
-      ...base,
-      timeoutMs: remaining,
-    });
+    let payload;
+    try {
+      payload = await request('GET', `/v1/events/pending${buildQuery({ since, limit: PAGE })}`, {
+        ...base,
+        timeoutMs: remaining,
+      });
+    } catch (error) {
+      if (completedPages > 0 && error instanceof Error && error.message === 'timeout') break;
+      throw error;
+    }
     const events = eventsOf(payload);
+    completedPages += 1;
     const max = maxSeqOf(events);
     if (max === null) break;
     head = Math.max(head, max);
@@ -773,8 +781,8 @@ async function runGuard(hook, base, env) {
     : '';
   if (setting === 'off') return {};
 
-  const target = leaseTargetPath(hook.toolCall);
-  if (target === null) return {};
+  const targets = leaseTargetPaths(hook.toolCall);
+  if (targets.length === 0) return {};
   const projectId = typeof env.PEERPACT_PROJECT_ID === 'string' ? env.PEERPACT_PROJECT_ID.trim() : '';
   const query = projectId !== '' ? `?project_id=${encodeURIComponent(projectId)}` : '';
   const payload = await request('GET', `/v1/deck${query}`, {
@@ -791,20 +799,31 @@ async function runGuard(hook, base, env) {
     ? [deckRoot]
     : [...hook.workspacePaths, hook.cwd, process.cwd()])
     .filter((value) => typeof value === 'string' && value.trim() !== '');
-  const key = toLeaseKey(target, roots, { cwd: hook.cwd });
-  if (key === null) return {};
+  const keys = [];
+  const seenKeys = new Set();
+  for (const target of targets) {
+    const key = toLeaseKey(target, roots, { cwd: hook.cwd });
+    if (key === null || seenKeys.has(key.toLowerCase())) continue;
+    seenKeys.add(key.toLowerCase());
+    keys.push(key);
+  }
+  if (keys.length === 0) return {};
   const selfFp = typeof deck?.device_fp === 'string' && deck.device_fp !== ''
     ? deck.device_fp
     : (typeof deck?.local_node?.fingerprint === 'string' ? deck.local_node.fingerprint : '');
   if (selfFp === '') return {};
 
-  const conflict = findLeaseConflict(deck.leases, key, {
-    selfFp,
-    now: Date.now(),
-    ...(projectId !== '' ? { projectId } : {}),
-  });
-  if (conflict === null) return {};
-  return leaseDecision(conflict, key, { peers: deck.peers, mode: setting === 'deny' ? 'deny' : 'ask' });
+  for (const key of keys) {
+    const conflict = findLeaseConflict(deck.leases, key, {
+      selfFp,
+      now: Date.now(),
+      ...(projectId !== '' ? { projectId } : {}),
+    });
+    if (conflict !== null) {
+      return leaseDecision(conflict, key, { peers: deck.peers, mode: setting === 'deny' ? 'deny' : 'ask' });
+    }
+  }
+  return {};
 }
 
 /**

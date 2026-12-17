@@ -8,7 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 import { createNodeClient } from '../sidecars/peer_ui/lib/node_client.mjs';
-import { ACTION_ROUTES, createPeerUiHandler, GET_ROUTES } from '../sidecars/peer_ui/lib/handler.mjs';
+import { createPeerUiHandler } from '../sidecars/peer_ui/lib/handler.mjs';
+import { startPeerUiSidecar } from '../sidecars/peer_ui/main.mjs';
 import { evalPeerUiFrontend } from '../../tests_e2e/lib/harness.mjs';
 
 const PLUGIN_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -107,6 +108,8 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
               local_node: {
                 fingerprint: 'aa11bb22',
                 display_name: 'Local',
+                project_id: 'proj-1',
+                workspace_root: '/repo',
                 tags: state.tags,
                 channels: ['general'],
                 ai_model: state.localProfile.ai_model,
@@ -441,6 +444,16 @@ function startPeerUiServer(handler, opts = {}) {
       });
       req.on('end', async () => {
         const parsed = new URL(req.url, 'http://127.0.0.1');
+        const routeKey = `${req.method} ${parsed.pathname}`;
+        if (opts.rejectRoutes?.has(routeKey)) {
+          req.socket.destroy();
+          return;
+        }
+        if (opts.rawReplies?.has(routeKey)) {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(opts.rawReplies.get(routeKey));
+          return;
+        }
         if (parsed.pathname === '/api/actions/update-apply' && typeof opts.onUpdateApply === 'function') {
           const payload = body ? JSON.parse(body) : {};
           const out = await opts.onUpdateApply(payload);
@@ -453,35 +466,6 @@ function startPeerUiServer(handler, opts = {}) {
           url: req.url,
           body,
         });
-        if (reply.status === 404 && opts.mockNodePort) {
-          const fallbackMap = {
-            'GET /api/tunnel/status': '/v1/tunnel/status',
-            'GET /api/tunnel/tailscale-check': '/v1/tunnel/tailscale-check',
-            'POST /api/actions/tunnel-cloudflare': '/v1/tunnel/enable',
-            'POST /api/actions/tunnel-tailscale': '/v1/tunnel/tailscale-enable',
-            'POST /api/actions/tunnel-disable': '/v1/tunnel/disable',
-            'POST /api/actions/node-profile': '/v1/node/profile',
-            'POST /api/actions/auth-export': '/v1/auth/export',
-            'POST /api/actions/auth-import': '/v1/auth/import',
-            'GET /api/version': '/v1/version',
-            'POST /api/actions/version-check': '/v1/version/check',
-          };
-          const nodePath = fallbackMap[`${req.method} ${parsed.pathname}`];
-          if (nodePath) {
-            const proxyRes = await fetch(`http://127.0.0.1:${opts.mockNodePort}${nodePath}`, {
-              method: req.method,
-              headers: {
-                authorization: `Bearer ${opts.token || SECRET_TOKEN}`,
-                ...(req.method === 'POST' ? { 'content-type': 'application/json' } : {}),
-              },
-              ...(req.method === 'POST' ? { body: body || '{}' } : {}),
-            });
-            const text = await proxyRes.text();
-            res.writeHead(proxyRes.status, { 'content-type': 'application/json; charset=utf-8' });
-            res.end(text);
-            return;
-          }
-        }
         const outBody = typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body);
         res.writeHead(reply.status, {
           'content-type': reply.contentType,
@@ -519,7 +503,7 @@ test('manifests_preserve_sidecar_and_four_field_plugin_contract', () => {
   assert.equal(pkgJson.private, true);
 
   const mainSrc = readFileSync(join(SIDECAR_DIR, 'main.mjs'), 'utf-8');
-  assert.ok(mainSrc.includes("from 'sidecar_sdk'"));
+  assert.ok(mainSrc.includes("import('sidecar_sdk')"));
   assert.ok(mainSrc.includes('SidecarApp'));
 });
 
@@ -542,6 +526,13 @@ test('static_assets_include_preload_sidecar_fetch_host_tokens_and_no_xss_or_toke
     assert.ok(preloadIdx !== -1, 'index.html must load /preload.js');
     assert.ok(appIdx !== -1 && preloadIdx < appIdx, '/preload.js must load before /app.js');
     assert.ok(!htmlRes.body.includes(SECRET_TOKEN), 'token must never appear in HTML');
+
+    const preloadRes = await handler.dispatch({ method: 'GET', url: '/preload.js' });
+    assert.equal(preloadRes.status, 200);
+    assert.ok(preloadRes.contentType.startsWith('application/javascript'));
+    assert.ok(preloadRes.body.includes('window.sidecar'));
+    assert.ok(preloadRes.body.includes('syncHostTokens'));
+    assert.ok(!preloadRes.body.includes(SECRET_TOKEN));
 
     const jsRes = await handler.dispatch({ method: 'GET', url: '/app.js' });
     assert.equal(jsRes.status, 200);
@@ -587,6 +578,12 @@ test('positive_deck_and_all_actions_authenticate_via_control_token_without_leaki
     assert.equal(stateJson.ok, true);
     assert.equal(stateJson.data.device_fp, 'aa11bb22');
     assert.equal(stateJson.data.project_filter, 'proj-1');
+    assert.deepEqual(stateJson.data.capabilities, {
+      plugin_update: true,
+      open_in_browser: true,
+      clipboard_backend: true,
+      remote_fork: false,
+    });
 
     // 2. POST /api/actions/task-pause
     const pauseResp = await fetch(`${base}/api/actions/task-pause`, {
@@ -933,6 +930,7 @@ function fixtureGraph(state = null) {
           },
         ],
       },
+      ...(state?.extraConversations ?? []),
     ],
     tunnel,
   };
@@ -1143,17 +1141,29 @@ test('overview_selects_newest_workflow_by_timestamp_not_unspecified_deck_order',
   assert.equal(tied.headline, 'B');
 });
 
+test('probe cache identity is the composite project and fingerprint key', () => {
+  const logic = uiLogic();
+  const first = logic.probeRowKey({ project_id: 'proj-1', fingerprint: 'same-fp' });
+  const second = logic.probeRowKey({ project_id: 'proj-2', fingerprint: 'same-fp' });
+  assert.equal(first, JSON.stringify(['proj-1', 'same-fp']));
+  assert.equal(second, JSON.stringify(['proj-2', 'same-fp']));
+  assert.notEqual(first, second);
+  assert.equal(logic.probeRowKey({ project_id: 'proj-1' }), '');
+});
+
 test('static_invariants_zero_innerhtml_zero_vscode_zero_legacy_branding_across_peer_ui', () => {
   const html = readFileSync(join(SIDECAR_DIR, 'index.html'), 'utf8');
   const appSrc = readFileSync(join(SIDECAR_DIR, 'app.js'), 'utf8');
   const hiveSrc = readFileSync(join(SIDECAR_DIR, 'hive.js'), 'utf8');
+  const preloadSrc = readFileSync(join(SIDECAR_DIR, 'preload.js'), 'utf8');
   const cssSrc = readFileSync(join(SIDECAR_DIR, 'styles.css'), 'utf8');
 
   const legacyRe = new RegExp([`ai[-_]?co${'mm'}`, `aico${'mm'}`].join('|'), 'i');
-  for (const [name, content] of [['index.html', html], ['app.js', appSrc], ['hive.js', hiveSrc], ['styles.css', cssSrc]]) {
+  for (const [name, content] of [['index.html', html], ['app.js', appSrc], ['hive.js', hiveSrc], ['preload.js', preloadSrc], ['styles.css', cssSrc]]) {
     assert.equal(content.includes('innerHTML'), false, `${name} must never use innerHTML`);
     assert.equal(content.includes('control.token'), false, `${name} must never reference control.token`);
     assert.equal(legacyRe.test(content), false, `${name} must contain zero legacy branding`);
+    assert.doesNotMatch(content, /outerHTML|insertAdjacentHTML|document\.write|srcdoc|\beval\s*\(|new\s+Function\s*\(/, `${name} contains an unsafe HTML/code sink`);
   }
   assert.equal(cssSrc.includes('--vscode-'), false, 'styles.css must never use --vscode-* variables');
   assert.ok(html.indexOf('/preload.js') < html.indexOf('/hive.js'));
@@ -1172,9 +1182,15 @@ test('r3_swarm_graph_sub_views_ai_model_badges_and_node_profile_quick_setter', a
     effective_url: 'https://swarm-active.trycloudflare.com',
     has_token: false,
   };
+  mock.state.extraConversations = [{
+    channel: 'other',
+    message_count: 1,
+    last_ts_ms: 90,
+    participants: ['aa11bb22', 'ee55ff66'],
+    recent_messages: [{ seq: 13, author_fp: 'ee55ff66', author_name: 'Other', body_preview: 'DISJOINT-OTHER-CHANNEL', ts_ms: 90 }],
+  }];
   const server = await startPeerUiServer(
     createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
-    { mockNodePort: mock.port, token: SECRET_TOKEN },
   );
   let frontend;
   try {
@@ -1193,6 +1209,7 @@ test('r3_swarm_graph_sub_views_ai_model_badges_and_node_profile_quick_setter', a
     assert.match(drawerText, /gpt-5/);
     assert.match(drawerText, /openai/);
     assert.match(drawerText, /codex/);
+    assert.equal(doc.querySelectorAll('#tab-graph img, #tab-graph script, #tab-graph foreignObject').length, 0);
 
     // Submit Local Node AI Model Quick-Setter
     frontend.setValue('#node-profile-model', 'gemini-2.5-pro');
@@ -1221,6 +1238,7 @@ test('r3_swarm_graph_sub_views_ai_model_badges_and_node_profile_quick_setter', a
     assert.match(membersText, /gemini-2\.5-pro/);
     assert.match(membersText, /gpt-5/);
     assert.match(membersText, /relay_ws_http/);
+    assert.match(membersText, /\u003cimg src=x\u003e/);
 
     await frontend.click('#graph-view-projects');
     const projText = doc.getElementById('swarm-projects-content').textContent;
@@ -1234,10 +1252,12 @@ test('r3_swarm_graph_sub_views_ai_model_badges_and_node_profile_quick_setter', a
     assert.match(convText, /Synced graph schema/);
     assert.match(convText, /\[checkpoint\]/);
 
-    // Filter conversations by peer node cc33dd44
+    // Filter conversations by peer node cc33dd44 and actually exclude disjoint channels.
+    assert.match(doc.getElementById('swarm-conversations-content').textContent, /DISJOINT-OTHER-CHANNEL/);
     frontend.setValue('#conv-filter-node', 'cc33dd44');
     await frontend.flush();
     assert.match(doc.getElementById('swarm-conversations-content').textContent, /Local ->/);
+    assert.doesNotMatch(doc.getElementById('swarm-conversations-content').textContent, /DISJOINT-OTHER-CHANNEL/);
     assert.deepEqual(frontend.getErrors(), []);
   } finally {
     frontend?.dispose();
@@ -1255,9 +1275,12 @@ test('r2_r4_connect_tab_tunnel_and_peerpact_auth_export_import', async () => {
   assert.equal(logic.normalizeAuthRole('peer'), 'observer');
 
   const mock = await startMockNode();
+  const clipboardWrites = [];
   const server = await startPeerUiServer(
-    createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
-    { mockNodePort: mock.port, token: SECRET_TOKEN },
+    createPeerUiHandler({
+      nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }),
+      clipboardCopy: async (text) => { clipboardWrites.push(text); },
+    }),
   );
   let frontend;
   try {
@@ -1273,13 +1296,13 @@ test('r2_r4_connect_tab_tunnel_and_peerpact_auth_export_import', async () => {
     assert.equal(doc.getElementById('tunnel-effective-url').textContent, 'https://demo-peerpact.trycloudflare.com');
     assert.match(doc.getElementById('auth-export-tunnel-badge').textContent, /https:\/\/demo-peerpact\.trycloudflare\.com/);
 
-    // Copy URL fallback works cleanly without throwing even when navigator.clipboard is absent
+    // The real sidecar clipboard backend receives the exact active tunnel URL.
     await frontend.click('#tunnel-copy-url-btn');
-    await frontend.waitForUi(() => /Tunnel URL/.test(doc.getElementById('toast').textContent), {
+    await frontend.waitForUi(() => /Tunnel URL copied to clipboard/.test(doc.getElementById('toast').textContent), {
       timeoutMs: 5_000,
-      message: 'Tunnel URL clipboard toast',
+      message: 'Tunnel URL clipboard success toast',
     });
-    assert.match(doc.getElementById('toast').textContent, /Tunnel URL/);
+    assert.deepEqual(clipboardWrites, ['https://demo-peerpact.trycloudflare.com']);
 
     // 2. Named mode shows token field, sends token, and clears input without echoing token
     frontend.setValue('#tunnel-cf-mode', 'named');
@@ -1362,10 +1385,8 @@ test('r5_updates_tab_notification_badge_changelog_and_incremental_vs_clean_modes
   };
   const updateCalls = [];
   const server = await startPeerUiServer(
-    createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
+    createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN, timeoutMs: 30_000 }) }),
     {
-      mockNodePort: mock.port,
-      token: SECRET_TOKEN,
       onUpdateApply: async (payload) => {
         updateCalls.push(payload);
         if (!payload.dry_run && payload.mode === 'clean') {
@@ -1452,6 +1473,67 @@ test('r5_updates_tab_notification_badge_changelog_and_incremental_vs_clean_modes
   }
 });
 
+test('deferred update stays disabled across renderDeck and rejects duplicate submission', async () => {
+  const mock = await startMockNode();
+  mock.state.versionInfo = {
+    ...mock.state.versionInfo,
+    latest_version: '0.2.0',
+    has_update: true,
+  };
+  const updateCalls = [];
+  const updateGate = new Promise((resolve) => { setTimeout(resolve, 2000); });
+  const server = await startPeerUiServer(
+    createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN, timeoutMs: 30_000 }) }),
+    {
+      onUpdateApply: async (payload) => {
+        updateCalls.push(payload);
+        await updateGate;
+        return {
+          status: 200,
+          body: { ok: true, data: {
+            ok: true,
+            mode: payload.mode,
+            dry_run: false,
+            files_updated: [],
+            files_unchanged: [],
+            files_removed: [],
+            total_files: 0,
+            restart_required: false,
+          } },
+        };
+      },
+    },
+  );
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+    await frontend.click('#tabbtn-updates');
+    await frontend.waitForUi(() => !doc.getElementById('ver-quick-update-btn').classList.contains('hidden'));
+
+    const firstSubmit = frontend.submit('#update-apply-form');
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    assert.equal(updateCalls.length, 1, 'deferred update must reach the mock router');
+    const refresh = frontend.click('#refresh-btn');
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    assert.equal(doc.getElementById('update-apply-btn').disabled, true, 'renderDeck must preserve in-flight disablement');
+    assert.equal(doc.getElementById('ver-quick-update-btn').disabled, true, 'quick update must share the same in-flight gate');
+
+    const secondSubmit = frontend.submit('#update-apply-form');
+    await frontend.flush();
+    assert.equal(updateCalls.length, 1, 'an in-flight update cannot be submitted twice');
+
+    await Promise.all([firstSubmit, refresh, secondSubmit]);
+    await frontend.waitForUi(() => doc.getElementById('update-result-log').textContent.includes('completed'));
+    assert.equal(doc.getElementById('update-apply-btn').disabled, false);
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
 test('r2_r4_crashed_tunnel_status_error_does_not_show_active_badges_or_clobber_export_relay', async () => {
   const mock = await startMockNode();
   mock.state.tunnel = {
@@ -1470,7 +1552,6 @@ test('r2_r4_crashed_tunnel_status_error_does_not_show_active_badges_or_clobber_e
   };
   const server = await startPeerUiServer(
     createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
-    { mockNodePort: mock.port, token: SECRET_TOKEN },
   );
   let frontend;
   try {
@@ -1488,15 +1569,26 @@ test('r2_r4_crashed_tunnel_status_error_does_not_show_active_badges_or_clobber_e
     assert.equal(doc.getElementById('connect-tunnel-badge').classList.contains('hidden'), true);
     assert.equal(doc.getElementById('auth-export-tunnel-badge').classList.contains('hidden'), true);
 
-    // Export with explicit relay_url -> sets Relay URL badge and refreshDeck must NOT clobber it
-    mock.state.tunnel.enabled = false;
-    await frontend.submit('#auth-export-form');
-    const origBadge = doc.getElementById('auth-export-tunnel-badge');
-    // Force an explicit non-tunnel export response by updating mock tunnel to stopped and re-exporting with relay_url
-    origBadge.textContent = 'Relay URL: https://manual-relay.example.com';
-    origBadge.className = 'badge ok';
-    origBadge.dataset.source = 'export-relay';
+    // An explicit relay from the real enable/export flow creates the badge; later refreshes preserve it.
+    mock.state.tunnel = {
+      ...mock.state.tunnel,
+      enabled: true,
+      status: 'active',
+      healthy: true,
+      effective_url: 'https://manual-relay.example.com',
+      public_url: 'https://manual-relay.example.com',
+      last_error: null,
+    };
+    await frontend.click('#tunnel-enable-public-btn');
+    const exported = mock.state.exportedCards.at(-1);
+    assert.equal(exported.relay_url, 'https://manual-relay.example.com');
+    assert.equal(exported.tunnel_injected, false);
+    const badge = doc.getElementById('auth-export-tunnel-badge');
+    assert.equal(badge.textContent, 'Relay URL: https://manual-relay.example.com');
+    assert.equal(badge.dataset.source, 'export-relay');
+    assert.equal(badge.className, 'badge ok');
 
+    mock.state.tunnel = { ...mock.state.tunnel, status: 'error', healthy: false, last_error: 'cloudflared exited prematurely' };
     await frontend.click('#refresh-btn');
     assert.equal(doc.getElementById('auth-export-tunnel-badge').textContent, 'Relay URL: https://manual-relay.example.com');
     assert.equal(doc.getElementById('auth-export-tunnel-badge').classList.contains('hidden'), false);
@@ -1524,7 +1616,6 @@ test('r3_hive_tolerates_null_entries_in_flows_nodes_edges_members_projects_conve
   const mock = await startMockNode();
   const server = await startPeerUiServer(
     createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }),
-    { mockNodePort: mock.port, token: SECRET_TOKEN },
   );
   let frontend;
   try {
@@ -1556,31 +1647,63 @@ test('r3_hive_tolerates_null_entries_in_flows_nodes_edges_members_projects_conve
   }
 });
 
-test('main_registers_every_route_in_handler_get_and_action_routes', () => {
-  const mainSrc = readFileSync(join(SIDECAR_DIR, 'main.mjs'), 'utf-8');
-  for (const route of [
-    ...Object.keys(GET_ROUTES),
-    ...Object.keys(ACTION_ROUTES),
-    '/api/actions/update-apply',
-    '/api/actions/clipboard-copy',
-    '/api/actions/hot-reload',
-    '/api/actions/browser-launch',
-    '/api/hot-reload/check',
-    '/api/ops/logs',
-    '/api/ops/stats',
-    '/api/ops/debug-bundle',
-    '/api/mesh/status',
-    '/api/mesh/settings',
-    '/api/sessions/tree',
-    '/api/sessions/sync',
-    '/api/sessions/fork',
-    '/api/harness/state',
-    '/api/harness/worktree',
-    '/api/harness/integrate',
-    '/api/harness/permissions',
-  ]) {
-    assert.ok(mainSrc.includes(`'${route}'`), `main.mjs missing route registration for ${route}`);
+test('main_registers_and_executes_the_exact_sdk_route_manifest', async () => {
+  class SdkResponse {
+    constructor(body, options) { this.body = body; this.options = options; }
   }
+  const pages = [];
+  const apis = [];
+  const app = {
+    page: (path, callback) => pages.push({ path, callback }),
+    api: (path, callback, method) => apis.push({ path, callback, method }),
+    run: async () => ({ listening: true }),
+  };
+  const calls = [];
+  const nodeClient = {
+    fetchDeck: async (projectId) => {
+      calls.push(['fetchDeck', projectId]);
+      return { status: 200, body: { ok: true, data: { project_id: projectId } } };
+    },
+    postBoard: async (payload) => {
+      calls.push(['postBoard', payload]);
+      return { status: 200, body: { ok: true, data: { seq: 7 } } };
+    },
+  };
+  const handler = createPeerUiHandler({ nodeClient });
+  const started = await startPeerUiSidecar({ app, nodeClient, handler, sdk: { SidecarApp: class {}, Response: SdkResponse } });
+  assert.deepEqual(started.server, { listening: true });
+  assert.deepEqual(pages.map((entry) => entry.path), ['/', '/index.html', '/hive.js', '/preload.js', '/app.js', '/styles.css']);
+
+  const expectedGet = [
+    '/api/state', '/api/graph', '/api/sync-settings', '/api/tunnel/status',
+    '/api/tunnel/tailscale-check', '/api/node/profile', '/api/actions/probe-status',
+    '/api/version', '/api/hot-reload/check', '/api/ops/logs', '/api/ops/debug-bundle',
+    '/api/ops/stats', '/api/mesh/status', '/api/sessions/tree', '/api/harness/state',
+  ];
+  const expectedPost = [
+    '/api/actions/task-pause', '/api/actions/task-resume', '/api/actions/probe',
+    '/api/actions/kill-switch', '/api/actions/board-post', '/api/actions/workflow-run',
+    '/api/actions/member-tags', '/api/actions/sync-settings', '/api/actions/tunnel-cloudflare',
+    '/api/actions/tunnel-tailscale', '/api/actions/tunnel-disable', '/api/actions/node-profile',
+    '/api/actions/auth-export', '/api/actions/auth-import', '/api/actions/version-check',
+    '/api/actions/update-apply', '/api/actions/clipboard-copy', '/api/actions/browser-launch',
+    '/api/actions/hot-reload', '/api/mesh/settings', '/api/sessions/sync', '/api/sessions/fork',
+    '/api/harness/worktree', '/api/harness/integrate', '/api/harness/permissions',
+  ];
+  assert.deepEqual(apis.filter((entry) => entry.method === 'GET').map((entry) => entry.path), expectedGet);
+  assert.deepEqual(apis.filter((entry) => entry.method === 'POST').map((entry) => entry.path), expectedPost);
+  assert.equal(apis.length, expectedGet.length + expectedPost.length);
+
+  const stateRoute = apis.find((entry) => entry.method === 'GET' && entry.path === '/api/state');
+  const stateResponse = await stateRoute.callback({ project_id: 'proj-1' });
+  assert.equal(JSON.parse(stateResponse.body).data.project_id, 'proj-1');
+  const boardRoute = apis.find((entry) => entry.method === 'POST' && entry.path === '/api/actions/board-post');
+  const boardResponse = await boardRoute.callback({ text: 'hello', project_id: 'proj-1' });
+  assert.equal(JSON.parse(boardResponse.body).data.seq, 7);
+  assert.deepEqual(calls, [
+    ['fetchDeck', 'proj-1'],
+    ['postBoard', { text: 'hello', project_id: 'proj-1' }],
+  ]);
 });
 
 test('update_apply_stages_remote_plugin_source_when_installed_copy_lacks_source_dir_and_always_cleans_up', async () => {
@@ -1677,7 +1800,7 @@ test('sessions_tree_merges_local_and_p2p_sessions_deduplicated_by_session_id_and
       data: {
         project_id: 'proj-1',
         sessions: [
-          { session_id: 'sess-shared', title: 'P2P Capsule Title', source: 'p2p', workspace: '/repo' },
+          { session_id: 'sess-shared', title: 'P2P Capsule Title', source: 'p2p', workspace: '/repo', messages: [{ text: 'remote-secret' }] },
           { session_id: 'sess-remote', title: 'Remote Peer Session', source: 'capsule', workspace: '/repo' },
         ],
       },
@@ -1708,11 +1831,20 @@ test('sessions_tree_merges_local_and_p2p_sessions_deduplicated_by_session_id_and
   assert.equal(merged200.status, 200);
   assert.equal(proxyCalls[0].route, '/api/sessions/tree?project_id=proj-1&workspace=%2Frepo');
   assert.deepEqual(merged200.body.data.sessions.map((s) => s.session_id).sort(), ['sess-local', 'sess-remote', 'sess-shared']);
+  const shared = merged200.body.data.sessions.find((session) => session.session_id === 'sess-shared');
+  assert.equal(shared.title, 'P2P Capsule Title');
+  assert.equal(shared.source, 'p2p');
+  assert.equal(shared.message_count, 1);
+  assert.equal(shared.messages, undefined);
+  assert.equal(merged200.body.data.sessions.some((session) => session.session_id === 'sess-other-ws'), false);
+  assert.doesNotMatch(JSON.stringify(merged200.body), /remote-secret|secret/);
 
   nodeTreeResponse = { status: 404, body: { ok: false, error: 'not_found' } };
   const merged404 = await handler.dispatch({ url: '/api/sessions/tree?project_id=proj-1&workspace=%2Frepo' });
   assert.equal(merged404.status, 200);
   assert.deepEqual(merged404.body.data.sessions.map((s) => s.session_id).sort(), ['sess-local', 'sess-shared']);
+  assert.equal(merged404.body.data.sessions.find((session) => session.session_id === 'sess-shared').title, 'Local Shared');
+  assert.doesNotMatch(JSON.stringify(merged404.body), /secret/);
 
   nodeTreeResponse = { status: 401, body: { ok: false, error: 'unauthorized' } };
   const unauth = await handler.dispatch({ url: '/api/sessions/tree?project_id=proj-1&workspace=%2Frepo' });
@@ -1727,15 +1859,21 @@ test('sessions_tree_merges_local_and_p2p_sessions_deduplicated_by_session_id_and
   assert.equal(fork.body.error, 'remote_fork_unsupported');
 });
 
-test('harness_namespace_calls_proxy_first_and_falls_back_to_harness_manager_only_on_404', async () => {
+test('harness permissions and state always proxy the daemon without in-memory fallback', async () => {
   let proxyStatus = 404;
+  const calls = [];
   const handler = createPeerUiHandler({
     nodeClient: {
       hasValidToken: () => true,
-      proxy: async (method, route) => {
+      proxy: async (method, route, payload) => {
+        calls.push({ method, route, payload });
         if (proxyStatus === 200) return { status: 200, body: { ok: true, data: { from_node: true, route } } };
         return { status: proxyStatus, body: { ok: false, error: proxyStatus === 404 ? 'not_found' : 'unauthorized' } };
       },
+    },
+    harnessManager: {
+      listWorktrees: () => assert.fail('permission state must not use the local fallback manager'),
+      createWorktree: () => assert.fail('permissions must not use the local fallback manager'),
     },
   });
 
@@ -1744,14 +1882,13 @@ test('harness_namespace_calls_proxy_first_and_falls_back_to_harness_manager_only
     url: '/api/harness/permissions',
     body: { project_id: 'proj-h', mode: 'strict_lease', hooks_enabled: false },
   });
-  assert.equal(saved.status, 200);
-  assert.equal(saved.body.data.permission_mode, 'strict_lease');
+  assert.equal(saved.status, 404);
+  assert.equal(saved.body.error, 'not_found');
+  assert.equal(saved.body.data, undefined);
 
   const state404 = await handler.dispatch({ url: '/api/harness/state?project_id=proj-h' });
-  assert.equal(state404.status, 200);
-  assert.equal(state404.body.data.permission_mode, 'strict_lease');
-  assert.equal(state404.body.data.hooks_enabled, false);
-  assert.equal(state404.body.data.fallback, true);
+  assert.equal(state404.status, 404);
+  assert.equal(state404.body.data, undefined);
 
   proxyStatus = 200;
   const state200 = await handler.dispatch({ url: '/api/harness/state?project_id=proj-h' });
@@ -1761,6 +1898,173 @@ test('harness_namespace_calls_proxy_first_and_falls_back_to_harness_manager_only
   proxyStatus = 401;
   const state401 = await handler.dispatch({ url: '/api/harness/state?project_id=proj-h' });
   assert.equal(state401.status, 401);
+  assert.deepEqual(calls.map((call) => [call.method, call.route]), [
+    ['POST', '/api/harness/permissions'],
+    ['GET', '/api/harness/state?project_id=proj-h'],
+    ['GET', '/api/harness/state?project_id=proj-h'],
+    ['GET', '/api/harness/state?project_id=proj-h'],
+  ]);
+});
+
+test('frontend capability gates hide unsupported controls and send zero requests', async () => {
+  const mock = await startMockNode();
+  mock.state.versionInfo = { ...mock.state.versionInfo, latest_version: '0.2.0', has_update: true };
+  const base = createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) });
+  const attempted = [];
+  const handler = { dispatch: async (req) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (['/api/actions/browser-launch', '/api/actions/update-apply', '/api/sessions/fork'].includes(pathname)) attempted.push(pathname);
+    const reply = await base.dispatch(req);
+    if (req.method === 'GET' && pathname === '/api/state') return { ...reply, body: { ...reply.body, data: { ...reply.body.data, capabilities: { plugin_update: false, open_in_browser: false, clipboard_backend: false, remote_fork: false } } } };
+    return reply;
+  } };
+  const server = await startPeerUiServer(handler);
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+    await frontend.waitForUi(() => doc.getElementById('open-browser-link').classList.contains('hidden'));
+    assert.equal(doc.getElementById('update-apply-btn').disabled, true);
+    assert.equal(doc.getElementById('update-dry-run').disabled, true);
+    assert.equal(doc.getElementById('session-fork-btn').disabled, true);
+    assert.equal(doc.getElementById('session-fork-card').classList.contains('hidden'), true);
+    await frontend.click('#tabbtn-updates');
+    assert.equal(doc.getElementById('ver-quick-update-btn').classList.contains('hidden'), true);
+    await frontend.click('#open-browser-link');
+    await frontend.submit('#update-apply-form');
+    await frontend.click('#session-fork-btn');
+    assert.deepEqual(attempted, []);
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
+test('session sync sends nonempty scoped sessions and renders the returned capsule safely', async () => {
+  const mock = await startMockNode();
+  const syncCalls = [];
+  let returnedCapsule = null;
+  const client = {
+    ...createNodeClient({ port: mock.port, token: SECRET_TOKEN }),
+    proxy: async (method, route, payload) => {
+      if (method === 'POST' && route === '/api/sessions/sync') {
+        syncCalls.push(payload);
+        returnedCapsule = { format: 'peerpact-mesh-session-v1', payload_json: JSON.stringify({ type: 'session-tree-sync', version: 1, scope: '/repo', sessions: [{ id: 'returned-capsule', title: 'Returned Capsule <img src=x>', workspace: '/repo', project_id: 'proj-1' }] }) };
+        return { status: 200, body: { ok: true, data: { project_id: 'proj-1', synced: true, capsule: returnedCapsule } } };
+      }
+      if (method === 'GET' && route.startsWith('/api/sessions/tree')) return { status: 200, body: { ok: true, data: { project_id: 'proj-1', sessions: [], ...(returnedCapsule ? { capsule: returnedCapsule } : {}) } } };
+      return { status: 404, body: { ok: false, error: 'not_found' } };
+    },
+  };
+  const handler = createPeerUiHandler({ nodeClient: client, indexSessions: async () => ({ sessions: [{ id: 'local-capsule', title: 'Local Capsule', workspace: '/repo', project_id: 'proj-1' }] }), sessionCacheTtlMs: 0 });
+  const server = await startPeerUiServer(handler);
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+    await frontend.click('#tabbtn-sessions');
+    await frontend.waitForUi(() => doc.getElementById('sessions-tree').textContent.includes('Local Capsule'));
+    await frontend.click('#sessions-sync-btn');
+    await frontend.waitForUi(() => doc.getElementById('sessions-tree').textContent.includes('Returned Capsule'));
+    assert.equal(syncCalls.length, 1);
+    assert.equal(syncCalls[0].project_id, 'proj-1');
+    assert.equal(syncCalls[0].workspace, '/repo');
+    assert.equal(syncCalls[0].sessions.length, 1);
+    assert.equal(syncCalls[0].sessions[0].id, 'local-capsule');
+    assert.equal(syncCalls[0].capsule.format, 'peerpact-mesh-session-v1');
+    const capsulePayload = JSON.parse(syncCalls[0].capsule.payload_json);
+    assert.equal(capsulePayload.type, 'session-tree-sync');
+    assert.equal(capsulePayload.sessions[0].id, 'local-capsule');
+    assert.match(doc.getElementById('sessions-tree').textContent, /Returned Capsule <img src=x>/);
+    assert.equal(doc.querySelectorAll('#sessions-tree img, #sessions-tree script').length, 0);
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
+test('session sync with no local sessions informs the user and makes no empty request', async () => {
+  const mock = await startMockNode();
+  let syncCalls = 0;
+  const client = {
+    ...createNodeClient({ port: mock.port, token: SECRET_TOKEN }),
+    proxy: async (method, route) => {
+      if (method === 'POST' && route === '/api/sessions/sync') syncCalls += 1;
+      if (method === 'GET' && route.startsWith('/api/sessions/tree')) return { status: 200, body: { ok: true, data: { project_id: 'proj-1', sessions: [] } } };
+      return { status: 404, body: { ok: false, error: 'not_found' } };
+    },
+  };
+  const server = await startPeerUiServer(createPeerUiHandler({ nodeClient: client, indexSessions: async () => ({ sessions: [] }), sessionCacheTtlMs: 0 }));
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    await frontend.click('#tabbtn-sessions');
+    await frontend.click('#sessions-sync-btn');
+    await frontend.waitForUi(() => /No local project sessions/.test(frontend.document.getElementById('toast').textContent));
+    assert.equal(syncCalls, 0);
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});
+
+test('fetch rejection and malformed success recovery restores controls without unhandled errors', async () => {
+  const mock = await startMockNode();
+  mock.state.versionInfo = { ...mock.state.versionInfo, update_coordinator: { pending_update: { state: 'readyToApply', version: '0.2.0' }, active_tasks: 0, active_leases: 0, outbox_pending: 0 } };
+  const rejectRoutes = new Set(['POST /api/actions/task-pause', 'POST /api/actions/task-resume', 'POST /api/actions/kill-switch', 'POST /api/actions/board-post', 'POST /api/actions/workflow-run', 'POST /api/actions/node-profile', 'POST /api/actions/auth-import', 'POST /api/actions/update-apply', 'POST /api/actions/hot-reload', 'POST /api/actions/member-tags']);
+  const rawReplies = new Map();
+  const server = await startPeerUiServer(createPeerUiHandler({ nodeClient: createNodeClient({ port: mock.port, token: SECRET_TOKEN }) }), { rejectRoutes, rawReplies });
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+    await frontend.waitForUi(() => Boolean(doc.querySelector('[data-action="task-pause"]')));
+    await frontend.click('[data-action="task-pause"]');
+    assert.equal(doc.querySelector('[data-action="task-pause"]').disabled, false);
+    await frontend.click('[data-action="task-resume"]');
+    assert.equal(doc.querySelector('[data-action="task-resume"]').disabled, false);
+    await frontend.click('#kill-switch-btn');
+    assert.equal(doc.getElementById('kill-switch-btn').disabled, false);
+    frontend.setValue('#board-text', 'reject me');
+    await frontend.submit('#board-form');
+    assert.equal(doc.querySelector('#board-form button[type="submit"]').disabled, false);
+    frontend.setValue('#wf-goal', 'reject workflow');
+    await frontend.submit('#workflow-form');
+    assert.equal(doc.querySelector('#workflow-form button[type="submit"]').disabled, false);
+    await frontend.submit('#node-profile-form');
+    assert.equal(doc.getElementById('node-profile-save').disabled, false);
+    frontend.setValue('#auth-import-input', 'peer-card');
+    await frontend.submit('#auth-import-form');
+    assert.equal(doc.getElementById('auth-import-btn').disabled, false);
+    await frontend.submit('#update-apply-form');
+    assert.equal(doc.getElementById('update-apply-btn').disabled, false);
+    await frontend.click('#daemon-update-apply-btn');
+    assert.equal(doc.getElementById('daemon-update-apply-btn').disabled, false);
+    const tagInput = doc.querySelector('input[name="member-tags"]');
+    tagInput.value = 'gpu';
+    tagInput.parentNode.dispatchEvent(new frontend.window.Event('submit', { bubbles: true, cancelable: true }));
+    await frontend.flush();
+    assert.equal(doc.querySelector('[data-action="add-tag"]').disabled, false);
+    rejectRoutes.delete('POST /api/actions/board-post');
+    for (const [raw, expected] of [['', 'empty_response'], ['not-json', 'invalid_json'], ['{}', 'empty_response']]) {
+      rawReplies.set('POST /api/actions/board-post', raw);
+      frontend.setValue('#board-text', 'strict json');
+      await frontend.submit('#board-form');
+      assert.match(doc.getElementById('toast').textContent, new RegExp(expected));
+      assert.equal(doc.querySelector('#board-form button[type="submit"]').disabled, false);
+    }
+    assert.deepEqual(frontend.getErrors(), []);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
 });
 
 test('peerui_fixes_ver_latest_daemon_quick_update_probe_404_preservation_and_vi_labels', async () => {
@@ -1787,16 +2091,20 @@ test('peerui_fixes_ver_latest_daemon_quick_update_probe_404_preservation_and_vi_
   let hotReloadBody = null;
   let daemonApplyCalls = 0;
   const updateCalls = [];
+  const probeStatusProjects = [];
   const baseHandler = createPeerUiHandler({
     nodeClient: {
       ...createNodeClient({ port: mock.port, token: SECRET_TOKEN }),
-      probeStatus: async () => ({
-        status: 200,
-        body: { ok: true, data: { peers: [{ fingerprint: 'cc33dd44', display_name: 'peer-b', project_id: 'proj-1', last_probe_status: 200, last_probe_detail: 'ok', last_probe_latency_ms: 4 }] } },
-      }),
+      probeStatus: async (projectId) => {
+        probeStatusProjects.push(projectId);
+        return {
+          status: 200,
+          body: { ok: true, data: { peers: projectId === 'proj-2' ? [] : [{ fingerprint: 'cc33dd44', display_name: 'peer-b', project_id: 'proj-1', last_probe_status: 200, last_probe_detail: 'ok', last_probe_latency_ms: 4 }] } },
+        };
+      },
       probe: async (payload) => ({
         status: 200,
-        body: { ok: true, data: { probes: [{ to: payload.to || 'deadbeef', status: 404, detail: 'unpaired_peer', latency_ms: 0 }] } },
+        body: { ok: true, data: { probes: [{ to: payload.to || 'deadbeef', project_id: payload.project_id || 'proj-1', status: 404, detail: 'unpaired_peer', latency_ms: 0 }] } },
       }),
       applyPendingUpdate: async () => {
         daemonApplyCalls += 1;
@@ -1858,6 +2166,7 @@ test('peerui_fixes_ver_latest_daemon_quick_update_probe_404_preservation_and_vi_
     assert.equal(updateCalls.at(-1)?.mode, 'incremental');
 
     await frontend.click('#tabbtn-peers');
+    assert.ok(probeStatusProjects.includes('proj-1'));
     frontend.setValue('#probe-peer', '');
     await frontend.click('#probe-btn');
     await frontend.waitForUi(() => doc.getElementById('probe-table-body').textContent.includes('404'));
@@ -1865,6 +2174,11 @@ test('peerui_fixes_ver_latest_daemon_quick_update_probe_404_preservation_and_vi_
     await frontend.flush();
     assert.match(doc.getElementById('probe-table-body').textContent, /404/);
     assert.match(doc.getElementById('probe-table-body').textContent, /deadbeef/);
+
+    frontend.setValue('#project-filter', 'proj-2');
+    await frontend.waitForUi(() => probeStatusProjects.at(-1) === 'proj-2');
+    await frontend.flush();
+    assert.doesNotMatch(doc.getElementById('probe-table-body').textContent, /deadbeef|404/);
 
     await frontend.click('#lang-vi-btn');
     assert.match(doc.getElementById('stats-quota-meta').textContent, /Chưa có máy đo/);

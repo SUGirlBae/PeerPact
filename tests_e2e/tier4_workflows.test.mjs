@@ -59,7 +59,9 @@ function assertFramed(text, marker, author) {
   assert.ok(text.includes('<peer-content '), 'peer text must be framed as untrusted content');
   assert.ok(text.includes(author), 'framed event must name its resolved author');
   const opens = text.split('<peer-content ').length - 1;
-  assert.equal(text.split('</peer-content>').length - 1, opens, 'peer delimiter must not escape its frame');
+  const closes = text.split('</peer-content>').length - 1;
+  assert.equal(opens, 1, 'framed event must contain exactly one opening peer-content delimiter');
+  assert.equal(closes, 1, 'framed event must contain exactly one closing peer-content delimiter');
 }
 
 async function openLiveGraph(fleet, node, names) {
@@ -429,6 +431,8 @@ test('tier4_relay_tag_addressed_workflow_board_reply_and_dashboard_replay', OPTI
       mode: 'teamwork', project_id: PROJECT, goal: 'T4 relay expert delivery', peers: ['@tag:relayexpert'], owned_paths: ['src/t4-relay.rs'],
     });
     assert.deepEqual(workflow.data.peers, [expert.deviceFp]);
+    assert.ok(workflow.data.subtasks.length > 0, 'relay teamwork must generate at least one subtask');
+    const generatedTaskIds = workflow.data.subtasks.map((subtask) => subtask.task_id);
     for (const subtask of workflow.data.subtasks) {
       assert.equal(subtask.assigned_to, expert.deviceFp);
       await completeTask(lead, expert, PROJECT, subtask.task_id, 'T4 relay transport evidence');
@@ -437,6 +441,16 @@ test('tier4_relay_tag_addressed_workflow_board_reply_and_dashboard_replay', OPTI
     const graph = await getGraph(lead, PROJECT);
     assert.equal(graph.nodes.find((n) => n.id === expert.deviceFp)?.transport_path, 'relay_ws_http');
     assert.ok(graph.edges.some((e) => e.kind === 'transport' && (e.from === expert.deviceFp || e.to === expert.deviceFp)));
+    for (const taskId of generatedTaskIds) {
+      assert.ok(
+        graph.edges.some((e) => e.kind === 'task_assign' && e.id.startsWith(`task_assign:${taskId}:`)),
+        `missing task_assign edge for ${taskId}`,
+      );
+      assert.ok(
+        graph.edges.some((e) => e.kind === 'task_verify' && e.id.startsWith(`task_verify:${taskId}:`)),
+        `missing task_verify edge for ${taskId}`,
+      );
+    }
     const replyFlow = graph.flows.find((f) => f.kind === 'reply' && f.from_fp === expert.deviceFp
       && f.channel === 'ops' && f.ref_id === reply.data.msg_id);
     assert.ok(replyFlow, 'graph must expose reply routing metadata for the actual posted message');

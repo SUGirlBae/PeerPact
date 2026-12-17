@@ -5,7 +5,6 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { buildRoleAnchor, roleAnchorEvent } from './lib/session-start.mjs';
 import { createWorktree, diffWorktree, integrateWorktree } from './harness-manager.mjs';
@@ -13,6 +12,7 @@ import { run } from './wait-event.mjs';
 import { buildScopedPayload, importScopedPayload } from './session-tree-sync.mjs';
 import { copyTextToClipboard, createPeerUiHandler } from '../sidecars/peer_ui/lib/handler.mjs';
 import { createNodeClient, mapPeerUiProxyPath } from '../sidecars/peer_ui/lib/node_client.mjs';
+import { registerPeerUiRoutes } from '../sidecars/peer_ui/main.mjs';
 
 function tempDir(t, prefix = 'peerpact-v02-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -56,10 +56,12 @@ test('SessionStart and PreInvocation inject a trusted role anchor without peer f
   const start = await run({ mode: 'arm', format: 'agy' }, { env, hookInput: {} });
   const startText = start.injectSteps?.[0]?.systemMessage?.systemMessage;
   assert.match(startText, /^\[PeerPact Role Anchor\]/);
-  assert.doesNotMatch(startText, /<peer-content>/);
+  assert.equal(startText, '[PeerPact Role Anchor] Active Callsign: @designer(Antigravity-Host) | Project: project-7 | Owned Paths: plugin/a.mjs, plugin/b.mjs');
+  assert.doesNotMatch(startText, /<peer-content(?:\s|>)/);
 
   const pre = await run({ mode: 'drain', event: 'PreInvocation', format: 'agy' }, { env, hookInput: { hookEventName: 'PreInvocation' } });
-  assert.match(pre.injectSteps?.[0]?.systemMessage?.systemMessage, /@designer\(Antigravity-Host\)/);
+  assert.equal(pre.injectSteps?.[0]?.systemMessage?.systemMessage, startText);
+  assert.doesNotMatch(pre.injectSteps?.[0]?.systemMessage?.systemMessage, /<peer-content(?:\s|>)/);
   const idle = await run({ mode: 'drain', event: 'PreInvocation', format: 'agy' }, {
     env: { ...env, PEERPACT_ROLE_CALLSIGN: '' },
     hookInput: { hookEventName: 'PreInvocation' },
@@ -147,6 +149,9 @@ test('harness keeps worktrees and branch names within the bound workspace', (t) 
   assert.equal(calls.length, 0);
   const result = createWorktree({ ...git, worktree_path: '.worktrees/feature', branch: 'feature/name', newBranch: true });
   assert.equal(result.path, path.join(cwd, '.worktrees', 'feature'));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].bin, 'git');
+  assert.deepEqual(calls[0].args, ['worktree', 'add', '-b', 'feature/name', '--', result.path, 'HEAD']);
   assert.equal(calls[0].options.shell, false);
   assert.equal(calls[0].options.windowsHide, true);
 });
@@ -204,20 +209,32 @@ test('Windows and macOS clipboard binaries receive exactly 128 KiB via stdin onl
 });
 
 test('clipboard route rejects oversize input and reports successful copy', async () => {
+  const copied = [];
   const handler = createPeerUiHandler({
     nodeClient: fakeClient(),
-    clipboardCopy: async (text) => ({ ok: true, binary: 'clip.exe', bytes: Buffer.byteLength(text) }),
+    clipboardCopy: async (text) => { copied.push(text); },
   });
   const ok = await handler.dispatch({ method: 'POST', url: '/api/actions/clipboard-copy', body: { text: 'hello' } });
   assert.equal(ok.status, 200);
   assert.deepEqual(ok.body.data, { copied: true, bytes: 5 });
+  assert.deepEqual(copied, ['hello']);
   const bad = await handler.dispatch({ method: 'POST', url: '/api/actions/clipboard-copy', body: { text: 'x'.repeat(131073) } });
   assert.equal(bad.status, 413);
+  assert.deepEqual(copied, ['hello'], 'oversize input must not reach the clipboard backend');
+
+  const rejected = createPeerUiHandler({
+    nodeClient: fakeClient(),
+    clipboardCopy: async () => { throw new Error('backend denied'); },
+  });
+  const failure = await rejected.dispatch({ method: 'POST', url: '/api/actions/clipboard-copy', body: { text: 'secret' } });
+  assert.equal(failure.status, 503);
+  assert.deepEqual(failure.body, { ok: false, error: 'clipboard_unavailable' });
+  assert.equal(JSON.stringify(failure).includes('secret'), false);
 });
 
 test('static assets refresh by mtimeMs and hot-reload check detects UI and sidecar tiers', async (t) => {
   const dir = tempDir(t);
-  for (const name of ['index.html', 'app.js', 'hive.js', 'styles.css']) fs.writeFileSync(path.join(dir, name), `${name}-one`);
+  for (const name of ['index.html', 'app.js', 'hive.js', 'preload.js', 'styles.css']) fs.writeFileSync(path.join(dir, name), `${name}-one`);
   fs.writeFileSync(path.join(dir, 'main.mjs'), 'one');
   const handler = createPeerUiHandler({ nodeClient: fakeClient(), assetDir: dir });
   assert.equal(handler.readAsset('/app.js').body, 'app.js-one');
@@ -249,6 +266,7 @@ test('plain refresh clears cached assets and restarts a changed sidecar once wit
   fs.writeFileSync(main, 'old');
   const exits = [];
   const updates = [];
+  let exitCalls = 0;
   const handler = createPeerUiHandler({
     assetDir,
     nodeClient: fakeClient({
@@ -256,7 +274,8 @@ test('plain refresh clears cached assets and restarts a changed sidecar once wit
       applyPendingUpdate: () => updates.push('daemon'),
     }),
     applyPluginUpdate: () => updates.push('plugin'),
-    scheduleExit: (delay) => exits.push(delay),
+    scheduleExit: (delay, exit) => exits.push({ delay, exit }),
+    exit: () => { exitCalls += 1; },
   });
   const refresh = () => handler.handleApi('POST', '/api/actions/hot-reload', {});
   assert.equal(handler.readAsset('/app.js').body, 'old');
@@ -271,20 +290,26 @@ test('plain refresh clears cached assets and restarts a changed sidecar once wit
     assert.equal(reply.body.restarting, true);
   }
   assert.equal(exits.length, 1);
+  assert.ok(exits[0].delay >= 0 && exits[0].delay < 300);
+  assert.equal(typeof exits[0].exit, 'function');
+  exits[0].exit();
+  assert.equal(exitCalls, 1);
   assert.deepEqual(updates, []);
 });
 
 test('hot reload applies incremental sync and defers sidecar respawn under 300ms', async (t) => {
   const dir = tempDir(t);
-  for (const name of ['index.html', 'app.js', 'hive.js', 'styles.css', 'main.mjs']) fs.writeFileSync(path.join(dir, name), 'one');
+  for (const name of ['index.html', 'app.js', 'hive.js', 'preload.js', 'styles.css', 'main.mjs']) fs.writeFileSync(path.join(dir, name), 'one');
   const scheduled = [];
   let applied = 0;
+  let exitCalls = 0;
   const handler = createPeerUiHandler({
     nodeClient: fakeClient(),
     assetDir: dir,
     env: { PEERPACT_ALLOW_TEST_UPDATE_PATHS: '1' },
     applyPluginUpdate: () => { applied += 1; return { ok: true, files_updated: ['sidecars/peer_ui/main.mjs'] }; },
     scheduleExit: (delay, exit) => scheduled.push({ delay, exit }),
+    exit: () => { exitCalls += 1; },
   });
   await handler.dispatch({ url: '/api/hot-reload/check' });
   const main = path.join(dir, 'main.mjs');
@@ -299,6 +324,9 @@ test('hot reload applies incremental sync and defers sidecar respawn under 300ms
   assert.equal(reply.body.restarting, true);
   assert.equal(scheduled.length, 1);
   assert.ok(scheduled[0].delay >= 0 && scheduled[0].delay < 300);
+  assert.equal(typeof scheduled[0].exit, 'function');
+  scheduled[0].exit();
+  assert.equal(exitCalls, 1);
 });
 
 test('hot reload is refresh-only unless updates are explicitly requested and validated', async () => {
@@ -341,7 +369,7 @@ test('daemon reload respects coordinator state, workload counters and apply-time
       getVersion: async () => ({ body: { ok: true, data: { update_coordinator: snapshot } } }),
       applyPendingUpdate: async () => {
         applied += 1;
-        return { ok: true, status: 202, data: { queued: true } };
+        return { ok: true, status: 202, data: { pending_update: { state: 'queuedUntilIdle' }, queued: true } };
       },
     }),
     applyPluginUpdate: () => assert.fail('must not implicitly sync the plugin'),
@@ -371,7 +399,21 @@ test('daemon update never applies without a ready candidate', async () => {
   }) });
   const reply = await handler.handleApi('POST', '/api/actions/hot-reload', { apply_daemon_update: true });
   assert.equal(reply.status, 409);
+  assert.equal(reply.body.release_available, true);
+  assert.equal(reply.body.daemon_update_pending, false);
+  assert.equal(reply.body.queued, false);
   assert.equal(applied, 0);
+});
+
+test('daemon apply cannot invent a queued update without a staged candidate', async () => {
+  const handler = createPeerUiHandler({ nodeClient: fakeClient({
+    getVersion: async () => ({ data: { pending_update: { state: 'readyToApply' } } }),
+    applyPendingUpdate: async () => ({ ok: true, status: 202, data: { queued: true, state: 'queuedUntilIdle', pending_update: null } }),
+  }) });
+  const reply = await handler.handleApi('POST', '/api/actions/hot-reload', { apply_daemon_update: true });
+  assert.equal(reply.status, 502);
+  assert.equal(reply.body.error, 'no_staged_update');
+  assert.equal(reply.body.queued, undefined);
 });
 
 test('apply-time snapshots with newly busy work are reported as queued, not applied', async () => {
@@ -445,7 +487,41 @@ test('mesh and worktree proxies validate callsigns, branches and relative paths'
   assert.equal((await post('mesh/settings', { role_callsign: '@owner(Agy)' })).status, 200);
   assert.equal((await post('mesh/settings', { auto_mesh: false })).status, 200);
   assert.equal((await post('harness/worktree', { branch: 'feat/ok', path: '.worktrees/ok' })).status, 200);
-  assert.equal(proxied.length, 3);
+  assert.deepEqual(proxied, [
+    ['/api/mesh/settings', { project_id: 'proj', role_callsign: '@owner(Agy)' }],
+    ['/api/mesh/settings', { project_id: 'proj', auto_mesh: false }],
+    ['/api/harness/worktree', { project_id: 'proj', branch: 'feat/ok', path: '.worktrees/ok' }],
+  ]);
+});
+
+test('node client rejects empty and non-JSON success replies and scopes probe status', async (t) => {
+  const replies = ['', 'not-json', '{}', JSON.stringify({ ok: true, data: { peers: [] } })];
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.url);
+    req.resume();
+    const body = replies.shift() ?? '';
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const client = createNodeClient({ port: server.address().port, token: 'fixture' });
+  const empty = await client.getVersion();
+  assert.equal(empty.ok, false);
+  assert.equal(empty.status, 502);
+  assert.equal(empty.body.error, 'empty_response');
+  const malformed = await client.getVersion();
+  assert.equal(malformed.ok, false);
+  assert.equal(malformed.status, 502);
+  assert.equal(malformed.body.error, 'invalid_json');
+  const emptyObject = await client.getVersion();
+  assert.equal(emptyObject.ok, false);
+  assert.equal(emptyObject.status, 502);
+  assert.equal(emptyObject.body.error, 'empty_response');
+  const probe = await client.probeStatus('project one');
+  assert.equal(probe.ok, true);
+  assert.deepEqual(seen, ['/v1/version', '/v1/version', '/v1/version', '/v1/probe/status?project_id=project%20one']);
 });
 
 test('proxy mapping preserves namespaces and rejects traversal', async (t) => {
@@ -498,10 +574,31 @@ test('proxy mapping preserves namespaces and rejects traversal', async (t) => {
   assert.equal((await unauthenticated.applyPendingUpdate()).status, 401);
 });
 
-test('main exposes proxy namespace registrations and clipboard/hot-reload routes', () => {
-  const mainPath = fileURLToPath(new URL('../sidecars/peer_ui/main.mjs', import.meta.url));
-  const source = fs.readFileSync(mainPath, 'utf8');
-  for (const route of ['/api/actions/clipboard-copy', '/api/actions/hot-reload', '/api/actions/browser-launch', '/api/hot-reload/check', '/api/ops/debug-bundle', '/api/mesh/', '/api/sessions/', '/api/harness/']) {
-    assert.ok(source.includes(route), `main.mjs missing ${route}`);
+test('main exposes executable preload, proxy namespace, clipboard and hot-reload registrations', async () => {
+  class Response {
+    constructor(body, options) { this.body = body; this.options = options; }
   }
+  const pages = new Map();
+  const apis = new Map();
+  const app = {
+    page: (route, callback) => pages.set(route, callback),
+    api: (route, callback, method) => apis.set(`${method} ${route}`, callback),
+  };
+  const handler = {
+    readAsset: (route) => ({ status: 200, contentType: 'application/javascript', body: `asset:${route}` }),
+    handleApi: async (method, route, data) => ({ status: 200, body: { ok: true, method, route, data } }),
+  };
+  registerPeerUiRoutes(app, handler, Response);
+  assert.equal(pages.get('/preload.js')().body, 'asset:/preload.js');
+  for (const route of [
+    'POST /api/actions/clipboard-copy', 'POST /api/actions/hot-reload',
+    'POST /api/actions/browser-launch', 'GET /api/hot-reload/check',
+    'GET /api/ops/debug-bundle', 'GET /api/mesh/status', 'POST /api/mesh/settings',
+    'GET /api/sessions/tree', 'POST /api/sessions/sync', 'GET /api/harness/state',
+    'POST /api/harness/worktree', 'POST /api/harness/integrate', 'POST /api/harness/permissions',
+  ]) {
+    assert.equal(typeof apis.get(route), 'function', `main.mjs missing executable ${route}`);
+  }
+  const reply = await apis.get('POST /api/actions/clipboard-copy')({ text: 'hello' });
+  assert.deepEqual(JSON.parse(reply.body).data, { text: 'hello' });
 });

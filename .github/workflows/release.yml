@@ -17,8 +17,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    name: CI gates
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   metadata:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -29,14 +36,21 @@ jobs:
         run: |
           set -eu
           TAG="$GITHUB_REF_NAME"
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then TAG="$INPUT_TAG"; fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            TAG="$INPUT_TAG"
+            [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" = "$INPUT_TAG" ] || {
+              echo 'Manual release must dispatch from the same tag being packaged' >&2
+              exit 1
+            }
+          fi
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.platform }}
-    needs: metadata
+    needs: [metadata, ci]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +110,7 @@ jobs:
     name: Plugin and checksums
     needs: [metadata, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -109,6 +124,7 @@ jobs:
           test -z "$(find plugin -type l -print -quit)" || { echo 'Plugin contains a symbolic link' >&2; exit 1; }
           mkdir -p release/assets
           tar --exclude='*.test.mjs' -czf release/assets/peerpact-plugin.tar.gz plugin
+          cp get.sh get.ps1 release/assets/
       - name: Validate installer syntax
         shell: pwsh
         run: |
@@ -134,8 +150,8 @@ jobs:
         run: |
           set -eu
           sha256sum peerpact-{darwin-arm64,darwin-x86_64,linux-aarch64,linux-x86_64,plugin}.tar.gz \
-            peerpact-windows-x86_64.zip > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 6
+            peerpact-windows-x86_64.zip get.sh get.ps1 > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 8
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -148,6 +164,7 @@ jobs:
     name: Publish GitHub Release
     needs: [metadata, package]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -162,7 +179,7 @@ jobs:
       - name: Verify release artifacts
         working-directory: release
         run: |
-          test "$(wc -l < SHA256SUMS)" -eq 6
+          test "$(wc -l < SHA256SUMS)" -eq 8
           sha256sum -c SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
@@ -175,5 +192,5 @@ jobs:
             release/*.tar.gz
             release/*.zip
             release/SHA256SUMS
-            get.sh
-            get.ps1
+            release/get.sh
+            release/get.ps1

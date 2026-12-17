@@ -15,6 +15,20 @@ export const DEFAULT_RELEASES_LIST_URL = 'https://api.github.com/repos/SUGirlBae
 export const DEFAULT_MAIN_TARBALL_URL = 'https://codeload.github.com/SUGirlBae/PeerPact/tar.gz/refs/heads/main';
 const DEFAULT_REMOTE_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+const KNOWN_PEERPACT_LEGACY_TESTS = new Set([
+  'adapters.test.mjs',
+  'coldstart-daemon.test.mjs',
+  'hook-lifecycle.test.mjs',
+  'hook-state.test.mjs',
+  'install-antigravity.test.mjs',
+  'installers-atomic.test.mjs',
+  'peer-content.test.mjs',
+  'peer-ui.test.mjs',
+  'plugin-hardening.test.mjs',
+  'updater.test.mjs',
+  'v02-harness-chat-reload.test.mjs',
+  'wait-event.test.mjs',
+]);
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -70,6 +84,25 @@ function validateManifest(sourceDir) {
     throw new Error(`Invalid PeerPact source manifest in ${sourceDir}`);
   }
   return manifest;
+}
+
+function validateMarkerlessPeerPactTarget(targetDir, mode) {
+  const refuse = () => new Error(
+    `Refusing ${mode} update on unrecognized non-empty directory without ${INSTALL_MARKER_NAME} or a valid legacy PeerPact plugin.json: ${targetDir}`,
+  );
+  if (path.basename(targetDir).toLowerCase() !== 'peerpact') throw refuse();
+  const manifestPath = path.join(targetDir, 'plugin.json');
+  const info = statSafe(manifestPath);
+  if (!info || !info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw refuse();
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch {
+    throw refuse();
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || manifest.name !== 'PeerPact') {
+    throw refuse();
+  }
 }
 
 /**
@@ -286,6 +319,35 @@ function safeAsset(targetDir, rel) {
   return statSafe(current);
 }
 
+function staleScriptTestsForIncremental(targetDir, assets, markerRecord) {
+  const candidates = new Set();
+  if (markerRecord) {
+    for (const rel of Object.keys(markerRecord.files)) {
+      if (/^scripts\/[^/]+\.test\.mjs$/.test(rel) && !Object.hasOwn(assets.files, rel)) {
+        candidates.add(rel);
+      }
+    }
+  }
+
+  const scriptsDir = path.join(targetDir, 'scripts');
+  const scriptsInfo = statSafe(scriptsDir);
+  if (scriptsInfo?.isDirectory() && !scriptsInfo.isSymbolicLink()) {
+    for (const name of fs.readdirSync(scriptsDir)) {
+      const rel = `scripts/${name}`;
+      if (KNOWN_PEERPACT_LEGACY_TESTS.has(name) && !Object.hasOwn(assets.files, rel)) {
+        candidates.add(rel);
+      }
+    }
+  }
+
+  const filesRemoved = [];
+  for (const rel of [...candidates].sort()) {
+    const info = safeAsset(targetDir, rel);
+    if (info?.isFile()) filesRemoved.push(rel);
+  }
+  return filesRemoved;
+}
+
 function ensureSafeManagedTree(dir, relPrefix = '') {
   const info = statSafe(dir);
   if (!info) return;
@@ -368,12 +430,7 @@ export function applyPluginUpdate(options = {}) {
   const markerRecord = targetInfo ? readOwnershipMarker(resolvedTarget) : null;
 
   if (targetInfo && existingEntries.length > 0 && !markerRecord) {
-    const baseLower = path.basename(resolvedTarget).toLowerCase();
-    if (baseLower !== 'peerpact') {
-      throw new Error(
-        `Refusing ${mode} update on unrecognized non-empty directory without ${INSTALL_MARKER_NAME}: ${resolvedTarget}`,
-      );
-    }
+    validateMarkerlessPeerPactTarget(resolvedTarget, mode);
   }
 
   const assets = inventorySource(resolvedSource);
@@ -403,10 +460,12 @@ export function applyPluginUpdate(options = {}) {
       }
     }
 
+    const filesRemoved = staleScriptTestsForIncremental(resolvedTarget, assets, markerRecord);
+    const staleTests = new Set(filesRemoved);
     const retainedOwned = Object.create(null);
     if (markerRecord) {
       for (const [rel, digest] of Object.entries(markerRecord.files)) {
-        if (!Object.hasOwn(assets.files, rel)) {
+        if (!Object.hasOwn(assets.files, rel) && !staleTests.has(rel)) {
           const info = safeAsset(resolvedTarget, rel);
           if (info && info.isFile()) {
             retainedOwned[rel] = digest;
@@ -425,14 +484,20 @@ export function applyPluginUpdate(options = {}) {
       for (const rel of filesUpdated) {
         copyFileAtomic(path.join(resolvedSource, rel), path.join(resolvedTarget, rel));
       }
+      for (const rel of filesRemoved) {
+        fs.unlinkSync(path.join(resolvedTarget, rel));
+        pruneEmptyParentDirs(resolvedTarget, rel);
+      }
       const markerPath = path.join(resolvedTarget, INSTALL_MARKER_NAME);
       if (!statSafe(markerPath) || fs.readFileSync(markerPath, 'utf8') !== nextMarkerContent) {
         writeFileAtomic(markerPath, nextMarkerContent, { encoding: 'utf8' });
       }
     }
 
-    const restartRequired = !dryRun && filesUpdated.some(
-      (rel) => rel.startsWith('sidecars/') || rel.startsWith('scripts/') || rel === 'hooks.json' || rel === 'mcp_config.json',
+    const restartRequired = !dryRun && (
+      filesRemoved.length > 0 || filesUpdated.some(
+        (rel) => rel.startsWith('sidecars/') || rel.startsWith('scripts/') || rel === 'hooks.json' || rel === 'mcp_config.json',
+      )
     );
 
     return {
@@ -443,7 +508,7 @@ export function applyPluginUpdate(options = {}) {
       target_dir: resolvedTarget,
       files_updated: filesUpdated,
       files_unchanged: filesUnchanged,
-      files_removed: [],
+      files_removed: filesRemoved,
       total_files: Object.keys(assets.files).length,
       restart_required: restartRequired,
     };
@@ -829,13 +894,19 @@ export async function resolveRemotePluginSource(options = {}) {
     : { headers });
 
   let selectedRelease = null;
+  let actual404 = false;
+  let http200NoEligible = false;
   const manifestResp = await fetchImpl(manifestUrl, requestInit());
   if (manifestResp.status === 200) {
     const candidate = await manifestResp.json();
     if (isReleaseEligible(candidate, currentVersion)) {
       selectedRelease = candidate;
+    } else {
+      http200NoEligible = true;
     }
-  } else if (manifestResp.status !== 404) {
+  } else if (manifestResp.status === 404) {
+    actual404 = true;
+  } else {
     throw new Error(`Remote release manifest returned HTTP ${manifestResp.status}`);
   }
 
@@ -846,9 +917,19 @@ export async function resolveRemotePluginSource(options = {}) {
       if (Array.isArray(releases)) {
         selectedRelease = releases.find((item) => isReleaseEligible(item, currentVersion)) ?? null;
       }
-    } else if (listResp.status !== 404) {
+      if (!selectedRelease) http200NoEligible = true;
+    } else if (listResp.status === 404) {
+      actual404 = true;
+    } else {
       throw new Error(`Remote releases list returned HTTP ${listResp.status}`);
     }
+  }
+
+  if (!selectedRelease && http200NoEligible) {
+    throw new Error('Remote release feed returned HTTP 200 with no eligible release; refusing codeload main fallback');
+  }
+  if (!selectedRelease && !actual404) {
+    throw new Error('No eligible release or actual HTTP 404 response was found; refusing codeload main fallback');
   }
 
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-remote-plugin-'));

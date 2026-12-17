@@ -46,14 +46,18 @@ export function createFleet() {
       stoppers.push(stopFn);
     },
     async stopAll() {
+      const errors = [];
       for (const stop of stoppers.reverse()) {
         try {
           await stop();
-        } catch {
-          // Best-effort cleanup.
+        } catch (err) {
+          errors.push(err);
         }
       }
       stoppers.length = 0;
+      if (errors.length > 0) {
+        throw new AggregateError(errors, `Fleet cleanup failed for ${errors.length} resource(s)`);
+      }
     },
   };
 }

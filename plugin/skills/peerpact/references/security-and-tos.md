@@ -45,7 +45,7 @@ Every inbound peer payload entering agent context (via `wait-event.mjs` hooks, `
   - `guard_control_request` validates `Host` loopback (`403`) -> `Origin` loopback (`403`) -> `Authorization: Bearer <control.token>` via BLAKE3 constant-time comparison (`401`/`403`) -> `POST Content-Type: application/json` (`415`).
   - Token comes from `PEERPACT_CONTROL_TOKEN` or `<data_dir>/control.token` (64 hex chars, `0600` on Unix).
   - **MCP Client Config:** Checked-in Antigravity and provider MCP configs use `mcp-stdio-bridge.mjs`, which attaches Bearer `control.token` to the serving node on all OSes. `peerpact-node mcp-stdio --connect http://127.0.0.1:8787/mcp` is the explicit native alternative. Bare `mcp-stdio` starts a separate embedded node and must not be mistaken for the authenticated service. Explicit HTTP mode is opt-in; retain valid local auth and never copy tokens to board posts or exported capsules.
-  - **PeerUI Token Isolation:** `control.token` stays strictly inside Node (`plugin/sidecars/peer_ui/lib/node_client.mjs`) and is **never** leaked to WebView HTML/JS/CSS or board posts (`Graph` tab and member tag editor UI are `[planned / M4]`).
+  - **PeerUI Token Isolation:** `control.token` stays strictly inside Node (`plugin/sidecars/peer_ui/lib/node_client.mjs`) and is **never** leaked to WebView HTML/JS/CSS or board posts (including the live `Graph` tab and member tag editor UI).
 - **Location-Free Privacy:** `PeerIdentity` contains **no MAC address, IP address, or geolocation**. Never log or transmit IP/MAC/secrets (`tracing` redacts `key`/`token`/`secret`/`mac`/`ip`).
 
 ---

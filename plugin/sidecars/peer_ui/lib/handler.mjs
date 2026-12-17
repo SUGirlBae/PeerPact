@@ -33,6 +33,7 @@ const STATIC_ASSETS = {
   '/': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/hive.js': { file: 'hive.js', contentType: 'application/javascript; charset=utf-8' },
+  '/preload.js': { file: 'preload.js', contentType: 'application/javascript; charset=utf-8' },
   '/app.js': { file: 'app.js', contentType: 'application/javascript; charset=utf-8' },
   '/styles.css': { file: 'styles.css', contentType: 'text/css; charset=utf-8' },
 };
@@ -40,8 +41,30 @@ const STATIC_ASSETS = {
 const SIDECAR_MODULES = Object.freeze(['main.mjs', 'lib/handler.mjs', 'lib/node_client.mjs']);
 const MAX_CLIPBOARD_BYTES = 128 * 1024;
 
+const SIDECAR_CAPABILITIES = Object.freeze({
+  plugin_update: true,
+  open_in_browser: true,
+  clipboard_backend: true,
+  remote_fork: false,
+});
+
+function withSidecarCapabilities(result) {
+  const data = result?.body?.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return result;
+  return {
+    ...result,
+    body: {
+      ...result.body,
+      data: {
+        ...data,
+        capabilities: { ...(data.capabilities ?? {}), ...SIDECAR_CAPABILITIES },
+      },
+    },
+  };
+}
+
 export const GET_ROUTES = Object.freeze({
-  '/api/state': (client, data, query) => client.fetchDeck(query?.project_id ?? data?.project_id),
+  '/api/state': (client, data, query) => Promise.resolve(client.fetchDeck(query?.project_id ?? data?.project_id)).then(withSidecarCapabilities),
   '/api/graph': (client, data, query) => client.fetchGraph({
     project_id: query?.project_id ?? data?.project_id,
     window_ms: query?.window_ms ?? data?.window_ms,
@@ -51,7 +74,7 @@ export const GET_ROUTES = Object.freeze({
   '/api/tunnel/status': (client) => client.tunnelStatus(),
   '/api/tunnel/tailscale-check': (client) => client.tailscaleCheck(),
   '/api/node/profile': (client) => client.getNodeProfile(),
-  '/api/actions/probe-status': (client) => client.probeStatus(),
+  '/api/actions/probe-status': (client, data, query) => client.probeStatus(query?.project_id ?? data?.project_id),
   '/api/version': (client) => client.getVersion(),
 });
 
@@ -111,14 +134,20 @@ function validWorktreeRequest(data) {
 function updateStatus(version) {
   const coordinator = version.update_coordinator ?? version;
   const pending = coordinator.pending_update ?? version.pending_update;
+  const staged = Boolean(pending || version.daemon_update_pending || coordinator.daemon_update_pending);
   const state = pending?.state ?? coordinator.state ?? version.state;
-  const ready = ['readyToApply', 'ready_to_apply', 'ReadyToApply'].includes(state);
-  const deferred = state === 'queuedUntilIdle' || coordinator.queued === true || version.queued === true;
+  const ready = staged && ['readyToApply', 'ready_to_apply', 'ReadyToApply'].includes(state);
+  const deferred = staged && (state === 'queuedUntilIdle' || coordinator.queued === true || version.queued === true);
   const busy = [coordinator, version].some((snapshot) =>
     ['active_tasks', 'active_leases', 'outbox_pending'].some((key) => snapshot[key] !== undefined && snapshot[key] !== 0));
-  const daemon_update_pending = Boolean(pending || ready || deferred || version.daemon_update_pending || version.has_update);
-  const queued = deferred || Boolean(pending && !ready) || (daemon_update_pending && busy);
-  return { daemon_update_pending, queued, ready: ready && !queued };
+  const daemon_update_pending = staged;
+  const queued = staged && (deferred || Boolean(pending && !ready) || busy);
+  return {
+    release_available: Boolean(version.has_update || version.release_available),
+    daemon_update_pending,
+    queued,
+    ready: ready && !queued,
+  };
 }
 
 function jsonReply(status, body) {
@@ -193,7 +222,6 @@ export function createPeerUiHandler(options) {
   const sessionCacheTtlMs = Number.isFinite(Number(options.sessionCacheTtlMs))
     ? Math.max(0, Number(options.sessionCacheTtlMs))
     : 15_000;
-  const fallbackPermissions = new Map();
 
   function statMtime(file) {
     try { return statSync(file).mtimeMs; } catch { return null; }
@@ -391,7 +419,13 @@ export function createPeerUiHandler(options) {
         });
       }
       const result = daemonUpdate.data ?? daemonUpdate.body?.data ?? {};
-      if (daemonUpdate.status === 202 || updateStatus(result).queued) return deferred();
+      const appliedStatus = updateStatus(result);
+      if (daemonUpdate.status === 202 || appliedStatus.queued) {
+        if (!appliedStatus.daemon_update_pending) {
+          return jsonReply(502, { ok: false, error: 'no_staged_update' });
+        }
+        return deferred();
+      }
     }
     assetCache.clear();
     baselineUi = assetMtimes();
@@ -517,6 +551,13 @@ export function createPeerUiHandler(options) {
   }
 
   async function handleHarnessNamespace(upperMethod, pathname, route, data, query) {
+    const daemonOnly = (upperMethod === 'GET' && pathname === '/api/harness/state')
+      || (upperMethod === 'POST' && pathname === '/api/harness/permissions');
+    if (daemonOnly) {
+      if (typeof nodeClient.proxy !== 'function') return jsonReply(502, { ok: false, error: 'proxy_unavailable' });
+      const result = await nodeClient.proxy(upperMethod, route, data);
+      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
+    }
     if (typeof nodeClient.proxy === 'function') {
       const result = await nodeClient.proxy(upperMethod, route, data);
       if (result.status !== 404) {
@@ -529,55 +570,6 @@ export function createPeerUiHandler(options) {
     }
     const projectId = String((upperMethod === 'GET' ? query?.project_id : data?.project_id) || 'default').trim() || 'default';
     const workspace = String((upperMethod === 'GET' ? query?.workspace : data?.workspace) || '').trim();
-
-    if (upperMethod === 'GET' && pathname === '/api/harness/state') {
-      const perms = fallbackPermissions.get(projectId) ?? { mode: 'auto', hooks_enabled: true };
-      let worktrees = [];
-      let workspaceBound = false;
-      if (workspace && typeof mgr.listWorktrees === 'function') {
-        try {
-          if (statSync(workspace).isDirectory()) {
-            workspaceBound = true;
-            worktrees = mgr.listWorktrees({ cwd: workspace });
-          }
-        } catch {
-          worktrees = [];
-        }
-      }
-      return jsonReply(200, {
-        ok: true,
-        data: {
-          project_id: projectId,
-          workspace_bound: workspaceBound,
-          worktrees,
-          permission_mode: perms.mode,
-          hooks_enabled: perms.hooks_enabled,
-          permissions: perms,
-          fallback: true,
-        },
-      });
-    }
-
-    if (upperMethod === 'POST' && pathname === '/api/harness/permissions') {
-      const mode = String(data?.mode || 'auto').trim();
-      const allowedModes = Array.isArray(mgr.PERMISSION_MODES) ? mgr.PERMISSION_MODES : ['auto', 'accept_edits', 'read_only', 'strict_lease'];
-      if (!allowedModes.includes(mode)) {
-        return jsonReply(400, { ok: false, error: 'invalid_permission_mode', message: `Unknown permission mode: ${mode}` });
-      }
-      const hooksEnabled = data?.hooks_enabled !== undefined ? Boolean(data.hooks_enabled) : true;
-      const saved = { mode, hooks_enabled: hooksEnabled };
-      fallbackPermissions.set(projectId, saved);
-      return jsonReply(200, {
-        ok: true,
-        data: {
-          project_id: projectId,
-          permission_mode: mode,
-          hooks_enabled: hooksEnabled,
-          ...saved,
-          fallback: true,
-        },
-      });
-    }
 
     if (upperMethod === 'POST' && pathname === '/api/harness/worktree') {
       if (!workspace) {

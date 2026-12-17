@@ -167,7 +167,7 @@ async fn tunnel_and_profile_routes_enforce_control_guard() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
 
 #[cfg(unix)]
@@ -532,8 +532,12 @@ async fn node_profile_validation_sync_and_extended_graph_deck_contract() {
             resp.finish().unwrap(),
         )
     };
-    node_a.install_persisted_session(&id_b.public(), project_id, "collaborator", sess_a);
-    node_b.install_persisted_session(&id_a.public(), project_id, "collaborator", sess_b);
+    node_a
+        .install_persisted_session(&id_b.public(), project_id, "collaborator", sess_a)
+        .await;
+    node_b
+        .install_persisted_session(&id_a.public(), project_id, "collaborator", sess_b)
+        .await;
     node_a
         .store
         .upsert_project(project_id, project_id, None)

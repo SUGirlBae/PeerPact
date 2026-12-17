@@ -224,15 +224,43 @@ struct PidRecord {
 
 #[derive(Debug)]
 struct ChildGuard {
-    child: Option<Child>,
+    child: Option<Box<dyn ManagedChild>>,
     pid: u32,
 }
 
+trait ManagedChild: std::fmt::Debug + Send {
+    fn id(&self) -> u32;
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>>;
+    fn kill(&mut self) -> std::io::Result<()>;
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus>;
+}
+
+impl ManagedChild for Child {
+    fn id(&self) -> u32 {
+        Child::id(self)
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        Child::try_wait(self)
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        Child::wait(self)
+    }
+}
+
 impl ChildGuard {
-    fn new(child: Child) -> Self {
+    fn new<C>(child: C) -> Self
+    where
+        C: ManagedChild + 'static,
+    {
         let pid = child.id();
         Self {
-            child: Some(child),
+            child: Some(Box::new(child)),
             pid,
         }
     }
@@ -242,42 +270,96 @@ impl ChildGuard {
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        match self.child.as_mut() {
-            Some(c) => c.try_wait(),
-            None => Ok(None),
+        let status = match self.child.as_mut() {
+            Some(child) => child.try_wait()?,
+            None => return Ok(None),
+        };
+        if status.is_some() {
+            self.child = None;
         }
+        Ok(status)
     }
 
     fn terminate(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            #[cfg(windows)]
-            {
-                let tree_status = Command::new("taskkill")
-                    .args(["/F", "/T", "/PID"])
-                    .arg(self.pid.to_string())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                match tree_status {
-                    Ok(status) if !status.success() => {
-                        tracing::warn!(pid = self.pid, %status, "failed to terminate process tree");
+        #[cfg(windows)]
+        self.terminate_with(terminate_process_tree);
+        #[cfg(not(windows))]
+        self.terminate_with(|_| Ok(false));
+    }
+
+    fn terminate_with<F>(&mut self, terminate_tree: F)
+    where
+        F: FnOnce(u32) -> std::io::Result<bool>,
+    {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let confirmed_running = match child.try_wait() {
+            Ok(Some(_status)) => return,
+            Ok(None) => true,
+            Err(error) => {
+                tracing::warn!(pid = self.pid, %error, "failed to recheck child before termination; using handle fallback");
+                false
+            }
+        };
+
+        #[cfg(windows)]
+        if confirmed_running {
+            // Safe std Rust under forbid(unsafe_code) leaves a residual PID-reuse window between this re-check and taskkill.
+            match terminate_tree(self.pid) {
+                Ok(true) => {
+                    if let Err(error) = child.wait() {
+                        tracing::warn!(pid = self.pid, %error, "failed to reap terminated process tree");
                     }
-                    Err(error) => {
-                        tracing::warn!(pid = self.pid, %error, "failed to launch taskkill");
-                    }
-                    Ok(_) => {}
+                    return;
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        pid = self.pid,
+                        "process-tree terminator exited unsuccessfully; falling back to child kill"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(pid = self.pid, %error, "failed to launch process-tree terminator; falling back to child kill");
                 }
             }
-            let _kill = child.kill();
-            let _wait = child.wait();
+        }
+        #[cfg(not(windows))]
+        let _ = (confirmed_running, terminate_tree);
+
+        if let Err(error) = child.kill() {
+            tracing::warn!(pid = self.pid, %error, "failed to kill child process");
+        }
+        if let Err(error) = child.wait() {
+            tracing::warn!(pid = self.pid, %error, "failed to reap child process");
         }
     }
+}
+
+#[cfg(windows)]
+fn terminate_process_tree(pid: u32) -> std::io::Result<bool> {
+    Command::new("taskkill")
+        .args(["/F", "/T", "/PID"])
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         self.terminate();
+    }
+}
+
+async fn terminate_child_off_runtime(child: Option<ChildGuard>) {
+    let Some(mut child) = child else {
+        return;
+    };
+    if let Err(error) = tokio::task::spawn_blocking(move || child.terminate()).await {
+        tracing::warn!(%error, "cloudflared cleanup task failed");
     }
 }
 
@@ -572,14 +654,16 @@ impl TunnelManager {
                 last_error: None,
             };
 
-            {
+            let previous_child = {
                 let mut rt = self.runtime.lock().await;
-                rt.child = Some(guard);
+                let previous_child = rt.child.replace(guard);
                 rt.captured_lines = Some(lines);
                 rt.active_secret = None;
                 rt.last_restart_ms = started_at_ms;
                 rt.status = status.clone();
-            }
+                previous_child
+            };
+            terminate_child_off_runtime(previous_child).await;
             self.update_snapshot(&status);
             self.persist_config(&PersistedTunnelConfig {
                 provider: Some("cloudflare".to_owned()),
@@ -629,14 +713,16 @@ impl TunnelManager {
                 last_error: None,
             };
 
-            {
+            let previous_child = {
                 let mut rt = self.runtime.lock().await;
-                rt.child = Some(guard);
+                let previous_child = rt.child.replace(guard);
                 rt.captured_lines = Some(lines);
                 rt.active_secret = Some(token);
                 rt.last_restart_ms = started_at_ms;
                 rt.status = status.clone();
-            }
+                previous_child
+            };
+            terminate_child_off_runtime(previous_child).await;
             self.update_snapshot(&status);
             self.persist_config(&PersistedTunnelConfig {
                 provider: Some("cloudflare".to_owned()),
@@ -768,14 +854,16 @@ impl TunnelManager {
             last_error: None,
         };
 
-        {
+        let previous_child = {
             let mut rt = self.runtime.lock().await;
-            rt.child = None;
+            let previous_child = rt.child.take();
             rt.captured_lines = None;
             rt.active_secret = None;
             rt.last_restart_ms = started_at_ms;
             rt.status = status.clone();
-        }
+            previous_child
+        };
+        terminate_child_off_runtime(previous_child).await;
         self.update_snapshot(&status);
         self.persist_config(&PersistedTunnelConfig {
             provider: Some("tailscale".to_owned()),
@@ -1700,9 +1788,6 @@ async fn spawn_cloudflared_quick(
                 Ok(Some(status)) => {
                     // Brief yield so reader threads flush final stderr lines.
                     std::thread::sleep(Duration::from_millis(25));
-                    if let Some(url) = found_url.lock().ok().and_then(|g| g.clone()) {
-                        return Ok((guard, url, lines));
-                    }
                     let tail = lines.lock().ok().map(|q| join_tail(&q)).unwrap_or_default();
                     remove_pid_file(&data_dir);
                     return Err(TunnelError::ProcessFailed(if tail.is_empty() {
@@ -2036,6 +2121,128 @@ async fn probe_public_health(effective_url: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn success_exit_status() -> std::process::ExitStatus {
+        #[cfg(windows)]
+        {
+            Command::new("cmd").args(["/C", "exit 0"]).status().unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh").args(["-c", "exit 0"]).status().unwrap()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeChildState {
+        calls: Vec<&'static str>,
+    }
+
+    #[derive(Debug)]
+    struct FakeChild {
+        pid: u32,
+        exited: bool,
+        state: Arc<Mutex<FakeChildState>>,
+    }
+
+    impl ManagedChild for FakeChild {
+        fn id(&self) -> u32 {
+            self.pid
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.state.lock().unwrap().calls.push("try_wait");
+            if self.exited {
+                Ok(Some(success_exit_status()))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.state.lock().unwrap().calls.push("kill");
+            Ok(())
+        }
+
+        fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            self.state.lock().unwrap().calls.push("wait");
+            Ok(success_exit_status())
+        }
+    }
+
+    fn fake_guard(exited: bool) -> (ChildGuard, Arc<Mutex<FakeChildState>>) {
+        let state = Arc::new(Mutex::new(FakeChildState::default()));
+        let child = FakeChild {
+            pid: 4242,
+            exited,
+            state: Arc::clone(&state),
+        };
+        (ChildGuard::new(child), state)
+    }
+
+    #[test]
+    fn child_guard_clears_child_after_observed_exit() {
+        let (mut guard, state) = fake_guard(true);
+        assert!(guard.try_wait().unwrap().is_some());
+        assert!(guard.child.is_none());
+        assert_eq!(state.lock().unwrap().calls, vec!["try_wait"]);
+    }
+
+    #[test]
+    fn child_guard_skips_terminator_when_cleanup_observes_exit() {
+        let (mut guard, state) = fake_guard(true);
+        let mut terminator_calls = 0;
+        guard.terminate_with(|pid| {
+            terminator_calls += 1;
+            assert_eq!(pid, 4242);
+            Ok(true)
+        });
+        assert_eq!(terminator_calls, 0);
+        assert!(guard.child.is_none());
+        assert_eq!(state.lock().unwrap().calls, vec!["try_wait"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_guard_falls_back_when_taskkill_launch_fails() {
+        let (mut guard, state) = fake_guard(false);
+        let mut terminator_calls = 0;
+        guard.terminate_with(|pid| {
+            terminator_calls += 1;
+            assert_eq!(pid, 4242);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "taskkill unavailable",
+            ))
+        });
+        assert_eq!(terminator_calls, 1);
+        assert!(guard.child.is_none());
+        assert_eq!(
+            state.lock().unwrap().calls,
+            vec!["try_wait", "kill", "wait"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_guard_falls_back_when_taskkill_is_unsuccessful() {
+        let (mut guard, state) = fake_guard(false);
+        guard.terminate_with(|_| Ok(false));
+        assert!(guard.child.is_none());
+        assert_eq!(
+            state.lock().unwrap().calls,
+            vec!["try_wait", "kill", "wait"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_guard_reaps_without_fallback_after_tree_termination() {
+        let (mut guard, state) = fake_guard(false);
+        guard.terminate_with(|_| Ok(true));
+        assert!(guard.child.is_none());
+        assert_eq!(state.lock().unwrap().calls, vec!["try_wait", "wait"]);
+    }
 
     #[test]
     fn validate_publish_port_rejects_zero_and_protected_ports() {

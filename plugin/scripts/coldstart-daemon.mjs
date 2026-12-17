@@ -49,7 +49,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainModule } from './lib/is-main.mjs';
 
-import { buildAgentCommand, dispatchAgent } from './agent-dispatch.mjs';
+import { buildAgentCommand, dispatchAgent, framedPromptOf } from './agent-dispatch.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
 import { writeFileAtomic } from './lib/atomic-write.mjs';
 import {
@@ -1545,17 +1545,6 @@ function baseHeaders(token) {
   };
   if (token !== '') headers['x-antigravity-csrf-token'] = token;
   return headers;
-}
-
-function framedPromptOf(request) {
-  const prompt = request && request.body && Array.isArray(request.body.prompt)
-    ? request.body.prompt[0]
-    : null;
-  const text = prompt && typeof prompt.text === 'string' ? prompt.text : '';
-  if (text === '') return { ok: false, reason: 'empty-prompt' };
-  if (!text.includes('<peer-content ')) return { ok: false, reason: 'unwrapped-prompt' };
-  if (!text.trimEnd().endsWith('</peer-content>')) return { ok: false, reason: 'unwrapped-prompt' };
-  return { ok: true, reason: 'ok' };
 }
 
 function conversationsOf(payload) {

@@ -370,13 +370,12 @@ test('installer --update-mode upgrades manual cp -r peerpact copy without marker
   const otherDir = path.join(home, 'plugins', 'not-peerpact');
   fs.mkdirSync(otherDir, { recursive: true });
   fs.writeFileSync(path.join(otherDir, 'plugin.json'), JSON.stringify(manifest));
-  const otherBefore = snapshot(root);
-  refuses(cli(['--apply', '--update-mode', 'incremental', '--target', otherDir]), /unowned|ownership marker/i);
-
   const wrongManifestDir = path.join(home, 'plugins-wrong', 'peerpact');
   fs.mkdirSync(wrongManifestDir, { recursive: true });
   fs.writeFileSync(path.join(wrongManifestDir, 'plugin.json'), JSON.stringify({ ...manifest, name: 'OtherPlugin' }));
+  const otherBefore = snapshot(root);
+  refuses(cli(['--apply', '--update-mode', 'incremental', '--target', otherDir]), /unowned|ownership marker/i);
   refuses(cli(['--apply', '--update-mode', 'incremental', '--target', wrongManifestDir]), /unowned|ownership marker/i);
   assert.equal(fs.existsSync(path.join(wrongManifestDir, '.peerpact-install.json')), false);
-  assert.ok(otherBefore);
+  assert.deepEqual(snapshot(root), otherBefore);
 }));

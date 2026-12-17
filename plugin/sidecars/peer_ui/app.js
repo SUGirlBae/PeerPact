@@ -515,6 +515,8 @@
     normalizeCallsign,
     displayCallsign,
     parseChangelogMarkdown,
+    probeRowKey,
+    probePeerFp,
   };
   if (typeof globalThis !== 'undefined') {
     globalThis.__PEER_UI_LOGIC__ = logicApi;
@@ -535,6 +537,7 @@
     tab: 'tasks',
     projectFilter: '',
     deck: null,
+    capabilities: {},
     graph: null,
     tunnel: null,
     tunnelProvider: 'cloudflare',
@@ -559,6 +562,7 @@
     harnessRevision: 0,
     permissionDirty: false,
     refreshInFlight: false,
+    updateInFlight: false,
   };
 
   function syncScheme() {
@@ -622,10 +626,25 @@
     lbl.textContent = label;
   }
 
+  async function parseApiResponse(res) {
+    const status = Number(res?.status) || 502;
+    const raw = await res.text();
+    if (!raw.trim()) return { status, ok: false, body: { ok: false, error: 'empty_response' } };
+    let body;
+    try {
+      body = JSON.parse(raw);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('JSON response must be an object');
+    } catch {
+      return { status, ok: false, body: { ok: false, error: 'invalid_json' } };
+    }
+    if (res.ok && Object.keys(body).length === 0) return { status, ok: false, body: { ok: false, error: 'empty_response' } };
+    if (res.ok && body.ok !== true && body.ok !== false) return { status, ok: false, body: { ok: false, error: 'invalid_json' } };
+    return { status, ok: Boolean(res.ok) && body.ok === true, body };
+  }
+
   async function apiGet(path) {
     const res = await sidecarFetch(path, { method: 'GET' });
-    const body = await res.json().catch(() => ({}));
-    return { status: res.status, ok: res.ok && body?.ok !== false, body };
+    return parseApiResponse(res);
   }
 
   async function apiPost(path, payload) {
@@ -634,8 +653,7 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload ?? {}),
     });
-    const body = await res.json().catch(() => ({}));
-    return { status: res.status, ok: res.ok && body?.ok !== false, body };
+    return parseApiResponse(res);
   }
 
   function formatErrorReply(reply) {
@@ -800,8 +818,7 @@
         pauseBtn.type = 'button';
         pauseBtn.dataset.action = 'task-pause';
         pauseBtn.dataset.taskId = String(task.task_id || '');
-        pauseBtn.addEventListener('click', async () => {
-          pauseBtn.disabled = true;
+        pauseBtn.addEventListener('click', () => runAction(pauseBtn, async () => {
           const res = await apiPost('/api/actions/task-pause', {
             task_id: task.task_id,
             project_id: task.project_id,
@@ -809,12 +826,11 @@
           });
           if (!res.ok) {
             showToast(`Pause failed: ${formatErrorReply(res)}`);
-            pauseBtn.disabled = false;
             return;
           }
           showToast(`Task ${task.task_id} paused`);
           await refreshDeck();
-        });
+        }));
         actions.appendChild(pauseBtn);
       }
       if (canResumeTask(task)) {
@@ -822,20 +838,18 @@
         resumeBtn.type = 'button';
         resumeBtn.dataset.action = 'task-resume';
         resumeBtn.dataset.taskId = String(task.task_id || '');
-        resumeBtn.addEventListener('click', async () => {
-          resumeBtn.disabled = true;
+        resumeBtn.addEventListener('click', () => runAction(resumeBtn, async () => {
           const res = await apiPost('/api/actions/task-resume', {
             task_id: task.task_id,
             project_id: task.project_id,
           });
           if (!res.ok) {
             showToast(`Resume failed: ${formatErrorReply(res)}`);
-            resumeBtn.disabled = false;
             return;
           }
           showToast(`Task ${task.task_id} resumed`);
           await refreshDeck();
-        });
+        }));
         actions.appendChild(resumeBtn);
       }
       if (actions.childNodes.length > 0) {
@@ -929,6 +943,33 @@
     return uiState.projectFilter.trim() || String(uiState.deck?.project_id || uiState.deck?.local_node?.project_id || '').trim();
   }
 
+  function hasCapability(name) {
+    return uiState.capabilities?.[name] === true;
+  }
+
+  function applyCapabilities(raw) {
+    uiState.capabilities = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+    const browser = $('open-browser-link');
+    browser?.classList.toggle('hidden', !hasCapability('open_in_browser'));
+    browser?.setAttribute('aria-disabled', String(!hasCapability('open_in_browser')));
+
+    const pluginUpdate = hasCapability('plugin_update');
+    const updateInFlight = uiState.updateInFlight === true;
+    for (const id of ['update-apply-btn', 'update-dry-run', 'update-mode-incremental', 'update-mode-clean']) {
+      const control = $(id);
+      if (control) control.disabled = !pluginUpdate || updateInFlight;
+    }
+    const quick = $('ver-quick-update-btn');
+    if (quick) quick.disabled = !pluginUpdate || updateInFlight;
+    const releaseAvailable = Boolean(uiState.versionInfo?.release_available ?? uiState.versionInfo?.has_update);
+    quick?.classList.toggle('hidden', !pluginUpdate || !releaseAvailable);
+
+    const remoteFork = hasCapability('remote_fork');
+    $('session-fork-card')?.classList.toggle('hidden', !remoteFork);
+    const forkBtn = $('session-fork-btn');
+    if (forkBtn) forkBtn.disabled = !remoteFork;
+  }
+
   async function submitTagEdit(member, mode, input) {
     const plan = planTagEdit({
       mode,
@@ -963,11 +1004,7 @@
       btn.setAttribute('aria-label', `Remove tag ${tag}`);
       btn.title = `Remove tag ${tag}`;
       btn.dataset.action = 'remove-tag';
-      btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        const ok = await submitTagEdit(member, 'remove', tag);
-        if (!ok) btn.disabled = false;
-      });
+      btn.addEventListener('click', () => runAction(btn, () => submitTagEdit(member, 'remove', tag)));
       pillEl.appendChild(btn);
     }
     return pillEl;
@@ -998,21 +1035,17 @@
     setBtn.dataset.action = 'set-tags';
     setBtn.title = 'Replace all editable tags with the listed tags';
 
-    form.addEventListener('submit', async (ev) => {
+    form.addEventListener('submit', (ev) => {
       ev.preventDefault();
-      addBtn.disabled = true;
-      await submitTagEdit(member, 'add', input.value);
-      addBtn.disabled = false;
+      return runAction(addBtn, () => submitTagEdit(member, 'add', input.value));
     });
-    setBtn.addEventListener('click', async () => {
+    setBtn.addEventListener('click', () => runAction(setBtn, async () => {
       if (!input.value.trim()) {
         showToast('Enter the tags to set, or use \u00d7 on a tag to remove it');
         return;
       }
-      setBtn.disabled = true;
       await submitTagEdit(member, 'set', input.value);
-      setBtn.disabled = false;
-    });
+    }));
 
     form.appendChild(input);
     form.appendChild(addBtn);
@@ -1138,36 +1171,45 @@
     return '';
   }
 
-  function probeRowKey(row) {
+  function probePeerFp(row) {
     return String(row?.peer_fp || row?.fingerprint || row?.to || '').trim();
   }
 
-  function normalizeProbeRow(row, keyFallback = '') {
-    const peerFp = probeRowKey(row) || keyFallback;
+  function probeRowKey(row, projectFallback = '') {
+    const fingerprint = probePeerFp(row);
+    if (!fingerprint) return '';
+    const projectId = String(row?.project_id ?? projectFallback ?? '').trim();
+    return JSON.stringify([projectId, fingerprint]);
+  }
+
+  function normalizeProbeRow(row, keyFallback = '', projectFallback = '') {
+    const peerFp = probePeerFp(row) || keyFallback;
+    const projectId = String(row?.project_id ?? projectFallback ?? '').trim();
     return {
       ...row,
       ...(peerFp ? { peer_fp: peerFp } : {}),
+      ...(projectId ? { project_id: projectId } : {}),
       status: row?.status ?? row?.last_probe_status,
       detail: row?.detail ?? row?.last_probe_detail,
       latency_ms: row?.latency_ms ?? row?.last_probe_latency_ms,
     };
   }
 
-  function mergeProbeRows(persistedPeers, freshResults = []) {
+  function mergeProbeRows(persistedPeers, freshResults = [], projectFallback = '') {
     const peers = Array.isArray(persistedPeers) ? persistedPeers : [];
     const byKey = new Map();
     for (const peer of peers) {
       if (peer?.last_probe_status == null) continue;
-      const normalized = normalizeProbeRow(peer);
-      const key = probeRowKey(normalized);
+      const normalized = normalizeProbeRow(peer, '', projectFallback);
+      const key = probeRowKey(normalized, projectFallback);
       if (key) {
         uiState.ephemeralProbeRows.delete(key);
         byKey.set(key, normalized);
       }
     }
     for (const result of Array.isArray(freshResults) ? freshResults : []) {
-      const normalized = normalizeProbeRow(result);
-      const key = probeRowKey(normalized);
+      const normalized = normalizeProbeRow(result, '', projectFallback);
+      const key = probeRowKey(normalized, projectFallback);
       const status = Number(normalized.status);
       if (key) {
         if (status === 404 || !byKey.has(key)) {
@@ -1177,10 +1219,12 @@
         }
         byKey.set(key, normalized);
       } else {
-        byKey.set(`anon-${byKey.size}`, normalized);
+        byKey.set(`anon-${projectFallback}-${byKey.size}`, normalized);
       }
     }
     for (const [key, eph] of uiState.ephemeralProbeRows.entries()) {
+      const ephProject = String(eph?.project_id || projectFallback || '');
+      if (projectFallback && ephProject !== projectFallback) continue;
       if (!byKey.has(key)) byKey.set(key, eph);
     }
     return [...byKey.values()];
@@ -1191,7 +1235,7 @@
     if (!body) return;
     const rows = Array.isArray(uiState.probeRows) && uiState.probeRows.length > 0
       ? uiState.probeRows
-      : mergeProbeRows(peers);
+      : mergeProbeRows(peers, [], currentProjectId());
     if (!rows.length) {
       const row = el('tr');
       const cell = el('td', 'empty-state', tr('No probe results yet.', 'Chưa có kết quả kiểm tra.'));
@@ -1202,7 +1246,7 @@
     }
     const fragment = document.createDocumentFragment();
     for (const row of rows) {
-      const rowKey = probeRowKey(row);
+      const rowKey = probePeerFp(row);
       const peer = peers.find((item) => item.fingerprint === rowKey && (!row.project_id || item.project_id === row.project_id)) || row;
       const trEl = el('tr');
       trEl.appendChild(el('td', 'mono', peer.display_name || peer.fingerprint || row.peer_fp || row.to || '—'));
@@ -1220,11 +1264,13 @@
 
   async function refreshProbeStatus() {
     try {
-      const reply = await apiGet('/api/actions/probe-status');
+      const projectId = currentProjectId();
+      const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+      const reply = await apiGet(`/api/actions/probe-status${query}`);
       if (!reply.ok) return;
       const data = unwrapDeck(reply.body) || {};
       const peers = Array.isArray(data.peers) ? data.peers : (uiState.deck?.peers || []);
-      uiState.probeRows = mergeProbeRows(peers);
+      uiState.probeRows = mergeProbeRows(peers, [], projectId);
       renderProbeResults(peers);
     } catch {
       // Keep the last known results visible when the node is temporarily unavailable.
@@ -1239,10 +1285,9 @@
       ?? [...(selector.querySelectorAll?.('option') || [])].find((opt) => opt.value === selector.value);
     const to = selector.value;
     const payload = { timeout_ms: 5000 };
-    if (to) {
-      payload.to = to;
-      if (option?.dataset.projectId) payload.project_id = option.dataset.projectId;
-    }
+    const projectId = String(option?.dataset.projectId || currentProjectId() || '').trim();
+    if (to) payload.to = to;
+    if (projectId) payload.project_id = projectId;
     button.disabled = true;
     try {
       const reply = await apiPost('/api/actions/probe', payload);
@@ -1253,7 +1298,7 @@
       const data = unwrapDeck(reply.body) || {};
       const results = Array.isArray(data.probes) ? data.probes : (data.status !== undefined ? [data] : []);
       const persistedPeers = uiState.deck?.peers || [];
-      uiState.probeRows = mergeProbeRows(persistedPeers, results);
+      uiState.probeRows = mergeProbeRows(persistedPeers, results, projectId);
       renderProbeResults(persistedPeers);
       showToast(tr('Probe completed', 'Đã hoàn tất kiểm tra'));
     } catch (error) {
@@ -1341,6 +1386,7 @@
   function renderDeck(deck, graphSnapshot = null) {
     const previousProject = currentProjectId();
     uiState.deck = deck;
+    applyCapabilities(deck?.capabilities);
     if (!uiState.callsign) setCallsign(deck?.local_node?.role_callsign);
     if (previousProject !== currentProjectId()) {
       void refreshMeshStatus();
@@ -1721,6 +1767,7 @@
 
   async function openInBrowser(event) {
     event.preventDefault();
+    if (!hasCapability('open_in_browser')) return;
     // Reserve a tab during the gesture. Never put the one-use URL in the DOM or diagnostics.
     const tab = window.open?.('about:blank', '_blank');
     if (!tab) { showToast(tr('Allow pop-ups to open PeerUI.', 'Cho phép cửa sổ bật lên để mở PeerUI.')); return; }
@@ -1954,9 +2001,25 @@
     return Boolean(root && !path.split('/').includes('..') && (path === root || path.startsWith(`${root}/`)));
   }
 
+  function sessionsFromCapsule(capsule) {
+    if (!capsule || capsule.format !== 'peerpact-mesh-session-v1' || typeof capsule.payload_json !== 'string') return [];
+    try {
+      const payload = JSON.parse(capsule.payload_json);
+      return payload && typeof payload === 'object' && Array.isArray(payload.sessions) ? payload.sessions : [];
+    } catch {
+      return [];
+    }
+  }
+
   function renderSessionTree(raw) {
     const data = raw && typeof raw === 'object' ? raw : {};
-    const rows = Array.isArray(data.sessions) ? data.sessions : [];
+    const rowsById = new Map();
+    for (const item of [...(Array.isArray(data.sessions) ? data.sessions : []), ...sessionsFromCapsule(data.capsule ?? data.session_capsule)]) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id ?? item.session_id ?? '').trim();
+      if (id) rowsById.set(id, { ...item, id });
+    }
+    const rows = [...rowsById.values()];
     const scope = projectScope();
     const sessions = rows.filter((item) => inSessionScope(item, scope));
     const byId = new Map(sessions.map((item) => [String(item.id), item]));
@@ -2033,7 +2096,7 @@
       const reply = await apiGet(`/api/sessions/tree?${query}`);
       if (revision !== uiState.sessionRevision || query !== new URLSearchParams(projectScope()).toString()) return;
       const data = unwrapDeck(reply.body);
-      if (!reply.ok || !Array.isArray(data?.sessions) || (data.project_id && data.project_id !== scope.project_id)) throw new Error();
+      if (!reply.ok || (!Array.isArray(data?.sessions) && !data?.capsule && !data?.session_capsule) || (data.project_id && data.project_id !== scope.project_id)) throw new Error();
       uiState.sessionScope = query;
       renderSessionTree(data);
     } catch {
@@ -2377,7 +2440,7 @@
     if (!info || typeof info !== 'object') return;
     uiState.versionInfo = info;
     renderDaemonUpdateControls(info);
-    const hasUpdate = Boolean(info.has_update);
+    const hasUpdate = Boolean(info.release_available ?? info.has_update);
     const badge = $('updates-badge');
     if (badge) {
       badge.classList.toggle('hidden', !hasUpdate);
@@ -2431,6 +2494,7 @@
       }
     }
 
+    applyCapabilities(uiState.capabilities);
     renderChangelog(info);
   }
 
@@ -2523,6 +2587,12 @@
   }
 
   async function applyPluginUpdateRequest(mode, dryRun) {
+    if (!hasCapability('plugin_update')) {
+      showToast(tr('Plugin updates are unavailable in this browser.', 'Trình duyệt này không hỗ trợ cập nhật plugin.'));
+      return;
+    }
+    if (uiState.updateInFlight) return;
+    uiState.updateInFlight = true;
     const applyBtn = $('update-apply-btn');
     const quickBtn = $('ver-quick-update-btn');
     if (applyBtn) applyBtn.disabled = true;
@@ -2549,9 +2619,11 @@
         ? tr(`Dry-run (${mode}) completed`, `Chạy thử (${mode}) hoàn tất`)
         : tr(`Plugin update (${mode}) applied`, `Đã áp dụng cập nhật plugin (${mode})`));
       await refreshVersionInfo(false);
+    } catch (error) {
+      showToast(tr(`Update failed: ${error?.message || error}`, `Cập nhật thất bại: ${error?.message || error}`));
     } finally {
-      if (applyBtn) applyBtn.disabled = false;
-      if (quickBtn) quickBtn.disabled = false;
+      uiState.updateInFlight = false;
+      applyCapabilities(uiState.capabilities);
     }
   }
 
@@ -2578,13 +2650,44 @@
   onAction('sessions-sync-btn', async () => {
     const scope = projectScope();
     if (!scope.project_id) { showToast(tr('Choose a project before syncing sessions', 'Chọn dự án trước khi đồng bộ phiên')); return; }
-    const reply = await apiPost('/api/sessions/sync', scope);
+    if (!uiState.sessions.length) await refreshSessions();
+    if (scope.project_id !== currentProjectId()) return;
+    const sessions = uiState.sessions.filter((item) => inSessionScope(item, scope)).map((item) => {
+      const { messages: _messages, ...shareable } = item;
+      return { ...shareable, id: String(item.id || item.session_id) };
+    });
+    if (!sessions.length) {
+      showToast(tr('No local project sessions are available to sync.', 'Không có phiên cục bộ nào để đồng bộ.'));
+      return;
+    }
+    const treePayload = {
+      type: 'session-tree-sync',
+      version: 1,
+      scope: scope.workspace || scope.project_id,
+      createdAt: new Date().toISOString(),
+      sessions,
+    };
+    const reply = await apiPost('/api/sessions/sync', {
+      ...scope,
+      sessions,
+      capsule: { format: 'peerpact-mesh-session-v1', payload_json: JSON.stringify(treePayload) },
+    });
     if (scope.project_id !== currentProjectId()) return;
     if (!reply.ok) { showToast(`Session sync failed: ${formatErrorReply(reply)}`); return; }
-    showToast(tr('Project session sync requested', 'Đã gửi yêu cầu đồng bộ phiên dự án'));
+    const data = unwrapDeck(reply.body) || {};
+    renderSessionTree({
+      project_id: scope.project_id,
+      sessions: Array.isArray(data.sessions) ? data.sessions : sessions,
+      capsule: data.capsule ?? data.session_capsule,
+    });
+    showToast(tr(`Synced ${sessions.length} project session${sessions.length === 1 ? '' : 's'}`, `Đã đồng bộ ${sessions.length} phiên của dự án`));
     await refreshSessions();
   });
   onAction('session-fork-btn', async () => {
+    if (!hasCapability('remote_fork')) {
+      showToast(tr('Remote fork is unsupported by this node.', 'Nút này không hỗ trợ tách phiên từ xa.'));
+      return;
+    }
     const sessionId = $('session-selected-id').value;
     const scope = projectScope();
     if (!scope.project_id || new URLSearchParams(scope).toString() !== uiState.sessionScope || !uiState.sessions.some((item) => String(item.id) === sessionId)) {
@@ -2661,18 +2764,18 @@
     void refreshActivePanel();
   });
 
-  $('kill-switch-btn').addEventListener('click', async () => {
-    const engage = !Boolean(uiState.deck?.killed);
+  $('kill-switch-btn').addEventListener('click', () => {
     const btn = $('kill-switch-btn');
-    btn.disabled = true;
-    const res = await apiPost('/api/actions/kill-switch', { engage });
-    btn.disabled = false;
-    if (!res.ok) {
-      showToast(`Kill-switch failed: ${formatErrorReply(res)}`);
-      return;
-    }
-    showToast(engage ? 'Kill-switch engaged' : 'Kill-switch released');
-    await refreshDeck();
+    return runAction(btn, async () => {
+      const engage = !Boolean(uiState.deck?.killed);
+      const res = await apiPost('/api/actions/kill-switch', { engage });
+      if (!res.ok) {
+        showToast(`Kill-switch failed: ${formatErrorReply(res)}`);
+        return;
+      }
+      showToast(engage ? 'Kill-switch engaged' : 'Kill-switch released');
+      await refreshDeck();
+    });
   });
 
   $('auto-handoff-toggle')?.addEventListener('change', async (event) => {
@@ -2699,82 +2802,88 @@
 
   $('probe-btn')?.addEventListener('click', () => { void submitProbe(); });
 
-  $('board-form').addEventListener('submit', async (ev) => {
+  $('board-form').addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const text = $('board-text').value.trim();
-    if (!text) return;
-    const payload = { text };
-    const projectId = $('board-project').value.trim();
-    const channel = $('board-channel').value.trim();
-    const to = $('board-to').value.trim();
-    if (projectId) payload.project_id = projectId;
-    if (channel) payload.channel = channel;
-    if (to) payload.to = to;
-    const res = await apiPost('/api/actions/board-post', payload);
-    if (!res.ok) {
-      showToast(`Board post failed: ${formatErrorReply(res)}`);
-      return;
-    }
-    $('board-text').value = '';
-    showToast('Board message posted');
-    await refreshDeck();
+    const button = ev.submitter || $('board-form').querySelector('button[type="submit"]');
+    return runAction(button, async () => {
+      const text = $('board-text').value.trim();
+      if (!text) return;
+      const payload = { text };
+      const projectId = $('board-project').value.trim();
+      const channel = $('board-channel').value.trim();
+      const to = $('board-to').value.trim();
+      if (projectId) payload.project_id = projectId;
+      if (channel) payload.channel = channel;
+      if (to) payload.to = to;
+      const res = await apiPost('/api/actions/board-post', payload);
+      if (!res.ok) {
+        showToast(`Board post failed: ${formatErrorReply(res)}`);
+        return;
+      }
+      $('board-text').value = '';
+      showToast('Board message posted');
+      await refreshDeck();
+    });
   });
 
-  $('workflow-form').addEventListener('submit', async (ev) => {
+  $('workflow-form').addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const mode = $('wf-mode').value;
-    const goal = $('wf-goal').value.trim();
-    if (!goal) return;
-    const payload = { mode, goal };
-    const projectId = $('wf-project').value.trim();
-    const channel = $('wf-channel').value.trim();
-    const rawPaths = $('wf-paths').value.trim();
-    if (projectId) payload.project_id = projectId;
-    if (channel) payload.channel = channel;
-    if (rawPaths) {
-      payload.owned_paths = rawPaths.split(',').map((s) => s.trim()).filter(Boolean);
-    }
-    for (const [id, key] of [['wf-roles', 'roles'], ['wf-groups', 'groups']]) {
-      const values = $(id)?.value.split(',').map((value) => value.trim()) || [];
-      if (values.some(Boolean)) payload[key] = values;
-    }
-    for (const [id, key] of [['wf-coordinator-role', 'coordinator_role'], ['wf-sharded-prefix', 'sharded_prefix']]) {
-      const value = $(id)?.value.trim();
-      if (value) payload[key] = value;
-    }
-    payload.verify_gate = Boolean($('wf-verify-gate')?.checked);
-    const res = await apiPost('/api/actions/workflow-run', payload);
-    if (!res.ok) {
-      showToast(`Workflow start failed: ${formatErrorReply(res)}`);
-      return;
-    }
-    $('wf-goal').value = '';
-    showToast(`Started ${mode} workflow`);
-    await refreshDeck();
+    const button = ev.submitter || $('workflow-form').querySelector('button[type="submit"]');
+    return runAction(button, async () => {
+      const mode = $('wf-mode').value;
+      const goal = $('wf-goal').value.trim();
+      if (!goal) return;
+      const payload = { mode, goal };
+      const projectId = $('wf-project').value.trim();
+      const channel = $('wf-channel').value.trim();
+      const rawPaths = $('wf-paths').value.trim();
+      if (projectId) payload.project_id = projectId;
+      if (channel) payload.channel = channel;
+      if (rawPaths) {
+        payload.owned_paths = rawPaths.split(',').map((s) => s.trim()).filter(Boolean);
+      }
+      for (const [id, key] of [['wf-roles', 'roles'], ['wf-groups', 'groups']]) {
+        const values = $(id)?.value.split(',').map((value) => value.trim()) || [];
+        if (values.some(Boolean)) payload[key] = values;
+      }
+      for (const [id, key] of [['wf-coordinator-role', 'coordinator_role'], ['wf-sharded-prefix', 'sharded_prefix']]) {
+        const value = $(id)?.value.trim();
+        if (value) payload[key] = value;
+      }
+      payload.verify_gate = Boolean($('wf-verify-gate')?.checked);
+      const res = await apiPost('/api/actions/workflow-run', payload);
+      if (!res.ok) {
+        showToast(`Workflow start failed: ${formatErrorReply(res)}`);
+        return;
+      }
+      $('wf-goal').value = '';
+      showToast(`Started ${mode} workflow`);
+      await refreshDeck();
+    });
   });
 
-  $('node-profile-form')?.addEventListener('submit', async (ev) => {
+  $('node-profile-form')?.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const ai_model = $('node-profile-model')?.value.trim() || '';
-    const ai_provider = $('node-profile-provider')?.value.trim() || '';
-    const adapter = $('node-profile-adapter')?.value.trim() || '';
-    if (!ai_model) {
-      showToast('Enter an AI model name');
-      return;
-    }
     const btn = $('node-profile-save');
-    if (btn) btn.disabled = true;
-    const payload = { ai_model };
-    if (ai_provider) payload.ai_provider = ai_provider;
-    if (adapter) payload.adapter = adapter;
-    const res = await apiPost('/api/actions/node-profile', payload);
-    if (btn) btn.disabled = false;
-    if (!res.ok) {
-      showToast(`Model update failed: ${formatErrorReply(res)}`);
-      return;
-    }
-    showToast(`Local AI model set to ${ai_model}`);
-    await refreshDeck();
+    return runAction(btn, async () => {
+      const ai_model = $('node-profile-model')?.value.trim() || '';
+      const ai_provider = $('node-profile-provider')?.value.trim() || '';
+      const adapter = $('node-profile-adapter')?.value.trim() || '';
+      if (!ai_model) {
+        showToast('Enter an AI model name');
+        return;
+      }
+      const payload = { ai_model };
+      if (ai_provider) payload.ai_provider = ai_provider;
+      if (adapter) payload.adapter = adapter;
+      const res = await apiPost('/api/actions/node-profile', payload);
+      if (!res.ok) {
+        showToast(`Model update failed: ${formatErrorReply(res)}`);
+        return;
+      }
+      showToast(`Local AI model set to ${ai_model}`);
+      await refreshDeck();
+    });
   });
 
   for (const btn of document.querySelectorAll('[data-tunnel-provider]')) {
@@ -2869,38 +2978,38 @@
 
   onAction('auth-export-copy-btn', () => copyTextWithFallback($('auth-export-output').value, tr('peerpact-auth card', 'thẻ peerpact-auth'), true));
 
-  $('auth-import-form')?.addEventListener('submit', async (ev) => {
+  $('auth-import-form')?.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const content = $('auth-import-input')?.value.trim() || '';
-    if (!content) {
-      showToast('Paste a peerpact-auth card first');
-      return;
-    }
-    const role = normalizeAuthRole($('auth-import-role')?.value);
-    const accept_pair = Boolean($('auth-import-accept')?.checked);
     const btn = $('auth-import-btn');
-    if (btn) btn.disabled = true;
-    const res = await apiPost('/api/actions/auth-import', { content, role, accept_pair });
-    if (btn) btn.disabled = false;
-    if (!res.ok) {
-      showToast(`Connect failed: ${formatErrorReply(res)}`);
-      return;
-    }
-    const data = unwrapDeck(res.body) || {};
-    const resultEl = $('auth-import-result');
-    if (resultEl) {
-      resultEl.className = 'confirm-box';
-      const summary = [
-        `Connected peer ${data.display_name || data.peer_fp || 'unknown'} (${data.peer_fp || ''})`,
-        `role: ${data.role || role}`,
-        data.relay_url ? `relay: ${data.relay_url}` : '',
-        data.endpoint ? `endpoint: ${data.endpoint}` : '',
-        data.pair_queued ? 'pair handshake queued' : 'pinned',
-      ].filter(Boolean).join(' · ');
-      resultEl.textContent = summary;
-    }
-    showToast('Peer card imported and pinned');
-    await refreshDeck();
+    return runAction(btn, async () => {
+      const content = $('auth-import-input')?.value.trim() || '';
+      if (!content) {
+        showToast('Paste a peerpact-auth card first');
+        return;
+      }
+      const role = normalizeAuthRole($('auth-import-role')?.value);
+      const accept_pair = Boolean($('auth-import-accept')?.checked);
+      const res = await apiPost('/api/actions/auth-import', { content, role, accept_pair });
+      if (!res.ok) {
+        showToast(`Connect failed: ${formatErrorReply(res)}`);
+        return;
+      }
+      const data = unwrapDeck(res.body) || {};
+      const resultEl = $('auth-import-result');
+      if (resultEl) {
+        resultEl.className = 'confirm-box';
+        const summary = [
+          `Connected peer ${data.display_name || data.peer_fp || 'unknown'} (${data.peer_fp || ''})`,
+          `role: ${data.role || role}`,
+          data.relay_url ? `relay: ${data.relay_url}` : '',
+          data.endpoint ? `endpoint: ${data.endpoint}` : '',
+          data.pair_queued ? 'pair handshake queued' : 'pinned',
+        ].filter(Boolean).join(' · ');
+        resultEl.textContent = summary;
+      }
+      showToast('Peer card imported and pinned');
+      await refreshDeck();
+    });
   });
 
   $('ver-check-btn')?.addEventListener('click', () => {
@@ -2935,11 +3044,11 @@
     if ($('update-mode-incremental')) $('update-mode-incremental').checked = false;
   });
 
-  $('update-apply-form')?.addEventListener('submit', async (ev) => {
+  $('update-apply-form')?.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const mode = $('update-mode-clean')?.checked ? 'clean' : 'incremental';
     const dry_run = Boolean($('update-dry-run')?.checked);
-    await applyPluginUpdateRequest(mode, dry_run);
+    return runAction($('update-apply-btn'), () => applyPluginUpdateRequest(mode, dry_run));
   });
 
   function schedulePoll() {

@@ -3,31 +3,29 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SidecarApp, Response } from 'sidecar_sdk';
 import { createNodeClient } from './lib/node_client.mjs';
 import { createPeerUiHandler } from './lib/handler.mjs';
 
-function toSdkResponse(reply) {
+function toSdkResponse(reply, ResponseType) {
   const body = typeof reply.body === 'string'
     ? reply.body
     : JSON.stringify(reply.body ?? {});
-  return new Response(body, {
+  return new ResponseType(body, {
     contentType: reply.contentType || 'application/json; charset=utf-8',
     status: reply.status || 200,
     headers: reply.headers,
   });
 }
 
-export function startPeerUiSidecar(options = {}) {
-  const app = new SidecarApp();
-  const nodeClient = createNodeClient(options);
-  const handler = createPeerUiHandler({ nodeClient, env: options.env });
-
-  app.page('/', () => toSdkResponse(handler.readAsset('/')));
-  app.page('/index.html', () => toSdkResponse(handler.readAsset('/index.html')));
-  app.page('/hive.js', () => toSdkResponse(handler.readAsset('/hive.js')));
-  app.page('/app.js', () => toSdkResponse(handler.readAsset('/app.js')));
-  app.page('/styles.css', () => toSdkResponse(handler.readAsset('/styles.css')));
+/** Register the complete public route manifest on an SDK-compatible app. */
+export function registerPeerUiRoutes(app, handler, ResponseType) {
+  const respond = (reply) => toSdkResponse(reply, ResponseType);
+  app.page('/', () => respond(handler.readAsset('/')));
+  app.page('/index.html', () => respond(handler.readAsset('/index.html')));
+  app.page('/hive.js', () => respond(handler.readAsset('/hive.js')));
+  app.page('/preload.js', () => respond(handler.readAsset('/preload.js')));
+  app.page('/app.js', () => respond(handler.readAsset('/app.js')));
+  app.page('/styles.css', () => respond(handler.readAsset('/styles.css')));
 
   for (const apiPath of [
     '/api/state',
@@ -48,7 +46,7 @@ export function startPeerUiSidecar(options = {}) {
   ]) {
     app.api(
       apiPath,
-      async (data) => toSdkResponse(await handler.handleApi('GET', apiPath, data, data)),
+      async (data) => respond(await handler.handleApi('GET', apiPath, data, data)),
       'GET',
     );
   }
@@ -82,12 +80,20 @@ export function startPeerUiSidecar(options = {}) {
   ]) {
     app.api(
       apiPath,
-      async (data) => toSdkResponse(await handler.handleApi('POST', apiPath, data)),
+      async (data) => respond(await handler.handleApi('POST', apiPath, data)),
       'POST',
     );
   }
+}
 
-  return app.run().then((server) => ({ app, server, nodeClient, handler }));
+export async function startPeerUiSidecar(options = {}) {
+  const sdk = options.sdk ?? await import('sidecar_sdk');
+  const app = options.app ?? new sdk.SidecarApp();
+  const nodeClient = options.nodeClient ?? createNodeClient(options);
+  const handler = options.handler ?? createPeerUiHandler({ nodeClient, env: options.env });
+  registerPeerUiRoutes(app, handler, sdk.Response);
+  const server = await app.run();
+  return { app, server, nodeClient, handler };
 }
 
 // Keep this entrypoint check inline so the sidecar bundles independently.

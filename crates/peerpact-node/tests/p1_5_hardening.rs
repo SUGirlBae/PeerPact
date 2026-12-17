@@ -449,7 +449,7 @@ async fn p1_5_loopback_control_token_enforces_auth_with_zero_db_mutation() {
             "empty Bearer mutated state on {method} {uri}"
         );
 
-        // 3. Wrong token -> 403.
+        // 3. Wrong token -> 401.
         let mut builder_wrong = Request::builder()
             .method(*method)
             .uri(*uri)
@@ -465,7 +465,7 @@ async fn p1_5_loopback_control_token_enforces_auth_with_zero_db_mutation() {
             .unwrap();
         assert_eq!(
             resp_wrong.status(),
-            StatusCode::FORBIDDEN,
+            StatusCode::UNAUTHORIZED,
             "wrong token on {method} {uri}"
         );
         assert_eq!(

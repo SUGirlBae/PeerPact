@@ -13,9 +13,13 @@
 //! temporary `git worktree` so a dirty working tree or current `HEAD` is never
 //! clobbered.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use peerpact_proto::{ErrorCode, ProtoError, MAX_CONTROL_FRAME_BYTES};
 use peerpact_store::AuditResult;
@@ -54,6 +58,33 @@ struct GitOutput {
     status_ok: bool,
     stdout: Vec<u8>,
     stderr: String,
+}
+
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_STDOUT_CAP: usize = 16 * 1024 * 1024;
+const GIT_STDERR_CAP: usize = 64 * 1024;
+const GIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy)]
+enum GitStream {
+    Stdout,
+    Stderr,
+}
+
+impl GitStream {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GitReadResult {
+    bytes: Vec<u8>,
+    total_bytes: usize,
+    truncated: bool,
 }
 
 /// Summary of the local Git repository at a workspace root.
@@ -299,8 +330,146 @@ pub struct GitSyncResult {
     pub applied: Option<GitSyncApplyResult>,
 }
 
+/// Read one Git output stream without ever retaining more than `cap` bytes.
+fn read_git_stream<R: Read>(mut reader: R, cap: usize) -> std::io::Result<GitReadResult> {
+    let mut bytes = Vec::with_capacity(cap.min(8192));
+    let mut total_bytes = 0usize;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let count = reader.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(count);
+        let remaining = cap.saturating_sub(bytes.len());
+        let retained = count.min(remaining);
+        bytes.extend_from_slice(&chunk[..retained]);
+        if retained < count {
+            return Ok(GitReadResult {
+                bytes,
+                total_bytes,
+                truncated: true,
+            });
+        }
+    }
+    Ok(GitReadResult {
+        bytes,
+        total_bytes,
+        truncated: false,
+    })
+}
+
+fn spawn_git_reader<R: Read + Send + 'static>(
+    stream: GitStream,
+    reader: R,
+    cap: usize,
+    sender: mpsc::Sender<(GitStream, std::io::Result<GitReadResult>)>,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name(format!("peerpact-git-{}", stream.label()))
+        .spawn(move || {
+            let result = read_git_stream(reader, cap);
+            if sender.send((stream, result)).is_err() {
+                // The coordinator already terminated the process and dropped the receiver.
+                tracing::debug!("git output reader completed after receiver shutdown");
+            }
+        })
+}
+
+/// Kill the Git process tree/group, then reap the direct child when termination succeeds.
+fn kill_and_reap(child: &mut Child) -> Result<(), String> {
+    match child.try_wait() {
+        Ok(Some(_)) => {
+            return child
+                .wait()
+                .map(|_| ())
+                .map_err(|err| format!("wait failed after observed exit: {err}"));
+        }
+        Ok(None) => {}
+        Err(err) => return Err(format!("failed to recheck git before termination: {err}")),
+    }
+
+    #[cfg(windows)]
+    let tree_result = Command::new("taskkill")
+        .args(["/F", "/T", "/PID"])
+        .arg(child.id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success());
+    #[cfg(unix)]
+    let tree_result = Command::new("kill")
+        .arg("-KILL")
+        .arg(format!("-{}", child.id()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success());
+    #[cfg(not(any(windows, unix)))]
+    let tree_result: std::io::Result<bool> = Ok(false);
+
+    let mut errors = Vec::new();
+    let termination_signalled = match tree_result {
+        Ok(true) => true,
+        Ok(false) => {
+            errors.push("process-tree terminator exited unsuccessfully".to_owned());
+            false
+        }
+        Err(err) => {
+            errors.push(format!("process-tree terminator failed: {err}"));
+            false
+        }
+    };
+    let direct_signalled = if termination_signalled {
+        false
+    } else {
+        match child.kill() {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => true,
+            Err(err) => {
+                errors.push(format!("direct child kill failed: {err}"));
+                false
+            }
+        }
+    };
+    if termination_signalled || direct_signalled {
+        if let Err(err) = child.wait() {
+            errors.push(format!("wait failed: {err}"));
+        }
+    } else {
+        errors.push("child was not reaped because every termination attempt failed".to_owned());
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn git_process_error(message: impl Into<String>) -> ProtoError {
+    ProtoError::new(ErrorCode::PathConflict, message.into())
+}
+
 /// Run `git` non-interactively in `dir` with explicit arguments (`shell = false`).
 fn run_git(dir: &Path, args: &[&str]) -> Result<GitOutput, ProtoError> {
+    run_git_bounded(
+        dir,
+        args,
+        GIT_COMMAND_TIMEOUT,
+        GIT_STDOUT_CAP,
+        GIT_STDERR_CAP,
+    )
+}
+
+fn run_git_bounded(
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> Result<GitOutput, ProtoError> {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
         .stdin(Stdio::null())
@@ -314,16 +483,168 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<GitOutput, ProtoError> {
     for arg in args {
         cmd.arg(arg);
     }
-    let output = cmd.output().map_err(|err| {
-        ProtoError::new(
-            ErrorCode::PathConflict,
-            format!("failed to invoke git: {err}"),
-        )
-    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| git_process_error(format!("failed to invoke git: {err}")))?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let cleanup = match kill_and_reap(&mut child) {
+                Ok(()) => "cleanup succeeded".to_owned(),
+                Err(err) => err,
+            };
+            return Err(git_process_error(format!(
+                "failed to capture git stdout; {cleanup}"
+            )));
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(stderr) => stderr,
+        None => {
+            let cleanup = match kill_and_reap(&mut child) {
+                Ok(()) => "cleanup succeeded".to_owned(),
+                Err(err) => err,
+            };
+            return Err(git_process_error(format!(
+                "failed to capture git stderr; {cleanup}"
+            )));
+        }
+    };
+
+    let (sender, receiver) = mpsc::channel();
+    let stdout_reader =
+        match spawn_git_reader(GitStream::Stdout, stdout, stdout_cap, sender.clone()) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let cleanup = match kill_and_reap(&mut child) {
+                    Ok(()) => "cleanup succeeded".to_owned(),
+                    Err(cleanup_err) => cleanup_err,
+                };
+                return Err(git_process_error(format!(
+                    "failed to start git stdout reader: {err}; {cleanup}"
+                )));
+            }
+        };
+    let stderr_reader =
+        match spawn_git_reader(GitStream::Stderr, stderr, stderr_cap, sender.clone()) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let cleanup = match kill_and_reap(&mut child) {
+                    Ok(()) => "cleanup succeeded".to_owned(),
+                    Err(cleanup_err) => cleanup_err,
+                };
+                // Never join a pipe reader while a failed tree cleanup could leave it blocked.
+                drop(stdout_reader);
+                return Err(git_process_error(format!(
+                    "failed to start git stderr reader: {err}; {cleanup}"
+                )));
+            }
+        };
+    drop(sender);
+
+    let deadline = Instant::now() + timeout;
+    let mut exit_status = None;
+    let mut stdout_result = None;
+    let mut stderr_result = None;
+    let mut terminal_error = None;
+    let mut readers_disconnected = false;
+
+    loop {
+        if terminal_error.is_none() && Instant::now() >= deadline {
+            terminal_error = Some(format!(
+                "git exceeded {:.3}s deadline; process killed",
+                timeout.as_secs_f64()
+            ));
+        }
+        if terminal_error.is_none() && exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exit_status = Some(status),
+                Ok(None) => {}
+                Err(err) => terminal_error = Some(format!("failed to poll git process: {err}")),
+            }
+        }
+        if terminal_error.is_some()
+            || (exit_status.is_some() && stdout_result.is_some() && stderr_result.is_some())
+        {
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let poll = GIT_POLL_INTERVAL.min(remaining);
+        if readers_disconnected {
+            thread::sleep(poll);
+            continue;
+        }
+        match receiver.recv_timeout(poll) {
+            Ok((stream, Ok(result))) => {
+                if result.truncated {
+                    terminal_error = Some(format!(
+                        "git {} exceeded output cap (truncated=true, retained={}, observed={}); process killed",
+                        stream.label(),
+                        result.bytes.len(),
+                        result.total_bytes
+                    ));
+                }
+                match stream {
+                    GitStream::Stdout => stdout_result = Some(result),
+                    GitStream::Stderr => stderr_result = Some(result),
+                }
+            }
+            Ok((stream, Err(err))) => {
+                terminal_error = Some(format!("failed reading git {}: {err}", stream.label()));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                readers_disconnected = true;
+                if stdout_result.is_none() || stderr_result.is_none() {
+                    terminal_error =
+                        Some("git output reader disconnected without a result".to_owned());
+                }
+            }
+        }
+    }
+
+    if terminal_error.is_some() {
+        if let Err(cleanup) = kill_and_reap(&mut child) {
+            if let Some(prior) = terminal_error.take() {
+                terminal_error = Some(format!("{prior}; {cleanup}"));
+            } else {
+                terminal_error = Some(cleanup);
+            }
+        }
+    }
+    if terminal_error.is_none() {
+        if stdout_reader.join().is_err() {
+            terminal_error = Some("git stdout reader panicked".to_owned());
+        }
+        if stderr_reader.join().is_err() && terminal_error.is_none() {
+            terminal_error = Some("git stderr reader panicked".to_owned());
+        }
+    } else {
+        // Process-tree/group termination closes ordinary descendants' inherited pipes.
+        // Detaching the handles is the fail-safe for an escaped descendant or failed
+        // terminator: the deadline path must never block forever in JoinHandle::join.
+        drop(stdout_reader);
+        drop(stderr_reader);
+    }
+    if let Some(error) = terminal_error {
+        return Err(git_process_error(error));
+    }
+
+    let status = exit_status.ok_or_else(|| git_process_error("git exited without a status"))?;
+    let stdout = stdout_result
+        .ok_or_else(|| git_process_error("git stdout reader returned no output metadata"))?;
+    let stderr = stderr_result
+        .ok_or_else(|| git_process_error("git stderr reader returned no output metadata"))?;
     Ok(GitOutput {
-        status_ok: output.status.success(),
-        stdout: output.stdout,
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        status_ok: status.success(),
+        stdout: stdout.bytes,
+        stderr: String::from_utf8_lossy(&stderr.bytes).trim().to_owned(),
     })
 }
 
@@ -431,17 +752,56 @@ fn validate_rev_expr(rev: &str) -> Result<(), ProtoError> {
     Ok(())
 }
 
-/// Ensure `root` is an existing directory and inside a Git working tree.
-fn ensure_git_repo(root: &Path) -> Result<(), ProtoError> {
+/// Ensure `root` is an existing directory and the canonical Git working-tree root.
+fn canonical_workspace_git_root(root: &Path) -> Result<Option<PathBuf>, ProtoError> {
     if !root.is_dir() {
         return Err(ProtoError::new(
             ErrorCode::PathEscape,
             format!("workspace root {} is not a directory", root.display()),
         ));
     }
-    let probe = run_git(root, &["rev-parse", "--is-inside-work-tree"])?;
-    let inside = String::from_utf8_lossy(&probe.stdout).trim() == "true";
-    if !probe.status_ok || !inside {
+    let bound_root = root.canonicalize().map_err(|err| {
+        ProtoError::new(
+            ErrorCode::PathEscape,
+            format!(
+                "cannot canonicalize workspace root {}: {err}",
+                root.display()
+            ),
+        )
+    })?;
+    let probe = run_git(root, &["rev-parse", "--show-toplevel"])?;
+    if !probe.status_ok {
+        return Ok(None);
+    }
+    let top = std::str::from_utf8(&probe.stdout)
+        .map_err(|_| git_process_error("git rev-parse --show-toplevel returned non-UTF-8 output"))?
+        .trim();
+    if top.is_empty() {
+        return Err(git_process_error(
+            "git rev-parse --show-toplevel returned an empty path",
+        ));
+    }
+    let git_root = Path::new(top).canonicalize().map_err(|err| {
+        ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("cannot canonicalize Git top-level {top}: {err}"),
+        )
+    })?;
+    if git_root != bound_root {
+        return Err(ProtoError::new(
+            ErrorCode::PathEscape,
+            format!(
+                "bound workspace {} does not match Git top-level {}",
+                bound_root.display(),
+                git_root.display()
+            ),
+        ));
+    }
+    Ok(Some(bound_root))
+}
+
+fn ensure_git_repo(root: &Path) -> Result<(), ProtoError> {
+    if canonical_workspace_git_root(root)?.is_none() {
         return Err(ProtoError::new(
             ErrorCode::PathConflict,
             format!("{} is not a git repository", root.display()),
@@ -485,15 +845,7 @@ fn check_commit_path(
 /// [`ErrorCode::PathConflict`] when `git` cannot be executed or returns invalid
 /// status output.
 pub fn git_status(root: &Path) -> Result<GitStatus, ProtoError> {
-    if !root.is_dir() {
-        return Err(ProtoError::new(
-            ErrorCode::PathEscape,
-            format!("workspace root {} is not a directory", root.display()),
-        ));
-    }
-    let probe = run_git(root, &["rev-parse", "--is-inside-work-tree"])?;
-    let inside = String::from_utf8_lossy(&probe.stdout).trim() == "true";
-    if !probe.status_ok || !inside {
+    if canonical_workspace_git_root(root)?.is_none() {
         return Ok(GitStatus {
             is_repo: false,
             branch: None,
@@ -1084,16 +1436,7 @@ async fn git_sync_push(
         }
         Some(String::from_utf8_lossy(&base_out.stdout).trim().to_owned())
     } else {
-        let upstream = run_git(&root, &["rev-parse", "--verify", "@{u}"]);
-        if let Ok(up) = upstream {
-            if up.status_ok {
-                Some(String::from_utf8_lossy(&up.stdout).trim().to_owned())
-            } else {
-                parent_oid(&root, &head_commit)
-            }
-        } else {
-            parent_oid(&root, &head_commit)
-        }
+        upstream_merge_base(&root, head_target, &head_commit)?
     };
 
     let range = match base_commit.as_deref() {
@@ -1218,6 +1561,40 @@ async fn git_sync_push(
         staged_patches: Vec::new(),
         applied: None,
     })
+}
+
+fn upstream_merge_base(
+    root: &Path,
+    target: &str,
+    head_commit: &str,
+) -> Result<Option<String>, ProtoError> {
+    let upstream_spec = format!("{target}@{{upstream}}");
+    let upstream = run_git(root, &["rev-parse", "--verify", &upstream_spec])?;
+    if !upstream.status_ok {
+        return Ok(parent_oid(root, head_commit));
+    }
+    let upstream_oid = String::from_utf8_lossy(&upstream.stdout).trim().to_owned();
+    if upstream_oid.is_empty() {
+        return Err(git_process_error(format!(
+            "git resolved {upstream_spec} to an empty commit"
+        )));
+    }
+    let merge_base = run_git(root, &["merge-base", head_commit, &upstream_oid])?;
+    if !merge_base.status_ok {
+        return Err(git_process_error(format!(
+            "git merge-base {head_commit} {upstream_oid} failed: {}",
+            merge_base.stderr
+        )));
+    }
+    let base = String::from_utf8_lossy(&merge_base.stdout)
+        .trim()
+        .to_owned();
+    if base.is_empty() {
+        return Err(git_process_error(format!(
+            "git merge-base returned no common ancestor for {head_commit} and {upstream_oid}"
+        )));
+    }
+    Ok(Some(base))
 }
 
 fn parent_oid(root: &Path, commit: &str) -> Option<String> {
@@ -1558,7 +1935,86 @@ impl TempWorktreeHolder {
 
 impl Drop for TempWorktreeHolder {
     fn drop(&mut self) {
-        let _removed = std::fs::remove_dir_all(&self.0);
+        if let Err(err) = std::fs::remove_dir_all(&self.0) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %err, "peerpact temporary directory cleanup failed");
+            }
+        }
+    }
+}
+
+struct TempWorktreeRegistration {
+    root: PathBuf,
+    path: String,
+    branch: String,
+    delete_branch: bool,
+    active: bool,
+}
+
+impl TempWorktreeRegistration {
+    fn new(root: &Path, path: &str, branch: &str, delete_branch: bool) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            path: path.to_owned(),
+            branch: branch.to_owned(),
+            delete_branch,
+            active: true,
+        }
+    }
+
+    fn finish(mut self, preserve_branch: bool) -> Result<(), ProtoError> {
+        if preserve_branch {
+            self.delete_branch = false;
+        }
+        self.cleanup()
+    }
+
+    fn cleanup(&mut self) -> Result<(), ProtoError> {
+        if !self.active {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        match run_git(&self.root, &["worktree", "remove", "--force", &self.path]) {
+            Ok(out) if !out.status_ok => {
+                errors.push(format!("temporary worktree removal failed: {}", out.stderr))
+            }
+            Err(err) => errors.push(format!("temporary worktree removal failed: {err}")),
+            Ok(_) => {}
+        }
+        match run_git(&self.root, &["worktree", "prune"]) {
+            Ok(out) if !out.status_ok => {
+                errors.push(format!("temporary worktree prune failed: {}", out.stderr));
+            }
+            Err(err) => errors.push(format!("temporary worktree prune failed: {err}")),
+            Ok(_) => {}
+        }
+        if self.delete_branch {
+            match run_git(&self.root, &["branch", "-D", &self.branch]) {
+                Ok(out) if !out.status_ok => errors.push(format!(
+                    "temporary branch cleanup failed for '{}': {}",
+                    self.branch, out.stderr
+                )),
+                Err(err) => errors.push(format!(
+                    "temporary branch cleanup failed for '{}': {err}",
+                    self.branch
+                )),
+                Ok(_) => {}
+            }
+        }
+        if errors.is_empty() {
+            self.active = false;
+            Ok(())
+        } else {
+            Err(git_process_error(errors.join("; ")))
+        }
+    }
+}
+
+impl Drop for TempWorktreeRegistration {
+    fn drop(&mut self) {
+        if let Err(err) = self.cleanup() {
+            tracing::warn!(error = %err, "peerpact temporary Git cleanup failed");
+        }
     }
 }
 
@@ -1627,7 +2083,31 @@ fn apply_in_temp_worktree(
     };
 
     if !add_out.status_ok {
-        let _prune = run_git(root, &["worktree", "prune"]);
+        let mut cleanup_errors = Vec::new();
+        match run_git(root, &["worktree", "prune"]) {
+            Ok(prune) if !prune.status_ok => {
+                cleanup_errors.push(format!("worktree prune failed: {}", prune.stderr));
+            }
+            Err(err) => cleanup_errors.push(format!("worktree prune failed: {err}")),
+            Ok(_) => {}
+        }
+        if !branch_exists {
+            match run_git(root, &["branch", "-D", peer_branch]) {
+                Ok(delete) if !delete.status_ok => cleanup_errors.push(format!(
+                    "temporary branch cleanup failed: {}",
+                    delete.stderr
+                )),
+                Err(err) => cleanup_errors.push(format!("temporary branch cleanup failed: {err}")),
+                Ok(_) => {}
+            }
+        }
+        if !cleanup_errors.is_empty() {
+            return Err(git_process_error(format!(
+                "could not create isolated worktree: {}; {}",
+                add_out.stderr,
+                cleanup_errors.join("; ")
+            )));
+        }
         return Ok(WorktreeOutcome {
             applied: false,
             conflict: Some(format!(
@@ -1637,7 +2117,8 @@ fn apply_in_temp_worktree(
         });
     }
 
-    let am_out = run_git(
+    let registration = TempWorktreeRegistration::new(root, wt_str, peer_branch, !branch_exists);
+    let am_result = run_git(
         &wt_path,
         &[
             "-c",
@@ -1647,31 +2128,49 @@ fn apply_in_temp_worktree(
             "am",
             patch_str,
         ],
-    )?;
+    );
 
-    let outcome = if am_out.status_ok {
-        WorktreeOutcome {
+    let mut operation_error = None;
+    let outcome = match am_result {
+        Ok(am_out) if am_out.status_ok => WorktreeOutcome {
             applied: true,
             conflict: None,
-        }
-    } else {
-        let _abort = run_git(&wt_path, &["am", "--abort"]);
-        WorktreeOutcome {
-            applied: false,
-            conflict: Some(format!(
+        },
+        Ok(am_out) => {
+            let mut conflict = format!(
                 "patch did not apply cleanly to {peer_branch}; staged in .peerpact/git-inbox/: {}",
                 am_out.stderr
-            )),
+            );
+            match run_git(&wt_path, &["am", "--abort"]) {
+                Ok(abort) if !abort.status_ok => {
+                    conflict.push_str(&format!("; git am --abort failed: {}", abort.stderr));
+                }
+                Err(err) => conflict.push_str(&format!("; git am --abort failed: {err}")),
+                Ok(_) => {}
+            }
+            WorktreeOutcome {
+                applied: false,
+                conflict: Some(conflict),
+            }
+        }
+        Err(err) => {
+            operation_error = Some(err);
+            WorktreeOutcome {
+                applied: false,
+                conflict: None,
+            }
         }
     };
 
-    let _remove = run_git(root, &["worktree", "remove", "--force", wt_str]);
-    let _prune = run_git(root, &["worktree", "prune"]);
-    if !outcome.applied && !branch_exists {
-        let _del = run_git(root, &["branch", "-D", peer_branch]);
+    let cleanup = registration.finish(outcome.applied);
+    match (operation_error, cleanup) {
+        (Some(err), Ok(())) => Err(err),
+        (Some(err), Err(cleanup_err)) => Err(git_process_error(format!(
+            "{err}; temporary Git cleanup also failed: {cleanup_err}"
+        ))),
+        (None, Err(err)) => Err(err),
+        (None, Ok(())) => Ok(outcome),
     }
-
-    Ok(outcome)
 }
 
 /// Validate every path and file mode referenced in a unified diff / `format-patch` payload.
@@ -2262,6 +2761,56 @@ pub fn git_harness_create_worktree(
     })
 }
 
+fn path_is_inside_registered_worktree(path: &str, worktree: &str) -> bool {
+    path == worktree
+        || path
+            .strip_prefix(worktree)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Parse `git status --porcelain=v1 -uall -z` without collapsing untracked directories.
+fn porcelain_v1_dirty(raw: &[u8], excluded_worktree: Option<&str>) -> Result<bool, ProtoError> {
+    let mut records = raw.split(|byte| *byte == 0);
+    let mut dirty = false;
+    while let Some(record) = records.next() {
+        if record.is_empty() {
+            continue;
+        }
+        if record.len() < 4 || record[2] != b' ' {
+            return Err(git_process_error(
+                "git status returned a malformed porcelain=v1 record",
+            ));
+        }
+        let xy = std::str::from_utf8(&record[..2])
+            .map_err(|_| git_process_error("git status returned a non-UTF-8 status code"))?;
+        let path = std::str::from_utf8(&record[3..])
+            .map_err(|_| git_process_error("git status returned a non-UTF-8 path"))?;
+        if path.is_empty() {
+            return Err(git_process_error(
+                "git status returned an empty porcelain=v1 path",
+            ));
+        }
+        let rename = xy.contains('R') || xy.contains('C');
+        if rename {
+            let original = records.next().ok_or_else(|| {
+                git_process_error("git status omitted the original path for a rename/copy")
+            })?;
+            if original.is_empty() {
+                return Err(git_process_error(
+                    "git status returned an empty original rename/copy path",
+                ));
+            }
+        }
+        let excluded = excluded_worktree.is_some_and(|worktree| {
+            xy == "??" && path_is_inside_registered_worktree(path, worktree)
+        });
+        if !excluded {
+            dirty = true;
+        }
+    }
+    Ok(dirty)
+}
+
 /// Review or integrate a registered isolated Git worktree back into `root` (`shell = false`).
 ///
 /// # Errors
@@ -2324,40 +2873,47 @@ pub fn git_harness_review_or_integrate(
             )
         })?;
 
-    let dest_status = run_git(root, &["status", "--porcelain"])?;
-    let wt_top = norm_rel.split('/').next().unwrap_or(&norm_rel);
-    let dest_dirty = String::from_utf8_lossy(&dest_status.stdout)
-        .lines()
-        .any(|line| {
-            let trimmed = line.trim_end();
-            if trimmed.is_empty() {
-                return false;
-            }
-            if let Some(untracked) = trimmed.strip_prefix("?? ") {
-                let clean = untracked.trim().trim_matches('"').trim_end_matches('/');
-                if clean == norm_rel
-                    || clean == wt_top
-                    || norm_rel.starts_with(&format!("{clean}/"))
-                {
-                    return false;
-                }
-            }
-            true
-        });
-    let wt_status = run_git(&abs_path, &["status", "--porcelain"])?;
-    let wt_dirty = !String::from_utf8_lossy(&wt_status.stdout).trim().is_empty();
+    let dest_status = run_git(root, &["status", "--porcelain=v1", "-uall", "-z"])?;
+    if !dest_status.status_ok {
+        return Err(git_process_error(format!(
+            "destination git status failed: {}",
+            dest_status.stderr
+        )));
+    }
+    let dest_dirty = porcelain_v1_dirty(&dest_status.stdout, Some(&norm_rel))?;
+
+    let wt_status = run_git(&abs_path, &["status", "--porcelain=v1", "-uall", "-z"])?;
+    if !wt_status.status_ok {
+        return Err(git_process_error(format!(
+            "isolated worktree git status failed: {}",
+            wt_status.stderr
+        )));
+    }
+    let wt_dirty = porcelain_v1_dirty(&wt_status.stdout, None)?;
 
     let range = format!("HEAD..{head}");
     let ahead_out = run_git(root, &["rev-list", "--count", &range])?;
-    let ahead_commits: usize = if ahead_out.status_ok {
-        String::from_utf8_lossy(&ahead_out.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    if !ahead_out.status_ok {
+        return Err(git_process_error(format!(
+            "git rev-list --count {range} failed: {}",
+            ahead_out.stderr
+        )));
+    }
+    let ahead_text = std::str::from_utf8(&ahead_out.stdout)
+        .map_err(|_| git_process_error("git rev-list returned non-UTF-8 output"))?
+        .trim();
+    let ahead_commits = ahead_text.parse::<usize>().map_err(|err| {
+        git_process_error(format!(
+            "git rev-list returned invalid count '{ahead_text}': {err}"
+        ))
+    })?;
     let diff_out = run_git(root, &["diff", "--no-ext-diff", "HEAD", &head])?;
+    if !diff_out.status_ok {
+        return Err(git_process_error(format!(
+            "git diff HEAD {head} failed: {}",
+            diff_out.stderr
+        )));
+    }
     let raw_diff = String::from_utf8_lossy(&diff_out.stdout);
     let (diff, truncated) = truncate_utf8(&raw_diff, DEFAULT_DIFF_MAX_BYTES);
     let diff_text = if truncated {
@@ -2365,18 +2921,19 @@ pub fn git_harness_review_or_integrate(
     } else {
         diff
     };
-    let can_integrate = !dest_dirty && !wt_dirty && (ahead_commits > 0 || !diff_text.is_empty());
+    let can_integrate = !dest_dirty && !wt_dirty && ahead_commits > 0;
+
+    let mut notes = Vec::new();
+    notes.push(format!("{ahead_commits} commit(s) ahead of HEAD"));
+    if wt_dirty {
+        notes.push("worktree has uncommitted changes".to_owned());
+    }
+    if dest_dirty {
+        notes.push("destination workspace has uncommitted changes".to_owned());
+    }
+    let summary = notes.join(" · ");
 
     if action_clean == "review" {
-        let mut notes = Vec::new();
-        notes.push(format!("{ahead_commits} commit(s) ahead of HEAD"));
-        if wt_dirty {
-            notes.push("worktree has uncommitted changes".to_owned());
-        }
-        if dest_dirty {
-            notes.push("destination workspace has uncommitted changes".to_owned());
-        }
-        let summary = notes.join(" · ");
         let message = if diff_text.is_empty() {
             summary.clone()
         } else {
@@ -2395,18 +2952,21 @@ pub fn git_harness_review_or_integrate(
         });
     }
 
-    if dest_dirty {
-        return Err(ProtoError::new(
-            ErrorCode::PathConflict,
-            "destination worktree is dirty; commit or stash changes before integration",
-        ));
+    if !can_integrate {
+        let message = format!("No integration performed: {summary}");
+        return Ok(GitHarnessIntegrateResult {
+            action: "integrate".to_owned(),
+            worktree_path: norm_rel,
+            branch: entry.branch,
+            head: Some(head),
+            can_integrate,
+            integrated: false,
+            diff: diff_text,
+            summary: message.clone(),
+            message,
+        });
     }
-    if wt_dirty {
-        return Err(ProtoError::new(
-            ErrorCode::PathConflict,
-            "isolated worktree has uncommitted changes; commit them before integration",
-        ));
-    }
+
     let strat = strategy
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2443,4 +3003,239 @@ pub fn git_harness_review_or_integrate(
         summary: message.clone(),
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    fn raw_git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .arg("-c")
+            .arg("credential.helper=")
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn init_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("temporary repository");
+        raw_git(repo.path(), &["init", "-b", "main"]);
+        raw_git(repo.path(), &["config", "user.name", "Git Core Test"]);
+        raw_git(
+            repo.path(),
+            &["config", "user.email", "git-core@example.local"],
+        );
+        std::fs::write(repo.path().join("README.md"), "initial\n").expect("write initial file");
+        raw_git(repo.path(), &["add", "README.md"]);
+        raw_git(repo.path(), &["commit", "-m", "initial"]);
+        repo
+    }
+
+    #[test]
+    fn workspace_subdirectory_is_rejected() {
+        let repo = init_repo();
+        let subdir = repo.path().join("nested");
+        std::fs::create_dir(&subdir).expect("create repository subdirectory");
+
+        let error =
+            git_status(&subdir).expect_err("repository subdirectory must not be a workspace");
+        assert_eq!(error.code, ErrorCode::PathEscape);
+    }
+
+    #[test]
+    fn integrate_same_head_is_an_explicit_noop() {
+        let repo = init_repo();
+        git_harness_create_worktree(repo.path(), "wt-noop", Some("peer/noop"), None)
+            .expect("create same-head worktree");
+
+        let result = git_harness_review_or_integrate(
+            repo.path(),
+            "integrate",
+            "wt-noop",
+            Some("peer/noop"),
+            None,
+        )
+        .expect("same-head integration should be a no-op");
+
+        assert!(!result.can_integrate);
+        assert!(!result.integrated);
+        assert!(result.message.contains("No integration performed"));
+    }
+
+    #[test]
+    fn ancestor_worktree_is_not_reported_as_integrated() {
+        let repo = init_repo();
+        git_harness_create_worktree(repo.path(), "wt-ancestor", Some("peer/ancestor"), None)
+            .expect("create ancestor worktree");
+        std::fs::write(repo.path().join("destination.txt"), "destination\n")
+            .expect("write destination commit");
+        raw_git(repo.path(), &["add", "destination.txt"]);
+        raw_git(repo.path(), &["commit", "-m", "advance destination"]);
+        let destination_head = raw_git(repo.path(), &["rev-parse", "HEAD"]);
+
+        let result = git_harness_review_or_integrate(
+            repo.path(),
+            "integrate",
+            "wt-ancestor",
+            Some("peer/ancestor"),
+            None,
+        )
+        .expect("ancestor integration should be a no-op");
+
+        assert!(!result.diff.is_empty());
+        assert!(!result.can_integrate);
+        assert!(!result.integrated);
+        assert_eq!(
+            raw_git(repo.path(), &["rev-parse", "HEAD"]),
+            destination_head
+        );
+    }
+
+    #[test]
+    fn harness_does_not_hide_unrelated_files_beside_worktree() {
+        let repo = init_repo();
+        let worktree =
+            git_harness_create_worktree(repo.path(), "harness/wt", Some("peer/dirty-check"), None)
+                .expect("create nested worktree");
+        let worktree_path = PathBuf::from(&worktree.abs_path);
+        std::fs::write(worktree_path.join("feature.txt"), "feature\n").expect("write feature");
+        raw_git(&worktree_path, &["add", "feature.txt"]);
+        raw_git(&worktree_path, &["commit", "-m", "feature"]);
+        std::fs::write(repo.path().join("harness/unrelated.txt"), "unrelated\n")
+            .expect("write unrelated destination file");
+
+        let review = git_harness_review_or_integrate(
+            repo.path(),
+            "review",
+            "harness/wt",
+            Some("peer/dirty-check"),
+            None,
+        )
+        .expect("review worktree");
+
+        assert!(!review.can_integrate);
+        assert!(review.summary.contains("destination workspace"));
+
+        let destination_head = raw_git(repo.path(), &["rev-parse", "HEAD"]);
+        let integrate = git_harness_review_or_integrate(
+            repo.path(),
+            "integrate",
+            "harness/wt",
+            Some("peer/dirty-check"),
+            None,
+        )
+        .expect("dirty integration should be a no-op");
+        assert!(!integrate.integrated);
+        assert!(integrate.message.contains("No integration performed"));
+        assert_eq!(
+            raw_git(repo.path(), &["rev-parse", "HEAD"]),
+            destination_head
+        );
+    }
+
+    #[test]
+    fn output_cap_preserves_truncation_metadata_and_fails_closed() {
+        let read = read_git_stream(&b"abcdef"[..], 4).expect("read capped stream");
+        assert_eq!(read.bytes, b"abcd");
+        assert_eq!(read.total_bytes, 6);
+        assert!(read.truncated);
+
+        let repo = init_repo();
+        let error = run_git_bounded(
+            repo.path(),
+            &["rev-parse", "HEAD"],
+            GIT_COMMAND_TIMEOUT,
+            4,
+            1024,
+        )
+        .expect_err("oversized stdout must terminate git");
+        assert!(error.to_string().contains("truncated=true"));
+        assert!(error.to_string().contains("process killed"));
+    }
+
+    #[test]
+    fn noncurrent_target_uses_its_upstream_merge_base() {
+        let repo = init_repo();
+        let base = raw_git(repo.path(), &["rev-parse", "HEAD"]);
+        raw_git(repo.path(), &["branch", "release"]);
+        std::fs::write(repo.path().join("main.txt"), "main\n").expect("write main change");
+        raw_git(repo.path(), &["add", "main.txt"]);
+        raw_git(repo.path(), &["commit", "-m", "main change"]);
+        raw_git(repo.path(), &["switch", "release"]);
+        std::fs::write(repo.path().join("release.txt"), "release\n").expect("write release change");
+        raw_git(repo.path(), &["add", "release.txt"]);
+        raw_git(repo.path(), &["commit", "-m", "release change"]);
+        let release = raw_git(repo.path(), &["rev-parse", "HEAD"]);
+        raw_git(
+            repo.path(),
+            &["branch", "--set-upstream-to=main", "release"],
+        );
+        raw_git(repo.path(), &["switch", "main"]);
+
+        let merge_base = upstream_merge_base(repo.path(), "release", &release)
+            .expect("resolve target-specific merge base")
+            .expect("common ancestor");
+        assert_eq!(merge_base, base);
+
+        raw_git(repo.path(), &["switch", "release"]);
+        let current_merge_base = upstream_merge_base(repo.path(), "HEAD", &release)
+            .expect("resolve current target merge base")
+            .expect("current common ancestor");
+        assert_eq!(current_merge_base, base);
+    }
+
+    #[test]
+    fn malformed_porcelain_status_is_an_error() {
+        let error = porcelain_v1_dirty(b"??\0", None)
+            .expect_err("malformed status must not be treated as clean");
+        assert!(error.to_string().contains("malformed porcelain=v1"));
+    }
+
+    #[test]
+    fn failed_patch_cleans_temporary_worktree_and_branch() {
+        let repo = init_repo();
+        let head = raw_git(repo.path(), &["rev-parse", "HEAD"]);
+        let patch_dir = tempfile::tempdir().expect("patch directory");
+        let patch = patch_dir.path().join("invalid.patch");
+        std::fs::write(&patch, "not a git patch\n").expect("write invalid patch");
+
+        let outcome = apply_in_temp_worktree(
+            repo.path(),
+            "peerpact/test-cleanup",
+            Some(&head),
+            &head,
+            &patch,
+        )
+        .expect("patch conflict should be reported");
+        assert!(!outcome.applied);
+        assert!(
+            !run_git(
+                repo.path(),
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    "refs/heads/peerpact/test-cleanup",
+                ],
+            )
+            .expect("probe temporary branch")
+            .status_ok
+        );
+        let worktrees = git_harness_list_worktrees(repo.path()).expect("list remaining worktrees");
+        assert_eq!(worktrees.len(), 1);
+        assert_eq!(worktrees[0].path, ".");
+    }
 }

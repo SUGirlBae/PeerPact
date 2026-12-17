@@ -441,7 +441,8 @@ test('drain_fails_open_on_a_non_200_reply', async () => {
 test('drain_fails_open_when_the_node_hangs_past_the_timeout', async () => {
   // Accepts the connection and never answers. The hook budget is 3 s, so the
   // child must give up on its own and still print `{}` with exit 0.
-  const server = await serve(() => {});
+  let seen = 0;
+  const server = await serve(() => { seen += 1; });
   const started = Date.now();
 
   try {
@@ -453,6 +454,8 @@ test('drain_fails_open_when_the_node_hangs_past_the_timeout', async () => {
     assert.equal(code, 0);
     assert.deepEqual(parseOne(stdout), {});
     assert.ok(Date.now() - started >= 2_500, 'the timeout must actually have elapsed');
+    assert.ok(Date.now() - started < 10_000, 'the 3s hook deadline must not grow toward the 20s process limit');
+    assert.ok(seen > 0, 'the hanging request must actually reach the node');
   } finally {
     await server.close();
   }

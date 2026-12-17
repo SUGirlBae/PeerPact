@@ -897,7 +897,7 @@ pub const TOOLS: [ToolSpec; 51] = [
             ToolArgSpec {
                 name: "timeout_ms",
                 json_type: "integer",
-                description: "Acknowledgement timeout in milliseconds (default 5000)",
+                description: "Acknowledgement timeout in milliseconds (default 5000, range 1..=60000)",
             },
         ],
     },
@@ -1049,11 +1049,7 @@ pub const TOOLS: [ToolSpec; 51] = [
         group: ToolGroup::Git,
         summary: "Local Git branch, ahead/behind, staged/unstaged/untracked paths",
         required: &[],
-        optional: &[ToolArgSpec {
-            name: "project_id",
-            json_type: "string",
-            description: "Optional project id",
-        }],
+        optional: &[],
     },
     ToolSpec {
         name: "peerpact_git_diff",
@@ -1286,13 +1282,23 @@ pub fn input_schema(spec: &ToolSpec) -> Value {
         );
     }
     for opt in spec.optional {
-        properties.insert(
-            opt.name.to_owned(),
-            json!({
-                "type": opt.json_type,
-                "description": opt.description,
-            }),
-        );
+        let mut schema = json!({
+            "type": opt.json_type,
+            "description": opt.description,
+        });
+        if opt.json_type == "array" {
+            schema["items"] = match opt.name {
+                "seqs" => json!({"type": "integer"}),
+                "markers" | "residual_risks" => json!({"type": ["string", "object"]}),
+                "attachments" | "findings" | "subtasks" => json!({"type": "object"}),
+                _ => json!({"type": "string"}),
+            };
+        }
+        if spec.name == "peerpact_probe" && opt.name == "timeout_ms" {
+            schema["minimum"] = json!(1);
+            schema["maximum"] = json!(60_000);
+        }
+        properties.insert(opt.name.to_owned(), schema);
     }
     // Every tool accepts an optional `args` object for tool-specific extras, so
     // the schema never has to lie about rejected keys.
@@ -1419,17 +1425,41 @@ mod tests {
         assert_eq!(probe["properties"]["to"]["type"], "string");
         assert_eq!(probe["properties"]["project_id"]["type"], "string");
         assert_eq!(probe["properties"]["timeout_ms"]["type"], "integer");
+        assert_eq!(probe["properties"]["timeout_ms"]["minimum"], 1);
+        assert_eq!(probe["properties"]["timeout_ms"]["maximum"], 60_000);
+
+        let git_status = input_schema(find("peerpact_git_status").expect("git status tool"));
+        assert!(git_status["properties"].get("project_id").is_none());
 
         let wf = find("peerpact_workflow_run").expect("peerpact_workflow_run");
         let schema = input_schema(wf);
         assert_eq!(schema["properties"]["mode"]["type"], "string");
         assert_eq!(schema["properties"]["peers"]["type"], "array");
+        assert_eq!(schema["properties"]["peers"]["items"]["type"], "string");
         assert_eq!(schema["properties"]["max_rounds"]["type"], "integer");
 
         let goal = find("peerpact_goal_create").expect("peerpact_goal_create");
         let goal_schema = input_schema(goal);
         assert_eq!(goal_schema["properties"]["dispatch"]["type"], "boolean");
         assert_eq!(goal_schema["properties"]["subtasks"]["type"], "array");
+        assert_eq!(
+            goal_schema["properties"]["subtasks"]["items"]["type"],
+            "object"
+        );
+
+        let board_read = input_schema(find("peerpact_board_read").expect("board read tool"));
+        assert_eq!(board_read["properties"]["seqs"]["items"]["type"], "integer");
+
+        let board_post = input_schema(find("peerpact_board_post").expect("board post tool"));
+        assert_eq!(
+            board_post["properties"]["markers"]["items"]["type"],
+            json!(["string", "object"])
+        );
+        let boost = input_schema(find("peerpact_boost_conclude").expect("boost conclude tool"));
+        assert_eq!(
+            boost["properties"]["residual_risks"]["items"]["type"],
+            json!(["string", "object"])
+        );
     }
 
     #[test]

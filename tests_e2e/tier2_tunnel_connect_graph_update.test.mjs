@@ -1,6 +1,6 @@
 // Tier 2 (Opaque-Box Acceptance & Boundary): R1–R5
 // - R1: Rebrand completeness audit (zero active ai-comm/ai_comm/aicomm traces)
-// - R2: External publishing via cloudflared tunnel & Tailscale + loopback ingress isolation
+// - R2: Local cloudflared/Tailscale process + API integration; fake providers do not prove Internet reachability
 // - R3: Swarm-like Graph tab, Node AI model profile sync & Graph/Deck snapshot extensions
 // - R4: Quick Connect (peerpact-auth) auto-tunnel injection, UI flow & two-node E2EE relay delivery
 // - R5: Version check, changelog viewer, update notification badge & incremental/clean plugin updates
@@ -412,23 +412,23 @@ test('tier2_r2_cloudflared_quick_and_named_lifecycle_and_token_redaction', async
     assert.equal(disableQuick.json.data.enabled, false);
     assert.equal(disableQuick.json.data.status, 'stopped');
 
-    if (process.platform !== 'win32') {
-      await waitFor(() => !isPidAlive(q.pid), {
-        timeoutMs: 5_000,
-        message: `Fake cloudflared PID ${q.pid} remained alive after /v1/tunnel/disable`,
-      });
-    }
+    await waitFor(() => !isPidAlive(q.pid), {
+      timeoutMs: 5_000,
+      message: `Fake cloudflared PID ${q.pid} remained alive after /v1/tunnel/disable`,
+    });
 
     // 2. Named mode validation: missing token and invalid static_url must be rejected.
     const missingTok = await node.httpJson('POST', '/v1/tunnel/enable', {
       body: { mode: 'named', static_url: 'https://relay.peerpact.test' },
     });
-    assert.equal(missingTok.status >= 400 || missingTok.json?.ok === false, true, missingTok.text);
+    assert.equal(missingTok.status, 400, missingTok.text);
+    assert.equal(missingTok.json?.ok, false, missingTok.text);
 
     const badStaticUrl = await node.httpJson('POST', '/v1/tunnel/enable', {
       body: { mode: 'named', static_url: 'http://insecure.peerpact.test', token: 'cf-tok-123' },
     });
-    assert.equal(badStaticUrl.status >= 400 || badStaticUrl.json?.ok === false, true, badStaticUrl.text);
+    assert.equal(badStaticUrl.status, 400, badStaticUrl.text);
+    assert.equal(badStaticUrl.json?.ok, false, badStaticUrl.text);
 
     // 3. Valid named mode: token passed via TUNNEL_TOKEN env, never argv, never leaked in API responses.
     const secretToken = 'cf-super-secret-tunnel-token-987654';
@@ -443,6 +443,7 @@ test('tier2_r2_cloudflared_quick_and_named_lifecycle_and_token_redaction', async
     assert.equal(n.provider, 'cloudflare');
     assert.equal(n.mode, 'named');
     assert.equal(n.status, 'active');
+    assert.ok(Number.isInteger(n.pid) && n.pid > 0, `Expected named cloudflared PID, got: ${namedRes.text}`);
     assert.equal(n.static_url, namedUrl);
     assert.equal(n.effective_url, namedUrl);
     assert.equal(n.has_token, true);
@@ -464,6 +465,7 @@ test('tier2_r2_cloudflared_quick_and_named_lifecycle_and_token_redaction', async
     const namedCall = calls.find((c) => c.argv.includes('run'));
     assert.ok(namedCall, `Expected cloudflared 'run' invocation, got: ${JSON.stringify(calls)}`);
     assert.equal(namedCall.hasTunnelTokenEnv, true, 'cloudflared named mode must receive TUNNEL_TOKEN env var');
+    assert.equal(namedCall.tunnelTokenLength, secretToken.length, 'cloudflared received a wrong-length TUNNEL_TOKEN');
     assert.equal(
       namedCall.argv.some((a) => a.includes(secretToken) || a === '--token'),
       false,
@@ -473,6 +475,10 @@ test('tier2_r2_cloudflared_quick_and_named_lifecycle_and_token_redaction', async
     const disableNamed = await node.httpJson('POST', '/v1/tunnel/disable', { body: {} });
     assert.equal(disableNamed.status, 200, disableNamed.text);
     assert.equal(disableNamed.json.data.status, 'stopped');
+    await waitFor(() => !isPidAlive(n.pid), {
+      timeoutMs: 5_000,
+      message: `Named fake cloudflared PID ${n.pid} remained alive after /v1/tunnel/disable`,
+    });
   } finally {
     if (node) {
       try {
@@ -576,7 +582,9 @@ test('tier2_r2_tailscale_check_funnel_serve_logged_out_and_disable_teardown', as
     const enableOut = await node.httpJson('POST', '/v1/tunnel/tailscale-enable', {
       body: { tailscale_mode: 'funnel' },
     });
-    assert.equal(enableOut.status >= 400 || enableOut.json?.ok === false, true, enableOut.text);
+    assert.equal(enableOut.status, 409, enableOut.text);
+    assert.equal(enableOut.json?.ok, false, enableOut.text);
+    assert.equal(enableOut.json?.error?.code, 'consent_required', enableOut.text);
     assert.match(enableOut.text, /login\.tailscale\.com\/a\/e2e-auth-xyz|login|auth/i);
   } finally {
     if (node) {
@@ -616,7 +624,7 @@ test('tier2_r2_tunnel_and_new_control_routes_enforce_auth_and_port_boundaries', 
       const wrongAuth = await rawHttp(node.baseUrl, 'GET', route, {
         headers: { host: `127.0.0.1:${node.mcpPort}`, authorization: 'Bearer wrong-token' },
       });
-      assert.equal(wrongAuth.status, 403, `GET ${route} wrong token expected 403, got ${wrongAuth.status}`);
+      assert.equal(wrongAuth.status, 401, `GET ${route} wrong token expected 401, got ${wrongAuth.status}`);
 
       const badHost = await rawHttp(node.baseUrl, 'GET', route, {
         headers: { host: 'evil.example:8787', authorization: `Bearer ${node.token}` },
@@ -635,7 +643,7 @@ test('tier2_r2_tunnel_and_new_control_routes_enforce_auth_and_port_boundaries', 
         headers: { host: `127.0.0.1:${node.mcpPort}`, authorization: 'Bearer wrong-token' },
         body,
       });
-      assert.equal(wrongAuth.status, 403, `POST ${route} wrong token expected 403, got ${wrongAuth.status}`);
+      assert.equal(wrongAuth.status, 401, `POST ${route} wrong token expected 401, got ${wrongAuth.status}`);
     }
 
     // Explicit ingress port colliding with control or metrics port must refuse startup/binding.
@@ -677,12 +685,14 @@ test('tier2_r3_node_ai_profile_sync_extended_graph_deck_and_peerui_swarm_views',
     const badCtrl = await nodeA.httpJson('POST', '/v1/node/profile', {
       body: { ai_model: 'bad\x01model' },
     });
-    assert.equal(badCtrl.status >= 400 || badCtrl.json?.ok === false, true, badCtrl.text);
+    assert.equal(badCtrl.status, 400, badCtrl.text);
+    assert.equal(badCtrl.json?.ok, false, badCtrl.text);
 
     const tooLong = await nodeA.httpJson('POST', '/v1/node/profile', {
       body: { ai_model: 'm'.repeat(129) },
     });
-    assert.equal(tooLong.status >= 400 || tooLong.json?.ok === false, true, tooLong.text);
+    assert.equal(tooLong.status, 400, tooLong.text);
+    assert.equal(tooLong.json?.ok, false, tooLong.text);
 
     // 2. Set Node A profile via HTTP /v1/node/profile and Node B via PeerUI /api/actions/node-profile.
     const profA = await nodeA.httpJson('POST', '/v1/node/profile', {
@@ -818,21 +828,34 @@ test('tier2_r3_node_ai_profile_sync_extended_graph_deck_and_peerui_swarm_views',
 
     assert.ok(graphPanel.querySelector('svg'), 'Graph tab Comms view should render SVG');
 
-    // Switch through Swarm sub-views inside #tab-graph.
-    for (const [label, patterns, expectedSubstring] of [
-      ['Overview', [/^overview$/i, /overview/i], 'total_members|members|online|active|claude-sonnet-4'],
-      ['Plan', [/^plan$/i, /plan/i], 'Deliver R3 Swarm Graph Telemetry'],
-      ['Members', [/^members$/i, /members/i], 'gpt-4o'],
-      ['Projects', [/^projects$/i, /projects/i], 'proj-swarm-r3'],
-      ['Conversations', [/^conversations$/i, /conversations/i], 'architecture'],
+    // Switch through Swarm sub-views inside #tab-graph, asserting visible state only.
+    let previousView = uiA.getById('graph-comms-view');
+    for (const [label, expectedSubstring] of [
+      ['overview', 'total_members|members|online|active|claude-sonnet-4'],
+      ['plan', 'Deliver R3 Swarm Graph Telemetry'],
+      ['members', 'gpt-4o'],
+      ['projects', 'proj-swarm-r3'],
+      ['conversations', 'architecture'],
     ]) {
-      const subBtn = findButtonByTextOrDataset(graphPanel, patterns, { visibleOnly: false });
-      assert.ok(subBtn, `#tab-graph missing ${label} sub-view button`);
+      const subBtn = uiA.getById(`graph-view-${label}`);
+      const selectedView = uiA.getById(`graph-${label}-view`);
+      assert.ok(subBtn && isHarnessElementVisible(subBtn, graphPanel), `#tab-graph missing visible ${label} sub-view button`);
+      assert.ok(selectedView, `#tab-graph missing #graph-${label}-view`);
       await uiA.click(subBtn);
-      await uiA.waitForUi(
-        () => new RegExp(expectedSubstring, 'i').test(graphPanel.textContent),
-        { timeoutMs: 6_000, message: `#tab-graph ${label} sub-view did not render expected content (${expectedSubstring})` },
-      );
+      await uiA.waitForUi(() => {
+        if (subBtn.getAttribute('aria-pressed') !== 'true') return false;
+        if (!isHarnessElementVisible(selectedView, graphPanel) || selectedView.classList.contains('hidden')) return false;
+        if (!new RegExp(expectedSubstring, 'i').test(selectedView.textContent)) return false;
+        if (previousView === selectedView) return true;
+        return previousView.classList.contains('hidden') || !isHarnessElementVisible(previousView, graphPanel);
+      }, { timeoutMs: 6_000, message: `#tab-graph ${label} sub-view did not become the sole visible view with expected content (${expectedSubstring})` });
+      for (const other of graphPanel.querySelectorAll('.graph-view')) {
+        if (other !== selectedView) {
+          assert.ok(other.classList.contains('hidden') || !isHarnessElementVisible(other, graphPanel),
+            `${label} selection left a stale graph view visible: ${other.id}`);
+        }
+      }
+      previousView = selectedView;
     }
 
     assert.equal(graphPanel.querySelectorAll('img, script, foreignObject').length, 0);
@@ -931,12 +954,14 @@ test('tier2_r4_quick_connect_tunnel_url_injection_ui_import_and_two_node_e2ee_re
     const badCard = await nodeB.httpJson('POST', '/v1/auth/import', {
       body: { content: 'not-a-valid-peerpact-auth-card', role: 'collaborator' },
     });
-    assert.equal(badCard.status >= 400 || badCard.json?.ok === false, true, badCard.text);
+    assert.equal(badCard.status, 400, badCard.text);
+    assert.equal(badCard.json?.ok, false, badCard.text);
 
     const badRole = await nodeB.httpJson('POST', '/v1/auth/import', {
       body: { content: expAuto.json.data.card_text, role: 'superadmin' },
     });
-    assert.equal(badRole.status >= 400 || badRole.json?.ok === false, true, badRole.text);
+    assert.equal(badRole.status, 400, badRole.text);
+    assert.equal(badRole.json?.ok, false, badRole.text);
 
     // 5. Real two-node quick connect over Node A's embedded tunnel ingress (no direct TCP endpoint!).
     const localIngressRelay = `http://127.0.0.1:${ingressPort}`;
@@ -1127,11 +1152,13 @@ test('tier2_r5_version_check_changelog_offline_fallback_and_updates_ui_badge', a
     assert.equal(updatesPanel.querySelectorAll('img, script, foreignObject').length, 0);
     assert.deepEqual(ui.getErrors(), []);
 
-    // Offline / fail-soft mode returns 200 with offline=true, has_update=false, and local changelog.
+    // A real manifest failure returns 200 with offline=true, has_update=false, and local changelog.
+    const beforeOfflineReqs = manifestServer.state.requests;
+    manifestServer.state.status = 503;
     offlineNode = await startNode({
       name: 'OfflineVerNode',
       env: {
-        PEERPACT_UPDATE_OFFLINE: '1',
+        PEERPACT_UPDATE_MANIFEST_URL: manifestServer.url,
         PEERPACT_CHANGELOG_PATH: path.join(REPO_ROOT, 'CHANGELOG.md'),
       },
     });
@@ -1141,6 +1168,7 @@ test('tier2_r5_version_check_changelog_offline_fallback_and_updates_ui_badge', a
     assert.equal(offRes.json.data.offline, true);
     assert.equal(offRes.json.data.has_update, false);
     assert.ok(offRes.json.data.local_changelog, 'offline mode should still return local_changelog');
+    assert.ok(manifestServer.state.requests > beforeOfflineReqs, 'offline fallback must attempt the real manifest request');
   } finally {
     if (ui) ui.dispose();
     if (peerUi) await peerUi.close();
@@ -1263,7 +1291,8 @@ test('tier2_r5_update_apply_incremental_and_clean_reinstall_modes_and_symlink_gu
       }),
     });
     const symJson = await symRes.json();
-    assert.equal(symRes.status >= 400 || symJson.ok === false, true, `Symlink target must be refused: ${JSON.stringify(symJson)}`);
+    assert.equal(symRes.status, 400, `Symlink target must be refused with HTTP 400: ${JSON.stringify(symJson)}`);
+    assert.equal(symJson.ok, false, JSON.stringify(symJson));
     assert.ok(lstatSync(symTarget).isSymbolicLink(), 'Symlink target must remain intact');
 
     // Also verify install-antigravity.mjs --update-mode incremental|clean CLI parity.

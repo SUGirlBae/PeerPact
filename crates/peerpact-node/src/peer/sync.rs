@@ -106,6 +106,7 @@ pub(crate) async fn apply_with_prev_hello(
 }
 
 async fn log_inbound_probe(node: &Node, level: OpsLogLevel, message: String) {
+    let message = crate::tools::sanitize_probe_log_field(&message, 1024);
     let result = match node.ops_logger().await {
         Ok(logger) => {
             logger
@@ -3096,7 +3097,7 @@ mod tests {
         assert_eq!(probe["detail"], "received");
         let saved = node_a
             .store
-            .get_local(&format!("probe.last.{}", node_b.device_fp))
+            .get_local(&format!("probe.last.p-hello.{}", node_b.device_fp))
             .await
             .unwrap()
             .expect("probe result persisted");
@@ -3418,7 +3419,8 @@ mod tests {
             "proj-a",
             "collaborator",
             peerpact_crypto::session::Session::from_snapshot(&snap),
-        );
+        )
+        .await;
 
         let err = apply(
             &node,

@@ -9,29 +9,66 @@ import path from 'node:path';
 
 /** File-edit tools the guard looks at. Anything else is ignored. */
 export const GUARDED_TOOLS = Object.freeze([
+  'write_file',
+  'edit_file',
+  'apply_edits',
+  'mcp_agy-fast_fast_apply_edits',
   'write_to_file',
   'replace_file_content',
   'multi_replace_file_content',
 ]);
 
-const TARGET_KEYS = ['TargetFile', 'target_file', 'AbsolutePath', 'file_path', 'path'];
+const TARGET_KEYS = Object.freeze([
+  'TargetFile', 'target_file', 'AbsolutePath', 'file_path', 'Path', 'path', 'filePath',
+]);
+
+function resolveEditTarget(target, cwd) {
+  if (typeof cwd !== 'string' || cwd.trim() === '') return target;
+  const base = cwd.trim();
+  const windows = base.includes('\\') || /^[A-Za-z]:[\\/]/.test(base) || /^[A-Za-z]:[\\/]/.test(target);
+  const fsPath = windows ? path.win32 : path.posix;
+  return fsPath.resolve(base, target);
+}
 
 /**
- * The file a guarded tool call intends to write.
+ * Every file a guarded tool call intends to write, in stable argument order.
+ * Multi-edit entries are resolved against the tool's own `args.cwd` when given.
+ *
+ * @param {unknown} toolCall `toolCall` object from the hook payload.
+ * @returns {string[]} Raw or edit-cwd-resolved target paths.
+ */
+export function leaseTargetPaths(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object') return [];
+  const name = typeof toolCall.name === 'string' ? toolCall.name.trim() : '';
+  if (!GUARDED_TOOLS.includes(name)) return [];
+  const args = toolCall.args && typeof toolCall.args === 'object' && !Array.isArray(toolCall.args)
+    ? toolCall.args
+    : {};
+  const targets = [];
+  const add = (value, resolveAgainstCwd = false) => {
+    if (typeof value !== 'string' || value.trim() === '') return;
+    const raw = value.trim();
+    const target = resolveAgainstCwd ? resolveEditTarget(raw, args.cwd) : raw;
+    if (!targets.includes(target)) targets.push(target);
+  };
+  for (const key of TARGET_KEYS) add(args[key]);
+  if (Array.isArray(args.edits)) {
+    for (const edit of args.edits) {
+      if (!edit || typeof edit !== 'object' || Array.isArray(edit)) continue;
+      for (const key of TARGET_KEYS) add(edit[key], true);
+    }
+  }
+  return targets;
+}
+
+/**
+ * The first file a guarded tool call intends to write (legacy single-target API).
  *
  * @param {unknown} toolCall `toolCall` object from the hook payload.
  * @returns {string | null} Raw target path, or `null` for unguarded/malformed calls.
  */
 export function leaseTargetPath(toolCall) {
-  if (!toolCall || typeof toolCall !== 'object') return null;
-  const name = typeof toolCall.name === 'string' ? toolCall.name.trim() : '';
-  if (!GUARDED_TOOLS.includes(name)) return null;
-  const args = toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : {};
-  for (const key of TARGET_KEYS) {
-    const value = args[key];
-    if (typeof value === 'string' && value.trim() !== '') return value.trim();
-  }
-  return null;
+  return leaseTargetPaths(toolCall)[0] ?? null;
 }
 
 function toPosix(value) {

@@ -215,7 +215,7 @@ async fn auth_guards_and_zero_mutation_on_graph_and_members_tags() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(db_snapshot(&node).await, before);
 
-    // 2. Wrong Bearer token -> 403.
+    // 2. Wrong Bearer token -> 401.
     let (st, val) = http_json(
         app.clone(),
         "POST",
@@ -225,12 +225,12 @@ async fn auth_guards_and_zero_mutation_on_graph_and_members_tags() {
         r#"{"tags":["rust"]}"#,
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(val["error"], "invalid_control_token");
     assert_eq!(db_snapshot(&node).await, before);
 
     let (st, _) = http_json(app.clone(), "GET", "/v1/graph", Some("wrong"), None, "").await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(db_snapshot(&node).await, before);
 
     // 3. Unsupported Content-Type -> 415.
@@ -874,8 +874,12 @@ async fn tag_mentions_and_workflow_goal_targeting() {
             resp.finish().unwrap(),
         )
     };
-    obs_host.install_persisted_session(&id_oj.public(), obs_proj, "observer", sess_oh);
-    obs_joiner.install_persisted_session(&id_oh.public(), obs_proj, "observer", sess_oj);
+    obs_host
+        .install_persisted_session(&id_oj.public(), obs_proj, "observer", sess_oh)
+        .await;
+    obs_joiner
+        .install_persisted_session(&id_oh.public(), obs_proj, "observer", sess_oj)
+        .await;
     obs_joiner
         .update_member_tags(peerpact_node::MemberTagsUpdateParams {
             project_id: Some(obs_proj.into()),
@@ -2664,7 +2668,9 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
         let resp_pub = *resp.public_key();
         (resp.finish().unwrap(), init.finish(&resp_pub).unwrap())
     };
-    host_in.install_persisted_session(&id_peer_in.public(), "proj-in", "collaborator", sess_h);
+    host_in
+        .install_persisted_session(&id_peer_in.public(), "proj-in", "collaborator", sess_h)
+        .await;
     host_in.set_sink(Arc::clone(&counting_sink) as Arc<dyn FrameSink>);
 
     let wf = host_in
@@ -2891,7 +2897,9 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
         let s = init.finish(resp.public_key()).unwrap();
         (s, ())
     };
-    g_node.install_persisted_session(&fake_peer.public(), "proj-gh", "collaborator", s_g1);
+    g_node
+        .install_persisted_session(&fake_peer.public(), "proj-gh", "collaborator", s_g1)
+        .await;
     g_node
         .enqueue_frame_to(
             "proj-gh",
@@ -3474,7 +3482,8 @@ async fn dotted_and_wildcard_project_ids_isolate_goals_and_ambiguous_channel_sub
         let resp_pub = *resp.public_key();
         (resp.finish().unwrap(), init.finish(&resp_pub).unwrap())
     };
-    node.install_persisted_session(&id_worker.public(), "acme", "collaborator", sess_node);
+    node.install_persisted_session(&id_worker.public(), "acme", "collaborator", sess_node)
+        .await;
     let wf = node
         .call(
             "peerpact_workflow_run",

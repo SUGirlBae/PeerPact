@@ -68,6 +68,13 @@ fn relay_register_backoff(failures: u32) -> std::time::Duration {
         .min(RELAY_REGISTER_BACKOFF_MAX)
 }
 
+fn relay_register_attempt_due(
+    next_register_attempt: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> bool {
+    next_register_attempt.is_none_or(|at| now >= at)
+}
+
 /// Minimum interval between periodic `flush_outbox` retry ticks in [`serve_relay_client`].
 pub const FLUSH_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_000);
 
@@ -1221,42 +1228,100 @@ async fn read_frame(stream: &mut tokio::net::TcpStream) -> std::io::Result<Seale
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
 }
 
+/// Whether one relay delivery reached a local resolution or must remain queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayInboundOutcome {
+    Accepted,
+    PermanentReject,
+    TransientError,
+}
+
+impl RelayInboundOutcome {
+    const fn from_error(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::RateLimited | ErrorCode::Killed | ErrorCode::LeaseHeld => {
+                Self::TransientError
+            }
+            _ => Self::PermanentReject,
+        }
+    }
+
+    const fn is_resolved(self) -> bool {
+        matches!(self, Self::Accepted | Self::PermanentReject)
+    }
+}
+
 async fn apply_relay_inbound(
     node: &SharedNode,
     transport: &RelayHttpWsTransport,
     inbound: &InboundFrame,
-) {
+) -> RelayInboundOutcome {
     transport.note_activity().await;
     let bytes = inbound.bytes();
     // A relay payload is one of two things: a sealed frame, or one of
     // the pairing messages. Trying the frame first and handing anything
     // else to the pairing layer is what lets pairing and syncing share
     // one mailbox with no discriminator on the wire.
-    let should_flush = match serde_json::from_slice::<SealedFrame>(bytes) {
+    let outcome = match serde_json::from_slice::<SealedFrame>(bytes) {
         Ok(frame) => match node.handle_inbound_frame(&frame).await {
             Ok(outcome) => {
                 tracing::debug!(written = outcome.written, "relay frame applied");
-                true
+                RelayInboundOutcome::Accepted
             }
             Err(code) => {
                 tracing::debug!(code = code.as_str(), "relay frame rejected");
-                false
+                RelayInboundOutcome::from_error(code)
             }
         },
         Err(_) => match node.observe_relay_bytes(bytes).await {
-            Ok(()) => true,
+            Ok(()) => RelayInboundOutcome::Accepted,
             Err(code) => {
                 tracing::debug!(code = code.as_str(), "relay pairing message rejected");
-                false
+                RelayInboundOutcome::from_error(code)
             }
         },
     };
-    if should_flush
+    if outcome == RelayInboundOutcome::Accepted
         && !node.kill_switch.is_engaged()
         && node.store.pending_count().await.unwrap_or(0) > 0
     {
         let _flushed = node.flush_outbox().await;
     }
+    outcome
+}
+
+/// Apply a drained batch in order and return only its continuously resolved prefix.
+async fn drain_relay_inbound(
+    node: &SharedNode,
+    transport: &RelayHttpWsTransport,
+    frames: &[InboundFrame],
+) -> Option<u64> {
+    let mut ack_seq = None;
+    for inbound in frames {
+        if apply_relay_inbound(node, transport, inbound).await
+            == RelayInboundOutcome::TransientError
+        {
+            break;
+        }
+        if inbound.delivery_seq > 0 {
+            ack_seq = Some(inbound.delivery_seq);
+        }
+    }
+    ack_seq
+}
+
+/// Apply one pushed frame and ACK it only after a local, non-retryable resolution.
+async fn apply_relay_ws_inbound(
+    node: &SharedNode,
+    transport: &RelayHttpWsTransport,
+    stream: &mut RelayWsStream,
+    inbound: &InboundFrame,
+) -> Result<RelayInboundOutcome, ErrorCode> {
+    let outcome = apply_relay_inbound(node, transport, inbound).await;
+    if outcome.is_resolved() && inbound.delivery_seq > 0 {
+        RelayHttpWsTransport::ws_ack(stream, inbound.delivery_seq).await?;
+    }
+    Ok(outcome)
 }
 
 struct TaskAbortGuard<K: Eq + std::hash::Hash>(HashMap<K, tokio::task::JoinHandle<()>>);
@@ -1333,16 +1398,9 @@ async fn serve_project_relay_inbox_with_opts(
                 tracing::info!(project = %project_id, "relay websocket push connected");
                 match transport.drain().await {
                     Ok(frames) => {
-                        let mut max_seq = 0u64;
-                        for inbound in frames {
-                            if node.kill_switch.is_engaged() {
-                                break;
-                            }
-                            apply_relay_inbound(&node, &transport, &inbound).await;
-                            max_seq = max_seq.max(inbound.delivery_seq);
-                        }
-                        if max_seq > 0 && !node.kill_switch.is_engaged() {
-                            let _acked = transport.ack(max_seq).await;
+                        let ack_seq = drain_relay_inbound(&node, &transport, &frames).await;
+                        if let Some(seq) = ack_seq {
+                            let _acked = transport.ack(seq).await;
                         }
                     }
                     Err(code) => {
@@ -1382,10 +1440,7 @@ async fn serve_project_relay_inbox_with_opts(
             // that stays unreachable therefore costs one request per minute, and
             // one log line per backoff tier, instead of one of each every 250 ms.
             let now = tokio::time::Instant::now();
-            let may_attempt = match next_register_attempt {
-                None => true,
-                Some(at) => now >= at,
-            };
+            let may_attempt = relay_register_attempt_due(next_register_attempt, now);
             if may_attempt {
                 match transport.register().await {
                     Ok(()) => {
@@ -1434,16 +1489,9 @@ async fn serve_project_relay_inbox_with_opts(
                     tracing::info!(project = %project_id, "relay websocket push connected");
                     match transport.drain().await {
                         Ok(frames) => {
-                            let mut max_seq = 0u64;
-                            for inbound in frames {
-                                if node.kill_switch.is_engaged() {
-                                    break;
-                                }
-                                apply_relay_inbound(&node, &transport, &inbound).await;
-                                max_seq = max_seq.max(inbound.delivery_seq);
-                            }
-                            if max_seq > 0 && !node.kill_switch.is_engaged() {
-                                let _acked = transport.ack(max_seq).await;
+                            let ack_seq = drain_relay_inbound(&node, &transport, &frames).await;
+                            if let Some(seq) = ack_seq {
+                                let _acked = transport.ack(seq).await;
                             }
                         }
                         Err(code) => {
@@ -1476,13 +1524,14 @@ async fn serve_project_relay_inbox_with_opts(
                             if node.kill_switch.is_engaged() {
                                 continue;
                             }
-                            apply_relay_inbound(&node, &transport, &inbound).await;
-                            if inbound.delivery_seq > 0
-                                && RelayHttpWsTransport::ws_ack(stream, inbound.delivery_seq)
-                                    .await
-                                    .is_err()
-                            {
-                                ws_stream = None;
+                            match apply_relay_ws_inbound(&node, &transport, stream, &inbound).await {
+                                Ok(RelayInboundOutcome::TransientError) => {
+                                    ws_stream = None;
+                                }
+                                Err(_) => {
+                                    ws_stream = None;
+                                }
+                                _ => {}
                             }
                         }
                         Some(Err(code)) => {
@@ -1511,16 +1560,9 @@ async fn serve_project_relay_inbox_with_opts(
                     }
                     tracing::info!(project = %project_id, "relay reachable");
                 }
-                let mut max_seq = 0u64;
-                for inbound in frames {
-                    if node.kill_switch.is_engaged() {
-                        break;
-                    }
-                    apply_relay_inbound(&node, &transport, &inbound).await;
-                    max_seq = max_seq.max(inbound.delivery_seq);
-                }
-                if max_seq > 0 && !node.kill_switch.is_engaged() {
-                    let _acked = transport.ack(max_seq).await;
+                let ack_seq = drain_relay_inbound(&node, &transport, &frames).await;
+                if let Some(seq) = ack_seq {
+                    let _acked = transport.ack(seq).await;
                 }
                 // Periodically upgrade back to `ws://` push when supported.
                 drain_ticks = drain_ticks.wrapping_add(1);
@@ -1704,6 +1746,23 @@ mod tests {
         assert_eq!(relay_register_backoff(u32::MAX), RELAY_REGISTER_BACKOFF_MAX);
     }
 
+    #[test]
+    fn relay_registration_deadline_uses_explicit_instants_not_wall_sleeps() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + std::time::Duration::from_secs(1);
+        assert!(relay_register_attempt_due(None, now));
+        assert!(!relay_register_attempt_due(Some(deadline), now));
+        assert!(!relay_register_attempt_due(
+            Some(deadline),
+            deadline - std::time::Duration::from_millis(1)
+        ));
+        assert!(relay_register_attempt_due(Some(deadline), deadline));
+        assert!(relay_register_attempt_due(
+            Some(deadline),
+            deadline + std::time::Duration::from_millis(1)
+        ));
+    }
+
     #[tokio::test]
     async fn probe_beat_respects_kill_switch_and_records_only_pinned_peers() {
         use crate::ops_log::{OpsLogFilter, OpsSubsystem};
@@ -1741,13 +1800,13 @@ mod tests {
         assert_eq!(logger.recent(&filter).len(), 1);
         assert!(node
             .store
-            .get_local("probe.last.aabb")
+            .get_local("probe.last.other.aabb")
             .await
             .unwrap()
             .is_some());
         assert!(node
             .store
-            .get_local("probe.last.ccdd")
+            .get_local("probe.last.other.ccdd")
             .await
             .unwrap()
             .is_none());
@@ -1823,7 +1882,7 @@ mod tests {
         // The latest status survives in KV, so a restart is not blind again.
         let stored = node
             .store
-            .get_local("probe.last.aabb")
+            .get_local("probe.last.other.aabb")
             .await
             .unwrap()
             .unwrap();
@@ -1967,9 +2026,12 @@ mod tests {
 
         let mock = MockRelay::default();
         let handler_mock = mock.clone();
+        let fourth_registration_response = Arc::new(tokio::sync::Notify::new());
+        let handler_fourth_registration = Arc::clone(&fourth_registration_response);
         let app = axum::Router::new().fallback(axum::routing::any(
             move |ws: Option<axum::extract::ws::WebSocketUpgrade>, req: axum::extract::Request| {
                 let mock = handler_mock.clone();
+                let fourth_registration = Arc::clone(&handler_fourth_registration);
                 async move {
                     let path = req.uri().path().to_owned();
                     let (registrations, drains) = {
@@ -1987,7 +2049,7 @@ mod tests {
                         )
                     };
                     if path == "/v1/relay/register" && registrations == 4 {
-                        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+                        fourth_registration.notified().await;
                     }
                     if path == "/v1/relay/ws" {
                         if let Some(ws) = ws {
@@ -2050,11 +2112,7 @@ mod tests {
             }
         };
         wait_for_count(1).await;
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        assert_eq!(mock.paths(), ["/v1/relay/register"]);
         wait_for_count(2).await;
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        assert_eq!(mock.paths(), ["/v1/relay/register", "/v1/relay/register"]);
         wait_for_count(4).await;
         let paths = mock.paths();
         assert_eq!(paths[2], "/v1/relay/register");
@@ -2063,11 +2121,16 @@ mod tests {
         let paths = mock.paths();
         assert_eq!(paths[4], "/v1/relay/drain");
         assert_eq!(paths[5], "/v1/relay/register");
-        tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
-        assert_eq!(mock.paths().len(), 6);
         assert_eq!(node.transport_state().0, TransportState::OfflineOutbox);
-        wait_for_count(12).await;
-        assert_eq!(node.transport_state().0, TransportState::RelayWsHttp);
+        fourth_registration_response.notify_one();
+        wait_for_count(11).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while node.transport_state().0 != TransportState::RelayWsHttp {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         client.abort();
         server.abort();
 
@@ -2113,7 +2176,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&t1, &t2));
     }
 
-    async fn relay_http_sink_delivers_to_two_mailboxes_without_replays(signed: bool) {
+    async fn relay_http_sink_delivers_to_interleaved_projects_without_replays(signed: bool) {
         let identity = signed.then(peerpact_crypto::Identity::generate);
         let secret = identity
             .as_ref()
@@ -2130,8 +2193,10 @@ mod tests {
         } else {
             Relay::new()
         };
-        relay.register_in("p1", "peer-a").unwrap();
-        relay.register_in("p1", "peer-b").unwrap();
+        for project in ["p1", "p2"] {
+            relay.register_in(project, "peer-a").unwrap();
+            relay.register_in(project, "peer-b").unwrap();
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_relay = relay.clone();
@@ -2142,17 +2207,24 @@ mod tests {
         if signed {
             sink = sink.with_signing_key(secret);
         }
-        sink.submit("p1", "peer-a", b"sequential-a").await.unwrap();
-        sink.submit("p1", "peer-b", b"sequential-b").await.unwrap();
+        for project in ["p1", "p2"] {
+            sink.submit(project, "peer-a", b"sequential-a")
+                .await
+                .unwrap();
+            sink.submit(project, "peer-b", b"sequential-b")
+                .await
+                .unwrap();
+        }
 
         let sink = Arc::new(sink);
         let mut submissions = tokio::task::JoinSet::new();
-        for index in 0..8 {
+        for index in 0..16 {
             let sink = Arc::clone(&sink);
             submissions.spawn(async move {
+                let project = if index % 4 < 2 { "p1" } else { "p2" };
                 let peer = if index % 2 == 0 { "peer-a" } else { "peer-b" };
-                let payload = format!("concurrent-{index}").into_bytes();
-                sink.submit("p1", peer, &payload).await
+                let payload = format!("concurrent-{project}-{index}").into_bytes();
+                sink.submit(project, peer, &payload).await
             });
         }
         while let Some(result) = submissions.join_next().await {
@@ -2160,17 +2232,19 @@ mod tests {
         }
         server.abort();
 
-        let delivered_a = relay.drain_in("p1", "peer-a").unwrap();
-        let delivered_b = relay.drain_in("p1", "peer-b").unwrap();
-        assert_eq!(delivered_a.len(), 5);
-        assert_eq!(delivered_b.len(), 5);
-        let mut watermarks = delivered_a
-            .iter()
-            .chain(&delivered_b)
-            .map(|frame| frame.watermark)
-            .collect::<Vec<_>>();
-        watermarks.sort_unstable();
-        assert_eq!(watermarks, (1..=10).collect::<Vec<_>>());
+        for project in ["p1", "p2"] {
+            let delivered_a = relay.drain_in(project, "peer-a").unwrap();
+            let delivered_b = relay.drain_in(project, "peer-b").unwrap();
+            assert_eq!(delivered_a.len(), 5);
+            assert_eq!(delivered_b.len(), 5);
+            let mut watermarks = delivered_a
+                .iter()
+                .chain(&delivered_b)
+                .map(|frame| frame.watermark)
+                .collect::<Vec<_>>();
+            watermarks.sort_unstable();
+            assert_eq!(watermarks, (1..=10).collect::<Vec<_>>());
+        }
         assert!(relay.log().iter().all(|entry| entry.event != "replay"));
         assert_eq!(
             relay
@@ -2178,18 +2252,368 @@ mod tests {
                 .iter()
                 .filter(|entry| entry.event == "accept")
                 .count(),
-            10
+            20
         );
     }
 
     #[tokio::test]
-    async fn relay_http_sink_shares_watermark_across_mailboxes_unsigned() {
-        relay_http_sink_delivers_to_two_mailboxes_without_replays(false).await;
+    async fn relay_http_sink_serializes_interleaved_p1_p2_without_replays_unsigned() {
+        relay_http_sink_delivers_to_interleaved_projects_without_replays(false).await;
     }
 
     #[tokio::test]
-    async fn relay_http_sink_shares_watermark_across_mailboxes_signed() {
-        relay_http_sink_delivers_to_two_mailboxes_without_replays(true).await;
+    async fn relay_http_sink_serializes_interleaved_p1_p2_without_replays_signed() {
+        relay_http_sink_delivers_to_interleaved_projects_without_replays(true).await;
+    }
+
+    async fn relay_retry_fixture(
+        frame_count: u64,
+    ) -> (
+        SharedNode,
+        Vec<InboundFrame>,
+        InboundFrame,
+        tempfile::TempDir,
+    ) {
+        use crate::peer::frame::{seal_frame, PeerFrame};
+        use peerpact_crypto::session::{InitiatorHandshake, ResponderHandshake};
+        use peerpact_crypto::Identity;
+        use peerpact_store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let pub_a = id_a.public();
+        let fp_a = id_a.fingerprint();
+        let fp_b = id_b.fingerprint();
+        let init = InitiatorHandshake::start(&id_a, &fp_b);
+        let resp = ResponderHandshake::answer(&id_b, &fp_a, init.public_key()).unwrap();
+        let mut sess_a = init.finish(resp.public_key()).unwrap();
+        let sess_b = resp.finish().unwrap();
+        let id_c = Identity::generate();
+        let pub_c = id_c.public();
+        let fp_c = id_c.fingerprint();
+        let init_c = InitiatorHandshake::start(&id_c, &fp_b);
+        let resp_c = ResponderHandshake::answer(&id_b, &fp_c, init_c.public_key()).unwrap();
+        let mut sess_c = init_c.finish(resp_c.public_key()).unwrap();
+        let sess_c_b = resp_c.finish().unwrap();
+        let node = Arc::new(
+            crate::tools::Node::with_identity(
+                store,
+                crate::tools::Ports::default(),
+                id_b,
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        node.install_persisted_session(&pub_a, "p1", "collaborator", sess_b)
+            .await;
+        node.install_persisted_session(&pub_c, "p1", "collaborator", sess_c_b)
+            .await;
+
+        let mut frames = Vec::new();
+        for index in 0..frame_count {
+            let body = PeerFrame::Board {
+                project_id: "p1".to_owned(),
+                channel: "general".to_owned(),
+                msg_id: format!("relay-retry-{index}"),
+                text: format!("relay-retry-body-{index}"),
+                seq: Some(i64::try_from(index + 1).unwrap()),
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                markers: Vec::new(),
+                ref_seq: None,
+                thread_id: None,
+                attachments: Vec::new(),
+            };
+            let sealed =
+                seal_frame(&mut sess_a, &id_a, &fp_b, "p1", index + 1, 1_000, &body).unwrap();
+            let ciphertext = serde_json::to_vec(&sealed).unwrap();
+            frames.push(InboundFrame {
+                project_id: "p1".to_owned(),
+                peer: node.device_fp.clone(),
+                watermark: index + 1,
+                delivery_seq: index + 2,
+                ciphertext_len: ciphertext.len(),
+                ciphertext_hash: blake3::hash(&ciphertext).to_hex().to_string(),
+                ciphertext,
+            });
+        }
+        let other_body = PeerFrame::Board {
+            project_id: "p1".to_owned(),
+            channel: "general".to_owned(),
+            msg_id: "relay-retry-other".to_owned(),
+            text: "relay-retry-other".to_owned(),
+            seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            thread_id: None,
+            attachments: Vec::new(),
+        };
+        let other_sealed =
+            seal_frame(&mut sess_c, &id_c, &fp_b, "p1", 1, 1_000, &other_body).unwrap();
+        let other_ciphertext = serde_json::to_vec(&other_sealed).unwrap();
+        let other = InboundFrame {
+            project_id: "p1".to_owned(),
+            peer: node.device_fp.clone(),
+            watermark: 1,
+            delivery_seq: frame_count + 2,
+            ciphertext_len: other_ciphertext.len(),
+            ciphertext_hash: blake3::hash(&other_ciphertext).to_hex().to_string(),
+            ciphertext: other_ciphertext,
+        };
+        (node, frames, other, dir)
+    }
+
+    #[test]
+    fn relay_inbound_errors_distinguish_transient_retry_from_permanent_reject() {
+        for code in ErrorCode::ALL {
+            let expected = if matches!(
+                code,
+                ErrorCode::RateLimited | ErrorCode::Killed | ErrorCode::LeaseHeld
+            ) {
+                RelayInboundOutcome::TransientError
+            } else {
+                RelayInboundOutcome::PermanentReject
+            };
+            assert_eq!(RelayInboundOutcome::from_error(code), expected, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_drain_stops_before_transient_and_retries_unacked_suffix() {
+        let (node, frames, _other, _dir) = relay_retry_fixture(2).await;
+        let transport = RelayHttpWsTransport::new(
+            "http://127.0.0.1:9",
+            "p1",
+            node.device_fp.clone(),
+            node.device_fp.clone(),
+        )
+        .unwrap();
+        let accepted = InboundFrame {
+            project_id: "p1".to_owned(),
+            peer: node.device_fp.clone(),
+            watermark: 1,
+            delivery_seq: 1,
+            ciphertext_len: 2,
+            ciphertext_hash: String::new(),
+            ciphertext: b"{}".to_vec(),
+        };
+        let first = vec![accepted, frames[0].clone(), frames[1].clone()];
+
+        node.kill_switch.engage();
+        assert_eq!(
+            drain_relay_inbound(&node, &transport, &first).await,
+            Some(1)
+        );
+        assert_eq!(node.events.len(), 0, "transient frame and suffix must wait");
+
+        node.kill_switch.release();
+        assert_eq!(
+            drain_relay_inbound(&node, &transport, &frames).await,
+            Some(3)
+        );
+        let events = node.events.pending(0);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].body, "relay-retry-body-0");
+        assert_eq!(events[1].body, "relay-retry-body-1");
+    }
+
+    #[tokio::test]
+    async fn relay_drain_rate_limited_post_open_retries_original_frame() {
+        let (mut node, frames, _other, _dir) = relay_retry_fixture(31).await;
+        for inbound in frames.iter().take(30) {
+            let sealed: SealedFrame = serde_json::from_slice(inbound.bytes()).unwrap();
+            node.handle_inbound_frame(&sealed).await.unwrap();
+        }
+        assert_eq!(node.events.len(), 30);
+        node.rate_limiter.force_limited_for_test();
+        let transport = RelayHttpWsTransport::new(
+            "http://127.0.0.1:9",
+            "p1",
+            node.device_fp.clone(),
+            node.device_fp.clone(),
+        )
+        .unwrap();
+        let retry = &frames[30..];
+
+        assert_eq!(drain_relay_inbound(&node, &transport, retry).await, None);
+        assert_eq!(node.events.len(), 30, "rate-limited body must not apply");
+
+        Arc::get_mut(&mut node).unwrap().rate_limiter = crate::rate_limit::RateLimiter::new();
+        assert_eq!(
+            drain_relay_inbound(&node, &transport, retry).await,
+            Some(32)
+        );
+        assert_eq!(node.events.len(), 31);
+        assert_eq!(node.events.pending(0)[30].body, "relay-retry-body-30");
+    }
+
+    #[tokio::test]
+    async fn relay_ws_closes_on_transient_and_retries_prefix_before_suffix() {
+        let (node, frames, other, _dir) = relay_retry_fixture(31).await;
+        for inbound in frames.iter().take(30) {
+            let sealed: SealedFrame = serde_json::from_slice(inbound.bytes()).unwrap();
+            node.handle_inbound_frame(&sealed).await.unwrap();
+        }
+        assert_eq!(node.events.len(), 30);
+        node.rate_limiter.force_limited_for_test();
+
+        let pending = [frames[30].clone(), other];
+        let payloads = Arc::new(
+            pending
+                .iter()
+                .map(|frame| {
+                    serde_json::json!({
+                        "project_id": frame.project_id,
+                        "peer": frame.peer,
+                        "watermark": frame.watermark,
+                        "delivery_seq": frame.delivery_seq,
+                        "ciphertext_len": frame.ciphertext_len,
+                        "ciphertext_hash": frame.ciphertext_hash,
+                        "ciphertext": hex::encode(&frame.ciphertext),
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+        let initial_drain = Arc::new(tokio::sync::Notify::new());
+        let drain_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ws_ack_tx, mut ws_ack_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let (http_ack_tx, mut http_ack_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let (ws_closed_tx, mut ws_closed_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/relay/register",
+                axum::routing::post(|| async {
+                    axum::Json(serde_json::json!({"ok": true, "last_watermark": 0}))
+                }),
+            )
+            .route(
+                "/v1/relay/drain",
+                axum::routing::get({
+                    let payloads = Arc::clone(&payloads);
+                    let initial_drain = Arc::clone(&initial_drain);
+                    let drain_calls = Arc::clone(&drain_calls);
+                    move || {
+                        let payloads = Arc::clone(&payloads);
+                        let initial_drain = Arc::clone(&initial_drain);
+                        let drain_calls = Arc::clone(&drain_calls);
+                        async move {
+                            let call =
+                                drain_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if call == 0 {
+                                initial_drain.notified().await;
+                                axum::Json(serde_json::json!({"frames": []}))
+                            } else {
+                                axum::Json(serde_json::json!({"frames": payloads.as_slice()}))
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/relay/ack",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let http_ack_tx = http_ack_tx.clone();
+                    async move {
+                        let seq = body.get("watermark").and_then(|v| v.as_u64()).unwrap();
+                        let _sent = http_ack_tx.send(seq);
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "delivered_watermark": seq,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/relay/ws",
+                axum::routing::get({
+                    let payloads = Arc::clone(&payloads);
+                    move |ws: axum::extract::ws::WebSocketUpgrade| {
+                        let payloads = Arc::clone(&payloads);
+                        let ws_ack_tx = ws_ack_tx.clone();
+                        let ws_closed_tx = ws_closed_tx.clone();
+                        async move {
+                            ws.on_upgrade(|mut socket| async move {
+                                for payload in payloads.iter() {
+                                    if socket
+                                        .send(axum::extract::ws::Message::Text(payload.to_string()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        let _sent = ws_closed_tx.send(());
+                                        return;
+                                    }
+                                }
+                                while let Some(Ok(message)) = socket.recv().await {
+                                    let axum::extract::ws::Message::Text(text) = message else {
+                                        continue;
+                                    };
+                                    let Ok(value) =
+                                        serde_json::from_str::<serde_json::Value>(&text)
+                                    else {
+                                        continue;
+                                    };
+                                    if let Some(seq) =
+                                        value.get("ack_watermark").and_then(|v| v.as_u64())
+                                    {
+                                        let _sent = ws_ack_tx.send(seq);
+                                    }
+                                }
+                                let _sent = ws_closed_tx.send(());
+                            })
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = tokio::spawn(serve_project_relay_inbox_with_opts(
+            Arc::clone(&node),
+            format!("http://{addr}"),
+            "p1".to_owned(),
+            None,
+            true,
+        ));
+        initial_drain.notify_one();
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                ack = ws_ack_rx.recv() => {
+                    panic!("resolvable suffix was ACKed across transient prefix: {ack:?}");
+                }
+                closed = ws_closed_rx.recv() => {
+                    assert!(closed.is_some(), "WS closed channel ended unexpectedly");
+                }
+            }
+        })
+        .await
+        .expect("transient WS frame did not force drain fallback");
+        assert!(http_ack_rx.try_recv().is_err());
+        assert_eq!(
+            node.events.len(),
+            30,
+            "resolvable suffix must not apply before transient prefix"
+        );
+
+        node.rate_limiter.reset();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), http_ack_rx.recv())
+                .await
+                .unwrap(),
+            Some(33)
+        );
+        let events = node.events.pending(0);
+        assert_eq!(events.len(), 32);
+        assert_eq!(events[30].body, "relay-retry-body-30");
+        assert_eq!(events[31].body, "relay-retry-other");
+        client.abort();
+        server.abort();
     }
 
     #[tokio::test]
@@ -2239,8 +2663,12 @@ mod tests {
             .unwrap(),
         );
 
-        node_a.install_persisted_session(&pub_b, "p1", "collaborator", sess_a);
-        node_b.install_persisted_session(&pub_a, "p1", "collaborator", sess_b);
+        node_a
+            .install_persisted_session(&pub_b, "p1", "collaborator", sess_a)
+            .await;
+        node_b
+            .install_persisted_session(&pub_a, "p1", "collaborator", sess_b)
+            .await;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2354,8 +2782,12 @@ mod tests {
             .unwrap(),
         );
 
-        node_a.install_persisted_session(&pub_b, "p1", "collaborator", sess_a);
-        node_b.install_persisted_session(&pub_a, "p1", "collaborator", sess_b);
+        node_a
+            .install_persisted_session(&pub_b, "p1", "collaborator", sess_a)
+            .await;
+        node_b
+            .install_persisted_session(&pub_a, "p1", "collaborator", sess_b)
+            .await;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2452,8 +2884,12 @@ mod tests {
             )
             .unwrap(),
         );
-        node_a.install_persisted_session(&pub_b, "p1", "collaborator", sess_a);
-        node_b.install_persisted_session(&pub_a, "p1", "collaborator", sess_b);
+        node_a
+            .install_persisted_session(&pub_b, "p1", "collaborator", sess_a)
+            .await;
+        node_b
+            .install_persisted_session(&pub_a, "p1", "collaborator", sess_b)
+            .await;
 
         let relay_url = format!("http://{relay_addr}");
         node_a.set_sink(Arc::new(
@@ -2549,8 +2985,12 @@ mod tests {
             )
             .unwrap(),
         );
-        node_a.install_persisted_session(&pub_b, "proj-auth", "collaborator", sess_a);
-        node_b.install_persisted_session(&pub_a, "proj-auth", "collaborator", sess_b);
+        node_a
+            .install_persisted_session(&pub_b, "proj-auth", "collaborator", sess_a)
+            .await;
+        node_b
+            .install_persisted_session(&pub_a, "proj-auth", "collaborator", sess_b)
+            .await;
 
         let relay_url = format!("http://{relay_addr}");
         node_a.set_sink(Arc::new(

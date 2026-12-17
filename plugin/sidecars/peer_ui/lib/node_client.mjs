@@ -219,14 +219,50 @@ export function createNodeClient(options = {}) {
           });
           res.on('end', () => {
             const status = res.statusCode || 502;
+            const success = status >= 200 && status < 300;
+            if (success && !raw.trim()) {
+              done({
+                ok: false,
+                status: 502,
+                data: null,
+                error: 'empty_response',
+                body: { ok: false, error: 'empty_response' },
+              });
+              return;
+            }
             let parsed;
             try {
               parsed = raw.trim() ? JSON.parse(raw) : {};
+              if (success && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
+                throw new TypeError('JSON response must be an object');
+              }
             } catch {
               done({
                 ok: false,
-                status: status >= 400 ? status : 502,
-                body: { ok: false, error: 'invalid_node_json' },
+                status: success ? 502 : status,
+                data: null,
+                error: 'invalid_json',
+                body: { ok: false, error: 'invalid_json' },
+              });
+              return;
+            }
+            if (success && Object.keys(parsed).length === 0) {
+              done({
+                ok: false,
+                status: 502,
+                data: null,
+                error: 'empty_response',
+                body: { ok: false, error: 'empty_response' },
+              });
+              return;
+            }
+            if (success && parsed.ok !== true && parsed.ok !== false) {
+              done({
+                ok: false,
+                status: 502,
+                data: null,
+                error: 'invalid_json',
+                body: { ok: false, error: 'invalid_json' },
               });
               return;
             }
@@ -240,7 +276,7 @@ export function createNodeClient(options = {}) {
               });
               return;
             }
-            const ok = status >= 200 && status < 300 && parsed?.ok !== false;
+            const ok = success && parsed?.ok === true;
             const data = ok
               ? (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, 'data') ? parsed.data : parsed)
               : null;
@@ -559,8 +595,10 @@ export function createNodeClient(options = {}) {
     },
 
     /** Fetch persisted node probe status from `GET /v1/probe/status`. */
-    probeStatus() {
-      return requestJson('GET', '/v1/probe/status');
+    probeStatus(projectId) {
+      const pid = nonEmptyString(projectId);
+      const query = pid ? `?project_id=${encodeURIComponent(pid)}` : '';
+      return requestJson('GET', `/v1/probe/status${query}`);
     },
 
     /** Send a diagnostic probe through `POST /v1/probe`. */

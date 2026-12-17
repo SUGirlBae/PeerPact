@@ -243,7 +243,8 @@ async fn p1_1_structured_mentions_tags_markers_and_thread_ref_seq_roundtrip() {
 
     // Online collaborator peer (display_name = hex fp, simulating normal SPAKE2 record_peer).
     let (sess_local, _sess_peer) = establish_session_pair(&id_local, &id_peer);
-    node.install_persisted_session(&id_peer.public(), "proj-m1", "collaborator", sess_local);
+    node.install_persisted_session(&id_peer.public(), "proj-m1", "collaborator", sess_local)
+        .await;
     let peer_fp = id_peer.fingerprint().to_hex();
     sqlx::query(
         "INSERT INTO peers
@@ -1009,7 +1010,8 @@ async fn p1_3_wait_mentions_only_ignores_chatter_and_wakes_on_direct_or_role_or_
         .expect("insert peer");
         if idx < 3 {
             let (s, _) = establish_session_pair(&id_local_copy, peer_id);
-            node.install_persisted_session(&peer_id.public(), "proj-peer", "collaborator", s);
+            node.install_persisted_session(&peer_id.public(), "proj-peer", "collaborator", s)
+                .await;
         }
     }
     let fp1 = id1.fingerprint().to_hex();
@@ -1405,9 +1407,15 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
     let (sess_a1, _) = establish_session_pair(&id_a, &id_a1);
     let (sess_a2, _) = establish_session_pair(&id_a, &id_a2);
     let (sess_b1, _) = establish_session_pair(&id_a, &id_b1);
-    node_a.install_persisted_session(&id_a1.public(), "proj-a", "collaborator", sess_a1);
-    node_a.install_persisted_session(&id_a2.public(), "proj-a", "collaborator", sess_a2);
-    node_a.install_persisted_session(&id_b1.public(), "proj-b", "collaborator", sess_b1);
+    node_a
+        .install_persisted_session(&id_a1.public(), "proj-a", "collaborator", sess_a1)
+        .await;
+    node_a
+        .install_persisted_session(&id_a2.public(), "proj-a", "collaborator", sess_a2)
+        .await;
+    node_a
+        .install_persisted_session(&id_b1.public(), "proj-b", "collaborator", sess_b1)
+        .await;
 
     let peers_a: HashSet<String> = node_a.established_peers_for("proj-a").into_iter().collect();
     assert_eq!(
@@ -1943,10 +1951,18 @@ async fn p1_7_swarm_two_node_task_sync_claim_tiebreak_and_distributed_lease() {
 
     let (sa_b, sb_a) = establish_session_pair(&id_a, &id_b);
     let (sa_c, sc_a) = establish_session_pair(&id_a, &id_c);
-    node_a.install_persisted_session(&id_b.public(), "proj-swarm", "collaborator", sa_b);
-    node_b.install_persisted_session(&id_a.public(), "proj-swarm", "collaborator", sb_a);
-    node_a.install_persisted_session(&id_c.public(), "proj-swarm", "collaborator", sa_c);
-    node_c.install_persisted_session(&id_a.public(), "proj-swarm", "collaborator", sc_a);
+    node_a
+        .install_persisted_session(&id_b.public(), "proj-swarm", "collaborator", sa_b)
+        .await;
+    node_b
+        .install_persisted_session(&id_a.public(), "proj-swarm", "collaborator", sb_a)
+        .await;
+    node_a
+        .install_persisted_session(&id_c.public(), "proj-swarm", "collaborator", sa_c)
+        .await;
+    node_c
+        .install_persisted_session(&id_a.public(), "proj-swarm", "collaborator", sc_a)
+        .await;
 
     node_a
         .store
@@ -2531,8 +2547,12 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
     )));
 
     let (sa_b, sb_a) = establish_session_pair(&id_a, &id_b);
-    node_a.install_persisted_session(&id_b.public(), "proj-boost", "collaborator", sa_b);
-    node_b.install_persisted_session(&id_a.public(), "proj-boost", "collaborator", sb_a);
+    node_a
+        .install_persisted_session(&id_b.public(), "proj-boost", "collaborator", sa_b)
+        .await;
+    node_b
+        .install_persisted_session(&id_a.public(), "proj-boost", "collaborator", sb_a)
+        .await;
 
     let original_question = "Why did reconnect drop state?";
     let req = node_a
@@ -2948,8 +2968,11 @@ async fn p1_10_task_dag_depends_on_cycle_rejection_blocking_and_auto_ready_wakeu
         fp_worker.clone(),
     )));
     let (s_lw, s_wl) = establish_session_pair(&id_lead, &id_worker);
-    lead.install_persisted_session(&id_worker.public(), "proj-dag", "collaborator", s_lw);
-    worker.install_persisted_session(&id_lead.public(), "proj-dag", "collaborator", s_wl);
+    lead.install_persisted_session(&id_worker.public(), "proj-dag", "collaborator", s_lw)
+        .await;
+    worker
+        .install_persisted_session(&id_lead.public(), "proj-dag", "collaborator", s_wl)
+        .await;
 
     // 1. Cycle (A <-> B) and missing dep in workflow_run fail BEFORE any DB write with PathConflict.
     let cycle_err = workflow_run(
@@ -3795,11 +3818,21 @@ async fn p1_11_maintenance_auto_reclaims_expired_lease_and_handles_quota_exhaust
     let (s_cw, s_wc) = establish_session_pair(&id_coord, &id_worker);
     let (s_cb, _) = establish_session_pair(&id_coord, &id_backup);
     let (s_co, s_oc) = establish_session_pair(&id_coord, &id_obs);
-    coord.install_persisted_session(&id_worker.public(), project_id, "collaborator", s_cw);
-    coord.install_persisted_session(&id_backup.public(), project_id, "collaborator", s_cb);
-    coord.install_persisted_session(&id_obs.public(), project_id, "collaborator", s_co);
-    worker.install_persisted_session(&id_coord.public(), project_id, "collaborator", s_wc);
-    observer.install_persisted_session(&id_coord.public(), project_id, "collaborator", s_oc);
+    coord
+        .install_persisted_session(&id_worker.public(), project_id, "collaborator", s_cw)
+        .await;
+    coord
+        .install_persisted_session(&id_backup.public(), project_id, "collaborator", s_cb)
+        .await;
+    coord
+        .install_persisted_session(&id_obs.public(), project_id, "collaborator", s_co)
+        .await;
+    worker
+        .install_persisted_session(&id_coord.public(), project_id, "collaborator", s_wc)
+        .await;
+    observer
+        .install_persisted_session(&id_coord.public(), project_id, "collaborator", s_oc)
+        .await;
 
     let proposed_q = coord
         .call(
@@ -4121,7 +4154,9 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
     let (node_b, id_b_node, _dir_b) = make_node_with_ws_and_id(None, Ports::default()).await;
     let (mut node_sess_a, node_sess_b) = establish_session_pair(&id_a, &id_b_node);
     let node_snap_a = node_sess_a.snapshot();
-    node_b.install_persisted_session(&id_a.public(), "p1", "collaborator", node_sess_b);
+    node_b
+        .install_persisted_session(&id_a.public(), "p1", "collaborator", node_sess_b)
+        .await;
 
     let unknown_node_frame = seal_raw_payload(
         &mut node_sess_a,

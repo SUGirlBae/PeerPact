@@ -257,8 +257,12 @@ export function framedPromptOf(request) {
     text = request;
   } else if (request && typeof request === 'object') {
     const req = /** @type {Record<string, any>} */ (request);
-    if (req.body && Array.isArray(req.body.prompt) && req.body.prompt[0] && typeof req.body.prompt[0].text === 'string') {
-      text = req.body.prompt[0].text;
+    if (req.body && req.body.prompt !== undefined) {
+      if (!Array.isArray(req.body.prompt)) return { ok: false, reason: 'unwrapped-prompt' };
+      if (req.body.prompt.length === 0) return { ok: false, reason: 'empty-prompt' };
+      if (req.body.prompt.length !== 1) return { ok: false, reason: 'unwrapped-prompt' };
+      const prompt = req.body.prompt[0];
+      if (prompt && typeof prompt.text === 'string') text = prompt.text;
     } else if (typeof req.prompt === 'string') {
       text = req.prompt;
     } else if (typeof req.text === 'string') {
@@ -266,8 +270,21 @@ export function framedPromptOf(request) {
     }
   }
   if (text === '') return { ok: false, reason: 'empty-prompt' };
-  if (!text.includes('<peer-content ')) return { ok: false, reason: 'unwrapped-prompt' };
-  if (!text.trimEnd().endsWith('</peer-content>')) return { ok: false, reason: 'unwrapped-prompt' };
+
+  const openings = text.match(/<peer-content(?=[\s>])/g) ?? [];
+  const closings = text.match(/<\/peer-content\s*>/g) ?? [];
+  const openIndex = text.search(/<peer-content(?=[\s>])/);
+  const openEnd = openIndex >= 0 ? text.indexOf('>', openIndex) : -1;
+  const closeIndex = text.search(/<\/peer-content\s*>/);
+  if (
+    openings.length !== 1
+    || closings.length !== 1
+    || openEnd < 0
+    || closeIndex < openEnd
+    || !text.trimEnd().endsWith('</peer-content>')
+  ) {
+    return { ok: false, reason: 'unwrapped-prompt' };
+  }
   return { ok: true, reason: 'ok', text };
 }
 
