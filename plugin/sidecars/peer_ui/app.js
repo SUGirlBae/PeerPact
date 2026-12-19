@@ -3,8 +3,6 @@
 // host theme tokens synced by preload.js, and strict textContent DOM rendering.
 
 (() => {
-  const POLL_MS = 2000;
-
   function canPauseTask(task) {
     const st = String(task?.state || '').trim();
     return st === 'accepted' || st === 'active';
@@ -493,7 +491,225 @@
     return releases;
   }
 
+  function createEventController(deps = {}) {
+    const {
+      apiGet = async () => ({ ok: false }), apiPost = async () => ({ ok: false }),
+      refreshDeck = async () => null, refreshActivePanel = async () => {}, getProjectId = () => '',
+      setLiveStatus = () => {}, WebSocketCtor, documentRef, windowRef,
+      setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout, randomFn = Math.random,
+      coalesceMs = 75, longPollTimeoutSec = 240, errorBackoffMinMs = 15000, errorBackoffMaxMs = 30000,
+    } = deps;
+    let cursorSeq = 0; let projectionEpoch = 0; let originDeviceFp = '';
+    let projectGeneration = 0; let socketGeneration = 0; let socket = null; let abortController = null;
+    let stopped = false; let started = false; let hidden = false; let mode = 'idle'; let errors = 0; let timer = 0; let coalesceTimer = 0;
+    let yieldTimer = 0; let yieldResolve = null; let refreshInFlight = false; let refreshPending = false; let pendingAck = []; let pendingReset = false; let refreshPromise = null;
+    let droppedEvents = 0; const seenKeys = new Set(); const seenOrder = []; const dirtyKeys = new Set();
+    const project = () => String(getProjectId() || '').trim();
+    const loopbackWs = (value) => typeof value === 'string' && /^ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/ui\/events\/ws$/i.test(value);
+    const clearTimer = () => { if (timer) clearTimeoutFn(timer); timer = 0; };
+    const clearYield = () => {
+      if (yieldTimer) clearTimeoutFn(yieldTimer);
+      yieldTimer = 0;
+      if (yieldResolve) { const resolve = yieldResolve; yieldResolve = null; resolve(); }
+    };
+    const send = (frame) => { try { if (socket?.readyState === 1) socket.send(JSON.stringify(frame)); } catch { /* socket closed */ } };
+    const syncFromDeck = (raw, syncOptions = {}) => {
+      const deck = raw?.data && typeof raw.data === 'object' ? raw.data : raw;
+      if (!deck || typeof deck !== 'object') return;
+      const previousOrigin = originDeviceFp;
+      const seq = Number(deck.event_head_seq ?? deck.ui_event_seq);
+      if (Number.isFinite(seq) && seq >= 0) cursorSeq = syncOptions.allowReset ? Math.floor(seq) : Math.max(cursorSeq, Math.floor(seq));
+      const epoch = Number(deck.projection_epoch);
+      if (Number.isFinite(epoch) && epoch >= 0) projectionEpoch = Math.floor(epoch);
+      if (typeof deck.origin_device_fp === 'string' && deck.origin_device_fp) originDeviceFp = deck.origin_device_fp;
+      if (syncOptions.allowReset || (previousOrigin && originDeviceFp && previousOrigin !== originDeviceFp)) {
+        seenKeys.clear(); seenOrder.length = 0; pendingAck.length = 0;
+      }
+      const dropped = Number(deck.ui_dropped_events ?? deck.dropped_events);
+      if (Number.isFinite(dropped) && dropped >= 0) {
+        droppedEvents = syncOptions.allowReset ? Math.floor(dropped) : Math.max(droppedEvents, Math.floor(dropped));
+      }
+    };
+    const refresh = (refreshOptions = {}) => {
+      if (refreshInFlight) { refreshPending = true; if (refreshOptions.allowReset) pendingReset = true; return refreshPromise; }
+      refreshInFlight = true;
+      refreshPromise = (async () => {
+        try {
+          do {
+            refreshPending = false;
+            const allowReset = Boolean(refreshOptions.allowReset || pendingReset);
+            pendingReset = false;
+            refreshOptions = {};
+            const generation = projectGeneration;
+            const ackBatch = pendingAck.slice();
+            const snapshot = await refreshDeck();
+            if (stopped) return;
+            if (generation !== projectGeneration) { refreshPending = true; continue; }
+            syncFromDeck(snapshot, { allowReset });
+            await refreshActivePanel();
+            if (stopped) return;
+            if (generation !== projectGeneration) { refreshPending = true; continue; }
+            if (!allowReset && ackBatch.length) {
+              pendingAck.splice(0, ackBatch.length);
+              send({ type: 'ack', ui_event_seq: Math.max(...ackBatch) });
+            }
+            dirtyKeys.clear();
+          } while (refreshPending && !stopped);
+        } catch {
+          setLiveStatus('stale', 'Offline');
+        } finally {
+          refreshInFlight = false;
+          refreshPromise = null;
+        }
+      })();
+      return refreshPromise;
+    };
+    const resubscribe = () => send({ type: 'resubscribe', since_seq: cursorSeq, projection_epoch: projectionEpoch, project_id: project() });
+    const fullResync = async () => { await refresh({ allowReset: true }); if (mode === 'ws') resubscribe(); };
+    const consumeEvent = (event) => {
+      if (!event || typeof event !== 'object') return;
+      const seq = Number(event.ui_event_seq);
+      if (!Number.isFinite(seq) || seq <= 0) { void refresh(); return; }
+      const fp = String(event.origin_device_fp || originDeviceFp || '');
+      const key = `${fp}:${Math.floor(seq)}`;
+      dirtyKeys.add(`${event.panel || ''}:${event.project_id || ''}:${event.entity_id || ''}`);
+      cursorSeq = Math.max(cursorSeq, Math.floor(seq));
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key); seenOrder.push(key);
+      if (seenOrder.length > 2048) seenKeys.delete(seenOrder.shift());
+      pendingAck.push(Math.floor(seq));
+      if (coalesceTimer) clearTimeoutFn(coalesceTimer);
+      coalesceTimer = setTimeoutFn(() => { coalesceTimer = 0; void refresh(); }, coalesceMs);
+    };
+    const failBackoff = () => {
+      errors += 1;
+      const span = Math.max(0, errorBackoffMaxMs - errorBackoffMinMs);
+      const delay = errorBackoffMinMs + Math.floor(Math.max(0, Math.min(0.999999, Number(randomFn()) || 0)) * span);
+      clearTimer(); timer = setTimeoutFn(() => { timer = 0; void connect(); }, delay);
+    };
+    const stopTransport = () => {
+      if (abortController) { abortController.abort(); abortController = null; }
+      const old = socket; socket = null; socketGeneration += 1;
+      try { old?.close(1000, 'pause'); } catch { /* already closed */ }
+      clearTimer(); clearYield(); if (coalesceTimer) clearTimeoutFn(coalesceTimer); coalesceTimer = 0;
+    };
+    const pollLoop = async (generation) => {
+      if (stopped || hidden || generation !== projectGeneration) return;
+      mode = 'poll';
+      while (!stopped && !hidden && generation === projectGeneration && mode === 'poll') {
+        abortController = new AbortController();
+        const pollStartedAt = Date.now();
+        try {
+          const query = new URLSearchParams({ since: String(cursorSeq), timeout: String(longPollTimeoutSec) });
+          if (project()) query.set('project_id', project());
+          const reply = await apiGet(`/api/events/next?${query}`, { signal: abortController.signal });
+          abortController = null;
+          if (generation !== projectGeneration || stopped || hidden) return;
+          if (!reply?.ok) throw new Error('event poll failed');
+          errors = 0;
+          const body = reply.body?.data ?? reply.body ?? {};
+          const needsResync = body.resync_required || (body.projection_epoch != null && projectionEpoch && body.projection_epoch !== projectionEpoch)
+              || (body.origin_device_fp && originDeviceFp && body.origin_device_fp !== originDeviceFp)
+              || Number(body.dropped_events || 0) > droppedEvents;
+          if (needsResync) {
+            if (body.projection_epoch != null) projectionEpoch = Number(body.projection_epoch);
+            if (body.origin_device_fp) originDeviceFp = body.origin_device_fp;
+            droppedEvents = Math.max(droppedEvents, Number(body.dropped_events || 0));
+            await fullResync();
+          } else if (body.event) consumeEvent(body.event);
+          if (!body.event && !needsResync && Date.now() - pollStartedAt < 1000 && !stopped && !hidden && generation === projectGeneration) {
+            await new Promise((resolve) => {
+              yieldResolve = resolve;
+              yieldTimer = setTimeoutFn(() => { yieldTimer = 0; yieldResolve = null; resolve(); }, 50);
+            });
+          }
+        } catch (err) {
+          abortController = null;
+          if (generation !== projectGeneration || stopped || hidden || err?.name === 'AbortError') return;
+          failBackoff(); return;
+        }
+      }
+    };
+    const connect = async () => {
+        if (stopped || hidden) return;
+      const generation = projectGeneration;
+      if (typeof WebSocketCtor !== 'function') { void pollLoop(generation); return; }
+      try {
+        const reply = await apiPost('/api/actions/events-subscribe', {});
+        if (stopped || hidden || generation !== projectGeneration) return;
+        const data = reply?.body?.data;
+        if (!reply?.ok || !loopbackWs(data?.ws_url)) { void pollLoop(generation); return; }
+        if (socket) { try { socket.close(1000, 'reconnect'); } catch { /* closed */ } socket = null; }
+        mode = 'ws'; errors = 0;
+        const myGeneration = ++socketGeneration;
+        const ws = new WebSocketCtor(data.ws_url); socket = ws;
+        ws.onopen = () => {
+          if (myGeneration !== socketGeneration || socket !== ws) return;
+          const hello = { type: 'hello', protocol_version: 1, since_seq: cursorSeq, projection_epoch: projectionEpoch, project_id: project() };
+          if (data.auth_mode === 'ticket' && typeof data.ticket === 'string') hello.ticket = data.ticket;
+          ws.send(JSON.stringify(hello));
+        };
+        ws.onmessage = (event) => {
+          if (myGeneration !== socketGeneration || socket !== ws) return;
+          let frame; try { frame = JSON.parse(event.data); } catch { return; }
+          if (frame.type === 'snapshot-meta' || frame.type === 'synchronized') {
+            const prevFp = originDeviceFp;
+            const prevEpoch = projectionEpoch;
+            syncFromDeck(frame);
+            if ((prevFp && frame.origin_device_fp && frame.origin_device_fp !== prevFp)
+                || (prevEpoch && frame.projection_epoch != null && Number(frame.projection_epoch) !== prevEpoch)) void fullResync();
+            return;
+          }
+          if (frame.type === 'snapshot-required') { void fullResync(); return; }
+          if (frame.type === 'invalidate') {
+            const ev = frame.event || {};
+            if (ev.projection_epoch && projectionEpoch && ev.projection_epoch !== projectionEpoch) { void fullResync(); return; }
+            if (ev.origin_device_fp && originDeviceFp && ev.origin_device_fp !== originDeviceFp) { void fullResync(); return; }
+            consumeEvent(ev);
+          }
+        };
+        ws.onclose = () => {
+          if (myGeneration !== socketGeneration || stopped || hidden) return;
+          socket = null; mode = 'poll'; void pollLoop(generation);
+        };
+        ws.onerror = () => { if (myGeneration === socketGeneration && socket === ws) { try { ws.close(); } catch { /* ignored */ } } };
+      } catch { if (!stopped && !hidden && generation === projectGeneration) void pollLoop(generation); }
+    };
+    const onVisibility = () => {
+      hidden = Boolean(documentRef?.hidden);
+      if (hidden) stopTransport();
+      else { void refresh().finally(() => { if (!stopped && !hidden) void connect(); }); }
+    };
+    const onPageHide = () => controller.stop();
+    const controller = {
+      start() {
+        if (stopped || started) return;
+        started = true;
+        hidden = Boolean(documentRef?.hidden);
+        documentRef?.addEventListener?.('visibilitychange', onVisibility);
+        windowRef?.addEventListener?.('pagehide', onPageHide);
+        windowRef?.addEventListener?.('beforeunload', onPageHide);
+        if (!hidden) void connect();
+      },
+      stop() {
+        if (stopped) return;
+        stopped = true; started = false; stopTransport();
+        documentRef?.removeEventListener?.('visibilitychange', onVisibility);
+        windowRef?.removeEventListener?.('pagehide', onPageHide);
+        windowRef?.removeEventListener?.('beforeunload', onPageHide);
+      },
+      syncFromDeck,
+      onProjectChanged() {
+        projectGeneration += 1; stopTransport();
+        void refresh().finally(() => { if (!stopped && !hidden) void connect(); });
+      },
+      getState: () => ({ cursorSeq, projectionEpoch, originDeviceFp, projectGeneration, mode }),
+    };
+    return controller;
+  }
+
   const logicApi = {
+    createEventController,
     canPauseTask,
     canResumeTask,
     parseTaskDeps,
@@ -544,8 +760,8 @@
     tunnelRevision: 0,
     tailscaleCheck: null,
     versionInfo: null,
-    pollTimer: 0,
     inFlight: false,
+    refreshPending: false,
     toastTimer: 0,
     tagDrafts: new Map(),
     membersSig: '',
@@ -642,8 +858,8 @@
     return { status, ok: Boolean(res.ok) && body.ok === true, body };
   }
 
-  async function apiGet(path) {
-    const res = await sidecarFetch(path, { method: 'GET' });
+  async function apiGet(path, fetchOpts = {}) {
+    const res = await sidecarFetch(path, { method: 'GET', ...fetchOpts });
     return parseApiResponse(res);
   }
 
@@ -1470,14 +1686,16 @@
     }
   }
 
+  let eventController = null;
+
   async function refreshDeck() {
-    if (uiState.inFlight) return;
+    if (uiState.inFlight) { uiState.refreshPending = true; return null; }
     uiState.inFlight = true;
     const pid = uiState.projectFilter.trim();
     try {
       const query = pid ? `?project_id=${encodeURIComponent(pid)}` : '';
       const reply = await apiGet(`/api/state${query}`);
-      if (pid !== uiState.projectFilter.trim()) return;
+      if (pid !== uiState.projectFilter.trim()) return null;
       if (!reply.ok) {
         if (reply.status === 401 || reply.status === 403) {
           setLiveStatus('error', `Auth ${reply.status}`);
@@ -1493,16 +1711,22 @@
       const deck = unwrapDeck(reply.body);
       if (deck) {
         const graphSnapshot = uiState.tab === 'graph' ? await fetchGraphSnapshot() : null;
-        if (pid !== uiState.projectFilter.trim()) return;
+        if (pid !== uiState.projectFilter.trim()) return null;
         uiState.graph = graphSnapshot;
         renderDeck(deck, graphSnapshot);
+        eventController?.syncFromDeck(deck);
+        return deck;
       }
+      return null;
     } catch (err) {
       setLiveStatus('stale', 'Offline');
       setErrorBanner(`Deck refresh failed: ${err?.message || err}`);
     } finally {
       uiState.inFlight = false;
-      if (pid !== uiState.projectFilter.trim()) void refreshDeck();
+      if (uiState.refreshPending || pid !== uiState.projectFilter.trim()) {
+        uiState.refreshPending = false;
+        void refreshDeck();
+      }
     }
   }
 
@@ -2759,9 +2983,8 @@
     $('worktree-review-result').textContent = '';
     $('worktree-path').value = $('worktree-branch').value = '';
     setCallsign('@coordinator(Local)');
-    void refreshDeck();
+    eventController?.onProjectChanged(uiState.projectFilter.trim());
     if (uiState.tab !== 'connect') void refreshMeshStatus();
-    void refreshActivePanel();
   });
 
   $('kill-switch-btn').addEventListener('click', () => {
@@ -3051,19 +3274,6 @@
     return runAction($('update-apply-btn'), () => applyPluginUpdateRequest(mode, dry_run));
   });
 
-  function schedulePoll() {
-    clearTimeout(uiState.pollTimer);
-    uiState.pollTimer = setTimeout(async () => {
-      try {
-        if (!document.hidden) {
-          await refreshDeck();
-          await refreshActivePanel();
-        }
-      } catch { setLiveStatus('stale', 'Offline'); }
-      finally { schedulePoll(); }
-    }, POLL_MS);
-  }
-
   initHeaderControls();
 
   if (globalThis.PeerHive && typeof globalThis.PeerHive.mount === 'function') {
@@ -3071,9 +3281,13 @@
   }
 
   syncCloudflareModeFields();
-  void refreshDeck();
+  eventController = createEventController({
+    apiGet, apiPost, refreshDeck, refreshActivePanel, getProjectId: currentProjectId,
+    setLiveStatus, WebSocketCtor: typeof WebSocket === 'function' ? WebSocket : null,
+    documentRef: document, windowRef: window,
+  });
+  void refreshDeck().finally(() => eventController.start());
   void refreshVersionInfo(false);
   void refreshHarnessState();
   void refreshMeshStatus();
-  schedulePoll();
 })();

@@ -1675,13 +1675,13 @@ test('main_registers_and_executes_the_exact_sdk_route_manifest', async () => {
   assert.deepEqual(pages.map((entry) => entry.path), ['/', '/index.html', '/hive.js', '/preload.js', '/app.js', '/styles.css']);
 
   const expectedGet = [
-    '/api/state', '/api/graph', '/api/sync-settings', '/api/tunnel/status',
+    '/api/state', '/api/events/pending', '/api/events/next', '/api/graph', '/api/sync-settings', '/api/tunnel/status',
     '/api/tunnel/tailscale-check', '/api/node/profile', '/api/actions/probe-status',
     '/api/version', '/api/hot-reload/check', '/api/ops/logs', '/api/ops/debug-bundle',
     '/api/ops/stats', '/api/mesh/status', '/api/sessions/tree', '/api/harness/state',
   ];
   const expectedPost = [
-    '/api/actions/task-pause', '/api/actions/task-resume', '/api/actions/probe',
+    '/api/actions/task-pause', '/api/actions/events-subscribe', '/api/actions/task-resume', '/api/actions/probe',
     '/api/actions/kill-switch', '/api/actions/board-post', '/api/actions/workflow-run',
     '/api/actions/member-tags', '/api/actions/sync-settings', '/api/actions/tunnel-cloudflare',
     '/api/actions/tunnel-tailscale', '/api/actions/tunnel-disable', '/api/actions/node-profile',
@@ -1693,6 +1693,7 @@ test('main_registers_and_executes_the_exact_sdk_route_manifest', async () => {
   assert.deepEqual(apis.filter((entry) => entry.method === 'GET').map((entry) => entry.path), expectedGet);
   assert.deepEqual(apis.filter((entry) => entry.method === 'POST').map((entry) => entry.path), expectedPost);
   assert.equal(apis.length, expectedGet.length + expectedPost.length);
+  assert.equal((await handler.dispatch({ method: 'POST', url: '/api/events/ack' })).status, 404);
 
   const stateRoute = apis.find((entry) => entry.method === 'GET' && entry.path === '/api/state');
   const stateResponse = await stateRoute.callback({ project_id: 'proj-1' });
@@ -2398,3 +2399,5 @@ test('handler installed-copy update fails closed when no health verifier is avai
   assert.equal(reply.status, 502);
   assert.match(JSON.stringify(reply.body), /missing_health_verifier|health/i);
 });
+
+

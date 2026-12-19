@@ -434,3 +434,11 @@ The second command is an integration evidence step, not a claim that pre-existin
 ### 7.3 Change control
 
 A change to frozen v1 DDL, local-only ACP authority, the release trust root, the four-key manifest, R1–R8, or CR-01–CR-12 requires a new explicit Owner decision and independent review. A failing test, expired key, unavailable network, platform difference, or release deadline is not such a decision. Any CR-12 exception must be a separate document; this register authorizes none.
+
+
+## 8. Milestone M1 Clean-Room Provenance & CR-01–CR-12 Evidence
+
+- **Scope:** Additive SQLite migrations v2/v3 (`OD-01` frozen v1 exact 13 tables untouched), durable local event journal (`local_domain_events`), deterministic projection cursors (`projection_cursors`), bounded/redacted v3 projections (`thread_projections`, `turn_projections`, `turn_item_projections`, `provider_session_projections`), temporary-table atomic-swap deterministic rebuild, isolated `UiEventStream` separate from the hook `EventQueue`, loopback read-only `/ui/events/ws` with bounded per-client outbox and one-time 30s `"ui-events"` ticket, P0 `/v1/events/{next,pending}?audience=ui`, and PeerUI `createEventController` with zero polling, zero HTML sinks, zero npm runtime dependencies, and Node-only `control.token`.
+- **Independent standards referenced:** RFC 6455 (WebSocket), SQLite STRICT tables / WAL / `BEGIN IMMEDIATE`, OWASP loopback Host/Origin/Referer checks.
+- **Clean-room verification (CR-01–CR-12):** No source, CSS, schema literal, fixture, or asset was copied from `t3code`; design derives solely from the peerpact master plan, existing PeerPact domain model, and public standards. `plugin/plugin.json` retains exactly 4 keys; `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]` preserved.
+- **Independent review:** `M1 Rust Auditor` (`55e53a0e-b3c7-4e98-9f34-c877b1104999`) returned **PASS — 0 High, 0 Medium**; `M1 PeerUI Auditor` (`492fb307-6e25-4ae2-ab3f-62b8f1780fea`) returned **PASS — 0 High, 0 Medium**. Both confirmed frozen v1 compatibility, concurrency/lock hygiene, resource cleanup, injection/ToS guardrails, R1–R8 preservation, and event-controller regression coverage.

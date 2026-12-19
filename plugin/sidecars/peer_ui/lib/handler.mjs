@@ -74,6 +74,12 @@ function withSidecarCapabilities(result) {
 }
 
 export const GET_ROUTES = Object.freeze({
+  '/api/events/pending': (client, data, query, opts) => client.fetchEventsPending({
+    since: query?.since ?? data?.since, limit: query?.limit ?? data?.limit, project_id: query?.project_id ?? data?.project_id,
+  }, { signal: opts?.signal }),
+  '/api/events/next': (client, data, query, opts) => client.fetchEventsNext({
+    since: query?.since ?? data?.since, timeout: query?.timeout ?? data?.timeout, project_id: query?.project_id ?? data?.project_id,
+  }, { signal: opts?.signal }),
   '/api/state': (client, data, query) => Promise.resolve(client.fetchDeck(query?.project_id ?? data?.project_id)).then(withSidecarCapabilities),
   '/api/graph': (client, data, query) => client.fetchGraph({
     project_id: query?.project_id ?? data?.project_id,
@@ -89,6 +95,7 @@ export const GET_ROUTES = Object.freeze({
 });
 
 export const ACTION_ROUTES = Object.freeze({
+  '/api/actions/events-subscribe': (client) => client.createUiEventsTicket(),
   '/api/actions/task-pause': (client, data) => client.pauseTask(data),
   '/api/actions/task-resume': (client, data) => client.resumeTask(data),
   '/api/actions/probe': (client, data) => client.probe(data),
@@ -160,12 +167,13 @@ function updateStatus(version) {
   };
 }
 
-function jsonReply(status, body) {
+function jsonReply(status, body, headers = {}) {
   return {
     status,
     contentType: 'application/json; charset=utf-8',
     headers: {
       'cache-control': 'no-store',
+      ...headers,
     },
     body,
   };
@@ -755,7 +763,7 @@ export function createPeerUiHandler(options) {
     return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
   }
 
-  async function handleApi(method, pathname, data = {}, query = {}) {
+  async function handleApi(method, pathname, data = {}, query = {}, requestOptions = {}) {
     const upperMethod = String(method || 'GET').toUpperCase();
     if (upperMethod === 'POST' && (!data || typeof data !== 'object' || Array.isArray(data))) {
       return jsonReply(400, { ok: false, error: 'invalid_json_object' });
@@ -800,8 +808,9 @@ export function createPeerUiHandler(options) {
         return jsonReply(405, { ok: false, error: 'method_not_allowed' });
       }
       const route = GET_ROUTES[pathname];
-      const result = await route(nodeClient, data, query);
-      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
+      const result = await route(nodeClient, data, query, requestOptions);
+      const headers = ['/api/events/pending', '/api/events/next'].includes(pathname) ? { 'cache-control': 'no-store' } : {};
+      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' }, headers);
     }
 
     if (pathname === UPDATE_APPLY_PATH) {
@@ -819,13 +828,14 @@ export function createPeerUiHandler(options) {
       }
       const payload = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
       const result = await action(nodeClient, payload);
-      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
+      const headers = pathname === '/api/actions/events-subscribe' ? { 'cache-control': 'no-store' } : {};
+      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' }, headers);
     }
 
     return jsonReply(404, { ok: false, error: 'not_found' });
   }
 
-  async function dispatch({ method = 'GET', url = '/', body = '' } = {}) {
+  async function dispatch({ method = 'GET', url = '/', body = '', signal } = {}) {
     const upperMethod = String(method).toUpperCase();
     const parsed = new URL(url, 'http://127.0.0.1');
     const pathname = parsed.pathname;
@@ -857,7 +867,7 @@ export function createPeerUiHandler(options) {
         }
       }
       const query = Object.fromEntries(parsed.searchParams.entries());
-      return handleApi(upperMethod, pathname, data, query);
+      return handleApi(upperMethod, pathname, data, query, { signal });
     }
 
     if (Object.hasOwn(STATIC_ASSETS, pathname)) {

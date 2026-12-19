@@ -29,6 +29,8 @@ export function registerPeerUiRoutes(app, handler, ResponseType) {
 
   for (const apiPath of [
     '/api/state',
+    '/api/events/pending',
+    '/api/events/next',
     '/api/graph',
     '/api/sync-settings',
     '/api/tunnel/status',
@@ -53,6 +55,7 @@ export function registerPeerUiRoutes(app, handler, ResponseType) {
 
   for (const apiPath of [
     '/api/actions/task-pause',
+    '/api/actions/events-subscribe',
     '/api/actions/task-resume',
     '/api/actions/probe',
     '/api/actions/kill-switch',

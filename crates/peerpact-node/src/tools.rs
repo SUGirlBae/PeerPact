@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use crate::blob::BlobStore;
 use crate::egress_guard::{self, EgressMode};
-use crate::events::{Event, EventQueue};
+use crate::events::{Event, EventQueue, UiEvent, UiEventStream};
 use crate::git_collab::{
     self, GitBranchAction, GitBranchOpts, GitCommitOpts, GitDiffOpts, GitSyncMode, GitSyncOpts,
 };
@@ -833,6 +833,40 @@ impl Default for PeerCell {
     }
 }
 
+fn local_mutation_panel(tool_name: &str) -> Option<&'static str> {
+    if matches!(tool_name, "peerpact_board_post") {
+        Some("board")
+    } else if matches!(
+        tool_name,
+        "peerpact_task_propose"
+            | "peerpact_task_accept"
+            | "peerpact_task_decline"
+            | "peerpact_task_update"
+            | "peerpact_task_submit"
+            | "peerpact_task_verify"
+            | "peerpact_workflow_run"
+            | "peerpact_goal_create"
+            | "peerpact_boost_request"
+            | "peerpact_boost_round"
+            | "peerpact_boost_conclude"
+    ) {
+        Some("workflow")
+    } else if matches!(
+        tool_name,
+        "peerpact_lease_acquire"
+            | "peerpact_lease_release"
+            | "peerpact_kill_switch"
+            | "peerpact_pair_create"
+            | "peerpact_pair_join"
+            | "peerpact_pair_approve"
+            | "peerpact_pair_revoke"
+    ) {
+        Some("peers")
+    } else {
+        None
+    }
+}
+
 /// One node's live state.
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -844,6 +878,8 @@ pub struct Node {
     pub rate_limiter: RateLimiter,
     /// Events waiting for the host.
     pub events: EventQueue,
+    /// Bounded UI invalidation stream (separate from hook/peer event cursors).
+    pub ui_events: UiEventStream,
     /// Content-addressed blobs.
     pub blobs: BlobStore,
     /// Bind addresses.
@@ -948,11 +984,14 @@ impl Node {
             data_dir,
         ));
         let blobs = BlobStore::open(&blob_root).map_err(StoreError::Protocol)?;
+        let ui_events = UiEventStream::new();
+        let events = EventQueue::with_ui_mirror(ui_events.clone(), device_fp.clone());
         Ok(Self {
             store,
             kill_switch: KillSwitch::new(),
             rate_limiter: RateLimiter::new(),
-            events: EventQueue::new(),
+            events,
+            ui_events,
             blobs,
             ports,
             device_fp,
@@ -968,6 +1007,114 @@ impl Node {
             tunnel,
             version_checker: Arc::new(crate::version_check::VersionChecker::new()),
         })
+    }
+
+    /// Publish a sanitized UI invalidation notification to `ui_events`.
+    ///
+    /// Never modifies hook cursors or [`Self::events`].
+    pub fn notify_ui(
+        &self,
+        project_id: &str,
+        panel: &str,
+        kind: &str,
+        entity_id: Option<String>,
+        durable: bool,
+        durable_seq: Option<i64>,
+    ) -> UiEvent {
+        self.ui_events.push(UiEvent {
+            ui_event_seq: 0,
+            origin_device_fp: self.device_fp.clone(),
+            project_id: project_id.to_owned(),
+            panel: panel.to_owned(),
+            kind: kind.to_owned(),
+            entity_id,
+            durable,
+            projection_epoch: 0,
+            occurred_at: peerpact_store::now_ms(),
+            durable_seq,
+        })
+    }
+
+    /// Commit a durable local domain event (with transactional projection) and
+    /// publish a UI invalidation ONLY after the SQLite transaction commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when event validation, stream CAS, or persistence fails.
+    /// No UI notification is published on failure.
+    pub async fn record_and_publish_local_event(
+        &self,
+        input: &peerpact_store::event_store::NewLocalDomainEvent,
+        panel: &str,
+        project_id: &str,
+        entity_id: Option<String>,
+    ) -> Result<peerpact_store::event_store::AppendEventOutcome, StoreError> {
+        let outcome = self.store.append_event_and_project(input).await?;
+        let _ev = self.notify_ui(
+            project_id,
+            panel,
+            &input.event_type,
+            entity_id,
+            true,
+            Some(outcome.event.sequence),
+        );
+        Ok(outcome)
+    }
+
+    /// Replay committed durable local events after `after_durable_seq` into
+    /// `ui_events` (crash-after-commit-before-notify recovery).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when replaying the durable log fails.
+    pub async fn replay_durable_events_to_ui(
+        &self,
+        after_durable_seq: i64,
+        limit: usize,
+    ) -> Result<usize, StoreError> {
+        let page = self
+            .store
+            .replay_local_events(
+                after_durable_seq,
+                limit,
+                peerpact_store::event_store::MAX_REPLAY_BYTES,
+            )
+            .await?;
+        let count = page.events.len();
+        for ev in page.events {
+            let panel =
+                if ev.event_type.starts_with("thread.") || ev.event_type.starts_with("turn.") {
+                    "workflow"
+                } else if ev.event_type.starts_with("provider.") {
+                    "sessions"
+                } else {
+                    "tasks"
+                };
+            let project_id = ev
+                .payload
+                .get("project_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let entity_id = ev
+                .payload
+                .get("thread_id")
+                .or_else(|| ev.payload.get("provider_session_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let _published = self.ui_events.push(UiEvent {
+                ui_event_seq: 0,
+                origin_device_fp: self.device_fp.clone(),
+                project_id: project_id.to_owned(),
+                panel: panel.to_owned(),
+                kind: format!("durable.{}", ev.event_type),
+                entity_id,
+                durable: true,
+                projection_epoch: 0,
+                occurred_at: ev.occurred_at,
+                durable_seq: Some(ev.sequence),
+            });
+        }
+        Ok(count)
     }
 
     /// Return this node's external tunnel manager.
@@ -1856,7 +2003,7 @@ impl Node {
             }
         }
 
-        match name {
+        let result = match name {
             "peerpact_status" => self.status(args).await,
             "peerpact_pair_create" => self.pair_create(args).await,
             "peerpact_pair_join" => self.pair_join(args).await,
@@ -1912,7 +2059,17 @@ impl Node {
                 ErrorCode::VersionUnsupported,
                 format!("tool {name} is declared but not implemented"),
             ),
+        };
+        if mcp::is_ok(&result) {
+            if let Some(panel) = local_mutation_panel(name) {
+                let project_id = str_arg(args, "project_id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
+                let _ui_event = self.notify_ui(project_id, panel, name, None, false, None);
+            }
         }
+        result
     }
 
     async fn status(&self, args: &Value) -> Value {

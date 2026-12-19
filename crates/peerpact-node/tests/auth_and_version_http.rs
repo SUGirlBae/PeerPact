@@ -1207,6 +1207,7 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
             Some(r#"{"project_id":"proj-h","session_id":"s1"}"#),
         ),
         ("POST", "/v1/ui/ticket", Some("{}")),
+        ("POST", "/v1/ui/events-ticket", Some("{}")),
     ] {
         for (token, expected_error) in [
             (None, "missing_control_token"),

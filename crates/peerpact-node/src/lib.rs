@@ -31,6 +31,7 @@
 #![deny(missing_docs)]
 
 pub mod blob;
+pub mod control_ws;
 pub mod egress_guard;
 pub mod events;
 pub mod git_collab;
@@ -53,7 +54,9 @@ pub mod workflow;
 
 pub use blob::BlobStore;
 pub use egress_guard::{inspect_and_redact, EgressMode, EgressOutcome, EgressViolation};
-pub use events::{Event, EventQueue, EVENT_QUEUE_CAPACITY};
+pub use events::{
+    Event, EventQueue, UiEvent, UiEventStream, EVENT_QUEUE_CAPACITY, UI_EVENT_QUEUE_CAPACITY,
+};
 pub use git_collab::{
     apply_inbound_git_sync, git_branch, git_commit, git_diff, git_harness_create_worktree,
     git_harness_list_worktrees, git_harness_review_or_integrate, git_status, git_sync,

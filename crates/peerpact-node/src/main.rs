@@ -415,7 +415,7 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     let json_output = cli.json;
     std::fs::create_dir_all(&data_dir)?;
 
-    let store = Store::open(&data_dir.join("replica.db")).await?;
+    let store = Store::open_with_additive_migrations(&data_dir.join("replica.db")).await?;
     // The identity is loaded from disk, not regenerated: a node that minted a fresh
     // fingerprint on every boot would invalidate every peer's pin and every signature
     // it ever published.

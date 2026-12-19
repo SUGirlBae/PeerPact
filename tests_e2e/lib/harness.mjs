@@ -2153,6 +2153,7 @@ export async function evalPeerUiFrontend(peerUiBaseUrl, opts = {}) {
   };
 
   const dispose = () => {
+    try { sandbox.dispatchEvent(new HarnessEvent('pagehide')); } catch { /* ignore */ }
     disposed = true;
     for (const t of timers) clearTimeout(t);
     for (const i of intervals) clearInterval(i);

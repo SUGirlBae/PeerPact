@@ -58,6 +58,8 @@ const controlAuthHeaders = shared?.controlAuthHeaders ?? fallbackControlAuthHead
 
 export const DEFAULT_MCP_PORT = 8787;
 export const DEFAULT_TIMEOUT_MS = 5_000;
+export const MAX_NODE_RESPONSE_BYTES = 4 * 1024 * 1024;
+export const MAX_EVENT_LONG_POLL_TIMEOUT_S = 240;
 
 const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -164,7 +166,7 @@ export function createNodeClient(options = {}) {
     return headers;
   }
 
-  function requestJson(method, path, bodyObj = undefined, reqTimeoutMs = undefined) {
+  function requestJson(method, path, bodyObj = undefined, reqTimeoutMs = undefined, requestOptions = {}) {
     const authHeaders = getAuthHeaders();
     if (!authHeaders) {
       return Promise.resolve(buildMissingTokenResult());
@@ -206,8 +208,21 @@ export function createNodeClient(options = {}) {
         },
         (res) => {
           let raw = '';
+          let receivedBytes = 0;
           res.setEncoding('utf8');
           res.on('data', (chunk) => {
+            receivedBytes += Buffer.byteLength(chunk, 'utf8');
+            if (receivedBytes > MAX_NODE_RESPONSE_BYTES) {
+              req.destroy();
+              done({
+                ok: false,
+                status: 502,
+                data: null,
+                error: 'response_too_large',
+                body: { ok: false, error: 'response_too_large' },
+              });
+              return;
+            }
             raw += chunk;
           });
           res.on('error', (err) => {
@@ -256,7 +271,7 @@ export function createNodeClient(options = {}) {
               });
               return;
             }
-            if (success && parsed.ok !== true && parsed.ok !== false) {
+            if (success && parsed.ok !== true && parsed.ok !== false && requestOptions?.allowBareEnvelope !== true) {
               done({
                 ok: false,
                 status: 502,
@@ -265,6 +280,9 @@ export function createNodeClient(options = {}) {
                 body: { ok: false, error: 'invalid_json' },
               });
               return;
+            }
+            if (success && requestOptions?.allowBareEnvelope === true && parsed.ok !== true && parsed.ok !== false) {
+              parsed = { ok: true, ...parsed };
             }
             if (status === 401 || status === 403) {
               done({
@@ -291,6 +309,22 @@ export function createNodeClient(options = {}) {
           });
         },
       );
+
+      const signal = requestOptions?.signal;
+      const onAbort = () => {
+        try { req.destroy(); } catch { /* already destroyed */ }
+        done({ ok: false, status: 499, aborted: true, body: { ok: false, error: 'aborted' } });
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+        req.on('close', () => {
+          try { signal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
+        });
+      }
 
       req.setTimeout(effectiveTimeoutMs, () => {
         req.destroy();
@@ -807,6 +841,48 @@ export function createNodeClient(options = {}) {
     /** Request a single-use browser launch URL, never a permanent credential. */
     createUiLaunchTicket() {
       return requestJson('POST', '/v1/ui/ticket', {});
+    },
+
+    /** Request a single-use, short-TTL `ui-events` WebSocket ticket from Node only. */
+    createUiEventsTicket() {
+      return requestJson('POST', '/v1/ui/events-ticket', {});
+    },
+
+    /**
+     * Long-poll the local UI invalidation stream (`GET /v1/events/next?audience=ui`).
+     *
+     * Never exposes the control credential. Accepts both `{ok:true,...}` and raw
+     * event payloads from the daemon.
+     */
+    fetchEventsNext(params = {}, requestOptions = {}) {
+      const query = new URLSearchParams();
+      query.set('audience', 'ui');
+      const since = Number(params?.since);
+      query.set('since', Number.isFinite(since) && since >= 0 ? String(Math.floor(since)) : '0');
+      const rawTimeout = Number(params?.timeout);
+      const timeoutSec = Number.isFinite(rawTimeout) && rawTimeout >= 1
+        ? Math.min(Math.floor(rawTimeout), MAX_EVENT_LONG_POLL_TIMEOUT_S)
+        : MAX_EVENT_LONG_POLL_TIMEOUT_S;
+      query.set('timeout', String(timeoutSec));
+      const pid = nonEmptyString(params?.project_id);
+      if (pid) query.set('project_id', pid);
+      const reqTimeoutMs = (timeoutSec + 10) * 1000;
+      return requestJson('GET', `/v1/events/next?${query.toString()}`, undefined, reqTimeoutMs, { ...requestOptions, allowBareEnvelope: true });
+    },
+
+    /** Drain retained UI invalidations after `since` (`GET /v1/events/pending?audience=ui`). */
+    fetchEventsPending(params = {}, requestOptions = {}) {
+      const query = new URLSearchParams();
+      query.set('audience', 'ui');
+      const since = Number(params?.since);
+      query.set('since', Number.isFinite(since) && since >= 0 ? String(Math.floor(since)) : '0');
+      const limit = Number(params?.limit);
+      if (Number.isFinite(limit) && limit >= 1) {
+        query.set('limit', String(Math.min(Math.floor(limit), 128)));
+      }
+      const pid = nonEmptyString(params?.project_id);
+      if (pid) query.set('project_id', pid);
+      return requestJson('GET', `/v1/events/pending?${query.toString()}`, undefined, undefined, { ...requestOptions, allowBareEnvelope: true });
     },
 
     /** Fetch cached version & changelog info from `GET /v1/version`. */

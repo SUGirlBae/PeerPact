@@ -13,21 +13,40 @@ use std::sync::Arc;
 
 use peerpact_proto::ErrorCode;
 use peerpact_store::Store;
+use tokio::sync::watch;
 
 /// The key under which the switch state is mirrored in `local_device`.
 pub const KILL_SWITCH_KEY: &str = "kill_switch";
 
 /// A cheap, cloneable kill switch.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct KillSwitch {
     engaged: Arc<AtomicBool>,
+    watch_tx: watch::Sender<bool>,
+}
+
+impl Default for KillSwitch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl KillSwitch {
     /// A switch that is off.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        let (watch_tx, _rx) = watch::channel(false);
+        Self {
+            engaged: Arc::new(AtomicBool::new(false)),
+            watch_tx,
+        }
+    }
+
+    /// Subscribe to state transitions so active streams (e.g. UI WebSocket)
+    /// close immediately when the kill switch engages.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.watch_tx.subscribe()
     }
 
     /// Whether the switch is engaged.
@@ -39,11 +58,13 @@ impl KillSwitch {
     /// Engage the switch: every egress path now refuses with [`ErrorCode::Killed`].
     pub fn engage(&self) {
         self.engaged.store(true, Ordering::SeqCst);
+        let _sent = self.watch_tx.send(true);
     }
 
     /// Release the switch. Only an explicit operator action does this.
     pub fn release(&self) {
         self.engaged.store(false, Ordering::SeqCst);
+        let _sent = self.watch_tx.send(false);
     }
 
     /// Return [`ErrorCode::Killed`] when the switch is engaged.

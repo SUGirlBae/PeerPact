@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
@@ -43,6 +44,18 @@ pub struct Metrics {
     pub hook_drains: AtomicU64,
     /// Requests refused because the kill switch was engaged.
     pub killed_refusals: AtomicU64,
+    /// Active local UI WebSocket connections.
+    pub ui_ws_connections_active: AtomicU64,
+    /// Total local UI WebSocket connections opened.
+    pub ui_ws_connections_total: AtomicU64,
+    /// Dropped UI WebSocket invalidations.
+    pub ui_ws_dropped_total: AtomicU64,
+    /// Snapshot-required resyncs sent over UI WebSocket.
+    pub ui_ws_resyncs_total: AtomicU64,
+    /// Slow UI WebSocket consumers detected/evicted.
+    pub ui_ws_slow_consumers_total: AtomicU64,
+    /// Age in milliseconds of the last delivered UI event.
+    pub ui_ws_last_event_age_ms: AtomicU64,
 }
 
 impl Metrics {
@@ -64,16 +77,41 @@ impl Metrics {
              peerpact_hook_drains_total {}\n\
              # HELP peerpact_killed_refusals_total Requests refused by the kill switch.\n\
              # TYPE peerpact_killed_refusals_total counter\n\
-             peerpact_killed_refusals_total {}\n",
+             peerpact_killed_refusals_total {}\n\
+             # HELP peerpact_ui_ws_connections_active Active local UI WebSocket connections.\n\
+             # TYPE peerpact_ui_ws_connections_active gauge\n\
+             peerpact_ui_ws_connections_active {}\n\
+             # HELP peerpact_ui_ws_connections_total Total local UI WebSocket connections opened.\n\
+             # TYPE peerpact_ui_ws_connections_total counter\n\
+             peerpact_ui_ws_connections_total {}\n\
+             # HELP peerpact_ui_ws_dropped_total Dropped UI WebSocket invalidations.\n\
+             # TYPE peerpact_ui_ws_dropped_total counter\n\
+             peerpact_ui_ws_dropped_total {}\n\
+             # HELP peerpact_ui_ws_resyncs_total UI WebSocket snapshot-required resyncs.\n\
+             # TYPE peerpact_ui_ws_resyncs_total counter\n\
+             peerpact_ui_ws_resyncs_total {}\n\
+             # HELP peerpact_ui_ws_slow_consumers_total UI WebSocket slow consumers evicted.\n\
+             # TYPE peerpact_ui_ws_slow_consumers_total counter\n\
+             peerpact_ui_ws_slow_consumers_total {}\n\
+             # HELP peerpact_ui_ws_last_event_age_ms Age in milliseconds of last UI event.\n\
+             # TYPE peerpact_ui_ws_last_event_age_ms gauge\n\
+             peerpact_ui_ws_last_event_age_ms {}\n",
             self.tool_calls.load(Ordering::Relaxed),
             self.hook_drains.load(Ordering::Relaxed),
             self.killed_refusals.load(Ordering::Relaxed),
+            self.ui_ws_connections_active.load(Ordering::Relaxed),
+            self.ui_ws_connections_total.load(Ordering::Relaxed),
+            self.ui_ws_dropped_total.load(Ordering::Relaxed),
+            self.ui_ws_resyncs_total.load(Ordering::Relaxed),
+            self.ui_ws_slow_consumers_total.load(Ordering::Relaxed),
+            self.ui_ws_last_event_age_ms.load(Ordering::Relaxed),
         )
     }
 }
 
 const UI_COOKIE_NAME: &str = "peerpact_ui";
 const UI_TICKET_TTL_MS: i64 = 60_000;
+const UI_EVENT_TICKET_TTL_MS: i64 = 30_000;
 const UI_SESSION_TTL_MS: i64 = 12 * 3_600_000;
 const UI_AUTH_MAX_ENTRIES: usize = 256;
 
@@ -95,12 +133,25 @@ const PEER_UI_PRELOAD_JS: &str = r#"(() => {
 #[derive(Debug, Default)]
 struct UiAuthInner {
     tickets: HashMap<String, i64>,
-    sessions: HashMap<String, i64>,
+    sessions: HashMap<String, (i64, u64)>,
+    event_tickets: HashMap<String, (i64, u64)>,
+    revocation_gen: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct UiAuthStore {
     inner: Mutex<UiAuthInner>,
+    revoke_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for UiAuthStore {
+    fn default() -> Self {
+        let (revoke_tx, _rx) = tokio::sync::watch::channel(0u64);
+        Self {
+            inner: Mutex::new(UiAuthInner::default()),
+            revoke_tx,
+        }
+    }
 }
 
 impl UiAuthStore {
@@ -119,6 +170,20 @@ impl UiAuthStore {
             let Some(oldest_key) = map
                 .iter()
                 .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_key);
+        }
+    }
+
+    fn evict_and_bound_sessions(map: &mut HashMap<String, (i64, u64)>, now_ms: i64) {
+        map.retain(|_, (exp, _)| *exp > now_ms);
+        while map.len() >= UI_AUTH_MAX_ENTRIES {
+            let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (exp, _))| *exp)
                 .map(|(k, _)| k.clone())
             else {
                 break;
@@ -154,20 +219,26 @@ impl UiAuthStore {
         if expires_at <= now_ms {
             return None;
         }
-        Self::evict_and_bound(&mut inner.sessions, now_ms);
+        Self::evict_and_bound_sessions(&mut inner.sessions, now_ms);
+        let rev_gen = inner.revocation_gen;
         let cookie_tok = Self::random_hex_32();
-        inner
-            .sessions
-            .insert(cookie_tok.clone(), now_ms.saturating_add(UI_SESSION_TTL_MS));
+        inner.sessions.insert(
+            cookie_tok.clone(),
+            (now_ms.saturating_add(UI_SESSION_TTL_MS), rev_gen),
+        );
         Some(cookie_tok)
     }
 
     fn verify_cookie_headers(&self, headers: &axum::http::HeaderMap, now_ms: i64) -> bool {
+        self.verify_cookie_with_gen(headers, now_ms).is_some()
+    }
+
+    fn verify_cookie_with_gen(&self, headers: &axum::http::HeaderMap, now_ms: i64) -> Option<u64> {
         let mut inner = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        inner.sessions.retain(|_, exp| *exp > now_ms);
+        inner.sessions.retain(|_, (exp, _)| *exp > now_ms);
         for hv in headers.get_all(header::COOKIE) {
             let Ok(raw) = hv.to_str() else {
                 continue;
@@ -178,15 +249,74 @@ impl UiAuthStore {
                 };
                 if name.trim() == UI_COOKIE_NAME {
                     let cand = val.trim().to_ascii_lowercase();
-                    if Self::is_hex_64(&cand)
-                        && inner.sessions.get(&cand).is_some_and(|exp| *exp > now_ms)
-                    {
-                        return true;
+                    if Self::is_hex_64(&cand) {
+                        if let Some(&(exp, gen)) = inner.sessions.get(&cand) {
+                            if exp > now_ms {
+                                return Some(gen);
+                            }
+                        }
                     }
                 }
             }
         }
-        false
+        None
+    }
+
+    fn mint_event_ticket(&self, now_ms: i64) -> (String, i64, u64) {
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.event_tickets.retain(|_, (exp, _)| *exp > now_ms);
+        while inner.event_tickets.len() >= UI_AUTH_MAX_ENTRIES {
+            let Some(oldest) = inner
+                .event_tickets
+                .iter()
+                .min_by_key(|(_, (exp, _))| *exp)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            inner.event_tickets.remove(&oldest);
+        }
+        let ticket = Self::random_hex_32();
+        let expires_at = now_ms.saturating_add(UI_EVENT_TICKET_TTL_MS);
+        let gen = inner.revocation_gen;
+        inner
+            .event_tickets
+            .insert(ticket.clone(), (expires_at, gen));
+        (ticket, expires_at, gen)
+    }
+
+    fn consume_event_ticket(&self, raw_ticket: &str, now_ms: i64) -> Option<u64> {
+        let trimmed = raw_ticket.trim();
+        if !Self::is_hex_64(trimmed) {
+            return None;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let (expires_at, gen) = inner.event_tickets.remove(&key)?;
+        inner.event_tickets.retain(|_, (exp, _)| *exp > now_ms);
+        if expires_at <= now_ms || gen != inner.revocation_gen {
+            return None;
+        }
+        Some(gen)
+    }
+
+    fn revoke_all(&self) -> u64 {
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.sessions.clear();
+        inner.event_tickets.clear();
+        inner.revocation_gen = inner.revocation_gen.saturating_add(1);
+        let new_gen = inner.revocation_gen;
+        let _sent = self.revoke_tx.send(new_gen);
+        new_gen
     }
 }
 
@@ -203,6 +333,12 @@ pub struct ApiState {
     pub control_token: Option<String>,
     /// Single-use browser launch tickets and cookie sessions for `/ui`.
     ui_auth: Arc<UiAuthStore>,
+    /// Server-side broadcast flag to close active UI WebSockets on shutdown.
+    pub(crate) ws_shutdown: tokio::sync::watch::Sender<bool>,
+    /// Heartbeat interval for active UI WebSocket connections.
+    pub(crate) ws_heartbeat_interval: Duration,
+    /// Per-frame send timeout for bounded slow-consumer eviction.
+    pub(crate) ws_send_timeout: Duration,
 }
 
 impl ApiState {
@@ -215,6 +351,7 @@ impl ApiState {
     /// Wrap a node with optional loopback control-token enforcement.
     #[must_use]
     pub fn with_control_token(node: SharedNode, control_token: Option<String>) -> Self {
+        let (ws_shutdown, _rx) = tokio::sync::watch::channel(false);
         Self {
             node,
             metrics: Arc::new(Metrics::new()),
@@ -223,7 +360,48 @@ impl ApiState {
                 .map(|t| t.trim().to_owned())
                 .filter(|t| !t.is_empty()),
             ui_auth: Arc::new(UiAuthStore::default()),
+            ws_shutdown,
+            ws_heartbeat_interval: Duration::from_secs(20),
+            ws_send_timeout: Duration::from_secs(10),
         }
+    }
+
+    /// Override UI WebSocket heartbeat and send-timeout timings (for tests).
+    #[must_use]
+    pub fn with_ws_timings(mut self, heartbeat: Duration, send_timeout: Duration) -> Self {
+        self.ws_heartbeat_interval = heartbeat;
+        self.ws_send_timeout = send_timeout;
+        self
+    }
+
+    /// Revoke all active UI sessions and event tickets.
+    pub fn revoke_ui_auth(&self) -> u64 {
+        self.ui_auth.revoke_all()
+    }
+
+    /// Broadcast shutdown to close all active UI WebSocket streams.
+    pub fn trigger_ws_shutdown(&self) {
+        let _sent = self.ws_shutdown.send(true);
+    }
+
+    /// Subscribe to UI session revocation generations.
+    #[must_use]
+    pub fn subscribe_ui_revocation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.ui_auth.revoke_tx.subscribe()
+    }
+
+    /// Verify an HttpOnly UI session cookie header and return its revocation generation.
+    #[must_use]
+    pub fn verify_ui_cookie_with_gen(&self, headers: &axum::http::HeaderMap) -> Option<u64> {
+        self.ui_auth
+            .verify_cookie_with_gen(headers, peerpact_store::now_ms())
+    }
+
+    /// Consume a single-use `ui-events` ticket and return its revocation generation.
+    #[must_use]
+    pub fn consume_ui_event_ticket(&self, ticket: &str) -> Option<u64> {
+        self.ui_auth
+            .consume_event_ticket(ticket, peerpact_store::now_ms())
     }
 }
 
@@ -279,13 +457,18 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/sessions/sync", post(sessions_sync_handler))
         .route("/v1/sessions/fork", post(sessions_fork_handler))
         .route("/v1/ui/ticket", post(ui_ticket_handler))
+        .route("/v1/ui/events-ticket", post(ui_events_ticket_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_control_request,
         ))
         .with_state(state.clone());
 
-    protected.merge(ui_router(state))
+    protected.merge(ui_router(state.clone())).merge(
+        Router::new()
+            .route("/ui/events/ws", get(crate::control_ws::ws_upgrade_handler))
+            .with_state(state),
+    )
 }
 
 fn ui_router(state: ApiState) -> Router {
@@ -315,6 +498,12 @@ fn ui_router(state: ApiState) -> Router {
         .route("/ui/api/sessions/tree", get(sessions_tree_handler))
         .route("/ui/api/harness/state", get(harness_state_handler))
         .route("/ui/api/hot-reload/check", get(ui_hot_reload_check_handler))
+        .route("/ui/api/events/pending", get(ui_events_pending_handler))
+        .route("/ui/api/events/next", get(ui_events_next_handler))
+        .route(
+            "/ui/api/actions/events-subscribe",
+            post(ui_events_subscribe_handler),
+        )
         .route("/ui/api/actions/task-pause", post(ui_task_pause_handler))
         .route("/ui/api/actions/task-resume", post(ui_task_resume_handler))
         .route("/ui/api/actions/probe", post(probe_handler))
@@ -406,6 +595,46 @@ fn is_allowed_referer_value(raw: &str) -> bool {
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     is_allowed_host_value(authority)
+}
+
+pub(crate) fn has_forbidden_ws_query(uri: &axum::http::Uri) -> bool {
+    let Some(query) = uri.query() else {
+        return false;
+    };
+    for pair in query.split('&') {
+        let key = pair
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "token" | "control_token" | "authorization" | "bearer" | "ticket"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn validate_ws_upgrade_headers(headers: &axum::http::HeaderMap) -> Option<Response> {
+    if let Some(response) = validate_loopback_host_origin(headers) {
+        return Some(response);
+    }
+    let mut referer_headers = headers.get_all(header::REFERER).iter();
+    if let Some(first_ref) = referer_headers.next() {
+        if referer_headers.next().is_some() {
+            return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_referer"));
+        }
+        let Ok(ref_str) = first_ref.to_str() else {
+            return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_referer"));
+        };
+        if !is_allowed_referer_value(ref_str) {
+            return Some(guard_error(StatusCode::FORBIDDEN, "forbidden_referer"));
+        }
+    }
+    None
 }
 
 fn validate_loopback_host_origin(headers: &axum::http::HeaderMap) -> Option<Response> {
@@ -606,6 +835,8 @@ struct PendingQuery {
     #[serde(default)]
     tag: Option<String>,
     #[serde(default)]
+    audience: Option<String>,
+    #[serde(default)]
     thread_id: Option<String>,
 }
 
@@ -641,6 +872,50 @@ async fn pending_handler(
         (None, _) => 0,
     };
     let limit = query.limit.unwrap_or(32).clamp(1, 128);
+    if query.audience.as_deref() == Some("ui") {
+        if state.node.ui_events.needs_resync(since) {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "events": [],
+                    "count": 0,
+                    "dropped_events": state.node.ui_events.dropped_events(),
+                    "event_head_seq": state.node.ui_events.head_seq(),
+                    "oldest_retained_seq": state.node.ui_events.oldest_retained_seq(),
+                    "projection_epoch": state.node.ui_events.projection_epoch(),
+                    "origin_device_fp": state.node.device_fp,
+                    "resync_required": true,
+                })),
+            );
+        }
+        let project_filter = query
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let events: Vec<_> = state
+            .node
+            .ui_events
+            .pending_after(since, limit)
+            .into_iter()
+            .filter(|ev| project_filter.is_none_or(|pid| ev.project_id == pid))
+            .collect();
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "events": events,
+                "count": events.len(),
+                "dropped_events": state.node.ui_events.dropped_events(),
+                "event_head_seq": state.node.ui_events.head_seq(),
+                "oldest_retained_seq": state.node.ui_events.oldest_retained_seq(),
+                "projection_epoch": state.node.ui_events.projection_epoch(),
+                "origin_device_fp": state.node.device_fp,
+                "resync_required": state.node.ui_events.needs_resync(since),
+            })),
+        );
+    }
     let filter = crate::tools::EventFilter {
         mentions_only: query.mentions_only.unwrap_or(false),
         project_id: query
@@ -690,6 +965,8 @@ async fn pending_handler(
             "events": events,
             "count": events.len(),
             "dropped_events": dropped_events,
+            "event_head_seq": state.node.ui_events.head_seq(),
+            "projection_epoch": state.node.ui_events.projection_epoch(),
         })),
     )
 }
@@ -700,6 +977,26 @@ struct NextQuery {
     since: Option<i64>,
     #[serde(default)]
     timeout: Option<u64>,
+    #[serde(default)]
+    audience: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn ui_events_pending_handler(
+    State(state): State<ApiState>,
+    Query(mut query): Query<PendingQuery>,
+) -> impl IntoResponse {
+    query.audience = Some("ui".to_owned());
+    pending_handler(State(state), Query(query)).await
+}
+
+async fn ui_events_next_handler(
+    State(state): State<ApiState>,
+    Query(mut query): Query<NextQuery>,
+) -> impl IntoResponse {
+    query.audience = Some("ui".to_owned());
+    next_handler(State(state), Query(query)).await
 }
 
 async fn next_handler(
@@ -713,12 +1010,66 @@ async fn next_handler(
         .unwrap_or(MAX_LONG_POLL_S)
         .min(MAX_LONG_POLL_S);
     let timeout = std::time::Duration::from_secs(timeout_s);
+    if query.audience.as_deref() == Some("ui") {
+        if state.node.ui_events.needs_resync(since) {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "event": Value::Null,
+                    "dropped_events": state.node.ui_events.dropped_events(),
+                    "event_head_seq": state.node.ui_events.head_seq(),
+                    "oldest_retained_seq": state.node.ui_events.oldest_retained_seq(),
+                    "projection_epoch": state.node.ui_events.projection_epoch(),
+                    "origin_device_fp": state.node.device_fp,
+                    "resync_required": true,
+                })),
+            );
+        }
+        let project_filter = query
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut cursor = since;
+        let mut event = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Some(ev) = state.node.ui_events.wait_for(cursor, remaining).await else {
+                break;
+            };
+            cursor = ev.ui_event_seq;
+            if project_filter.is_none_or(|pid| ev.project_id == pid) {
+                event = Some(ev);
+                break;
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "event": event,
+                "dropped_events": state.node.ui_events.dropped_events(),
+                "event_head_seq": state.node.ui_events.head_seq(),
+                "oldest_retained_seq": state.node.ui_events.oldest_retained_seq(),
+                "projection_epoch": state.node.ui_events.projection_epoch(),
+                "origin_device_fp": state.node.device_fp,
+                "resync_required": state.node.ui_events.needs_resync(cursor),
+            })),
+        );
+    }
     match state.node.events.wait_for(since, timeout).await {
         Some(event) => (
             StatusCode::OK,
             Json(json!({
                 "event": event,
                 "dropped_events": state.node.events.dropped_events(),
+                "event_head_seq": state.node.ui_events.head_seq(),
+                "projection_epoch": state.node.ui_events.projection_epoch(),
             })),
         ),
         None => (
@@ -726,6 +1077,8 @@ async fn next_handler(
             Json(json!({
                 "event": null,
                 "dropped_events": state.node.events.dropped_events(),
+                "event_head_seq": state.node.ui_events.head_seq(),
+                "projection_epoch": state.node.ui_events.projection_epoch(),
             })),
         ),
     }
@@ -938,6 +1291,14 @@ async fn set_sync_settings_handler(
             Some(&detail),
         )
         .await;
+    let _ui_event = state.node.notify_ui(
+        project_id.as_deref().unwrap_or("default"),
+        "tasks",
+        "sync.settings.updated",
+        None,
+        false,
+        None,
+    );
 
     (
         StatusCode::OK,
@@ -972,6 +1333,11 @@ async fn deck_handler(
     .await;
     let project_id = snapshot.project_id.clone();
     let head_event_seq = state.node.events.head_seq();
+    let ui_event_seq = state.node.ui_events.head_seq();
+    let projection_epoch = state.node.ui_events.projection_epoch();
+    let ui_dropped_events = state.node.ui_events.dropped_events();
+    let ui_oldest_retained_seq = state.node.ui_events.oldest_retained_seq();
+    let origin_device_fp = state.node.device_fp.clone();
     let coldstart_cursor = cursor_from_store(&state.node.store, None).await;
 
     let hook_cursors =
@@ -1100,6 +1466,15 @@ async fn deck_handler(
     let mut data = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
     if let Some(object) = data.as_object_mut() {
         object.insert("head_event_seq".to_owned(), json!(head_event_seq));
+        object.insert("event_head_seq".to_owned(), json!(ui_event_seq));
+        object.insert("ui_event_seq".to_owned(), json!(ui_event_seq));
+        object.insert("projection_epoch".to_owned(), json!(projection_epoch));
+        object.insert("ui_dropped_events".to_owned(), json!(ui_dropped_events));
+        object.insert(
+            "ui_oldest_retained_seq".to_owned(),
+            json!(ui_oldest_retained_seq),
+        );
+        object.insert("origin_device_fp".to_owned(), json!(origin_device_fp));
         object.insert("hook_cursors".to_owned(), hook_cursors);
         object.insert("coldstart_cursor".to_owned(), json!(coldstart_cursor));
         object.insert("capsules".to_owned(), json!(capsules));
@@ -1176,12 +1551,27 @@ async fn members_tags_handler(State(state): State<ApiState>, body: Bytes) -> imp
         }
     };
     match state.node.update_member_tags(params).await {
-        Ok(outcome) => (
-            StatusCode::OK,
-            Json(mcp::ok(
-                serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
-            )),
-        ),
+        Ok(outcome) => {
+            let project_id = if outcome.project_id.trim().is_empty() {
+                "default"
+            } else {
+                outcome.project_id.as_str()
+            };
+            let _ui_event = state.node.notify_ui(
+                project_id,
+                "peers",
+                "member.tags.updated",
+                None,
+                false,
+                None,
+            );
+            (
+                StatusCode::OK,
+                Json(mcp::ok(
+                    serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
+                )),
+            )
+        }
         Err(err) => {
             if err.code == peerpact_proto::ErrorCode::Killed {
                 state
@@ -1219,12 +1609,22 @@ async fn set_node_profile_handler(State(state): State<ApiState>, body: Bytes) ->
         }
     };
     match state.node.update_node_profile(params).await {
-        Ok(profile) => (
-            StatusCode::OK,
-            Json(mcp::ok(
-                serde_json::to_value(profile).unwrap_or_else(|_| json!({})),
-            )),
-        ),
+        Ok(profile) => {
+            let _ui_event = state.node.notify_ui(
+                "default",
+                "peers",
+                "node.profile.updated",
+                None,
+                false,
+                None,
+            );
+            (
+                StatusCode::OK,
+                Json(mcp::ok(
+                    serde_json::to_value(profile).unwrap_or_else(|_| json!({})),
+                )),
+            )
+        }
         Err(err) => {
             let status = match err.code {
                 peerpact_proto::ErrorCode::ConsentRequired => StatusCode::BAD_REQUEST,
@@ -3012,6 +3412,50 @@ async fn ui_ticket_handler(
         Json(mcp::ok(json!({
             "expires_at": expires_at,
             "url": url,
+        }))),
+    )
+}
+
+async fn ui_events_ticket_handler(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let port = port_from_host_header(&headers, state.node.ports.mcp);
+    let now_ms = peerpact_store::now_ms();
+    let (ticket, expires_at, _gen) = state.ui_auth.mint_event_ticket(now_ms);
+    let ws_url = format!("ws://127.0.0.1:{port}/ui/events/ws");
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(mcp::ok(json!({
+            "ticket": ticket,
+            "expires_at": expires_at,
+            "ws_url": ws_url,
+            "auth_mode": "ticket",
+            "protocol_version": crate::control_ws::UI_EVENTS_PROTOCOL_VERSION,
+            "projection_epoch": state.node.ui_events.projection_epoch(),
+            "event_head_seq": state.node.ui_events.head_seq(),
+            "origin_device_fp": state.node.device_fp,
+        }))),
+    )
+}
+
+async fn ui_events_subscribe_handler(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let port = port_from_host_header(&headers, state.node.ports.mcp);
+    let ws_url = format!("ws://127.0.0.1:{port}/ui/events/ws");
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(mcp::ok(json!({
+            "ws_url": ws_url,
+            "auth_mode": "cookie",
+            "protocol_version": crate::control_ws::UI_EVENTS_PROTOCOL_VERSION,
+            "projection_epoch": state.node.ui_events.projection_epoch(),
+            "event_head_seq": state.node.ui_events.head_seq(),
+            "origin_device_fp": state.node.device_fp,
         }))),
     )
 }

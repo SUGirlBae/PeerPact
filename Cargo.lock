@@ -1242,6 +1242,7 @@ dependencies = [
  "axum",
  "blake3",
  "clap",
+ "futures-util",
  "hex",
  "http-body-util",
  "peerpact-crypto",
@@ -1260,6 +1261,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -1305,7 +1307,10 @@ dependencies = [
 name = "peerpact-store"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "peerpact-proto",
+ "serde",
+ "serde_json",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",

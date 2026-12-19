@@ -41,6 +41,8 @@ tempfile = { workspace = true }
 walkdir = { workspace = true }
 tower = { workspace = true }
 http-body-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
 
 [lints]
 workspace = true
