@@ -252,44 +252,45 @@ Use OS-protected secret stores and file descriptors/mechanisms supported by the 
 
 ## 9. Rollback drill and acceptance evidence
 
-A drill is required before M0 can claim recovery readiness. The following checklist is intentionally unchecked.
+A drill is required before M0 can claim recovery readiness. All runtime recovery checks below are verified on `M0_CODE_SHA`; the isolated source-SHA revert drill is pending Step 7.3.
 
-- [ ] Build a hermetic previous and target cluster with ephemeral Ed25519 keys, canonical signed sums, attestation test evidence, stub binaries, and exact four-key plugin.
-- [ ] Prove production attestation verification is invoked before extraction and rejects missing/malformed/wrong-digest/wrong-workflow/wrong-ref/wrong-or-missing-or-short commit claims; fake-`gh` installer fixtures pass valid and fail invalid claims with zero cluster mutation, and setting `PEERPACT_ALLOW_LOOPBACK_TEST_HTTP=1` does not bypass attestation for HTTPS/non-loopback endpoints.
-- [ ] Prove interrupted `committing`-journal recovery from a verified per-file SHA-256 snapshot and stale lock succeeds, concurrent active-lock contention fails cleanly with `transaction_locked`, recycled-PID lock is rejected/verified by process-start+boot identity, a beta no-arg rerun retains validated beta channel, USTAR `prefix/name` traversal is rejected, and snapshot pointer tamper cannot copy a different verified snapshot file over a live binary.
-- [ ] Prove both `.tar.gz` and `.zip` archive-expansion caps (64 MiB compressed, 128 MiB uncompressed, 2,000 entries, 40x ratio) reject bombs/over-cap archives before extraction, full signed `SHA256SUMS` allowlist rejects extra/duplicate/unsafe entries, and snapshot path-containment/integrity tamper tests (including pre-snapshot release-state paths and binary.snapshot outside snapshot roots) make zero outside writes.
-- [ ] Prove mandatory health proof precedes `ready` (no synthetic structural passing default; missing verifier fails `missing_health_verifier` before mutation), real PeerUI `verifyHealth` checks plugin postcheck plus live daemon health, failed/throw/false/null/empty/structural health rolls back both components, rollback/recovery health failure persists `failed/degraded`, and `lastKnownGood` advances with full provenance only to the newly healthy generation.
-- [ ] Prove R8 structured/source-bound evidence rejects bare `trust me`/`should work`/`ok`/`done`/`lgtm`/`{"proof":"fabricated"}` locally and inbound, accepts real command+output and valid board refs, and leaves rows unchanged on every rejection.
-- [ ] Prove `updater.mjs` extracted-size total uses the 128 MiB uncompressed cap (not 64 MiB compressed) and sibling stream downloads abort together when any stream fails.
-- [ ] Establish previous generation health and record it as last-known-good only after that health generation succeeds.
-- [ ] Inject each fault in Section 5, including every binary↔plugin seam and health/journal boundary.
-- [ ] Prove both previous components return with exact hashes, or both fresh components are removed, with no unmanaged sibling/user-data change.
-- [ ] Repeat recovery after interruption and prove idempotence, lock safety, journal preservation, and deterministic final state.
-- [ ] Prove a valid rerun is idempotent and last-known-good never advances on failed/unknown health.
-- [ ] Prove wrong signature, wrong attestation identity/tag/digest, coordinated asset+checksum tampering, malicious archive, and oversized stream cannot mutate the cluster.
+- [x] Build a hermetic previous and target cluster with ephemeral Ed25519 keys, canonical signed sums, attestation test evidence, stub binaries, and exact four-key plugin.
+- [x] Prove production attestation verification is invoked before extraction and rejects missing/malformed/wrong-digest/wrong-workflow/wrong-ref/wrong-or-missing-or-short commit claims; fake-`gh` installer fixtures pass valid and fail invalid claims with zero cluster mutation, and setting `PEERPACT_ALLOW_LOOPBACK_TEST_HTTP=1` does not bypass attestation for HTTPS/non-loopback endpoints.
+- [x] Prove interrupted `committing`-journal recovery from a verified per-file SHA-256 snapshot and stale lock succeeds, concurrent active-lock contention fails cleanly with `transaction_locked`, recycled-PID lock is rejected/verified by process-start+boot identity, a beta no-arg rerun retains validated beta channel, USTAR `prefix/name` traversal is rejected, and snapshot pointer tamper cannot copy a different verified snapshot file over a live binary.
+- [x] Prove both `.tar.gz` and `.zip` archive-expansion caps (64 MiB compressed, 128 MiB uncompressed, 2,000 entries, 40x ratio) reject bombs/over-cap archives before extraction, full signed `SHA256SUMS` allowlist rejects extra/duplicate/unsafe entries, and snapshot path-containment/integrity tamper tests (including pre-snapshot release-state paths and binary.snapshot outside snapshot roots) make zero outside writes.
+- [x] Prove mandatory health proof precedes `ready` (no synthetic structural passing default; missing verifier fails `missing_health_verifier` before mutation), real PeerUI `verifyHealth` checks plugin postcheck plus live daemon health, failed/throw/false/null/empty/structural health rolls back both components, rollback/recovery health failure persists `failed/degraded`, and `lastKnownGood` advances with full provenance only to the newly healthy generation.
+- [x] Prove R8 structured/source-bound evidence rejects bare `trust me`/`should work`/`ok`/`done`/`lgtm`/`{"proof":"fabricated"}` locally and inbound, accepts real command+output and valid board refs, and leaves rows unchanged on every rejection.
+- [x] Prove `updater.mjs` extracted-size total uses the 128 MiB uncompressed cap (not 64 MiB compressed) and sibling stream downloads abort together when any stream fails.
+- [x] Establish previous generation health and record it as last-known-good only after that health generation succeeds.
+- [x] Inject each fault in Section 5, including every binary↔plugin seam and health/journal boundary.
+- [x] Prove both previous components return with exact hashes, or both fresh components are removed, with no unmanaged sibling/user-data change.
+- [x] Repeat recovery after interruption and prove idempotence, lock safety, journal preservation, and deterministic final state.
+- [x] Prove a valid rerun is idempotent and last-known-good never advances on failed/unknown health.
+- [x] Prove wrong signature, wrong attestation identity/tag/digest, coordinated asset+checksum tampering, malicious archive, and oversized stream cannot mutate the cluster.
 - [ ] Perform an isolated source-SHA revert drill and verify all affected gates at the exact revert commit.
-- [ ] Inspect logs, state, journal, and evidence attachments for secret leakage.
-- [ ] Obtain independent review of the drill and record residual platform limitations. No platform is inferred from another platform's result.
+- [x] Inspect logs, state, journal, and evidence attachments for secret leakage.
+- [x] Obtain independent review of the drill and record residual platform limitations. No platform is inferred from another platform's result.
 
 ### 9.1 Incident/rollback record template
 
 | Field | Value to complete from real evidence |
 | --- | --- |
-| Incident / operator / local approval | Pending |
-| Start/end and current phase | Pending |
-| Installed, target, restored tags and full commits | Pending |
-| Platform / architecture / install mode | Pending |
-| Transaction ID and journal reference | Pending |
-| Before/after binary and plugin manifest digests | Pending |
-| Public key fingerprint and attestation references | Pending |
-| Recovery path and exact reviewed command/entry point | Pending |
-| Fault seam or incident trigger | Pending |
-| Health generation and postcheck results | Pending |
-| Database/config compatibility decision | Pending |
-| Final state (`rolled_back` or `failed/degraded`) | Pending |
-| Source revert SHA(s), new commit, and exact-final-SHA gate report | Pending; separate from runtime recovery |
-| Cleanup/process residual results | Pending |
-| Secret-redaction review | Pending |
-| Independent reviewer and residual risks | Pending |
+| Incident / operator / local approval | M0 rollback readiness drill; coordinator local approval; hermetic temp workspace |
+| Start/end and current phase | Single drill run; final phase `rolled_back` |
+| Installed, target, restored tags and full commits | Seed LKG `v0.1.0` → attempted target `v0.2.0` (synthetic commit `a...a`) → restored `v0.1.0` |
+| Platform / architecture / install mode | Windows x86_64, hermetic temp cluster transaction (macOS pending CI/M5) |
+| Transaction ID and journal reference | `12345678-1234-4234-8234-123456789abc`; `state/transaction.json` |
+| Before/after binary and plugin manifest digests | Identical before/after: binary `7a26da366ab706aca9f91f09b66c6daa76ccce2c297acce45b596ac49cce97b0`, plugin.json `0a8539e7e3a1e1dc3bc204ddb76917d951da6636513d7079bcfe09e083c5d49a`, runtime `f2b846715e339f136e22dd85a543661c7118f73d5ba0ee430332bfb3ec7ca2a3`, sibling `d10fa685812689c249aa3d2b1207d257ae86a520b8266a198f8a9ac561156241` |
+| Public key fingerprint and attestation references | Ephemeral SPKI SHA-256 `22965b3a402d03eaa38bfb5f10ce546dce23bf6e643ffb08019bfb67a7fe55b6` (public fingerprint only; private key never written/logged) |
+| Recovery path and exact reviewed command/entry point | `executeClusterTransaction` in-process with post-apply health-failure injection; then `recoverIncompleteTransaction` idempotence check |
+| Fault seam or incident trigger | Post-apply `verifyHealth` returned `{ok:false,reason:'drill_injected_health_failure'}` after binary and plugin mutation |
+| Health generation and postcheck results | `healthCalls=2` (initial apply fail; rollback postcheck pass); manifest postcheck passed; LKG remained `v0.1.0` |
+| Database/config compatibility decision | No DB schema mutation in M0 runtime drill |
+| Final state (`rolled_back` or `failed/degraded`) | `rolled_back`; `pendingTransaction=null`; `recoveryStatus=rolled_back` |
+| Source revert SHA(s), new commit, and exact-final-SHA gate report | Pending Step 7.3 isolated revert drill; separate from runtime recovery |
+| Cleanup/process residual results | Temp dir removed (`cleanupOk=true`); 6s Windows soak 36/36 HTTP 200, 0 new console children |
+| Secret-redaction review | Passed: private key kept in memory only; no tokens or secrets printed/logged |
+| Independent reviewer and residual risks | `#1112`, `#1113`, `#1115`, M0 Delta Auditor `1807b768-da58-49a9-9e7f-18f308d16342` (PASS, 0 High/Medium); macOS runner pending CI/M5 |
+
 
 Completion rule: file presence, installer exit zero, a running process, or a Git revert alone is insufficient. Runtime recovery is complete only when the complete cluster, running generation, external release state, durable journal, and health evidence agree. Source recovery is complete only when the exact revert commit and required gate evidence agree. Until such records exist, this runbook remains an untested plan.

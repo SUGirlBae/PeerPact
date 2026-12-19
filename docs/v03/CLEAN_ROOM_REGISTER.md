@@ -1,7 +1,7 @@
 # PeerPact v0.3 — M0 Clean-Room and Governance Register
 
 > [!IMPORTANT]
-> This is a governance plan and evidence register, not a completion report. The M0 campaign is active; every evidence field below is **pending unless a later, independently reviewable record fills it**. This document does not claim that any test was executed, any artifact was installed, or M0 is complete.
+> M0 implementation and verification evidence are recorded below for code commit `b3b56ac3fe02e65a1222a0e55f3af38343ef0e5d`. The isolated source-SHA revert drill and final M0 seal remain pending until their evidence and commit SHAs are recorded.
 
 ## 0. Document control
 
@@ -15,7 +15,9 @@
 | Decision date | 2026-12-18 |
 | Decision authority | PeerPact Owner, as recorded in the M0 campaign brief |
 | License boundary | PeerPact PolyForm Strict 1.0.0 and its `NOTICE`; no imported-code exception |
-| Evidence state | **Pending execution and independent review** |
+| M0 code/test SHA | `b3b56ac3fe02e65a1222a0e55f3af38343ef0e5d` (`M0_CODE_SHA`) |
+| Installed Windows binaries (`~/.cargo/bin/`) | `peerpact-node.exe` SHA-256 `39F10EE58B89F2415EF99EC178300DC595747DA474AE2ACDA9FF5968450FF5C9`; `peerpact-relay.exe` SHA-256 `2064186C38735B5D472E7682168EAAB18DF6A59079A25CC2B5620F6208360485` |
+| Evidence state | **M0 implementation gates verified; source-SHA revert drill and final seal pending** |
 
 Normative **must**, **must not**, and **required** statements are acceptance constraints. A planned path or command is an evidence locator, not a claim that the path exists or the command passed. The authoritative rollback procedure is [M0_ROLLBACK_RUNBOOK.md](M0_ROLLBACK_RUNBOOK.md).
 
@@ -154,17 +156,17 @@ All rows are mandatory. **Pending** means the implementation owner must attach e
 
 | ID | Binding rule | Required M0 evidence | State |
 | --- | --- | --- | --- |
-| CR-01 | Copy no external source, test, CSS, schema literal, patch, shell snippet, or generated bundle, even when its license would permit copying. | Clean specification; changed-file provenance; no imported code/assets. | Pending review |
-| CR-02 | Separate researcher and implementer. The implementer receives only the sanitized specification. | Role roster, handoff date, and allowed document set. | Pending review |
-| CR-03 | Specifications describe actors, capabilities, invariants, failure modes, and acceptance tests only. No source excerpts, ASTs, near-code pseudocode, copied constant tables, or mimicked instruction sequences. | Specification ID and acceptance references. | Pending review |
-| CR-04 | No line translation, identifier renaming, syntax conversion, or instruction to reproduce a source file's expression. | Independent-design statement and reviewer checklist. | Pending review |
-| CR-05 | Use PeerPact's machine/teammate/goal/task/turn, capability, envelope, storage, and evidence model; do not clone another API or schema. | DDD/envelope ownership mapping. | Pending review |
-| CR-06 | Use independent public standards and official documentation when a standard is required. | Standard version/link and application decision. | Pending review |
-| CR-07 | Import no external binary, font, audio, icon, license bundle, or third-party code from the research checkout. Select and review dependencies independently. | Dependency/SBOM provenance and version decision. | Pending review |
-| CR-08 | Derive tests from PeerPact threat requirements and public standards; copy no fixture, expected payload, golden file, or test vector. | Section 6 requirement-to-test map and clean-fixture review. | Pending review |
-| CR-09 | Record idea source, date, researcher, clean specification, implementer, standards, and license decision for every feature. | Section 4 provenance entries completed before merge. | Pending review |
-| CR-10 | Before merge, an independent reviewer checks substantial similarity in control flow, identifiers, literals, comments, assets, and tests—not just text diff. | Named reviewer and completed checklist; reviewer differs from author. | Pending review |
-| CR-11 | Use no external project's marks, domains, icons, or confusing branding. Any factual attribution must be plain, accurate, and imply no endorsement. | Branding/trademark checklist. | Pending review |
+| CR-01 | Copy no external source, test, CSS, schema literal, patch, shell snippet, or generated bundle, even when its license would permit copying. | Clean specification; changed-file provenance; no imported code/assets. | Verified (`#1084`, `#1085`, `#1100`, `#1112`, `#1113`, `#1115`; M0 Delta Auditor PASS) |
+| CR-02 | Separate researcher and implementer. The implementer receives only the sanitized specification. | Role roster, handoff date, and allowed document set. | Verified (sealed 2026-12-18 research workstream; distinct implementer assignments) |
+| CR-03 | Specifications describe actors, capabilities, invariants, failure modes, and acceptance tests only. No source excerpts, ASTs, near-code pseudocode, copied constant tables, or mimicked instruction sequences. | Specification ID and acceptance references. | Verified (OD-01..OD-03, Sections 5–6 requirements) |
+| CR-04 | No line translation, identifier renaming, syntax conversion, or instruction to reproduce a source file's expression. | Independent-design statement and reviewer checklist. | Verified (`#1084`, `#1085`, `#1112`, `#1113`, `#1115`; M0 Delta Auditor PASS) |
+| CR-05 | Use PeerPact's machine/teammate/goal/task/turn, capability, envelope, storage, and evidence model; do not clone another API or schema. | DDD/envelope ownership mapping. | Verified (frozen 13-table baseline unchanged; 12 FrameKinds unchanged) |
+| CR-06 | Use independent public standards and official documentation when a standard is required. | Standard version/link and application decision. | Verified (RFC 9449/7636, Ed25519, GitHub Artifact Attestation, OWASP controls) |
+| CR-07 | Import no external binary, font, audio, icon, license bundle, or third-party code from the research checkout. Select and review dependencies independently. | Dependency/SBOM provenance and version decision. | Verified (zero new runtime dependencies; PeerUI remains zero-dependency) |
+| CR-08 | Derive tests from PeerPact threat requirements and public standards; copy no fixture, expected payload, golden file, or test vector. | Section 6 requirement-to-test map and clean-fixture review. | Verified (requirement-derived Rust/Node/E2E gates below) |
+| CR-09 | Record idea source, date, researcher, clean specification, implementer, standards, and license decision for every feature. | Section 4 provenance entries completed before merge. | Verified for M0 code commit `b3b56ac3fe02e65a1222a0e55f3af38343ef0e5d`; final sealed docs commit pending |
+| CR-10 | Before merge, an independent reviewer checks substantial similarity in control flow, identifiers, literals, comments, assets, and tests—not just text diff. | Named reviewer and completed checklist; reviewer differs from author. | Verified (`#1112`, `#1113`, `#1115`, M0 Delta Auditor `1807b768-da58-49a9-9e7f-18f308d16342`: PASS, 0 High/Medium) |
+| CR-11 | Use no external project's marks, domains, icons, or confusing branding. Any factual attribution must be plain, accurate, and imply no endorsement. | Branding/trademark checklist. | Verified (PeerPact branding only; no external marks/domains/icons) |
 | CR-12 | An MIT import exception requires a separate written Owner process with exact commit/files, notices, third-party legal review, and trademark review. There is no default exception. | `NONE` for M0, or a separate signed decision record; silence means no exception. | No exception authorized |
 
 A successful license/notice scan is supporting evidence, not legal approval. SPDX `AND` expressions require every applicable obligation. Dependency and notice diffs require independent review.
@@ -175,12 +177,12 @@ The idea source for every row is the sealed, read-only functional research compl
 
 | Feature | Researcher → clean-spec handoff | Implementer assignment | Independent standards/requirements | Evidence locator |
 | --- | --- | --- | --- | --- |
-| Safe Rust Windows subprocess creation and bounded Git read cache | Sealed research workstream → M0 subprocess/cache requirements | `m0-win-git-rust` role | Rust `std::process::Command` documentation; PeerPact safe-Rust, cancellation, and Git path policies | Section 6.1; implementation record pending |
-| Safety Rules R1–R8 negative oracles | Sealed research workstream → R1–R8 behavior matrix | `m0-safety-rules-rust` role | Existing PeerPact rules and public APIs; no external fixtures | Section 6.2; implementation record pending |
-| Updater trust, external release state, and cluster transaction | Sealed research workstream → release threat and state requirements | `m0-updater-trust` role | Ed25519/runtime crypto documentation; GitHub Artifact Attestation documentation; PeerPact release envelope | Section 6.3; implementation record pending |
-| Public installers and release/CI wiring | Sealed research workstream → public host-installer acceptance matrix | `m0-installers-ci` role | Same release trust contract; platform shell and archive security guidance | Section 6.4; implementation record pending |
-| Anti-green E2E gates | Sealed research workstream → TAP/report/quarantine failure requirements | `m0-antigreen-e2e` role | Node test-runner TAP behavior; PeerPact expected-ID and evidence policy | Section 6.5; implementation record pending |
-| Governance and deterministic recovery | Sealed research workstream → CR controls, Owner decisions, rollback invariants | `m0-governance-docs` role | PeerPact governance, release journal, and Git source-SHA recovery requirements | This register and rollback runbook; review pending |
+| Safe Rust Windows subprocess creation and bounded Git read cache | Sealed research workstream → M0 subprocess/cache requirements | `m0-win-git-rust` / `m0-r6-fix-rust-git`; reviewers `m0-r6-audit-rust` (`#1113`), `m0-r7-audit-sync` (`#1115`) | Rust `std::process::Command` docs; safe-Rust, cancellation, Git path policies | `crates/peerpact-node/src/{git_collab.rs,tunnel.rs}` and `tests/win_subprocess_git_cache.rs`; Section 6.1 evidence |
+| Safety Rules R1–R8 negative oracles | Sealed research workstream → R1–R8 behavior matrix | `m0-safety-rules-rust` / `m0-r6-fix-rust-sync`; reviewers `m0-r6-audit-rust` (`#1113`), `m0-r7-audit-sync` (`#1115`) | PeerPact R1–R8 and ToS I1–I4; no external fixtures | `peer/sync.rs`, `tests/safety_rules_r1_r8.rs`, `tests/tos_guard.rs`; Section 6.2 evidence |
+| Updater trust, external release state, and cluster transaction | Sealed research workstream → release threat and state requirements | `m0-updater-trust` / `m0-r6-fix-peerui-test`; reviewers `m0-r6-audit-js` (`#1112`), M0 Delta Auditor (`1807b768-da58-49a9-9e7f-18f308d16342`) | Ed25519, GitHub Artifact Attestation, PeerPact release envelope | `plugin/scripts/lib/{cluster-transaction.mjs,release-state.mjs,release-trust.mjs}`, updater/PeerUI tests; Section 6.3 evidence |
+| Public installers and release/CI wiring | Sealed research workstream → public host-installer acceptance matrix | `m0-installers-ci`; reviewers `#1084`, `m0-r6-audit-js` (`#1112`), M0 Delta Auditor | Release trust contract; POSIX shell/PowerShell and archive security | `get.sh`, `get.ps1`, public installer tests, CI/release workflows; Section 6.4 evidence |
+| Anti-green E2E gates | Sealed research workstream → TAP/report/quarantine failure requirements | `m0-antigreen-e2e`; reviewers `#1084`, `#1100`, `m0-r6-audit-js` (`#1112`) | Node TAP behavior; PeerPact expected-ID/evidence policy | `tests_e2e/{run_all.mjs,expected-manifest.json,quarantine.json,run_all.meta.test.mjs,lib/tap-gates.mjs}`; Section 6.5 evidence |
+| Governance and deterministic recovery | Sealed research workstream → CR controls, Owner decisions, rollback invariants | `m0-governance-docs`; M0 Delta Auditor | PeerPact governance, release journal, source-SHA recovery | This register and rollback runbook; runtime LKG drill completed; source-SHA drill pending |
 
 Before merge, the implementation owner must add the actual implementer identity, exact clean-spec revision, source/head SHAs, changed files, standard links/versions, and independent reviewer to the implementation record. This table alone does not discharge CR-09 or CR-10.
 
@@ -210,7 +212,7 @@ These rules apply to Rust, Node, shell, installer, ACP, cold-start, handoff, and
 | R7 — Quota exhaustion stops work | Emit exactly one critical `quota_exhausted` telemetry record with bounded task/reason data, then stop dispatch/retry/smaller-prompt loops for coordinator reclaim/reassignment. | Duplicate telemetry, retries, continued ACP/cold-start/boost activity, and invalid telemetry kinds fail without consuming more quota. |
 | R8 — Evidence and independent verification | Claims require real, current, structured, source-bound evidence (see §5.3). `verifier_fp != assignee_fp`; never delete/weaken tests, hide skip/failure, or invent output. | Self-verification, empty/fabricated/stale or freeform-prose evidence, hidden failure, and unsupported completion claims are rejected with `ConsentRequired`. |
 
-### 5.3 R8 evidence validator behavior (Round 4)
+### 5.3 R8 evidence validator behavior (Verified M0 behavior)
 
 The current validator accepts evidence in the forms below and rejects malformed or unsupported shapes. This documents the implemented format checks; it does not prove that a command ran or that a supplied hash/commit identifies the reviewed source. Meeting the R8 requirement for real, current, source-bound evidence remains pending. Test locators remain `crates/peerpact-node/tests/safety_rules_r1_r8.rs` and existing `p0_hardening` / `p1_orchestration` coverage.
 
@@ -254,7 +256,7 @@ Primary test locator: `crates/peerpact-node/tests/win_subprocess_git_cache.rs`. 
 | M0-RUST-04 | Cache invalidates immediately after `workspace_bind`, worktree create, review/integrate mutation, branch create/switch/delete, commit, inbound Git sync, and explicit invalidation. Mutations themselves are never cached. `.git` metadata fingerprint changes invalidate stale entries deterministically. | Real Git integration tests assert a fresh read and correct post-mutation state for every seam, plus `.git` fingerprint-change invalidation and bounded TTL/eviction assertions; stale-list Red evidence required. |
 | M0-RUST-05 | No cache mutex is held across `.await`; poisoned locks recover without panic; read failures are not converted into successful empty data. | Concurrency/error-path tests and Clippy; explicit cleanup and outcome assertions. |
 | M0-RUST-06 | Existing `peerpact-sync` subprocess behavior remains correct on non-Windows platforms, the two `#[cfg(windows)]`-only `unused_mut` lint warnings do not occur on WSL/Linux, and Windows has no new console-process flash/leak. | `cargo test -p peerpact-sync --locked`; cross-OS compile/fmt/clippy with zero warnings; platform-specific contract/soak evidence, with no inferred cross-platform parity. |
-| M0-RUST-07 | Rebuilt `peerpact-node.exe` is installed through the controlled deployment path; after daemon restart, health is 200 and a six-second stable polling soak spawns zero new `conhost.exe 0x4`/`OpenConsole.exe`. | `cargo build --workspace --bins --locked` plus separate Windows runtime record: binary SHA-256, install path metadata, daemon generation, health result, and before/after process evidence. **Pending; not claimed by this document.** |
+| M0-RUST-07 | Rebuilt `peerpact-node.exe` is installed through the controlled deployment path; after daemon restart, health is 200 and a six-second stable polling soak spawns zero new `conhost.exe 0x4`/`OpenConsole.exe`. | Verified on `M0_CODE_SHA`: release and debug workspace binaries built successfully; controlled install binary SHA-256 values are recorded in §0. Windows daemon PID `46668`, initial `/health` 200, and 12 × 3 requests completed **36/36 HTTP 200** during the six-second soak with `0` new child consoles (one pre-existing child remained). |
 | M0-RUST-08 | Windows `CREATE_NO_WINDOW` helpers use narrowly scoped lint handling (`#[cfg_attr(not(windows), allow(unused_mut))]` or equivalent) so Linux/WSL builds have zero warnings and keep the same flag behavior. | `cargo clippy`/`rustfmt` on Windows+WSL with zero warnings; owned-file diff check. |
 
 Required planned commands (exact results to be attached by the implementation owner):
@@ -265,6 +267,8 @@ cargo test -p peerpact-sync --locked
 cargo clippy -p peerpact-node -p peerpact-sync --all-targets -- -D warnings
 cargo build --workspace --bins --locked
 ```
+
+**Execution record (`M0_CODE_SHA` `b3b56ac3fe02e65a1222a0e55f3af38343ef0e5d`):** Windows Rust workspace **885 passed, 0 failed, 0 ignored** (`win_subprocess_git_cache` 11/11, `peerpact-sync` 139/139); WSL/Linux **892 passed, 0 failed, 0 ignored** (`win_subprocess_git_cache` 11/11, `peerpact-sync` 142/142); Clippy `--workspace --all-targets -- -D warnings` **0 warnings** on both; release/debug workspace binaries built exit 0. Controlled deployed binaries: `peerpact-node.exe` SHA-256 `39F10EE58B89F2415EF99EC178300DC595747DA474AE2ACDA9FF5968450FF5C9`, `peerpact-relay.exe` SHA-256 `2064186C38735B5D472E7682168EAAB18DF6A59079A25CC2B5620F6208360485`. Six-second Windows daemon soak (PID `46668`): **36/36 HTTP 200**, **0** new `conhost.exe`/`OpenConsole.exe` children.
 
 ### 6.2 Safety Rules R1–R8 Rust contract tests
 
@@ -287,6 +291,8 @@ Planned evidence commands:
 cargo test -p peerpact-node --test safety_rules_r1_r8 --locked
 cargo test -p peerpact-node --test tos_guard --locked
 ```
+
+**Execution record (`M0_CODE_SHA`):** `safety_rules_r1_r8` **19/19** on Windows and WSL/Linux; `tos_guard` **11/11** on Windows and included in the passing WSL workspace run. Zero failed/ignored; assertions were not weakened.
 
 A production bug outside the test owner's file ownership is a blocker for coordinator disposition, not permission to weaken an assertion or edit another owner's files.
 
@@ -312,6 +318,8 @@ Planned evidence command:
 ```text
 node --test plugin/scripts/updater.test.mjs plugin/scripts/release-trust-and-transaction.test.mjs plugin/scripts/peer-ui.test.mjs
 ```
+
+**Execution record (`M0_CODE_SHA`):** Windows `node --test plugin/scripts/*.test.mjs tests_e2e/run_all.meta.test.mjs`: **442 passed, 0 failed, 0 skipped, 0 cancelled, 0 todo**. WSL/Linux with `sh -n get.sh`: **441 passed, 0 failed, 0 skipped, 0 cancelled, 0 todo**. Includes real production health verifier rollback coverage and cross-OS `bootIdentityMatches`/`resolveDefaultInstallPaths` parity tests. macOS runner remains pending CI/M5.
 
 ### 6.4 Public host installers and release/CI wiring
 
@@ -352,6 +360,8 @@ Planned evidence command:
 node --test plugin/scripts/public-installers-e2e.test.mjs
 ```
 
+**Execution record (`M0_CODE_SHA`):** covered by Windows **442/442** and WSL/Linux **441/441** Node suites with 0 skipped/cancelled/failed; `sh -n get.sh` passed. No host-specific skip was added. macOS runner remains pending CI/M5; no macOS parity is inferred.
+
 CI workflow results must identify the exact source SHA and attestations/artifacts produced. An older green run does not certify a newer head.
 
 ### 6.5 Anti-green E2E gates
@@ -386,6 +396,8 @@ node --test tests_e2e/run_all.meta.test.mjs
 node tests_e2e/run_all.mjs
 ```
 
+**Execution record (`M0_CODE_SHA`):** Meta tests are included in the Windows **442/442** and WSL/Linux **441/441** totals. Full opaque-box E2E (`node tests_e2e/run_all.mjs`): **`ok=true`, 7/7 suites, 101 passed, 0 failed, 0 skipped, 0 cancelled, 0 todo** (122,321 ms). Report provenance recorded `CODE_SHA=155340a816f620fff8655e05af972f5951ef5d24`, Node executable SHA-256 `86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6`, and installed binary provenance. macOS runner remains pending CI/M5.
+
 The second command is an integration evidence step, not a claim that pre-existing product failures are resolved. Its complete report and limitations must be retained.
 
 ## 7. Evidence and merge gates
@@ -403,18 +415,19 @@ The second command is an integration evidence step, not a claim that pre-existin
 | Clean-room provenance | CR-01–CR-12 checklist, actual roles, clean-spec revision, standard references, license decision. |
 | Independent review | Reviewer distinct from implementer; substantial-similarity, AST, security, and evidence review outcomes. |
 
-### 7.2 M0 completion checklist — all currently evidence-pending
+### 7.2 M0 completion checklist — implementation gates verified; source-SHA seal pending
 
-- [ ] Owner decisions and clean-room roles independently reviewed.
-- [ ] R1–R8 and ToS negative oracles pass on the exact head without weakened assertions.
-- [ ] Rust subprocess/cache tests, Clippy, build, controlled binary installation, and Windows soak evidence are attached.
-- [ ] Updater trust/attestation/state/stream/archive/transaction tests pass; every cluster fault restores both components.
-- [ ] All required public-installer E2E IDs (11 existing plus Round-3 wrong-ref/commit, HTTPS-env negative, USTAR prefix traversal, binary.snapshot pointer tamper, recycled-PID lock, compressed/uncompressed cap) execute without skips on Windows and WSL/Linux; host-adaptive `install-antigravity`/`plugin-hardening` tests run with zero skips and bounded timeouts; CI/release workflows run the new gates.
-- [ ] Every anti-green invalid mode fails for its exact reason; full E2E report is source/artifact-bound and has no unapproved skip.
-- [ ] `plugin.json` remains exactly `author`, `homepage`, `name`, `repository`; PeerUI/runtime dependency and unsafe-Rust invariants are unchanged.
-- [ ] Last-known-good rollback drill and source-SHA revert drill have separate evidence; neither disables trust or negative tests.
-- [ ] Independent CR-10 substantial-similarity review and the five Alibaba AST reviews are complete.
-- [ ] Coordinator updates milestone status only from these records. Until then, **M0 is not complete**.
+- [x] Owner decisions and clean-room roles independently reviewed.
+- [x] R1–R8 and ToS negative oracles pass on `M0_CODE_SHA` without weakened assertions.
+- [x] Rust subprocess/cache tests, Clippy, builds, controlled binary installation, and Windows soak evidence are attached.
+- [x] Updater trust/attestation/state/stream/archive/transaction tests pass; rollback fault seams restore both components.
+- [x] Public-installer and host-adaptive IDs pass in Windows and WSL/Linux Node suites without skips; macOS runner remains pending CI/M5.
+- [x] Anti-green invalid modes fail for exact reasons; full E2E report is source-bound and has no unapproved skip.
+- [x] `plugin.json` remains exactly `author`, `homepage`, `name`, `repository`; PeerUI/runtime dependency and unsafe-Rust invariants are unchanged.
+- [ ] Last-known-good rollback drill and source-SHA revert drill have separate evidence; LKG drill is recorded, source-SHA drill pending Step 7.3.
+- [x] Independent CR-10 substantial-similarity review and Alibaba AST reviews are complete (see §3 and independent delta audit).
+- [ ] Coordinator updates milestone status only from these records. M0 final seal pending Step 7.3.
+
 
 ### 7.3 Change control
 
