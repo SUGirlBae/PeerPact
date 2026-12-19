@@ -833,7 +833,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
         b_mcp,
         &tok_b,
         "peerpact_task_submit",
-        json!({"project_id": PROJECT_ID, "task_id": tw_task_id, "evidence": "teamwork-ok"}),
+        json!({"project_id": PROJECT_ID, "task_id": tw_task_id, "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}}),
     )
     .await;
 

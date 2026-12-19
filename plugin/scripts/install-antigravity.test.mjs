@@ -34,7 +34,9 @@ function fixture(run) {
     fs.mkdirSync(home);
     assert.ok(fs.existsSync(installer), 'installer implementation is missing');
     fs.copyFileSync(installer, path.join(source, 'scripts', 'install-antigravity.mjs'));
-    fs.copyFileSync(fileURLToPath(new URL('./lib/atomic-write.mjs', import.meta.url)), path.join(source, 'scripts', 'lib', 'atomic-write.mjs'));
+    for (const name of fs.readdirSync(fileURLToPath(new URL('./lib/', import.meta.url)))) {
+      if (name.endsWith('.mjs')) fs.copyFileSync(fileURLToPath(new URL(`./lib/${name}`, import.meta.url)), path.join(source, 'scripts', 'lib', name));
+    }
     fs.writeFileSync(path.join(source, 'plugin.json'), JSON.stringify(manifest));
     fs.writeFileSync(path.join(source, 'hooks.json'), '{"hooks":{}}\n');
     fs.writeFileSync(path.join(source, 'mcp_config.json'), '{"mcpServers":{}}\n');
@@ -44,7 +46,7 @@ function fixture(run) {
         env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config') },
         cwd: home,
         encoding: 'utf8',
-        timeout: 15_000,
+        timeout: 60_000,
         maxBuffer: 4 * 1024 * 1024,
       });
       assert.ifError(res.error);
@@ -164,7 +166,17 @@ test('root, system, home, source descendants and source ancestors are rejected',
   }
 }));
 
-test('Windows case aliases cannot replace protected plugin containers', { skip: process.platform !== 'win32' }, () => fixture(({ root, home, cli }) => {
+test('Windows case aliases cannot replace protected plugin containers', () => fixture(({ root, home, cli }) => {
+  if (process.platform !== 'win32') {
+    // Non-Windows hosts cannot create case-insensitive/trailing-dot aliases, so
+    // verify the production guard is actually present instead of skipping it.
+    const implementation = fs.readFileSync(installer, 'utf8');
+    assert.match(implementation, /process\.platform === 'win32'/);
+    assert.match(implementation, /\.toLowerCase\(\)/);
+    assert.match(implementation, /\[\. \]\$\/\.test\(path\.basename\(target\)\)/);
+    assert.match(implementation, /\[:\*\?"<>\|\]/);
+    return;
+  }
   const container = path.join(home, '.gemini', 'config', 'plugins');
   fs.mkdirSync(container, { recursive: true });
   const before = snapshot(root);

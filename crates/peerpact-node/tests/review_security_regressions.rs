@@ -408,7 +408,7 @@ async fn task_cas_rejects_same_state_assignee_changes_in_every_update_branch() {
             "submitted",
             Some("worker"),
             "peerpact_task_verify",
-            json!({"verdict": "approve", "findings": []}),
+            json!({"verdict": "approve", "findings": [], "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}}),
             node.device_fp.as_str(),
         ),
         (
@@ -424,7 +424,7 @@ async fn task_cas_rejects_same_state_assignee_changes_in_every_update_branch() {
             "active",
             Some(node.device_fp.as_str()),
             "peerpact_task_submit",
-            json!({"evidence": "stale evidence"}),
+            json!({"evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}}),
             "new-worker",
         ),
         (

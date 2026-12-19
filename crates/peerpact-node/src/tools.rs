@@ -4895,10 +4895,8 @@ impl Node {
         } else {
             None
         };
-        let evidence_val = value_arg(args, "evidence").filter(|v| !v.is_null());
-        if effective_next == "submitted" && evidence_val.is_none() {
-            return mcp::err(ErrorCode::ConsentRequired, "evidence is required");
-        }
+        let raw_evidence = args.get("evidence");
+        let evidence_val = raw_evidence.filter(|v| !v.is_null()).cloned();
         let requested_project = str_arg(args, "project_id")
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -4944,6 +4942,43 @@ impl Node {
                 ErrorCode::VersionUnsupported,
                 format!("invalid task transition {current_state} -> {effective_next}"),
             );
+        }
+
+        let evidence_to_validate = if effective_next == "submitted" {
+            let Some(evidence) = raw_evidence else {
+                return mcp::err(ErrorCode::ConsentRequired, "evidence is required");
+            };
+            Some(evidence)
+        } else if effective_next == "verified" {
+            match raw_evidence {
+                Some(evidence) => Some(evidence),
+                None => {
+                    let existing_evidence = serde_json::from_str::<Value>(&existing_contract_json)
+                        .ok()
+                        .and_then(|value| value.get("evidence").cloned());
+                    let Some(existing_evidence) = existing_evidence else {
+                        return mcp::err(
+                            ErrorCode::ConsentRequired,
+                            "verification requires valid evidence on task or explicit evidence arg",
+                        );
+                    };
+                    if let Err(code) =
+                        sync::validate_task_evidence(self, &project_id, &existing_evidence).await
+                    {
+                        return mcp::err(code, "invalid task evidence");
+                    }
+                    None
+                }
+            }
+        } else if effective_next == "rejected" {
+            raw_evidence
+        } else {
+            None
+        };
+        if let Some(evidence) = evidence_to_validate {
+            if let Err(code) = sync::validate_task_evidence(self, &project_id, evidence).await {
+                return mcp::err(code, "invalid task evidence");
+            }
         }
 
         if matches!(effective_next, "accepted" | "active" | "submitted") {
@@ -5980,6 +6015,7 @@ impl Node {
                 // instead of on the next restart: every handler reads the root through
                 // it, so all of `file_send`, `file_fetch`, `workspace_status`,
                 // `conflict_*` and `env_doctor` see the new value immediately.
+                git_collab::invalidate_git_read_cache(Some(&path));
                 self.set_workspace_root(Some(path));
                 mcp::ok(json!({"binding_id": binding_id, "abs_root": abs_root}))
             }
@@ -17283,7 +17319,7 @@ mod tests {
             let result = node
                 .call(
                     tool,
-                    &json!({"task_id": task_id, "project_id": project_id, "evidence": "proof"}),
+                    &json!({"task_id": task_id, "project_id": project_id, "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}}),
                 )
                 .await;
             assert_eq!(
@@ -17409,7 +17445,7 @@ mod tests {
             &node
                 .call(
                     "peerpact_task_submit",
-                    &json!({"task_id": t2, "evidence": "ok"})
+                    &json!({"task_id": t2, "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
                 )
                 .await
         ));

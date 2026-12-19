@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 
+use crate::git_collab::no_window_command;
 use crate::manual_auth::scan_secrets;
 use crate::tools::Ports;
 
@@ -338,7 +339,7 @@ impl ChildGuard {
 
 #[cfg(windows)]
 fn terminate_process_tree(pid: u32) -> std::io::Result<bool> {
-    Command::new("taskkill")
+    no_window_command("taskkill")
         .args(["/F", "/T", "/PID"])
         .arg(pid.to_string())
         .stdin(Stdio::null())
@@ -1310,10 +1311,10 @@ fn reap_stale_pid(data_dir: &Path) {
                     && (cmdline.contains(hint_base) || comm.contains(hint_base)));
             if matches_hint {
                 let pid_str = rec.pid.to_string();
-                let _term = Command::new("kill").args(["-TERM", &pid_str]).status();
+                let _term = no_window_command("kill").args(["-TERM", &pid_str]).status();
                 std::thread::sleep(Duration::from_millis(150));
                 if proc_dir.exists() {
-                    let _kill = Command::new("kill").args(["-KILL", &pid_str]).status();
+                    let _kill = no_window_command("kill").args(["-KILL", &pid_str]).status();
                 }
             }
         }
@@ -1482,7 +1483,7 @@ fn install_cloudflared(
 fn extract_cloudflared_tgz(archive: &Path) -> std::io::Result<Vec<u8>> {
     // Read a single member to stdout. Using the archive file as stdin avoids
     // deadlocking on two full pipes when tar starts emitting a large binary.
-    let mut child = Command::new("tar")
+    let mut child = no_window_command("tar")
         .args(["-xOzf", "-", "cloudflared"])
         .stdin(std::fs::File::open(archive)?)
         .stdout(Stdio::piped())
@@ -1537,7 +1538,7 @@ async fn command_available(bin: &str) -> bool {
 }
 
 fn check_version(bin: &Path) -> bool {
-    let Ok(child) = Command::new(bin)
+    let Ok(child) = no_window_command(bin)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1718,7 +1719,7 @@ async fn spawn_cloudflared_quick(
         .unwrap_or(20_000);
 
     tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(&bin);
+        let mut cmd = no_window_command(&bin);
         cmd.args([
             "tunnel",
             "--no-autoupdate",
@@ -1834,7 +1835,7 @@ async fn spawn_cloudflared_named(
 
     tokio::task::spawn_blocking(move || {
         // Never pass the token via CLI argv; pass strictly via TUNNEL_TOKEN env var.
-        let mut cmd = Command::new(&bin);
+        let mut cmd = no_window_command(&bin);
         cmd.args(["tunnel", "--no-autoupdate", "run"])
             .env("TUNNEL_TOKEN", &token)
             .stdin(Stdio::null())
@@ -1915,7 +1916,7 @@ async fn spawn_cloudflared_named(
 
 fn run_tailscale_check(bin: &str) -> TailscaleCheckResult {
     let now = peerpact_store::now_ms();
-    let output = match Command::new(bin)
+    let output = match no_window_command(bin)
         .args(["status", "--json"])
         .stdin(Stdio::null())
         .output()
@@ -1988,7 +1989,7 @@ fn run_tailscale_check(bin: &str) -> TailscaleCheckResult {
     let public_url = dns_name.as_ref().map(|d| format!("https://{d}"));
 
     let funnel_ready = if logged_in {
-        Command::new(bin)
+        no_window_command(bin)
             .args(["funnel", "status", "--json"])
             .stdin(Stdio::null())
             .output()
@@ -2035,7 +2036,7 @@ fn sanitize_tailscale_dns_name(raw: &str) -> Option<String> {
 
 fn run_tailscale_enable(bin: &str, mode: &str, ingress_port: u16) -> Result<(), TunnelError> {
     let port_arg = ingress_port.to_string();
-    let out = Command::new(bin)
+    let out = no_window_command(bin)
         .args([mode, "--bg", &port_arg])
         .stdin(Stdio::null())
         .output()
@@ -2059,13 +2060,13 @@ fn run_tailscale_enable(bin: &str, mode: &str, ingress_port: u16) -> Result<(), 
 }
 
 fn run_tailscale_disable(bin: &str, mode: &str) {
-    let off_ok = Command::new(bin)
+    let off_ok = no_window_command(bin)
         .args([mode, "--bg", "off"])
         .stdin(Stdio::null())
         .output()
         .is_ok_and(|o| o.status.success());
     if !off_ok {
-        let _reset = Command::new(bin)
+        let _reset = no_window_command(bin)
             .args([mode, "reset"])
             .stdin(Stdio::null())
             .output();
@@ -2120,6 +2121,8 @@ async fn probe_public_health(effective_url: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     fn success_exit_status() -> std::process::ExitStatus {

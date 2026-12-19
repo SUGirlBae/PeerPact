@@ -138,8 +138,15 @@ export async function getDeck(node, projectId) {
   return res.json.data;
 }
 
+export const STRUCTURED_TASK_EVIDENCE = Object.freeze({
+  command: 'cargo test --workspace',
+  output: 'test result: ok. 1 passed; 0 failed',
+});
+
 /** Drive a task through accept -> active -> submit (worker) and verify (coordinator). */
-export async function completeTask(coordinator, worker, projectId, taskId, evidence = 'e2e-evidence') {
+export async function completeTask(
+  coordinator, worker, projectId, taskId, evidence = STRUCTURED_TASK_EVIDENCE,
+) {
   await waitDeckTask(worker, projectId, taskId);
   await worker.toolCall('peerpact_task_accept', { project_id: projectId, task_id: taskId }, { requireOk: true });
   await worker.toolCall('peerpact_task_update', { project_id: projectId, task_id: taskId, state: 'active' }, { requireOk: true });

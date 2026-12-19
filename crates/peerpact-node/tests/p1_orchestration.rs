@@ -3177,7 +3177,7 @@ async fn p1_10_task_dag_depends_on_cycle_rejection_blocking_and_auto_ready_wakeu
         &worker
             .call(
                 "peerpact_task_submit",
-                &json!({"project_id": "proj-dag", "task_id": step1_id, "evidence": "ok"})
+                &json!({"project_id": "proj-dag", "task_id": step1_id, "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
             )
             .await
     ));
@@ -4290,7 +4290,7 @@ async fn p1_13_task_transition_rejects_concurrent_conflicting_write() {
         let submit_args = json!({
             "project_id": "proj-a5",
             "task_id": task_id,
-            "evidence": "done"
+            "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}
         });
         let decline_args = json!({
             "project_id": "proj-a5",

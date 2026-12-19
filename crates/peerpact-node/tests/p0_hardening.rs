@@ -542,14 +542,14 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             task_id: "obs-t2".into(),
             title: String::new(),
             state: "submitted".into(),
-            contract_json: r#"{"evidence":"x"}"#.into(),
+            contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
         },
         PeerFrame::Task {
             project_id: "proj-a".into(),
             task_id: "obs-t3".into(),
             title: String::new(),
             state: "verified".into(),
-            contract_json: String::new(),
+            contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
         },
         PeerFrame::Goal {
             project_id: "proj-a".into(),
@@ -881,7 +881,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
                 task_id: "t-flow".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -918,7 +918,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
             task_id: "t-flow".into(),
             title: String::new(),
             state: "submitted".into(),
-            contract_json: r#"{"evidence":"done"}"#.into(),
+            contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
         },
     )
     .await
@@ -934,7 +934,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
                 task_id: "t-flow".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -959,7 +959,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
         &node
             .call(
                 "peerpact_task_submit",
-                &json!({"task_id": t_self, "evidence": "ok"})
+                &json!({"task_id": t_self, "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
             )
             .await
     ));
@@ -1006,7 +1006,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
             task_id: "t-unassigned".into(),
             title: String::new(),
             state: "submitted".into(),
-            contract_json: r#"{"evidence":"x"}"#.into(),
+            contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
         },
     )
     .await
@@ -1020,7 +1020,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
                 task_id: "t-unassigned".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await

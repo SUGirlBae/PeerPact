@@ -57,6 +57,8 @@ jobs:
         with:
           node-version: '22'
       - run: cargo test --workspace --all-features --locked
+      - name: M0 subprocess/cache and safety integration tests
+        run: cargo test -p peerpact-node --test win_subprocess_git_cache --test safety_rules_r1_r8 --locked
 
   e2e:
     name: e2e (two-node + hardening + dogfood)
@@ -122,6 +124,12 @@ jobs:
         with:
           node-version: '22'
       - run: node --test plugin/scripts/*.test.mjs
+      - name: M0 anti-green manifest gate tests
+        run: node --test tests_e2e/run_all.meta.test.mjs
+      - name: M0 release trust and transaction tests
+        run: node --test plugin/scripts/release-trust-and-transaction.test.mjs
+      - name: M0 public installer end-to-end tests
+        run: node --test plugin/scripts/public-installers-e2e.test.mjs
 
   installer-syntax:
     name: installer syntax

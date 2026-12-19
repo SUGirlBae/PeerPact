@@ -45,6 +45,7 @@ import {
   openGraphTab,
   postJson,
   refreshUntil,
+  STRUCTURED_TASK_EVIDENCE,
   runWaitEvent,
   startHubTeam,
   visibleText,
@@ -429,7 +430,7 @@ test('tier3_task_dag_lifecycle_drives_graph_edges_counters_and_flows', async () 
     assert.equal(mid.nodes.find((n) => n.id === worker.deviceFp).active_tasks_count, 1,
       'one active task must be reflected in the assignee counter');
     await worker.toolCall('peerpact_task_submit', {
-      project_id: 'proj-t3-dag', task_id: t1.data.task_id, evidence: 'step-1-evidence',
+      project_id: 'proj-t3-dag', task_id: t1.data.task_id, evidence: STRUCTURED_TASK_EVIDENCE,
     }, { requireOk: true });
     await waitDeckTask(lead, 'proj-t3-dag', t1.data.task_id, 'submitted');
     await lead.toolCall('peerpact_task_verify', { project_id: 'proj-t3-dag', task_id: t1.data.task_id }, { requireOk: true });
@@ -442,7 +443,7 @@ test('tier3_task_dag_lifecycle_drives_graph_edges_counters_and_flows', async () 
     assert.equal(typeof end.stats.stalled_tasks, 'number');
     assert.equal(end.nodes.find((n) => n.id === worker.deviceFp).active_tasks_count, 0);
     await waitDeckTask(worker, 'proj-t3-dag', t1.data.task_id, 'verified');
-    await completeTask(lead, worker, 'proj-t3-dag', t2.data.task_id, 'step-2-evidence');
+    await completeTask(lead, worker, 'proj-t3-dag', t2.data.task_id, STRUCTURED_TASK_EVIDENCE);
   } finally {
     await fleet.stopAll();
   }

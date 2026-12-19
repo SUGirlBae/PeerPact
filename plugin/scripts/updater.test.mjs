@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import { Readable } from 'node:stream';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import {
   INSTALL_MARKER_NAME,
@@ -21,6 +22,9 @@ import { createPeerUiHandler } from '../sidecars/peer_ui/lib/handler.mjs';
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_PLUGIN_DIR = path.resolve(SCRIPTS_DIR, '..');
 const INSTALLER_PATH = path.join(SCRIPTS_DIR, 'install-antigravity.mjs');
+const { publicKey: RELEASE_TEST_PUBLIC_KEY, privateKey: RELEASE_TEST_PRIVATE_KEY } = generateKeyPairSync('ed25519');
+const RELEASE_TEST_PUBLIC_KEY_PEM = RELEASE_TEST_PUBLIC_KEY.export({ type: 'spki', format: 'pem' });
+const FULL_COMMIT = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 
 const MANIFEST = {
   name: 'PeerPact',
@@ -447,7 +451,7 @@ test('node_client, handler, and main.mjs SidecarApp expose all R2-R5 routes and 
     ['POST', '/api/actions/update-apply'],
   ];
   const requiredKeys = new Set(requiredRoutes.map(([method, route]) => `${method} ${route}`));
-  const { app } = await startRecordingPeerUi(tmp, { port, token: SECRET, env: {} });
+  const { app } = await startRecordingPeerUi(tmp, { port, token: SECRET, env: {}, timeoutMs: 15_000 });
   assert.deepEqual(
     app.apiRoutes.map(({ method, path: route }) => `${method} ${route}`).filter((key) => requiredKeys.has(key)).sort(),
     [...requiredKeys].sort(),
@@ -674,13 +678,47 @@ function makeResponse(status, body) {
   return {
     status,
     ok: status >= 200 && status < 300,
+    headers: new Headers(),
+    body: Readable.toWeb(Readable.from([buf])),
     async json() { return JSON.parse(buf.toString('utf8')); },
     async text() { return buf.toString('utf8'); },
-    async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); },
   };
 }
 
-test('resolveRemotePluginSource verifies SHA256 release asset, applies synchronous update, and cleans up staging', async (t) => {
+function testAttestationRunner(tag = 'v0.1.0', commit = FULL_COMMIT) {
+  return (_command, args) => {
+    const assetPath = args[2];
+    const digest = createHash('sha256').update(fs.readFileSync(assetPath)).digest('hex');
+    return JSON.stringify([{
+      verificationResult: {
+        statement: { subject: [{ digest: { sha256: digest } }] },
+        signature: { certificate: {
+          githubWorkflowRef: `SUGirlBae/PeerPact/.github/workflows/release.yml@refs/tags/${tag}`,
+          githubWorkflowSha: commit,
+          sourceRepositoryDigest: commit,
+          sourceRepositoryOwner: 'SUGirlBae',
+          sourceRepositoryName: 'PeerPact',
+        } },
+      },
+      repository: 'SUGirlBae/PeerPact',
+    }]);
+  };
+}
+
+function signTestSums(sumsText, tag = 'v0.1.0') {
+  const repo = 'SUGirlBae/PeerPact';
+  const sha256sumsSha256 = createHash('sha256').update(Buffer.from(sumsText, 'utf8')).digest('hex');
+  const message = `peerpact-release-v1\nrepo=${repo}\ntag=${tag}\nsha256sums=${sha256sumsSha256}\n${sumsText}`;
+  return JSON.stringify({
+    schemaVersion: 1,
+    repo,
+    tag,
+    sha256sumsSha256,
+    signature: sign(null, Buffer.from(message, 'utf8'), RELEASE_TEST_PRIVATE_KEY).toString('base64'),
+  });
+}
+
+test('resolveRemotePluginSource verifies Ed25519-signed SHA256 release asset, applies synchronous update, and cleans up staging', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-remote-rel-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -697,25 +735,32 @@ test('resolveRemotePluginSource verifies SHA256 release asset, applies synchrono
   ]);
   const digest = createHash('sha256').update(pluginTar).digest('hex');
   const sums = `${digest}  peerpact-plugin.tar.gz\n${'0'.repeat(64)}  peerpact-linux-x86_64.tar.gz\n`;
+  const signature = signTestSums(sums);
 
   const fetchImpl = async (url) => {
     if (url.endsWith('/releases/latest')) {
       return makeResponse(200, {
         tag_name: 'v0.1.0',
+        target_commitish: FULL_COMMIT,
         draft: false,
         prerelease: false,
         assets: [
           { name: 'peerpact-plugin.tar.gz', browser_download_url: 'https://downloads.example.test/peerpact-plugin.tar.gz' },
           { name: 'SHA256SUMS', browser_download_url: 'https://downloads.example.test/SHA256SUMS' },
+          { name: 'SHA256SUMS.sig', browser_download_url: 'https://downloads.example.test/SHA256SUMS.sig' },
         ],
       });
     }
+    if (url.includes('/git/ref/tags/v0.1.0')) {
+      return makeResponse(200, { ref: 'refs/tags/v0.1.0', object: { type: 'commit', sha: FULL_COMMIT } });
+    }
     if (url === 'https://downloads.example.test/SHA256SUMS') return makeResponse(200, sums);
+    if (url === 'https://downloads.example.test/SHA256SUMS.sig') return makeResponse(200, signature);
     if (url === 'https://downloads.example.test/peerpact-plugin.tar.gz') return makeResponse(200, pluginTar);
     return makeResponse(404, { message: 'Not Found' });
   };
 
-  const staged = await resolveRemotePluginSource({ fetchImpl, env: {} });
+  const staged = await resolveRemotePluginSource({ fetchImpl, env: {}, publicKeyPem: RELEASE_TEST_PUBLIC_KEY_PEM, attestationRunner: testAttestationRunner() });
   let applyRes;
   try {
     assert.equal(staged.version, 'v0.1.0');
@@ -730,58 +775,24 @@ test('resolveRemotePluginSource verifies SHA256 release asset, applies synchrono
   assert.equal(fs.readFileSync(path.join(target, 'skills', 'peerpact', 'SKILL.md'), 'utf8'), '# Remote Release\n');
 });
 
-test('resolveRemotePluginSource falls back on 404 to main tarball with PAX paths and skips non-plugin files', async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-remote-main-'));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-
-  const mainTar = buildTestTarGz([
-    { name: 'PeerPact-main/', type: '5' },
-    { name: 'PeerPact-main/README.md', data: '# Ignored repo readme\n' },
-    { name: 'PeerPact-main/crates/peerpact-node/src/main.rs', data: 'fn main() {}\n' },
-    { name: 'PeerPact-main/plugin/', type: '5' },
-    { name: 'PeerPact-main/plugin/plugin.json', data: JSON.stringify(MANIFEST) },
-    {
-      name: 'PeerPact-main/plugin/sidecars/peer_ui/long.txt',
-      paxPath: 'PeerPact-main/plugin/sidecars/peer_ui/nested/deep/file-with-very-long-pax-path-name-exceeding-ustar.txt',
-      data: 'pax-ok\n',
-    },
-  ]);
-
+test('resolveRemotePluginSource fails closed on 404 and never falls back to codeload main', async () => {
+  const urls = [];
   const fetchImpl = async (url) => {
+    urls.push(url);
     if (url.endsWith('/releases/latest')) return makeResponse(404, { message: 'Not Found' });
-    if (url.includes('/releases?per_page=10')) {
-      return makeResponse(404, { message: 'Not Found' });
-    }
-    if (url === 'https://codeload.github.com/SUGirlBae/PeerPact/tar.gz/refs/heads/main') {
-      return makeResponse(200, mainTar);
-    }
-    return makeResponse(404, { message: 'Not Found' });
+    if (url.includes('/releases?per_page=10')) return makeResponse(404, { message: 'Not Found' });
+    if (url.includes('codeload')) throw new Error('codeload must not be called');
+    throw new Error(`Unexpected URL: ${url}`);
   };
-
-  const staged = await resolveRemotePluginSource({
-    fetchImpl,
-    env: { PEERPACT_UPDATE_MANIFEST_URL: 'https://api.github.com/repos/SUGirlBae/PeerPact/releases/latest' },
-  });
-  try {
-    assert.equal(staged.version, 'main');
-    assert.equal(staged.sourceKind, 'github-main');
-    assert.equal(
-      fs.readFileSync(
-        path.join(staged.sourceDir, 'sidecars', 'peer_ui', 'nested', 'deep', 'file-with-very-long-pax-path-name-exceeding-ustar.txt'),
-        'utf8',
-      ),
-      'pax-ok\n',
-    );
-    assert.equal(fs.existsSync(path.join(staged.sourceDir, 'README.md')), false);
-    assert.equal(fs.existsSync(path.join(staged.sourceDir, 'crates')), false);
-  } finally {
-    staged.cleanup();
-  }
-  assert.equal(fs.existsSync(staged.sourceDir), false);
+  await assert.rejects(
+    () => resolveRemotePluginSource({ fetchImpl, env: {} }),
+    (error) => error?.code === 'no_eligible_release',
+  );
+  assert.equal(urls.some((url) => url.includes('codeload')), false);
 });
 
-test('resolveRemotePluginSource rejects HTTP 200 feeds with no eligible release without codeload fallback', async () => {
-  const ineligible = { tag_name: 'v0.1.0-rc1', draft: false, prerelease: true, assets: [] };
+test('resolveRemotePluginSource rejects feeds with no eligible release without codeload fallback', async () => {
+  const ineligible = { tag_name: 'v0.1.0-rc1', draft: true, prerelease: true, assets: [] };
   for (const latestStatus of [200, 404]) {
     const urls = [];
     const fetchImpl = async (url) => {
@@ -795,7 +806,7 @@ test('resolveRemotePluginSource rejects HTTP 200 feeds with no eligible release 
     };
     await assert.rejects(
       () => resolveRemotePluginSource({ fetchImpl, env: {} }),
-      /no eligible release/i,
+      (error) => error?.code === 'no_eligible_release',
       `latest HTTP ${latestStatus}`,
     );
     assert.equal(urls.some((url) => url.includes('codeload')), false);
@@ -807,55 +818,51 @@ test('resolveRemotePluginSource rejects checksum mismatch, symlinks, path traver
     () => resolveRemotePluginSource({ env: { PEERPACT_UPDATE_OFFLINE: '1' }, fetchImpl: async () => makeResponse(200, {}) }),
     /PEERPACT_UPDATE_OFFLINE/,
   );
-
   await assert.rejects(
     () => resolveRemotePluginSource({ env: {}, fetchImpl: async () => makeResponse(500, { message: 'boom' }) }),
     /HTTP 500/,
   );
 
-  const validTar = buildTestTarGz([
-    { name: 'plugin/plugin.json', data: JSON.stringify(MANIFEST) },
-  ]);
+  const fetchSignedArchive = (archive, sumsText) => async (url) => {
+    if (url.endsWith('/releases/latest')) {
+      return makeResponse(200, {
+        tag_name: 'v0.1.0',
+        target_commitish: FULL_COMMIT,
+        assets: [
+          { name: 'peerpact-plugin.tar.gz', browser_download_url: 'https://downloads.example.test/p.tgz' },
+          { name: 'SHA256SUMS', browser_download_url: 'https://downloads.example.test/sums' },
+          { name: 'SHA256SUMS.sig', browser_download_url: 'https://downloads.example.test/sig' },
+        ],
+      });
+    }
+    if (url.includes('/git/ref/tags/v0.1.0')) {
+      return makeResponse(200, { ref: 'refs/tags/v0.1.0', object: { type: 'commit', sha: FULL_COMMIT } });
+    }
+    if (url.endsWith('/sums')) return makeResponse(200, sumsText);
+    if (url.endsWith('/sig')) return makeResponse(200, signTestSums(sumsText));
+    return makeResponse(200, archive);
+  };
+  const resolveSigned = (archive, sumsText) => resolveRemotePluginSource({
+    env: {},
+    publicKeyPem: RELEASE_TEST_PUBLIC_KEY_PEM,
+    attestationRunner: testAttestationRunner(),
+    fetchImpl: fetchSignedArchive(archive, sumsText),
+  });
+
+  const validTar = buildTestTarGz([{ name: 'plugin/plugin.json', data: JSON.stringify(MANIFEST) }]);
   await assert.rejects(
-    () => resolveRemotePluginSource({
-      env: {},
-      fetchImpl: async (url) => {
-        if (url.endsWith('/releases/latest')) {
-          return makeResponse(200, {
-            tag_name: 'v0.1.0',
-            assets: [
-              { name: 'peerpact-plugin.tar.gz', browser_download_url: 'https://downloads.example.test/p.tgz' },
-              { name: 'SHA256SUMS', browser_download_url: 'https://downloads.example.test/sums' },
-            ],
-          });
-        }
-        if (url.endsWith('/sums')) return makeResponse(200, `${'a'.repeat(64)}  peerpact-plugin.tar.gz\n`);
-        return makeResponse(200, validTar);
-      },
-    }),
+    () => resolveSigned(validTar, `${'a'.repeat(64)}  peerpact-plugin.tar.gz\n`),
     /checksum mismatch/i,
   );
 
-  const symlinkTar = buildTestTarGz([
-    { name: 'PeerPact-main/plugin/plugin.json', data: JSON.stringify(MANIFEST) },
-    { name: 'PeerPact-main/plugin/bad-link', type: '2', linkname: '/etc/passwd' },
-  ]);
-  await assert.rejects(
-    () => resolveRemotePluginSource({
-      env: {},
-      fetchImpl: async (url) => (url.includes('codeload') ? makeResponse(200, symlinkTar) : makeResponse(404, {})),
-    }),
-    /unsafe archive link/i,
-  );
-
-  const traversalTar = buildTestTarGz([
-    { name: 'PeerPact-main/plugin/../escape.txt', data: 'bad' },
-  ]);
-  await assert.rejects(
-    () => resolveRemotePluginSource({
-      env: {},
-      fetchImpl: async (url) => (url.includes('codeload') ? makeResponse(200, traversalTar) : makeResponse(404, {})),
-    }),
-    /unsafe archive path/i,
-  );
+  for (const [archive, code] of [
+    [buildTestTarGz([
+      { name: 'plugin/plugin.json', data: JSON.stringify(MANIFEST) },
+      { name: 'plugin/bad-link', type: '2', linkname: '/etc/passwd' },
+    ]), 'unsafe_archive_link'],
+    [buildTestTarGz([{ name: 'plugin/../escape.txt', data: 'bad' }]), 'unsafe_archive_path'],
+  ]) {
+    const sums = `${createHash('sha256').update(archive).digest('hex')}  peerpact-plugin.tar.gz\n`;
+    await assert.rejects(() => resolveSigned(archive, sums), (error) => error?.code === code);
+  }
 });

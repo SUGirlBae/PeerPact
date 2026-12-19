@@ -13,13 +13,15 @@
 //! temporary `git worktree` so a dirty working tree or current `HEAD` is never
 //! clobbered.
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, LazyLock, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use peerpact_proto::{ErrorCode, ProtoError, MAX_CONTROL_FRAME_BYTES};
 use peerpact_store::AuditResult;
@@ -64,6 +66,392 @@ const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_STDOUT_CAP: usize = 16 * 1024 * 1024;
 const GIT_STDERR_CAP: usize = 64 * 1024;
 const GIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Construct a subprocess without opening a console window on Windows.
+pub(crate) fn no_window_command<S: AsRef<OsStr>>(program: S) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+/// Counters and occupancy for the process-wide Git read caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitReadCacheStats {
+    /// Canonical workspace-root cache hits.
+    pub root_hits: u64,
+    /// Canonical workspace-root cache misses.
+    pub root_misses: u64,
+    /// Worktree-list cache hits.
+    pub worktree_hits: u64,
+    /// Worktree-list cache misses.
+    pub worktree_misses: u64,
+    /// Current number of cached workspace roots.
+    pub root_entries: usize,
+    /// Current number of cached worktree lists.
+    pub worktree_entries: usize,
+    /// Workspace-root entries evicted to enforce the capacity bound.
+    pub root_evictions: u64,
+    /// Worktree-list entries evicted to enforce the capacity bound.
+    pub worktree_evictions: u64,
+}
+
+const ROOT_CACHE_CAPACITY: usize = 64;
+const ROOT_CACHE_TTL: Duration = Duration::from_secs(15);
+const WORKTREE_CACHE_CAPACITY: usize = 32;
+const WORKTREE_CACHE_TTL: Duration = Duration::from_secs(10);
+
+/// Bounded semaphore for synchronous Git/fs operations offloaded to blocking pool.
+const GIT_BLOCKING_SEM_PERMITS: usize = 8;
+
+static GIT_BLOCKING_SEM: LazyLock<tokio::sync::Semaphore> =
+    LazyLock::new(|| tokio::sync::Semaphore::new(GIT_BLOCKING_SEM_PERMITS));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    exists: bool,
+    is_dir: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorktreeFingerprint {
+    head: FileFingerprint,
+    metadata: Vec<(PathBuf, FileFingerprint)>,
+}
+
+#[derive(Debug)]
+struct RootCacheEntry {
+    fingerprint: FileFingerprint,
+    value: Option<PathBuf>,
+    created: Instant,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct WorktreeCacheEntry {
+    fingerprint: WorktreeFingerprint,
+    value: Vec<GitHarnessWorktreeInfo>,
+    created: Instant,
+    last_used: u64,
+}
+
+#[derive(Debug, Default)]
+struct GitReadCaches {
+    roots: HashMap<PathBuf, RootCacheEntry>,
+    worktrees: HashMap<PathBuf, WorktreeCacheEntry>,
+    clock: u64,
+    root_hits: u64,
+    root_misses: u64,
+    worktree_hits: u64,
+    worktree_misses: u64,
+    root_evictions: u64,
+    worktree_evictions: u64,
+}
+
+impl GitReadCaches {
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    fn root_lookup(
+        &mut self,
+        key: &Path,
+        fingerprint: FileFingerprint,
+        now: Instant,
+    ) -> Option<Option<PathBuf>> {
+        let hit = self.roots.get(key).is_some_and(|entry| {
+            entry.fingerprint == fingerprint
+                && now.saturating_duration_since(entry.created) < ROOT_CACHE_TTL
+        });
+        if !hit {
+            self.root_misses = self.root_misses.saturating_add(1);
+            return None;
+        }
+        self.root_hits = self.root_hits.saturating_add(1);
+        let tick = self.next_tick();
+        self.roots.get_mut(key).map(|entry| {
+            entry.last_used = tick;
+            entry.value.clone()
+        })
+    }
+
+    fn root_insert(
+        &mut self,
+        key: PathBuf,
+        fingerprint: FileFingerprint,
+        value: Option<PathBuf>,
+        now: Instant,
+    ) {
+        if !self.roots.contains_key(&key) && self.roots.len() >= ROOT_CACHE_CAPACITY {
+            let oldest = self
+                .roots
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone());
+            if let Some(oldest) = oldest {
+                if self.roots.remove(&oldest).is_some() {
+                    self.root_evictions = self.root_evictions.saturating_add(1);
+                }
+            }
+        }
+        let tick = self.next_tick();
+        self.roots.insert(
+            key,
+            RootCacheEntry {
+                fingerprint,
+                value,
+                created: now,
+                last_used: tick,
+            },
+        );
+    }
+
+    fn worktree_lookup(
+        &mut self,
+        key: &Path,
+        fingerprint: &WorktreeFingerprint,
+        now: Instant,
+    ) -> Option<Vec<GitHarnessWorktreeInfo>> {
+        let hit = self.worktrees.get(key).is_some_and(|entry| {
+            entry.fingerprint == *fingerprint
+                && now.saturating_duration_since(entry.created) < WORKTREE_CACHE_TTL
+        });
+        if !hit {
+            self.worktree_misses = self.worktree_misses.saturating_add(1);
+            return None;
+        }
+        self.worktree_hits = self.worktree_hits.saturating_add(1);
+        let tick = self.next_tick();
+        self.worktrees.get_mut(key).map(|entry| {
+            entry.last_used = tick;
+            entry.value.clone()
+        })
+    }
+
+    fn worktree_insert(
+        &mut self,
+        key: PathBuf,
+        fingerprint: WorktreeFingerprint,
+        value: Vec<GitHarnessWorktreeInfo>,
+        now: Instant,
+    ) {
+        if !self.worktrees.contains_key(&key) && self.worktrees.len() >= WORKTREE_CACHE_CAPACITY {
+            let oldest = self
+                .worktrees
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone());
+            if let Some(oldest) = oldest {
+                if self.worktrees.remove(&oldest).is_some() {
+                    self.worktree_evictions = self.worktree_evictions.saturating_add(1);
+                }
+            }
+        }
+        let tick = self.next_tick();
+        self.worktrees.insert(
+            key,
+            WorktreeCacheEntry {
+                fingerprint,
+                value,
+                created: now,
+                last_used: tick,
+            },
+        );
+    }
+}
+
+static GIT_READ_CACHES: LazyLock<Mutex<GitReadCaches>> =
+    LazyLock::new(|| Mutex::new(GitReadCaches::default()));
+
+fn lock_git_read_caches(lock: &Mutex<GitReadCaches>) -> MutexGuard<'_, GitReadCaches> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn git_read_caches() -> MutexGuard<'static, GitReadCaches> {
+    lock_git_read_caches(&GIT_READ_CACHES)
+}
+
+/// Invalidate cached Git reads for one workspace root, or all roots when `root` is `None`.
+pub fn invalidate_git_read_cache(root: Option<&Path>) {
+    // Canonicalize outside the lock to avoid holding the mutex during fs operations.
+    let key = root.map(|r| r.canonicalize().unwrap_or_else(|_| r.to_path_buf()));
+    let mut caches = git_read_caches();
+    if let Some(key) = key {
+        drop(caches.roots.remove(&key));
+        drop(caches.worktrees.remove(&key));
+    } else {
+        caches.roots.clear();
+        caches.worktrees.clear();
+    }
+}
+
+/// Return a snapshot of Git read-cache counters and occupancy.
+#[must_use]
+pub fn git_read_cache_stats() -> GitReadCacheStats {
+    let caches = git_read_caches();
+    GitReadCacheStats {
+        root_hits: caches.root_hits,
+        root_misses: caches.root_misses,
+        worktree_hits: caches.worktree_hits,
+        worktree_misses: caches.worktree_misses,
+        root_entries: caches.roots.len(),
+        worktree_entries: caches.worktrees.len(),
+        root_evictions: caches.root_evictions,
+        worktree_evictions: caches.worktree_evictions,
+    }
+}
+
+fn file_fingerprint(path: &Path) -> FileFingerprint {
+    std::fs::metadata(path).map_or_else(
+        |_| FileFingerprint {
+            exists: false,
+            is_dir: false,
+            len: 0,
+            modified: None,
+        },
+        |metadata| FileFingerprint {
+            exists: true,
+            is_dir: metadata.is_dir(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        },
+    )
+}
+
+fn refresh_cached_root_fingerprint(root: &Path) {
+    let Ok(key) = root.canonicalize() else {
+        return;
+    };
+    let fingerprint = file_fingerprint(&key.join(".git"));
+    let mut caches = git_read_caches();
+    let verdict_matches = caches.roots.get(&key).is_some_and(|entry| {
+        entry.value.is_some() == fingerprint.exists
+            && entry.fingerprint.is_dir == fingerprint.is_dir
+    });
+    if verdict_matches {
+        if let Some(entry) = caches.roots.get_mut(&key) {
+            entry.fingerprint = fingerprint;
+        }
+    } else {
+        drop(caches.roots.remove(&key));
+    }
+}
+
+fn workspace_git_dir(root: &Path) -> Result<PathBuf, ProtoError> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Ok(dot_git);
+    }
+    let contents = std::fs::read_to_string(&dot_git).map_err(|err| {
+        git_process_error(format!(
+            "cannot read Git directory marker {}: {err}",
+            dot_git.display()
+        ))
+    })?;
+    let raw = contents
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .ok_or_else(|| {
+            git_process_error(format!(
+                "invalid Git directory marker {}",
+                dot_git.display()
+            ))
+        })?;
+    if raw.is_empty() {
+        return Err(git_process_error("Git directory marker is empty"));
+    }
+    let path = PathBuf::from(raw);
+    let git_dir = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    let commondir = git_dir.join("commondir");
+    if let Ok(common) = std::fs::read_to_string(&commondir) {
+        let common = PathBuf::from(common.trim());
+        return Ok(if common.is_absolute() {
+            common
+        } else {
+            git_dir.join(common)
+        });
+    }
+    Ok(git_dir)
+}
+
+fn worktree_fingerprint(root: &Path) -> Result<WorktreeFingerprint, ProtoError> {
+    let git_dir = workspace_git_dir(root)?;
+    let head = file_fingerprint(&git_dir.join("HEAD"));
+    let worktrees_dir = git_dir.join("worktrees");
+    let mut metadata = vec![(worktrees_dir.clone(), file_fingerprint(&worktrees_dir))];
+    metadata.push((
+        git_dir.join("packed-refs"),
+        file_fingerprint(&git_dir.join("packed-refs")),
+    ));
+    let heads_dir = git_dir.join("refs").join("heads");
+    metadata.push((heads_dir.clone(), file_fingerprint(&heads_dir)));
+    let mut refs_to_visit = vec![heads_dir];
+    while let Some(dir) = refs_to_visit.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                metadata.push((path.clone(), file_fingerprint(&path)));
+                if path.is_dir() {
+                    refs_to_visit.push(path);
+                }
+            }
+        }
+    }
+    match std::fs::read_dir(&worktrees_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|err| {
+                    git_process_error(format!(
+                        "cannot inspect Git worktree metadata {}: {err}",
+                        worktrees_dir.display()
+                    ))
+                })?;
+                let path = entry.path();
+                metadata.push((path.clone(), file_fingerprint(&path)));
+                if path.is_dir() {
+                    let children = std::fs::read_dir(&path).map_err(|err| {
+                        git_process_error(format!(
+                            "cannot inspect Git worktree metadata {}: {err}",
+                            path.display()
+                        ))
+                    })?;
+                    for child in children {
+                        let child = child.map_err(|err| {
+                            git_process_error(format!(
+                                "cannot inspect Git worktree metadata {}: {err}",
+                                path.display()
+                            ))
+                        })?;
+                        let child_path = child.path();
+                        metadata.push((child_path.clone(), file_fingerprint(&child_path)));
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(git_process_error(format!(
+                "cannot inspect Git worktree metadata {}: {err}",
+                worktrees_dir.display()
+            )));
+        }
+    }
+    metadata.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(WorktreeFingerprint { head, metadata })
+}
 
 #[derive(Debug, Clone, Copy)]
 enum GitStream {
@@ -390,7 +778,7 @@ fn kill_and_reap(child: &mut Child) -> Result<(), String> {
     }
 
     #[cfg(windows)]
-    let tree_result = Command::new("taskkill")
+    let tree_result = no_window_command("taskkill")
         .args(["/F", "/T", "/PID"])
         .arg(child.id().to_string())
         .stdin(Stdio::null())
@@ -399,7 +787,7 @@ fn kill_and_reap(child: &mut Child) -> Result<(), String> {
         .status()
         .map(|status| status.success());
     #[cfg(unix)]
-    let tree_result = Command::new("kill")
+    let tree_result = no_window_command("kill")
         .arg("-KILL")
         .arg(format!("-{}", child.id()))
         .stdin(Stdio::null())
@@ -470,7 +858,7 @@ fn run_git_bounded(
     stdout_cap: usize,
     stderr_cap: usize,
 ) -> Result<GitOutput, ProtoError> {
-    let mut cmd = Command::new("git");
+    let mut cmd = no_window_command("git");
     cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -641,6 +1029,7 @@ fn run_git_bounded(
         .ok_or_else(|| git_process_error("git stdout reader returned no output metadata"))?;
     let stderr = stderr_result
         .ok_or_else(|| git_process_error("git stderr reader returned no output metadata"))?;
+    refresh_cached_root_fingerprint(dir);
     Ok(GitOutput {
         status_ok: status.success(),
         stdout: stdout.bytes,
@@ -769,35 +1158,47 @@ fn canonical_workspace_git_root(root: &Path) -> Result<Option<PathBuf>, ProtoErr
             ),
         )
     })?;
+    let fingerprint = file_fingerprint(&bound_root.join(".git"));
+    let now = Instant::now();
+    if let Some(cached) = git_read_caches().root_lookup(&bound_root, fingerprint, now) {
+        return Ok(cached);
+    }
+
     let probe = run_git(root, &["rev-parse", "--show-toplevel"])?;
-    if !probe.status_ok {
-        return Ok(None);
-    }
-    let top = std::str::from_utf8(&probe.stdout)
-        .map_err(|_| git_process_error("git rev-parse --show-toplevel returned non-UTF-8 output"))?
-        .trim();
-    if top.is_empty() {
-        return Err(git_process_error(
-            "git rev-parse --show-toplevel returned an empty path",
-        ));
-    }
-    let git_root = Path::new(top).canonicalize().map_err(|err| {
-        ProtoError::new(
-            ErrorCode::PathConflict,
-            format!("cannot canonicalize Git top-level {top}: {err}"),
-        )
-    })?;
-    if git_root != bound_root {
-        return Err(ProtoError::new(
-            ErrorCode::PathEscape,
-            format!(
-                "bound workspace {} does not match Git top-level {}",
-                bound_root.display(),
-                git_root.display()
-            ),
-        ));
-    }
-    Ok(Some(bound_root))
+    let value = if !probe.status_ok {
+        None
+    } else {
+        let top = std::str::from_utf8(&probe.stdout)
+            .map_err(|_| {
+                git_process_error("git rev-parse --show-toplevel returned non-UTF-8 output")
+            })?
+            .trim();
+        if top.is_empty() {
+            return Err(git_process_error(
+                "git rev-parse --show-toplevel returned an empty path",
+            ));
+        }
+        let git_root = Path::new(top).canonicalize().map_err(|err| {
+            ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("cannot canonicalize Git top-level {top}: {err}"),
+            )
+        })?;
+        if git_root != bound_root {
+            return Err(ProtoError::new(
+                ErrorCode::PathEscape,
+                format!(
+                    "bound workspace {} does not match Git top-level {}",
+                    bound_root.display(),
+                    git_root.display()
+                ),
+            ));
+        }
+        Some(bound_root.clone())
+    };
+    let fingerprint = file_fingerprint(&bound_root.join(".git"));
+    git_read_caches().root_insert(bound_root, fingerprint, value.clone(), Instant::now());
+    Ok(value)
 }
 
 fn ensure_git_repo(root: &Path) -> Result<(), ProtoError> {
@@ -1111,6 +1512,9 @@ pub fn git_branch(root: &Path, opts: GitBranchOpts) -> Result<GitBranchResult, P
         }
     }
 
+    if opts.action != GitBranchAction::List {
+        invalidate_git_read_cache(Some(root));
+    }
     let list_out = run_git(
         root,
         &[
@@ -1263,6 +1667,7 @@ pub fn git_commit(root: &Path, opts: GitCommitOpts) -> Result<GitCommitResult, P
             format!("git commit failed: {}", commit_out.stderr),
         ));
     }
+    invalidate_git_read_cache(Some(root));
 
     let oid_out = run_git(root, &["rev-parse", "HEAD"])?;
     if !oid_out.status_ok {
@@ -1396,108 +1801,144 @@ async fn git_sync_push(
             "no workspace is bound to this node",
         ));
     };
-    ensure_git_repo(&root)?;
-    let config = load_config(&root)?;
-
-    let branch = match opts.target_branch.as_deref() {
-        Some(b) => {
-            validate_branch_name(b)?;
-            b.to_owned()
-        }
-        None => {
-            let out = run_git(&root, &["branch", "--show-current"])?;
-            let current = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if current.is_empty() {
-                "head".to_owned()
-            } else {
-                current
-            }
-        }
-    };
-
-    let head_target = opts.target_branch.as_deref().unwrap_or("HEAD");
-    let head_out = run_git(&root, &["rev-parse", "--verify", head_target])?;
-    if !head_out.status_ok {
-        return Err(ProtoError::new(
-            ErrorCode::PathConflict,
-            format!("cannot resolve {head_target}: {}", head_out.stderr),
-        ));
+    struct PreparedGitSyncPush {
+        branch: String,
+        head_commit: String,
+        base_commit: Option<String>,
+        patch_text: String,
+        patch_summary: String,
+        repo_name: String,
     }
-    let head_commit = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
 
-    let base_commit = if let Some(base) = opts.base_ref.as_deref() {
-        validate_rev_expr(base)?;
-        let base_out = run_git(&root, &["rev-parse", "--verify", base])?;
-        if !base_out.status_ok {
-            return Err(ProtoError::new(
+    let prepared = {
+        let root_owned = root.clone();
+        let target_branch = opts.target_branch.clone();
+        let base_ref = opts.base_ref.clone();
+        let _permit = GIT_BLOCKING_SEM.acquire().await.map_err(|err| {
+            ProtoError::new(
                 ErrorCode::PathConflict,
-                format!("cannot resolve base_ref '{base}': {}", base_out.stderr),
-            ));
-        }
-        Some(String::from_utf8_lossy(&base_out.stdout).trim().to_owned())
-    } else {
-        upstream_merge_base(&root, head_target, &head_commit)?
+                format!("git worker semaphore closed: {err}"),
+            )
+        })?;
+        tokio::task::spawn_blocking(move || -> Result<PreparedGitSyncPush, ProtoError> {
+            ensure_git_repo(&root_owned)?;
+            let config = load_config(&root_owned)?;
+
+            let branch = match target_branch.as_deref() {
+                Some(b) => {
+                    validate_branch_name(b)?;
+                    b.to_owned()
+                }
+                None => {
+                    let out = run_git(&root_owned, &["branch", "--show-current"])?;
+                    let current = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if current.is_empty() {
+                        "head".to_owned()
+                    } else {
+                        current
+                    }
+                }
+            };
+            let head_target = target_branch.as_deref().unwrap_or("HEAD");
+            let head_out = run_git(&root_owned, &["rev-parse", "--verify", head_target])?;
+            if !head_out.status_ok {
+                return Err(ProtoError::new(
+                    ErrorCode::PathConflict,
+                    format!("cannot resolve {head_target}: {}", head_out.stderr),
+                ));
+            }
+            let head_commit = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
+            let base_commit = if let Some(base) = base_ref.as_deref() {
+                validate_rev_expr(base)?;
+                let base_out = run_git(&root_owned, &["rev-parse", "--verify", base])?;
+                if !base_out.status_ok {
+                    return Err(ProtoError::new(
+                        ErrorCode::PathConflict,
+                        format!("cannot resolve base_ref '{base}': {}", base_out.stderr),
+                    ));
+                }
+                Some(String::from_utf8_lossy(&base_out.stdout).trim().to_owned())
+            } else {
+                upstream_merge_base(&root_owned, head_target, &head_commit)?
+            };
+            let range = match base_commit.as_deref() {
+                Some(base) => format!("{base}..{head_commit}"),
+                None => head_commit.clone(),
+            };
+            let mut pathspecs: Vec<String> = vec!["--".to_owned(), ".".to_owned()];
+            pathspecs.push(":(exclude).git".to_owned());
+            pathspecs.push(":(exclude).git/config".to_owned());
+            for pat in peerpact_sync::config::DEFAULT_SECRET_PATTERNS {
+                pathspecs.push(format!(":(exclude){pat}"));
+            }
+            for pat in &config.secrets.patterns {
+                let trimmed = pat.trim();
+                if !trimmed.is_empty() {
+                    pathspecs.push(format!(":(exclude){trimmed}"));
+                }
+            }
+            let mut patch_args: Vec<String> = vec![
+                "format-patch".to_owned(),
+                "--stdout".to_owned(),
+                "--no-signature".to_owned(),
+            ];
+            if base_commit.is_some() {
+                patch_args.push(range);
+            } else {
+                patch_args.push("--root".to_owned());
+                patch_args.push(head_commit.clone());
+            }
+            patch_args.extend(pathspecs);
+            let patch_arg_refs: Vec<&str> = patch_args.iter().map(String::as_str).collect();
+            let patch_out = run_git(&root_owned, &patch_arg_refs)?;
+            if !patch_out.status_ok {
+                return Err(ProtoError::new(
+                    ErrorCode::PathConflict,
+                    format!("git format-patch failed: {}", patch_out.stderr),
+                ));
+            }
+            let patch_text = String::from_utf8_lossy(&patch_out.stdout).into_owned();
+            if patch_text.trim().is_empty() {
+                return Err(ProtoError::new(
+                    ErrorCode::PathConflict,
+                    "no non-excluded commits or changes to sync",
+                ));
+            }
+            validate_patch_paths(&root_owned, &patch_text, &config)?;
+            let patch_summary =
+                summarize_commits(&root_owned, base_commit.as_deref(), &head_commit);
+            let repo_name = root_owned
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("repo")
+                .to_owned();
+            Ok(PreparedGitSyncPush {
+                branch,
+                head_commit,
+                base_commit,
+                patch_text,
+                patch_summary,
+                repo_name,
+            })
+        })
+        .await
+        .map_err(|err| {
+            ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("blocking task failed: {err}"),
+            )
+        })??
     };
-
-    let range = match base_commit.as_deref() {
-        Some(base) => format!("{base}..{head_commit}"),
-        None => head_commit.clone(),
-    };
-
-    let mut pathspecs: Vec<String> = vec!["--".to_owned(), ".".to_owned()];
-    pathspecs.push(":(exclude).git".to_owned());
-    pathspecs.push(":(exclude).git/config".to_owned());
-    for pat in peerpact_sync::config::DEFAULT_SECRET_PATTERNS {
-        pathspecs.push(format!(":(exclude){pat}"));
-    }
-    for pat in &config.secrets.patterns {
-        let trimmed = pat.trim();
-        if !trimmed.is_empty() {
-            pathspecs.push(format!(":(exclude){trimmed}"));
-        }
-    }
-
-    let mut patch_args: Vec<String> = vec![
-        "format-patch".to_owned(),
-        "--stdout".to_owned(),
-        "--no-signature".to_owned(),
-    ];
-    if base_commit.is_some() {
-        patch_args.push(range.clone());
-    } else {
-        patch_args.push("--root".to_owned());
-        patch_args.push(head_commit.clone());
-    }
-    patch_args.extend(pathspecs);
-
-    let patch_arg_refs: Vec<&str> = patch_args.iter().map(String::as_str).collect();
-    let patch_out = run_git(&root, &patch_arg_refs)?;
-    if !patch_out.status_ok {
-        return Err(ProtoError::new(
-            ErrorCode::PathConflict,
-            format!("git format-patch failed: {}", patch_out.stderr),
-        ));
-    }
-
-    let patch_text = String::from_utf8_lossy(&patch_out.stdout).into_owned();
-    if patch_text.trim().is_empty() {
-        return Err(ProtoError::new(
-            ErrorCode::PathConflict,
-            "no non-excluded commits or changes to sync",
-        ));
-    }
-
-    // Defense-in-depth: confirm no forbidden/secret path leaked into the patch.
-    validate_patch_paths(&root, &patch_text, &config)?;
-
+    let PreparedGitSyncPush {
+        branch,
+        head_commit,
+        base_commit,
+        patch_text,
+        patch_summary,
+        repo_name,
+    } = prepared;
     let patch_bytes = patch_text.as_bytes();
     let bundle_hash = node.blobs.put(patch_bytes)?;
-    let patch_summary = summarize_commits(&root, base_commit.as_deref(), &head_commit);
-    let repo_name = root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("repo")
-        .to_owned();
 
     let fits_inline = patch_bytes.len() <= INLINE_PATCH_LIMIT;
     let frame = PeerFrame::GitSync {
@@ -1528,7 +1969,7 @@ async fn git_sync_push(
             .map_err(ProtoError::from)?
     };
 
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "user",
@@ -1546,7 +1987,10 @@ async fn git_sync_push(
                 .to_string(),
             ),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, "git sync push audit failed");
+    }
 
     Ok(GitSyncResult {
         mode: GitSyncMode::Push,
@@ -1790,89 +2234,73 @@ pub async fn apply_inbound_git_sync(
         ));
     };
 
-    let config = load_config(&root)?;
-    validate_patch_paths(&root, &patch_text, &config)?;
-
-    let safe_sender = sanitize_ref_token(sender_fp);
-    let safe_commit = sanitize_ref_token(&frame.head_commit);
-    let commit_short: String = safe_commit.chars().take(12).collect();
-    let inbox_rel = format!(
-        "{GIT_INBOX_DIR}/{safe_sender}-{}.patch",
-        if commit_short.is_empty() {
-            "patch"
-        } else {
-            &commit_short
-        }
-    );
-    let inbox_abs = validate_rel_path(&root, &inbox_rel)?;
-    if let Some(parent) = inbox_abs.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
+    enum InboundSyncBlocking {
+        Early(GitSyncApplyResult),
+        Applied {
+            inbox_rel: String,
+            peer_branch: String,
+            outcome: WorktreeOutcome,
+        },
+    }
+    let blocking = {
+        let root_owned = root.clone();
+        let sender_fp_owned = sender_fp.to_owned();
+        let bundle_hash_owned = frame.bundle_hash.clone();
+        let branch_owned = frame.branch.clone();
+        let base_commit_owned = frame.base_commit.clone();
+        let head_commit_owned = frame.head_commit.clone();
+        let _permit = GIT_BLOCKING_SEM.acquire().await.map_err(|err| {
             ProtoError::new(
-                ErrorCode::PathEscape,
-                format!("cannot create {}: {err}", parent.display()),
+                ErrorCode::PathConflict,
+                format!("git worker semaphore closed: {err}"),
             )
         })?;
-    }
-    std::fs::write(&inbox_abs, patch_text.as_bytes()).map_err(|err| {
-        ProtoError::new(
-            ErrorCode::PathEscape,
-            format!("cannot write {}: {err}", inbox_abs.display()),
-        )
-    })?;
+        tokio::task::spawn_blocking(move || -> Result<InboundSyncBlocking, ProtoError> {
+            let config = load_config(&root_owned)?;
+            validate_patch_paths(&root_owned, &patch_text, &config)?;
+            let safe_sender = sanitize_ref_token(&sender_fp_owned);
+            let safe_commit = sanitize_ref_token(&head_commit_owned);
+            let commit_short: String = safe_commit.chars().take(12).collect();
+            let inbox_rel = format!("{GIT_INBOX_DIR}/{safe_sender}-{}.patch", if commit_short.is_empty() { "patch" } else { &commit_short });
+            let inbox_abs = validate_rel_path(&root_owned, &inbox_rel)?;
+            if let Some(parent) = inbox_abs.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| ProtoError::new(ErrorCode::PathEscape, format!("cannot create {}: {err}", parent.display())))?;
+            }
+            std::fs::write(&inbox_abs, patch_text.as_bytes()).map_err(|err| ProtoError::new(ErrorCode::PathEscape, format!("cannot write {}: {err}", inbox_abs.display())))?;
+            invalidate_git_read_cache(Some(&root_owned));
+            if !apply_to_branch {
+                return Ok(InboundSyncBlocking::Early(GitSyncApplyResult { bundle_hash: bundle_hash_owned, staged_patch_path: Some(inbox_rel), peer_branch: None, applied: false, conflict: None }));
+            }
+            let status = git_status(&root_owned)?;
+            if !status.is_repo {
+                return Ok(InboundSyncBlocking::Early(GitSyncApplyResult { bundle_hash: bundle_hash_owned, staged_patch_path: Some(inbox_rel), peer_branch: None, applied: false, conflict: Some("workspace is not a git repository; staged in .peerpact/git-inbox/".into()) }));
+            }
+            let safe_branch = sanitize_branch_suffix(&branch_owned);
+            let peer_branch = format!("peerpact/peer-{safe_sender}-{safe_branch}");
+            validate_branch_name(&peer_branch)?;
+            let dirty_staged = status.staged.iter().any(|p| !p.starts_with(".peerpact/"));
+            let dirty_unstaged = status.unstaged.iter().any(|p| !p.starts_with(".peerpact/"));
+            if dirty_staged || dirty_unstaged {
+                return Ok(InboundSyncBlocking::Early(GitSyncApplyResult { bundle_hash: bundle_hash_owned, staged_patch_path: Some(inbox_rel), peer_branch: Some(peer_branch), applied: false, conflict: Some("dirty working tree; left HEAD and working tree untouched and staged patch in .peerpact/git-inbox/".into()) }));
+            }
+            let apply_res = apply_in_temp_worktree(&root_owned, &peer_branch, base_commit_owned.as_deref(), &head_commit_owned, &inbox_abs);
+            invalidate_git_read_cache(Some(&root_owned));
+            let outcome = apply_res?;
+            Ok(InboundSyncBlocking::Applied { inbox_rel, peer_branch, outcome })
+        })
+        .await
+        .map_err(|err| ProtoError::new(ErrorCode::PathConflict, format!("blocking task failed: {err}")))??
+    };
+    let (inbox_rel, peer_branch, outcome) = match blocking {
+        InboundSyncBlocking::Early(result) => return Ok(result),
+        InboundSyncBlocking::Applied {
+            inbox_rel,
+            peer_branch,
+            outcome,
+        } => (inbox_rel, peer_branch, outcome),
+    };
 
-    if !apply_to_branch {
-        return Ok(GitSyncApplyResult {
-            bundle_hash: frame.bundle_hash.clone(),
-            staged_patch_path: Some(inbox_rel),
-            peer_branch: None,
-            applied: false,
-            conflict: None,
-        });
-    }
-
-    let status = git_status(&root)?;
-    if !status.is_repo {
-        return Ok(GitSyncApplyResult {
-            bundle_hash: frame.bundle_hash.clone(),
-            staged_patch_path: Some(inbox_rel),
-            peer_branch: None,
-            applied: false,
-            conflict: Some(
-                "workspace is not a git repository; staged in .peerpact/git-inbox/".into(),
-            ),
-        });
-    }
-
-    let safe_branch = sanitize_branch_suffix(&frame.branch);
-    let peer_branch = format!("peerpact/peer-{safe_sender}-{safe_branch}");
-    validate_branch_name(&peer_branch)?;
-
-    // Never touch branches when the user has uncommitted staged/unstaged work
-    // outside `.peerpact/`.
-    let dirty_staged = status.staged.iter().any(|p| !p.starts_with(".peerpact/"));
-    let dirty_unstaged = status.unstaged.iter().any(|p| !p.starts_with(".peerpact/"));
-    if dirty_staged || dirty_unstaged {
-        return Ok(GitSyncApplyResult {
-            bundle_hash: frame.bundle_hash.clone(),
-            staged_patch_path: Some(inbox_rel),
-            peer_branch: Some(peer_branch),
-            applied: false,
-            conflict: Some(
-                "dirty working tree; left HEAD and working tree untouched and staged patch in .peerpact/git-inbox/"
-                    .into(),
-            ),
-        });
-    }
-
-    let outcome = apply_in_temp_worktree(
-        &root,
-        &peer_branch,
-        frame.base_commit.as_deref(),
-        &frame.head_commit,
-        &inbox_abs,
-    )?;
-
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -1892,7 +2320,10 @@ pub async fn apply_inbound_git_sync(
                 .to_string(),
             ),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, "git sync apply audit failed");
+    }
 
     Ok(GitSyncApplyResult {
         bundle_hash: frame.bundle_hash.clone(),
@@ -2148,6 +2579,8 @@ fn apply_in_temp_worktree(
                 Err(err) => conflict.push_str(&format!("; git am --abort failed: {err}")),
                 Ok(_) => {}
             }
+            // Invalidate cache on apply failure (inbound apply error)
+            invalidate_git_read_cache(Some(root));
             WorktreeOutcome {
                 applied: false,
                 conflict: Some(conflict),
@@ -2155,6 +2588,8 @@ fn apply_in_temp_worktree(
         }
         Err(err) => {
             operation_error = Some(err);
+            // Invalidate cache on operation error
+            invalidate_git_read_cache(Some(root));
             WorktreeOutcome {
                 applied: false,
                 conflict: None,
@@ -2654,15 +3089,35 @@ fn parse_porcelain_worktrees(root: &Path, raw: &[u8]) -> Vec<GitHarnessWorktreeI
 /// Returns [`ErrorCode::PathEscape`] or [`ErrorCode::PathConflict`] when `root`
 /// is not a valid Git repository or `git worktree list` fails.
 pub fn git_harness_list_worktrees(root: &Path) -> Result<Vec<GitHarnessWorktreeInfo>, ProtoError> {
-    ensure_git_repo(root)?;
-    let out = run_git(root, &["worktree", "list", "--porcelain", "-z"])?;
+    let canonical_root = canonical_workspace_git_root(root)?.ok_or_else(|| {
+        ProtoError::new(
+            ErrorCode::PathConflict,
+            format!("{} is not a git repository", root.display()),
+        )
+    })?;
+    let fingerprint = worktree_fingerprint(&canonical_root)?;
+    if let Some(cached) =
+        git_read_caches().worktree_lookup(&canonical_root, &fingerprint, Instant::now())
+    {
+        return Ok(cached);
+    }
+
+    let out = run_git(&canonical_root, &["worktree", "list", "--porcelain", "-z"])?;
     if !out.status_ok {
         return Err(ProtoError::new(
             ErrorCode::PathConflict,
             format!("git worktree list failed: {}", out.stderr),
         ));
     }
-    Ok(parse_porcelain_worktrees(root, &out.stdout))
+    let worktrees = parse_porcelain_worktrees(&canonical_root, &out.stdout);
+    let fingerprint = worktree_fingerprint(&canonical_root)?;
+    git_read_caches().worktree_insert(
+        canonical_root,
+        fingerprint,
+        worktrees.clone(),
+        Instant::now(),
+    );
+    Ok(worktrees)
 }
 
 /// Create an isolated Git worktree inside `root` (`shell = false`).
@@ -2735,6 +3190,7 @@ pub fn git_harness_create_worktree(
             format!("git worktree add failed: {}", out.stderr),
         ));
     }
+    invalidate_git_read_cache(Some(root));
 
     let abs_canon = abs_path.canonicalize().unwrap_or(abs_path);
     let list = git_harness_list_worktrees(root)?;
@@ -2824,6 +3280,7 @@ pub fn git_harness_review_or_integrate(
     branch: Option<&str>,
     strategy: Option<&str>,
 ) -> Result<GitHarnessIntegrateResult, ProtoError> {
+    invalidate_git_read_cache(Some(root));
     ensure_git_repo(root)?;
     let action_clean = action.trim();
     if action_clean != "review" && action_clean != "integrate" {
@@ -2982,7 +3439,9 @@ pub fn git_harness_review_or_integrate(
     } else {
         "--no-ff"
     };
-    let merge_out = run_git(root, &["merge", merge_flag, "--no-edit", "--", &head])?;
+    let merge_res = run_git(root, &["merge", merge_flag, "--no-edit", "--", &head]);
+    invalidate_git_read_cache(Some(root));
+    let merge_out = merge_res?;
     if !merge_out.status_ok {
         return Err(ProtoError::new(
             ErrorCode::PathConflict,
@@ -3010,6 +3469,83 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+
+    fn empty_fingerprint() -> FileFingerprint {
+        FileFingerprint {
+            exists: false,
+            is_dir: false,
+            len: 0,
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn git_read_cache_expires_and_evicts_worktrees_lru() {
+        let mut caches = GitReadCaches::default();
+        let now = Instant::now();
+        let fp = empty_fingerprint();
+        let key = PathBuf::from("root-0");
+        caches.root_insert(key.clone(), fp, None, now);
+        assert_eq!(caches.root_lookup(&key, fp, now + ROOT_CACHE_TTL), None);
+        for i in 0..WORKTREE_CACHE_CAPACITY {
+            caches.worktree_insert(
+                PathBuf::from(format!("wt-{i}")),
+                WorktreeFingerprint {
+                    head: fp,
+                    metadata: vec![],
+                },
+                vec![],
+                now,
+            );
+        }
+        let first = PathBuf::from("wt-0");
+        assert!(caches
+            .worktree_lookup(
+                &first,
+                &WorktreeFingerprint {
+                    head: fp,
+                    metadata: vec![]
+                },
+                now
+            )
+            .is_some());
+        caches.worktree_insert(
+            PathBuf::from("wt-new"),
+            WorktreeFingerprint {
+                head: fp,
+                metadata: vec![],
+            },
+            vec![],
+            now,
+        );
+        assert!(!caches.worktrees.contains_key(&PathBuf::from("wt-1")));
+        assert_eq!(caches.worktree_evictions, 1);
+        assert!(caches
+            .worktree_lookup(
+                &first,
+                &WorktreeFingerprint {
+                    head: fp,
+                    metadata: vec![]
+                },
+                now + WORKTREE_CACHE_TTL,
+            )
+            .is_none());
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn poisoned_git_cache_mutex_is_recovered() {
+        let lock = Mutex::new(GitReadCaches::default());
+        let poisoned = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let _guard = lock.lock().expect("unpoisoned test mutex");
+                std::panic::panic_any("poison test mutex");
+            });
+            handle.join()
+        });
+        assert!(poisoned.is_err());
+        assert!(lock_git_read_caches(&lock).roots.is_empty());
+    }
 
     fn raw_git(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")

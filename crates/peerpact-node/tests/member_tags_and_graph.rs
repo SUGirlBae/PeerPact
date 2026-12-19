@@ -1014,7 +1014,7 @@ async fn swarm_graph_and_deck_surface_all_12_edge_kinds_groups_flows_stats() {
         &joiner
             .call(
                 "peerpact_task_submit",
-                &json!({"project_id": project_id, "task_id": "t-up", "evidence": "ok"})
+                &json!({"project_id": project_id, "task_id": "t-up", "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
             )
             .await
     ));
@@ -2709,7 +2709,7 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
         &host_in
             .call(
                 "peerpact_task_submit",
-                &json!({"task_id": "t-in-2", "evidence": "done"})
+                &json!({"task_id": "t-in-2", "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
             )
             .await
     ));
@@ -2733,7 +2733,7 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
             task_id: "t-in-2".into(),
             title: String::new(),
             state: "verified".into(),
-            contract_json: String::new(),
+            contract_json: json!({"evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}}).to_string(),
         },
     )
     .unwrap();
@@ -3526,7 +3526,7 @@ async fn dotted_and_wildcard_project_ids_isolate_goals_and_ambiguous_channel_sub
             task_id: "t-acme-only".into(),
             title: String::new(),
             state: "submitted".into(),
-            contract_json: json!({"evidence": "done"}).to_string(),
+            contract_json: json!({"evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}}).to_string(),
         },
     )
     .unwrap();
@@ -4024,6 +4024,7 @@ async fn offline_peer_graph_state_initial_offline_import_and_recovery_transition
 
     // Part B: Restart node_a from disk -> unacked failed outbox row seeds delivery_failed_peers -> stays offline!
     task_a.abort();
+    let _aborted_a = task_a.await;
     drop(node_a);
     let node_a2 = Arc::new(
         Node::with_identity(
@@ -4108,6 +4109,7 @@ async fn offline_peer_graph_state_initial_offline_import_and_recovery_transition
 
     // Part C2: Replace endpoint on node_a2 with dead port -> A posts (marked offline) -> restore port_b & B sends inbound frame -> A marks B online!
     task_b.abort();
+    let _aborted_b = task_b.await;
     let dead_probe_c2 = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let dead_port_c2 = dead_probe_c2.local_addr().unwrap().port();
     drop(dead_probe_c2);

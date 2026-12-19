@@ -1,12 +1,22 @@
 // Framework-independent request router for the PeerUI sidecar.
 // Serves static Web UI files and proxies `/api/*` requests to `nodeClient`.
 
-import { readFileSync, statSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_ASSET_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
+const REQUIRED_PLUGIN_ENTRYPOINTS = Object.freeze([
+  'plugin.json',
+  'hooks.json',
+  'mcp_config.json',
+  'scripts/updater.mjs',
+  'scripts/install-antigravity.mjs',
+  'sidecars/peer_ui/main.mjs',
+  'rules/AGENTS.md',
+]);
 
 let updaterModule = null;
 try {
@@ -206,6 +216,67 @@ export async function copyTextToClipboard(text, options = {}) {
  *   applyPluginUpdate?: (opts: any) => any,
  * }} options
  */
+function createDefaultHealthVerifier(nodeClient, targetDir, env) {
+  const installer = join(targetDir, 'scripts', 'install-antigravity.mjs');
+  const markerPath = join(targetDir, '.peerpact-install.json');
+  const digest = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
+  return async () => {
+    try {
+      const verifyTree = (dir) => {
+        for (const name of readdirSync(dir)) {
+          const file = join(dir, name);
+          const info = lstatSync(file);
+          if (info.isSymbolicLink()) throw new Error(`Installed plugin contains symlink: ${file}`);
+          if (info.isDirectory()) verifyTree(file);
+          else if (!info.isFile()) throw new Error(`Installed plugin contains unsupported entry: ${file}`);
+        }
+      };
+      const rootInfo = lstatSync(targetDir);
+      if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return { ok: false, message: 'Installed plugin target must be a non-symlink directory' };
+      verifyTree(targetDir);
+      const manifestInfo = lstatSync(join(targetDir, 'plugin.json'));
+      if (!manifestInfo.isFile() || manifestInfo.isSymbolicLink()) return { ok: false, message: 'plugin.json must be a regular non-symlink file' };
+      const manifest = JSON.parse(readFileSync(join(targetDir, 'plugin.json'), 'utf8'));
+      if (!manifest || JSON.stringify(Object.keys(manifest).sort()) !== JSON.stringify(['author', 'homepage', 'name', 'repository'])
+        || manifest.name !== 'PeerPact') return { ok: false, message: 'plugin.json no longer matches the exact four-key PeerPact manifest' };
+      for (const rel of REQUIRED_PLUGIN_ENTRYPOINTS) {
+        const info = lstatSync(join(targetDir, rel));
+        if (!info.isFile() || info.isSymbolicLink()) return { ok: false, message: `Required plugin entrypoint missing or unsafe: ${rel}` };
+      }
+      const markerInfo = lstatSync(markerPath);
+      if (!markerInfo.isFile() || markerInfo.isSymbolicLink() || markerInfo.nlink !== 1) return { ok: false, message: 'Invalid installed plugin ownership marker' };
+      const record = JSON.parse(readFileSync(markerPath, 'utf8'));
+      if (record?.version !== 1 || record.name !== 'peerpact' || record.mode !== 'copy'
+        || !record.files || typeof record.files !== 'object' || Array.isArray(record.files)) return { ok: false, message: 'Invalid installed plugin ownership marker schema' };
+      for (const [rel, expected] of Object.entries(record.files)) {
+        const parts = rel.split('/');
+        if (!rel || rel === '.peerpact-install.json' || parts.some((part) => !part || part === '.' || part === '..' || /[\\:]/.test(part))
+          || !/^[a-f0-9]{64}$/.test(expected)) return { ok: false, message: `Invalid installed ownership entry: ${rel}` };
+        const info = lstatSync(join(targetDir, ...parts));
+        if (!info.isFile() || info.isSymbolicLink() || digest(join(targetDir, ...parts)) !== expected) return { ok: false, message: `Installed plugin file missing or drifted: ${rel}` };
+      }
+      const check = spawnSync(process.execPath, ['--check', installer], {
+        encoding: 'utf8', timeout: 15_000, windowsHide: true, shell: false,
+      });
+      if (check.status !== 0) return { ok: false, message: `Installed installer syntax check failed: ${(check.stderr || check.stdout || `exit ${check.status}`).trim()}` };
+      let health;
+      if (typeof nodeClient.getHealth === 'function') health = await nodeClient.getHealth();
+      else if (typeof nodeClient.getState === 'function') health = await nodeClient.getState();
+      else if (typeof nodeClient.fetchDeck === 'function') {
+        const deck = await nodeClient.fetchDeck();
+        health = deck ? { status: deck.status, body: deck.body && typeof deck.body === 'object' ? deck.body : { ok: deck.ok === true }, ok: deck.ok === true } : null;
+      } else return { ok: false, message: 'Daemon health client is unavailable' };
+      const healthy = health && health.status === 200 && (health.body?.ok === true || health.ok === true);
+      if (!healthy) {
+        return { ok: false, message: `Daemon health check failed (HTTP ${health?.status ?? 'unreachable'})` };
+      }
+      return { ok: true, pluginCheck: true, daemonStatus: health.status, manifest: manifest.name };
+    } catch (error) {
+      return { ok: false, message: error?.message || 'Health verification threw' };
+    }
+  };
+}
+
 export function createPeerUiHandler(options) {
   if (!options?.nodeClient) {
     throw new Error('createPeerUiHandler requires nodeClient');
@@ -326,6 +397,39 @@ export function createPeerUiHandler(options) {
       }
       let staged = null;
       try {
+        const legacyMock = options.resolveRemotePluginSource
+          && !options.applyRemotePluginUpdate
+          && !options.executeClusterTransaction;
+        if (!dryRun && !legacyMock) {
+          const runRemote = options.applyRemotePluginUpdate
+            ?? options.runClusterTransaction
+            ?? updaterModule?.applyRemotePluginUpdate;
+          if (typeof runRemote !== 'function') {
+            throw new Error('Transactional remote plugin updater is unavailable in this environment');
+          }
+          const verifyHealth = options.verifyHealth ?? createDefaultHealthVerifier(nodeClient, targetDir, env);
+          const installDefaults = updaterModule?.resolveDefaultInstallPaths?.(env);
+          const remoteResult = await runRemote({
+            mode,
+            targetDir,
+            env,
+            stateDir: options.releaseStateDir ?? installDefaults?.stateDir,
+            releaseStateFile: options.releaseStateFile ?? installDefaults?.releaseStateFile,
+            binaryPaths: options.binaryPaths ?? installDefaults?.binaryPaths,
+            allowedPluginRoots: options.allowedPluginRoots,
+            allowedBinaryRoots: options.allowedBinaryRoots,
+            verifyHealth,
+          });
+          return jsonReply(200, {
+            ok: true,
+            data: {
+              ...(remoteResult?.update ?? remoteResult ?? {}),
+              transaction: remoteResult,
+              remote_source: remoteResult?.sourceKind ?? 'github',
+              remote_version: remoteResult?.version ?? null,
+            },
+          });
+        }
         staged = await resolveRemote({ env });
         if (!staged?.sourceDir) {
           throw new Error('Remote plugin source resolver did not return a sourceDir');

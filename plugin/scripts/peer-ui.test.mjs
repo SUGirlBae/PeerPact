@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -2189,4 +2189,212 @@ test('peerui_fixes_ver_latest_daemon_quick_update_probe_404_preservation_and_vi_
     await server.close();
     await mock.close();
   }
+});
+
+
+test('handler installed-copy remote update uses real transactional updater with health proof and rollback', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'peerpact-handler-tx-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pluginDir = join(root, 'home', '.gemini', 'config', 'plugins', 'peerpact');
+  const binaryPath = join(root, 'home', 'bin', 'peerpact-node.exe');
+  const releaseStateFile = join(root, 'home', 'bin', 'release-state.json');
+  const stateDir = join(root, 'home', 'bin', '.peerpact-tx');
+  mkdirSync(join(root, 'home', 'bin'), { recursive: true });
+  writeFileSync(binaryPath, 'old remote binary\n');
+
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const pluginSource = fileURLToPath(new URL('..', import.meta.url));
+  const refreshed = spawnSync(process.execPath, [join(pluginSource, 'scripts', 'install-antigravity.mjs'), '--apply', '--mode', 'copy', '--target', pluginDir], {
+    encoding: 'utf8',
+    env: { ...process.env, HOME: join(root, 'home'), USERPROFILE: join(root, 'home') },
+  });
+  assert.equal(refreshed.status, 0, refreshed.stdout + refreshed.stderr);
+  const { createPeerUiHandler: createInstalledPeerUiHandler } = await import(pathToFileURL(join(pluginDir, 'sidecars', 'peer_ui', 'lib', 'handler.mjs')).href);
+  const manifestBefore = readFileSync(join(pluginDir, 'plugin.json'), 'utf8');
+  const { writeFileAtomic } = await import('./lib/atomic-write.mjs');
+  const { createHash } = await import('node:crypto');
+  const { readdirSync: readDir, statSync } = await import('node:fs');
+
+  const corruptMarkerFile = () => {
+    const markerPath = join(pluginDir, '.peerpact-install.json');
+    const marker = JSON.parse(readFileSync(markerPath, 'utf8'));
+    marker.files['sidecars/peer_ui/lib/handler.mjs'] = '0'.repeat(64);
+    writeFileAtomic(markerPath, `${JSON.stringify(marker, null, 2)}\n`, { encoding: 'utf8' });
+  };
+
+  const commit = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+  const repo = 'SUGirlBae/PeerPact';
+
+  const pluginEntries = {};
+  const collect = (dir, rel = '') => {
+    for (const name of readDir(dir).sort()) {
+      const full = join(dir, name);
+      const entryRel = rel ? `${rel}/${name}` : name;
+      if (name === '.peerpact-install.json') continue;
+      if (statSync(full).isDirectory()) collect(full, entryRel);
+      else pluginEntries[`plugin/${entryRel}`] = readFileSync(full, 'utf8');
+    }
+  };
+  collect(pluginSource);
+
+  let failNextHealthChecks = 0;
+  let corruptInstalledTree = false;
+  let testNodeClient = {
+    hasValidToken: () => true,
+    fetchDeck: async () => {
+      if (failNextHealthChecks > 0) {
+        failNextHealthChecks -= 1;
+        return { status: 503, ok: false, body: { ok: false, error: 'unhealthy' } };
+      }
+      return { status: 200, ok: true, body: { ok: true, data: { tasks: [] } } };
+    },
+  };
+  const seedValidLkg = (runtimeSource, binaryContent) => {
+    writeFileSync(join(pluginDir, 'scripts', 'runtime.mjs'), runtimeSource);
+    writeFileSync(binaryPath, binaryContent);
+    const markerPath = join(pluginDir, '.peerpact-install.json');
+    const marker = JSON.parse(readFileSync(markerPath, 'utf8'));
+    marker.files['scripts/runtime.mjs'] = createHash('sha256').update(runtimeSource).digest('hex');
+    writeFileAtomic(markerPath, `${JSON.stringify(marker, null, 2)}\n`, { encoding: 'utf8' });
+  };
+  const handler = createInstalledPeerUiHandler({
+    nodeClient: testNodeClient,
+    applyPluginUpdate: (opts) => {
+      if (!opts.sourceDir) throw new Error('Running from an installed plugin copy without a distinct source directory.');
+      for (const [rel, content] of Object.entries(pluginEntries)) {
+        const dest = join(pluginDir, rel.replace(/^plugin\//, ''));
+        mkdirSync(join(dest, '..'), { recursive: true });
+        writeFileSync(dest, content);
+      }
+      const record = JSON.parse(readFileSync(join(pluginDir, '.peerpact-install.json'), 'utf8'));
+      for (const [rel, content] of Object.entries(pluginEntries)) {
+        const relClean = rel.replace(/^plugin\//, '');
+        record.files[relClean] = createHash('sha256').update(content).digest('hex');
+      }
+      writeFileSync(join(pluginDir, '.peerpact-install.json'), `${JSON.stringify(record, null, 2)}\n`);
+      return { ok: true, mode: opts.mode, dry_run: false, files_updated: Object.keys(pluginEntries), files_unchanged: [], files_removed: [], total_files: Object.keys(pluginEntries).length, restart_required: true };
+    },
+    env: { HOME: join(root, 'home'), USERPROFILE: join(root, 'home') },
+    releaseStateDir: stateDir,
+    binaryPaths: [binaryPath],
+    allowedPluginRoots: [join(root, 'home', '.gemini', 'config', 'plugins')],
+    allowedBinaryRoots: [join(root, 'home', 'bin')],
+    applyRemotePluginUpdate: async (opts) => {
+      const { executeClusterTransaction } = await import('./lib/cluster-transaction.mjs');
+      const result = await executeClusterTransaction({
+        stateDir: opts.stateDir,
+        pluginDir: opts.targetDir,
+        binaryPaths: opts.binaryPaths,
+        releaseStateFile,
+        allowedPluginRoots: opts.allowedPluginRoots,
+        allowedBinaryRoots: opts.allowedBinaryRoots,
+        release: { tag: 'v2.0.0', version: '2.0.0', commit, digest: 'a'.repeat(64) },
+        applyBinary: async () => { writeFileSync(binaryPath, 'new binary\n'); },
+        applyPlugin: async () => {
+          for (const [rel, content] of Object.entries(pluginEntries)) {
+            const dest = join(pluginDir, rel.replace(/^plugin\//, ''));
+            mkdirSync(join(dest, '..'), { recursive: true });
+            writeFileSync(dest, content);
+          }
+          const record = JSON.parse(readFileSync(join(pluginDir, '.peerpact-install.json'), 'utf8'));
+          for (const [rel, content] of Object.entries(pluginEntries)) {
+            record.files[rel.replace(/^plugin\//, '')] = createHash('sha256').update(content).digest('hex');
+          }
+          writeFileAtomic(join(pluginDir, '.peerpact-install.json'), `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8' });
+          if (corruptInstalledTree) corruptMarkerFile();
+        },
+        verifyHealth: opts.verifyHealth,
+      });
+      return { ...result, version: 'v2.0.0', sourceKind: 'github', update: { ok: true } };
+    },
+  });
+
+  const reply = await handler.handleApi('POST', '/api/actions/update-apply', { mode: 'incremental', dry_run: false });
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+  assert.equal(reply.body.ok, true);
+  assert.equal(reply.body.data.remote_version, 'v2.0.0');
+  assert.equal(readFileSync(join(pluginDir, 'plugin.json'), 'utf8'), manifestBefore);
+  assert.equal(readFileSync(join(pluginDir, 'hooks.json'), 'utf8'), pluginEntries['plugin/hooks.json']);
+  const journal = JSON.parse(readFileSync(join(stateDir, 'transaction.json'), 'utf8'));
+  assert.equal(journal.phase, 'ready');
+  assert.equal(journal.snapshotManifest.entries.length > 0, true);
+  const state = JSON.parse(readFileSync(releaseStateFile, 'utf8'));
+  assert.equal(state.installedVersion, '2.0.0');
+  assert.equal(state.lastKnownGood.channel, 'stable');
+  assert.equal(readFileSync(join(pluginDir, 'plugin.json'), 'utf8'), manifestBefore);
+
+  // Health failure case: seed valid LKG (runtime.mjs + binary marker with correct hashes in .peerpact-install.json)
+  // Make post-apply fetchDeck return 503, but rollback verification healthy (REAL createDefaultHealthVerifier)
+  const runtime2 = 'export const LKG = "lkg-2";\n';
+  const binary2 = 'lkg binary 2\n';
+  seedValidLkg(runtime2, binary2);
+  failNextHealthChecks = 1;
+  corruptInstalledTree = false;
+
+  const failed = await handler.handleApi('POST', '/api/actions/update-apply', { mode: 'incremental', dry_run: false });
+  assert.equal(failed.status, 502);
+  const failedJournal = JSON.parse(readFileSync(join(stateDir, 'transaction.json'), 'utf8'));
+  assert.equal(failedJournal.phase, 'rolled_back');
+  assert.equal(readFileSync(join(pluginDir, 'scripts', 'runtime.mjs'), 'utf8'), runtime2);
+  assert.equal(readFileSync(binaryPath, 'utf8'), binary2);
+  assert.equal(readFileSync(join(pluginDir, 'plugin.json'), 'utf8'), manifestBefore);
+  const markerPath = join(pluginDir, '.peerpact-install.json');
+  const restoredMarker = JSON.parse(readFileSync(markerPath, 'utf8'));
+  assert.equal(restoredMarker.files['scripts/runtime.mjs'], createHash('sha256').update(runtime2).digest('hex'));
+
+  // Corrupted marker apply case: seed valid LKG similarly, assert strict rolled_back
+  // and restored binary/runtime/plugin.json/install marker integrity
+  const runtime3 = 'export const LKG = "lkg-3";\n';
+  const binary3 = 'lkg binary 3\n';
+  seedValidLkg(runtime3, binary3);
+  failNextHealthChecks = 0;
+  corruptInstalledTree = true;
+
+  const drifted = await handler.handleApi('POST', '/api/actions/update-apply', { mode: 'incremental', dry_run: false });
+  assert.equal(drifted.status, 502);
+  assert.match(JSON.stringify(drifted.body), /missing or drifted|drifted/i);
+  const driftedJournal = JSON.parse(readFileSync(join(stateDir, 'transaction.json'), 'utf8'));
+  assert.equal(driftedJournal.phase, 'rolled_back');
+  assert.equal(readFileSync(join(pluginDir, 'scripts', 'runtime.mjs'), 'utf8'), runtime3);
+  assert.equal(readFileSync(binaryPath, 'utf8'), binary3);
+  assert.equal(readFileSync(join(pluginDir, 'plugin.json'), 'utf8'), manifestBefore);
+  const restoredMarker2 = JSON.parse(readFileSync(markerPath, 'utf8'));
+  assert.equal(restoredMarker2.files['scripts/runtime.mjs'], createHash('sha256').update(runtime3).digest('hex'));
+  assert.equal(
+    restoredMarker2.files['sidecars/peer_ui/lib/handler.mjs'],
+    createHash('sha256').update(readFileSync(join(pluginDir, 'sidecars', 'peer_ui', 'lib', 'handler.mjs'))).digest('hex'),
+  );
+});
+
+test('handler installed-copy update fails closed when no health verifier is available', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'peerpact-handler-no-health-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pluginDir = join(root, 'home', 'plugins', 'peerpact');
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(join(pluginDir, 'plugin.json'), JSON.stringify({
+    name: 'PeerPact', author: 'fixture', homepage: 'https://example.test', repository: 'https://example.test',
+  }));
+  const handler = createPeerUiHandler({
+    nodeClient: { hasValidToken: () => true },
+    applyPluginUpdate: (opts) => {
+      if (!opts.sourceDir) throw new Error('Running from an installed plugin copy without a distinct source directory.');
+      return { ok: true };
+    },
+    env: { HOME: join(root, 'home'), USERPROFILE: join(root, 'home') },
+    releaseStateDir: join(root, 'state'),
+    applyRemotePluginUpdate: async (opts) => {
+      const { executeClusterTransaction } = await import('./lib/cluster-transaction.mjs');
+      const result = await executeClusterTransaction({
+        stateDir: opts.stateDir,
+        pluginDir,
+        binaryPaths: [],
+        release: { tag: 'v2.0.0', version: '2.0.0', commit: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', digest: 'a'.repeat(64) },
+        verifyHealth: undefined,
+      });
+    },
+  });
+  const reply = await handler.handleApi('POST', '/api/actions/update-apply', { mode: 'incremental', dry_run: false });
+  assert.equal(reply.status, 502);
+  assert.match(JSON.stringify(reply.body), /missing_health_verifier|health/i);
 });

@@ -3,22 +3,24 @@
 // Supports: --tier <1|2|3|4|all>, --filter <substr>, --json, --help.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  discoverTests,
+  evaluateRun,
+  formatRunReport,
+  parseTap,
+} from './lib/tap-gates.mjs';
+
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const VALID_TIERS = new Set(['1', '2', '3', '4', 'all']);
-const EXPECTED_TEST_FILES = Object.freeze([
-  'tier1_backend_graph.test.mjs',
-  'tier1_plugin_ui_install.test.mjs',
-  'tier2_backend_graph.test.mjs',
-  'tier2_plugin_ui_install.test.mjs',
-  'tier2_tunnel_connect_graph_update.test.mjs',
-  'tier3_pairwise.test.mjs',
-  'tier4_workflows.test.mjs',
-]);
 const DEFAULT_FILE_TIMEOUT_MS = 180_000;
+const EXPECTED_MANIFEST = JSON.parse(readFileSync(path.join(TESTS_DIR, 'expected-manifest.json'), 'utf8'));
+const QUARANTINE = JSON.parse(readFileSync(path.join(TESTS_DIR, 'quarantine.json'), 'utf8'));
 
 function printHelp() {
   process.stdout.write(
@@ -86,102 +88,54 @@ function resolveFileTimeoutMs(raw) {
   return timeoutMs;
 }
 
-function discoverTestFiles(tier) {
-  const discovered = readdirSync(TESTS_DIR, { withFileTypes: true })
-    .filter((d) => d.isFile() && /^tier[1-4]_.*\.test\.mjs$/.test(d.name))
-    .map((d) => d.name)
-    .filter((name) => tier === 'all' || name.startsWith(`tier${tier}_`));
-  const expected = EXPECTED_TEST_FILES
-    .filter((name) => tier === 'all' || name.startsWith(`tier${tier}_`));
-  const missing = expected.filter((name) => !discovered.includes(name));
-  const unexpected = discovered.filter((name) => !expected.includes(name));
+function resolveCodeSha() {
+  const configured = process.env.CODE_SHA?.trim();
+  if (configured) {
+    if (!/^[0-9a-f]{40,64}$/i.test(configured)) throw new Error('CODE_SHA must be a full hexadecimal commit SHA');
+    return configured.toLowerCase();
+  }
+  const result = spawnSync('git', ['rev-parse', 'HEAD'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    timeout: 5_000,
+  });
+  const codeSha = result.stdout?.trim().toLowerCase();
+  if (result.error || result.status !== 0 || !/^[0-9a-f]{40}$/.test(codeSha || '')) {
+    throw new Error(`Unable to resolve CODE_SHA from git: ${result.error?.message || result.stderr?.trim() || `exit ${result.status}`}`);
+  }
+  return codeSha;
+}
+
+function nodeBinaryProvenance() {
+  return {
+    name: 'node',
+    path: process.execPath,
+    version: process.version,
+    sha256: createHash('sha256').update(readFileSync(process.execPath)).digest('hex'),
+  };
+}
+
+function selectTestFiles(tier, filter) {
+  const discovery = discoverTests(TESTS_DIR, { filter });
+  const expectedNames = EXPECTED_MANIFEST.suites.map((suite) => path.basename(suite.file)).sort();
+  const discoveredNames = discovery.suites.map((suite) => suite.name).sort();
+  const missing = expectedNames.filter((name) => !discoveredNames.includes(name));
+  const unexpected = discoveredNames.filter((name) => !expectedNames.includes(name));
   if (missing.length > 0 || unexpected.length > 0) {
     const details = [
       missing.length > 0 ? `missing: ${missing.join(', ')}` : '',
       unexpected.length > 0 ? `unexpected: ${unexpected.join(', ')}` : '',
     ].filter(Boolean).join('; ');
-    throw new Error(`E2E test discovery mismatch for --tier ${tier}: ${details}`);
+    throw new Error(`E2E test discovery mismatch: ${details}`);
   }
-
-  return expected.map((name) => ({
-    tier: Number(name.match(/^tier([1-4])_/)[1]),
-    name,
-    relPath: `tests_e2e/${name}`,
-    absPath: path.join(TESTS_DIR, name),
-  }));
-}
-
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function parseTapOutput(stdout) {
-  const lines = stdout.split(/\r?\n/);
-  const tests = [];
-  let summaryTests = null;
-  let summaryPass = null;
-  let summaryFail = null;
-  let summarySkipped = null;
-  let summaryCancelled = null;
-  let summaryDurationMs = null;
-  let sawInitialEmptyPlan = false;
-  let sawTestOutcome = false;
-
-  for (const line of lines) {
-    if (!sawTestOutcome && /^1\.\.0\s*$/.test(line)) {
-      sawInitialEmptyPlan = true;
-      continue;
-    }
-    const okMatch = line.match(/^(ok|not ok)\s+\d+\s+-\s+(.*)$/);
-    if (okMatch) {
-      sawTestOutcome = true;
-      const passed = okMatch[1] === 'ok';
-      const rest = okMatch[2];
-      const isSkipped = /\s+#\s+SKIP\b/i.test(rest);
-      const name = rest.replace(/\s+#\s+(SKIP|TODO)\b.*$/i, '').trim();
-      tests.push({
-        name,
-        status: isSkipped ? 'skipped' : (passed ? 'pass' : 'fail'),
-      });
-      continue;
-    }
-    const statMatch = line.match(/^#\s+(tests|pass|fail|cancelled|skipped|duration_ms)\s+([0-9.]+)\s*$/);
-    if (statMatch) {
-      const val = Number(statMatch[2]);
-      if (statMatch[1] === 'tests') summaryTests = val;
-      else if (statMatch[1] === 'pass') summaryPass = val;
-      else if (statMatch[1] === 'fail') summaryFail = val;
-      else if (statMatch[1] === 'cancelled') summaryCancelled = val;
-      else if (statMatch[1] === 'skipped') summarySkipped = val;
-      else if (statMatch[1] === 'duration_ms') summaryDurationMs = val;
-    }
-  }
-
-  const countedPass = tests.filter((t) => t.status === 'pass').length;
-  const countedFail = tests.filter((t) => t.status === 'fail').length;
-  const countedSkipped = tests.filter((t) => t.status === 'skipped').length;
-  const computedFail = Math.max(countedFail, summaryFail ?? 0) + (summaryCancelled ?? 0);
-
-  if (sawInitialEmptyPlan && computedFail === 0 && tests.length <= 1) {
-    return {
-      total: 0,
-      passed: 0,
-      failed: 0,
-      skipped: 0,
-      durationMs: summaryDurationMs,
-      tests: [],
-      emptyPlan: true,
-    };
-  }
-
+  const suites = discovery.suites.filter((suite) => (
+    (tier === 'all' || suite.tier === Number(tier)) && (filter === '' || suite.testIds.length > 0)
+  ));
   return {
-    total: summaryTests ?? tests.length,
-    passed: summaryPass ?? countedPass,
-    failed: computedFail,
-    skipped: summarySkipped ?? countedSkipped,
-    durationMs: summaryDurationMs,
-    tests,
-    emptyPlan: false,
+    suites,
+    selectedIds: suites.flatMap((suite) => suite.testIds).sort(),
   };
 }
 
@@ -222,7 +176,7 @@ function installSignalTraps() {
       try {
         killChildTree(activeChild, signal);
       } catch {
-        // Ignore.
+        // The child close event still produces a failed unified report.
       }
       setTimeout(() => {
         try {
@@ -230,12 +184,10 @@ function installSignalTraps() {
             killChildTree(activeChild, 'SIGKILL');
           }
         } catch {
-          // Ignore.
+          // Exit remains fail-closed even when cleanup itself fails.
         }
-        process.exit(signal === 'SIGINT' ? 130 : 143);
+        process.exit(1);
       }, 1_500).unref();
-    } else {
-      process.exit(signal === 'SIGINT' ? 130 : 143);
     }
   };
   process.once('SIGINT', () => forward('SIGINT'));
@@ -246,13 +198,14 @@ function runTestFile(file, filter, timeoutMs) {
   return new Promise((resolve) => {
     const args = ['--test', '--test-reporter=tap'];
     if (filter !== '') {
-      args.push(`--test-name-pattern=${escapeRegExp(filter)}`);
+      const escaped = filter.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      args.push(`--test-name-pattern=${escaped}`);
     }
     args.push(file.absPath);
 
     const startedAt = Date.now();
     const child = spawn(process.execPath, args, {
-      cwd: path.resolve(TESTS_DIR, '..'),
+      cwd: REPO_ROOT,
       env: process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
@@ -279,56 +232,6 @@ function runTestFile(file, filter, timeoutMs) {
       stderr += chunk;
     });
 
-    const makeResult = (code, signal, spawnError = null) => {
-      const wallMs = Date.now() - startedAt;
-      const parsed = parseTapOutput(stdout);
-      const exitCode = typeof code === 'number' ? code : 1;
-      const crashedEmpty = exitCode !== 0 && parsed.total === 0 && parsed.failed === 0;
-      const onlyOutcome = parsed.tests.length === 1 ? parsed.tests[0] : null;
-      const wrapperOnly = !parsed.emptyPlan
-        && parsed.total === 1
-        && parsed.passed === 1
-        && parsed.failed === 0
-        && onlyOutcome?.status === 'pass'
-        && /[\\/]/.test(onlyOutcome.name)
-        && onlyOutcome.name.endsWith(file.name);
-      const emptyPlan = parsed.emptyPlan || wrapperOnly;
-      let failedCount = crashedEmpty ? 1 : parsed.failed;
-      let failures = crashedEmpty
-        ? [stderr.trim() || `Process exited with code ${exitCode}${signal ? ` (${signal})` : ''}`]
-        : parsed.tests.filter((t) => t.status === 'fail').map((t) => t.name);
-      if (spawnError) failures.push(spawnError);
-      let ok = exitCode === 0 && failedCount === 0 && signal === null;
-      if (timedOut) {
-        ok = false;
-        failures = [`File exceeded ${timeoutMs} ms; sent TERM then KILL to its process group`, ...failures];
-      }
-      if (terminationFailed) {
-        ok = false;
-        failures = [terminationError || 'Process-tree termination failed', ...failures];
-      }
-      if (timedOut || terminationFailed) failedCount = Math.max(1, failedCount);
-      return {
-        tier: file.tier,
-        file: file.relPath,
-        ok,
-        exitCode,
-        signal: signal || null,
-        timedOut,
-        terminationFailed,
-        terminationError,
-        total: parsed.total,
-        passed: parsed.passed,
-        failed: failedCount,
-        skipped: parsed.skipped,
-        emptyPlan,
-        durationMs: Math.round(timedOut || terminationFailed ? wallMs : (parsed.durationMs ?? wallMs)),
-        failures,
-        rawTap: stdout,
-        stderr: [stderr.trim(), spawnError].filter(Boolean).join('\n'),
-      };
-    };
-
     const finish = (code, signal, spawnError = null) => {
       if (settled) return;
       settled = true;
@@ -341,7 +244,22 @@ function runTestFile(file, filter, timeoutMs) {
         child.stderr.destroy();
         child.unref();
       }
-      resolve(makeResult(code, signal, spawnError));
+      const wallMs = Date.now() - startedAt;
+      const parsed = parseTap(stdout);
+      resolve({
+        tier: file.tier,
+        file: file.relPath,
+        exitCode: typeof code === 'number' ? code : 1,
+        signal: signal || null,
+        timedOut,
+        terminationFailed,
+        terminationError,
+        spawnError,
+        durationMs: Math.round(timedOut || terminationFailed ? wallMs : (parsed.totals.durationMs ?? wallMs)),
+        parsed,
+        rawTap: stdout,
+        stderr: [stderr.trim(), spawnError].filter(Boolean).join('\n'),
+      });
     };
 
     const failTermination = (error) => {
@@ -381,6 +299,29 @@ function runTestFile(file, filter, timeoutMs) {
   });
 }
 
+function reportSuites(fileResults) {
+  return fileResults.map(({ rawTap: _rawTap, ...suite }) => suite);
+}
+
+function printHumanReport(report) {
+  process.stdout.write('\n==================== E2E SUMMARY ====================\n');
+  process.stdout.write(`CODE_SHA: ${report.codeSha}\n`);
+  process.stdout.write(`NODE: ${report.binaryProvenance.path} sha256=${report.binaryProvenance.sha256}\n`);
+  for (const suite of report.suites) {
+    const stats = suite.parsed.totals;
+    process.stdout.write(
+      `--- ${suite.file}: total=${stats.total} pass=${stats.passed} fail=${stats.failed} skip=${stats.skipped} cancelled=${stats.cancelled} todo=${stats.todo} (${suite.durationMs}ms) ---\n`,
+    );
+  }
+  const totals = report.evaluation.totals;
+  process.stdout.write(
+    `OVERALL: ok=${report.ok} files=${totals.files} total=${totals.total} pass=${totals.passed} fail=${totals.failed} skip=${totals.skipped} cancelled=${totals.cancelled} todo=${totals.todo} (${totals.durationMs}ms)\n`,
+  );
+  if (report.evaluation.failureReasons.length > 0) {
+    process.stdout.write(`GATES: ${report.evaluation.failureReasons.join(', ')}\n`);
+  }
+}
+
 async function main() {
   let opts;
   let fileTimeoutMs;
@@ -399,134 +340,63 @@ async function main() {
   }
 
   installSignalTraps();
-
-  const files = discoverTestFiles(opts.tier);
-  if (files.length === 0) {
-    const msg = `No E2E test files found for --tier ${opts.tier} under ${TESTS_DIR}`;
-    if (opts.json) {
-      process.stdout.write(`${JSON.stringify({ ok: false, error: msg, tier: opts.tier, filter: opts.filter }, null, 2)}\n`);
-    } else {
-      process.stderr.write(`${msg}\n`);
-    }
-    process.exitCode = 1;
-    return;
-  }
-
-  const startedAt = Date.now();
+  const selection = selectTestFiles(opts.tier, opts.filter);
   const fileResults = [];
   let terminationFailure = null;
 
-  for (const file of files) {
+  for (const file of selection.suites) {
     if (interrupted) break;
+    if (!opts.json) process.stdout.write(`\n=== Running ${file.relPath} (Tier ${file.tier}) ===\n`);
+    const result = await runTestFile(file, opts.filter, fileTimeoutMs);
+    fileResults.push(result);
     if (!opts.json) {
-      process.stdout.write(`\n=== Running ${file.relPath} (Tier ${file.tier}) ===\n`);
-    }
-    const res = await runTestFile(file, opts.filter, fileTimeoutMs);
-    const noExecutedTests = res.total === 0 || res.passed === 0 || res.emptyPlan;
-    if (opts.filter === '' && noExecutedTests) {
-      res.ok = false;
-      res.gateError = 'Unfiltered file executed no tests';
-      res.failures = [...res.failures, res.gateError];
-    }
-    fileResults.push(res);
-    if (!opts.json) {
-      process.stdout.write(res.rawTap);
-      if (res.stderr) process.stderr.write(`${res.stderr}\n`);
-      if (res.timedOut || res.gateError) {
-        for (const failure of res.failures) process.stdout.write(`FAIL: ${failure}\n`);
+      process.stdout.write(result.rawTap);
+      if (result.stderr) process.stderr.write(`${result.stderr}\n`);
+      if (result.timedOut || result.terminationFailed) {
+        process.stdout.write(`FAIL: ${result.terminationError || `File exceeded ${fileTimeoutMs} ms`}\n`);
       }
-      process.stdout.write(
-        `--- ${file.relPath}: total=${res.total} pass=${res.passed} fail=${res.failed} skip=${res.skipped} (${res.durationMs}ms) ---\n`,
-      );
     }
-    if (res.terminationFailed) {
-      terminationFailure = `${res.file}: ${res.terminationError || 'process-tree termination failed'}`;
+    if (result.terminationFailed) {
+      terminationFailure = `${result.file}: ${result.terminationError || 'process-tree termination failed'}`;
       break;
     }
   }
 
-  const byTier = {};
-  for (const r of fileResults) {
-    const key = String(r.tier);
-    if (!byTier[key]) {
-      byTier[key] = { files: 0, total: 0, passed: 0, failed: 0, skipped: 0, durationMs: 0 };
-    }
-    byTier[key].files += 1;
-    byTier[key].total += r.total;
-    byTier[key].passed += r.passed;
-    byTier[key].failed += r.failed;
-    byTier[key].skipped += r.skipped;
-    byTier[key].durationMs += r.durationMs;
-  }
-
-  const totals = {
-    files: fileResults.length,
-    total: fileResults.reduce((acc, r) => acc + r.total, 0),
-    passed: fileResults.reduce((acc, r) => acc + r.passed, 0),
-    failed: fileResults.reduce((acc, r) => acc + r.failed, 0),
-    skipped: fileResults.reduce((acc, r) => acc + r.skipped, 0),
-    durationMs: Date.now() - startedAt,
-  };
-
-  const zeroFilterMatch = opts.filter !== '' && totals.total === 0;
-  const zeroTestsExecuted = totals.passed === 0;
-  const zeroExecutionFiles = opts.filter === ''
-    ? fileResults.filter((r) => r.total === 0 || r.passed === 0 || r.emptyPlan)
-    : [];
-  const overallOk = !interrupted
-    && !terminationFailure
-    && fileResults.length > 0
-    && fileResults.every((r) => r.ok)
-    && totals.failed === 0
-    && !zeroFilterMatch
-    && !zeroTestsExecuted
-    && zeroExecutionFiles.length === 0;
-
-  let errorMsg = null;
-  if (interrupted) {
-    errorMsg = `Test run interrupted by ${interruptedSignal || 'signal'}`;
-  } else if (terminationFailure) {
-    errorMsg = `Process-tree cleanup failed: ${terminationFailure}`;
-  } else if (zeroFilterMatch) {
-    errorMsg = `No E2E tests matched --filter '${opts.filter}'`;
-  } else if (zeroTestsExecuted) {
-    errorMsg = 'No E2E tests were executed (pass=0)';
-  } else if (zeroExecutionFiles.length > 0) {
-    errorMsg = `Files executed no tests: ${zeroExecutionFiles.map((r) => r.file).join(', ')}`;
-  }
-
-  if (opts.json) {
-    const report = {
-      ok: overallOk,
-      interrupted: Boolean(interrupted),
-      ...(interrupted ? { interruptedSignal: interruptedSignal || null } : {}),
-      ...(errorMsg ? { error: errorMsg } : {}),
-      ...(zeroExecutionFiles.length > 0 ? { emptyFiles: zeroExecutionFiles.map((r) => r.file) } : {}),
+  const cleanupError = terminationFailure || (interrupted
+    ? `Test run interrupted by ${interruptedSignal || 'signal'}`
+    : null);
+  const evaluation = evaluateRun({
+    suiteResults: fileResults,
+    expectedManifest: EXPECTED_MANIFEST,
+    quarantine: QUARANTINE,
+    filtered: opts.filter !== '' || opts.tier !== 'all',
+    cleanupError,
+    staleReport: false,
+    nowIso: new Date().toISOString(),
+  });
+  const report = formatRunReport({
+    codeSha: resolveCodeSha(),
+    binaryProvenance: nodeBinaryProvenance(),
+    command: process.argv.map(String),
+    envSummary: {
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
       tier: opts.tier,
       filter: opts.filter || null,
-      totals,
-      byTier,
-      files: fileResults.map(({ rawTap: _rawTap, ...rest }) => rest),
-    };
+      fileTimeoutMs,
+    },
+    selectedIds: selection.selectedIds,
+    evaluation,
+    suites: reportSuites(fileResults),
+  });
+
+  if (opts.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {
-    process.stdout.write('\n==================== E2E SUMMARY ====================\n');
-    for (const [tierNum, tStats] of Object.entries(byTier).sort()) {
-      process.stdout.write(
-        `Tier ${tierNum}: files=${tStats.files} total=${tStats.total} pass=${tStats.passed} fail=${tStats.failed} skip=${tStats.skipped} (${tStats.durationMs}ms)\n`,
-      );
-    }
-    process.stdout.write(
-      `OVERALL: ok=${overallOk} files=${totals.files} total=${totals.total} pass=${totals.passed} fail=${totals.failed} skip=${totals.skipped} (${totals.durationMs}ms)\n`,
-    );
-    if (errorMsg) {
-      process.stderr.write(`Error: ${errorMsg}\n`);
-    }
+    printHumanReport(report);
   }
-
-  process.exitCode = interrupted
-    ? (interruptedSignal === 'SIGINT' ? 130 : 143)
-    : (overallOk ? 0 : 1);
+  process.exitCode = report.ok ? 0 : 1;
 }
 
 main().catch((err) => {

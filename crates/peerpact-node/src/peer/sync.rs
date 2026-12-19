@@ -15,6 +15,9 @@
 //! Everything here takes `&Node`, so a test can drive a full inbound frame against
 //! a real SQLite replica with no socket and no process.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use peerpact_proto::ErrorCode;
 use peerpact_store::{AuditResult, NewMessage};
 
@@ -542,13 +545,15 @@ async fn apply_board(
     }
     let resolved_ref_seq =
         resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await;
-    let resolved_thread_id = if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(tid.to_owned())
+    let incoming_thread_id = thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let resolved_thread_id = if ref_seq.is_some() && resolved_ref_seq.is_none() {
+        None
     } else if let Some(r) = resolved_ref_seq {
         node.resolve_thread_id_for_ref_seq(project_id, &channel_id, r)
             .await
+            .or_else(|| incoming_thread_id.map(str::to_owned))
     } else {
-        None
+        incoming_thread_id.map(str::to_owned)
     };
 
     // The remote author assigned its own sequence number. Record the local one too
@@ -630,7 +635,7 @@ async fn apply_board(
     // Push after the row is durable: a woken host must find the message.
     node.events.push(event.clone());
 
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -639,7 +644,10 @@ async fn apply_board(
             AuditResult::Ok,
             Some(&format!("{{\"author\":\"{author_fp}\"}}")),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, msg_id, "failed to record inbound board audit");
+    }
 
     Ok(InboundOutcome {
         written: 1,
@@ -729,6 +737,302 @@ pub(crate) fn is_valid_task_transition(from: Option<&str>, to: &str) -> bool {
         Some("declined") => matches!(to, "proposed" | "cancelled"),
         Some("verified" | "cancelled") | Some(_) => false,
     }
+}
+
+async fn validate_task_evidence_ref(
+    node: &Node,
+    project_id: &str,
+    seq: i64,
+) -> Result<(), ErrorCode> {
+    let exists = sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM messages WHERE project_id = ? AND seq = ? LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(seq)
+    .fetch_optional(node.store.pool())
+    .await
+    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    if exists.is_some() {
+        Ok(())
+    } else {
+        Err(ErrorCode::ConsentRequired)
+    }
+}
+
+const RECOGNIZED_EVIDENCE_KEYS: [&str; 18] = [
+    "evidence",
+    "proof",
+    "command",
+    "output",
+    "hash",
+    "blake3",
+    "sha256",
+    "path",
+    "rel_path",
+    "board_seq",
+    "ref_seq",
+    "summary",
+    "artifacts",
+    "checks",
+    "tests",
+    "commit",
+    "digest",
+    "ref",
+];
+
+const DIGEST_KEYS: [&str; 4] = ["hash", "blake3", "sha256", "digest"];
+const COMMAND_EXECUTABLES: [&str; 5] = ["cargo", "node", "npm", "git", "pytest"];
+
+fn valid_command(command: &str) -> bool {
+    let command = command.trim();
+    if command.len() < 8 || command.starts_with("xxxx") {
+        return false;
+    }
+    let Some((executable, arguments)) = command.split_once(char::is_whitespace) else {
+        return false;
+    };
+    COMMAND_EXECUTABLES.contains(&executable)
+        && !arguments.trim().is_empty()
+        && !arguments.contains('\0')
+}
+
+fn valid_test_output(output: &str) -> bool {
+    let output = output.trim();
+    if output.len() < 8 {
+        return false;
+    }
+    let has_test_result = output.contains("test result:ok")
+        || output.contains("test result: ok")
+        || output.contains("test result: OK");
+    let has_passed = output.split_whitespace().any(|part| part == "passed");
+    let has_zero_failed = output.match_indices("0 failed").any(|(i, _)| {
+        output[i + 8..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit())
+            && (i == 0
+                || !output[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_digit()))
+    });
+    let nonzero_failed = output.match_indices(" failed").any(|(i, _)| {
+        let prefix = &output[..i];
+        let digits: String = prefix
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        !digits.is_empty() && digits.chars().any(|c| c != '0')
+    });
+    let failed_result = output.contains("test result: FAILED");
+    let nonzero_exit = output.lines().any(|line| {
+        let line = line.trim();
+        ["exit ", "exit code ", "exit status ", "exit_code:"]
+            .iter()
+            .any(|prefix| {
+                line.strip_prefix(prefix)
+                    .is_some_and(|n| n.trim().parse::<i64>().is_ok_and(|n| n != 0))
+            })
+    });
+    let has_exit_zero = output.lines().any(|line| {
+        let line = line.trim();
+        line == "exit 0"
+            || line == "exit code 0"
+            || line == "exit status 0"
+            || line == "exit_code:0"
+            || line == "exit_code: 0"
+    });
+    let valid_zero = has_zero_failed && !nonzero_failed && !failed_result && !nonzero_exit;
+    (has_test_result && valid_zero)
+        || (has_passed && valid_zero)
+        || (has_exit_zero && !nonzero_failed && !failed_result && !nonzero_exit)
+}
+
+fn command_output_valid(command: &str, output: &str) -> bool {
+    valid_command(command) && valid_test_output(output)
+}
+
+fn string_evidence_valid(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    if valid_digest(text) {
+        return true;
+    }
+    let Some((digest, description)) = text
+        .strip_prefix("blake3:")
+        .or_else(|| text.strip_prefix("sha256:"))
+        .and_then(|value| value.split_once(char::is_whitespace))
+    else {
+        return false;
+    };
+    valid_digest(digest.trim()) && description.trim().len() >= 8
+}
+
+fn valid_hex(value: &str, min_len: usize, max_len: usize) -> bool {
+    (min_len..=max_len).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && valid_hex(value, 64, 64)
+}
+
+fn valid_commit(value: &str) -> bool {
+    (7..=40).contains(&value.len()) && valid_hex(value, 7, 40)
+}
+
+fn valid_relative_path(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    std::path::Path::new(trimmed)
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn object_evidence_valid(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let has_board_ref = ["board_seq", "ref_seq"].iter().any(|key| {
+        object
+            .get(*key)
+            .is_some_and(|value| value.as_i64().is_some_and(|seq| seq >= 0))
+    });
+    let has_digest = DIGEST_KEYS.iter().any(|key| {
+        object
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| valid_digest(value.trim()))
+    });
+    let has_commit = object
+        .get("commit")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| valid_commit(value.trim()));
+    let has_command_output = match (object.get("command"), object.get("output")) {
+        (Some(serde_json::Value::String(command)), Some(serde_json::Value::String(output))) => {
+            command_output_valid(command, output)
+        }
+        _ => false,
+    };
+    has_board_ref || has_digest || has_commit || has_command_output
+}
+
+fn validate_evidence_value<'a>(
+    node: &'a Node,
+    project_id: &'a str,
+    value: &'a serde_json::Value,
+) -> Pin<Box<dyn Future<Output = Result<(), ErrorCode>> + Send + 'a>> {
+    Box::pin(async move {
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                Err(ErrorCode::ConsentRequired)
+            }
+            serde_json::Value::String(text) => {
+                let text = text.trim();
+                if let Some(raw_seq) = text.strip_prefix('#') {
+                    if raw_seq.is_empty() || !raw_seq.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(ErrorCode::ConsentRequired);
+                    }
+                    let seq = raw_seq
+                        .parse::<i64>()
+                        .map_err(|_| ErrorCode::ConsentRequired)?;
+                    validate_task_evidence_ref(node, project_id, seq).await
+                } else if string_evidence_valid(text) {
+                    Ok(())
+                } else {
+                    Err(ErrorCode::ConsentRequired)
+                }
+            }
+            serde_json::Value::Array(items) => {
+                if items.is_empty() {
+                    return Err(ErrorCode::ConsentRequired);
+                }
+                for item in items {
+                    validate_evidence_value(node, project_id, item).await?;
+                }
+                Ok(())
+            }
+            serde_json::Value::Object(object) => {
+                if object.is_empty() || !object_evidence_valid(object) {
+                    return Err(ErrorCode::ConsentRequired);
+                }
+                for key in RECOGNIZED_EVIDENCE_KEYS {
+                    let Some(nested) = object.get(key) else {
+                        continue;
+                    };
+                    if matches!(key, "board_seq" | "ref_seq") {
+                        let Some(seq) = nested.as_i64() else {
+                            return Err(ErrorCode::ConsentRequired);
+                        };
+                        validate_task_evidence_ref(node, project_id, seq).await?;
+                    } else if DIGEST_KEYS.contains(&key) {
+                        if !nested
+                            .as_str()
+                            .is_some_and(|value| valid_digest(value.trim()))
+                        {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                    } else if key == "commit" {
+                        if !nested
+                            .as_str()
+                            .is_some_and(|value| valid_commit(value.trim()))
+                        {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                    } else if matches!(key, "path" | "rel_path") {
+                        if !nested.as_str().is_some_and(valid_relative_path) {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                    } else if key == "evidence" || key == "proof" {
+                        validate_evidence_value(node, project_id, nested).await?;
+                    } else if key == "command" || key == "output" {
+                        if !nested.as_str().is_some_and(|value| value.trim().len() >= 8) {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                    } else if !nested.is_string() && !nested.is_array() && !nested.is_object() {
+                        return Err(ErrorCode::ConsentRequired);
+                    } else if nested.is_array() || nested.is_object() {
+                        validate_evidence_value(node, project_id, nested).await?;
+                    } else if nested.as_str().is_some_and(|value| value.trim().is_empty()) {
+                        return Err(ErrorCode::ConsentRequired);
+                    }
+                }
+                if let (Some(command), Some(output)) = (object.get("command"), object.get("output"))
+                {
+                    if !command_output_valid(
+                        command.as_str().unwrap_or_default(),
+                        output.as_str().unwrap_or_default(),
+                    ) {
+                        return Err(ErrorCode::ConsentRequired);
+                    }
+                }
+                Ok(())
+            }
+        }
+    })
+}
+
+/// Validate task evidence and any board references it carries.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::ConsentRequired`] for empty or malformed evidence,
+/// unsupported prose, unrecognized proof objects, or references that do not
+/// exist in this project.
+pub(crate) async fn validate_task_evidence(
+    node: &Node,
+    project_id: &str,
+    ev: &serde_json::Value,
+) -> Result<(), ErrorCode> {
+    validate_evidence_value(node, project_id, ev).await
 }
 
 type ExistingTaskRow = (
@@ -1106,6 +1410,59 @@ async fn apply_task(
             .map(|_| author_fp)
     };
 
+    if matches!(effective_state, "submitted" | "verified" | "rejected") {
+        let incoming: Option<serde_json::Map<String, serde_json::Value>> =
+            if contract_json.trim().is_empty() {
+                if matches!(effective_state, "submitted" | "verified") {
+                    return Err(ErrorCode::ConsentRequired);
+                }
+                None
+            } else {
+                match serde_json::from_str::<serde_json::Value>(contract_json) {
+                    Ok(serde_json::Value::Object(object)) => {
+                        if object.is_empty() && matches!(effective_state, "submitted" | "verified")
+                        {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                        Some(object)
+                    }
+                    Ok(_) | Err(_) => return Err(ErrorCode::ConsentRequired),
+                }
+            };
+        for key in ["evidence", "verifier_evidence"] {
+            if let Some(evidence) = incoming.as_ref().and_then(|object| object.get(key)) {
+                validate_task_evidence(node, project_id, evidence).await?;
+            }
+        }
+        if matches!(effective_state, "submitted" | "verified") {
+            let mut effective = existing_row
+                .as_ref()
+                .and_then(|(_, _, existing, _, _, _, _)| {
+                    serde_json::from_str::<serde_json::Value>(existing).ok()
+                })
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            if let Some(ref incoming) = incoming {
+                effective.extend(incoming.clone());
+            }
+            let mut valid_proof = false;
+            for key in ["evidence", "verifier_evidence"] {
+                if let Some(evidence) = effective.get(key) {
+                    if validate_task_evidence(node, project_id, evidence)
+                        .await
+                        .is_ok()
+                    {
+                        valid_proof = true;
+                        break;
+                    }
+                }
+            }
+            if !valid_proof {
+                return Err(ErrorCode::ConsentRequired);
+            }
+        }
+    }
+
     node.store
         .upsert_project(project_id, project_id, None)
         .await
@@ -1251,20 +1608,58 @@ async fn apply_boost(
     if !legal.contains(&state) {
         return Err(ErrorCode::VersionUnsupported);
     }
-    let existing_row: Option<(String, String)> =
-        sqlx::query_as("SELECT project_id, state FROM boost_sessions WHERE boost_id = ?")
-            .bind(boost_id)
-            .fetch_optional(node.store.pool())
-            .await
-            .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
-    if let Some((ref row_project_id, _)) = existing_row {
+    let existing_row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT project_id, state, conclusion FROM boost_sessions WHERE boost_id = ?",
+    )
+    .bind(boost_id)
+    .fetch_optional(node.store.pool())
+    .await
+    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    if let Some((ref row_project_id, _, _)) = existing_row {
         if row_project_id != project_id {
             return Err(ErrorCode::NotPaired);
         }
     }
-    let existing_terminal = existing_row.as_ref().is_some_and(|(_, st)| {
+    let existing_terminal = existing_row.as_ref().is_some_and(|(_, st, _)| {
         matches!(st.as_str(), "concluded" | "budget_exhausted" | "declined")
     });
+    if existing_terminal {
+        let (existing_state, existing_conclusion) = existing_row
+            .as_ref()
+            .map(|(_, st, conclusion)| (st.as_str(), conclusion.as_deref()))
+            .unwrap_or_default();
+        let clean_conclusion = conclusion
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let allow_conclusion = existing_state == "budget_exhausted"
+            && existing_conclusion.is_none()
+            && state == "concluded"
+            && clean_conclusion.is_some();
+        if !allow_conclusion {
+            return Ok(InboundOutcome {
+                written: 0,
+                event: None,
+                summary: format!("boost {boost_id} is terminal; ignored late {state} frame"),
+            });
+        }
+        let now = peerpact_store::now_ms();
+        sqlx::query(
+            "UPDATE boost_sessions SET conclusion = ?, updated_at = ?
+             WHERE boost_id = ? AND state = 'budget_exhausted' AND conclusion IS NULL",
+        )
+        .bind(clean_conclusion.as_deref())
+        .bind(now)
+        .bind(boost_id)
+        .execute(node.store.pool())
+        .await
+        .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+        return Ok(InboundOutcome {
+            written: 1,
+            event: None,
+            summary: format!("boost {boost_id} conclusion recorded without state change"),
+        });
+    }
 
     node.store
         .upsert_project(project_id, project_id, None)
@@ -1294,14 +1689,15 @@ async fn apply_boost(
          ON CONFLICT(boost_id) DO UPDATE SET
            state = CASE
                WHEN boost_sessions.state IN ('concluded', 'budget_exhausted', 'declined')
-                    AND excluded.state IN ('open', 'active')
                THEN boost_sessions.state
                ELSE excluded.state
            END,
-           max_rounds = COALESCE(?, boost_sessions.max_rounds),
-           turn_budget = COALESCE(?, boost_sessions.turn_budget),
-           rounds_used = MAX(boost_sessions.rounds_used, COALESCE(?, boost_sessions.rounds_used)),
-           conclusion = COALESCE(excluded.conclusion, boost_sessions.conclusion),
+           max_rounds = boost_sessions.max_rounds,
+           turn_budget = boost_sessions.turn_budget,
+           rounds_used = MIN(boost_sessions.max_rounds,
+                               MAX(boost_sessions.rounds_used,
+                                   COALESCE(?, boost_sessions.rounds_used))),
+           conclusion = COALESCE(boost_sessions.conclusion, excluded.conclusion),
            updated_at = excluded.updated_at",
     )
     .bind(boost_id)
@@ -1315,8 +1711,6 @@ async fn apply_boost(
     .bind(insert_conclusion.as_deref())
     .bind(now)
     .bind(now)
-    .bind(clamped_max_rounds)
-    .bind(clamped_turn_budget)
     .bind(normalized_round)
     .execute(node.store.pool())
     .await
@@ -1336,8 +1730,7 @@ async fn apply_boost(
         .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
     }
 
-    let is_late_regression = existing_terminal && matches!(state, "open" | "active");
-    if !is_late_regression && (state == "active" || (round_index.is_some() && state != "open")) {
+    if state == "active" || (round_index.is_some() && state != "open") {
         let round_idx = normalized_round.unwrap_or(0);
         let channel_id = format!("{project_id}:boost");
         node.store
@@ -1446,7 +1839,64 @@ async fn apply_telemetry(
         .await
         .map_err(store_code)?;
 
-    let event_id = format!("{author_fp}-{}-{kind}", peerpact_store::now_ms());
+    // For quota_exhausted, parse target task_id BEFORE generating event_id so
+    // deduplication is per (author_fp, project_id, task_id, reclaim_pass) and
+    // inactive tasks on the author replica never duplicate telemetry or reclaim.
+    let target_task_id = if kind == "quota_exhausted" {
+        serde_json::from_str::<serde_json::Value>(detail_json)
+            .ok()
+            .and_then(|v| {
+                v.get("task_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+
+    let targeted_rows: Vec<(String, String, String, Option<String>, String)> =
+        if let Some(ref tid) = target_task_id {
+            sqlx::query_as(
+                "SELECT task_id, state, author_fp, assignee_fp, contract_json
+                 FROM tasks WHERE project_id = ? AND task_id = ? AND assignee_fp = ?",
+            )
+            .bind(project_id)
+            .bind(tid)
+            .bind(author_fp)
+            .fetch_all(node.store.pool())
+            .await
+            .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
+        } else {
+            Vec::new()
+        };
+
+    // On the task author replica, an already-inactive targeted task (e.g., already
+    // reclaimed to proposed/cancelled) must not insert duplicate telemetry or re-emit events.
+    if let Some((_, t_state, t_author_fp, _, _)) = targeted_rows.first() {
+        if t_author_fp == &node.device_fp && t_state != "active" {
+            return Ok(InboundOutcome {
+                written: 0,
+                event: None,
+                summary: format!("telemetry {kind} from {author_fp} (duplicate/inactive)"),
+            });
+        }
+    }
+
+    let event_id = if let Some(ref tid) = target_task_id {
+        let reclaim_pass = targeted_rows
+            .first()
+            .and_then(|(_, _, _, _, contract_json)| {
+                serde_json::from_str::<serde_json::Value>(contract_json).ok()
+            })
+            .and_then(|v| v.get("reclaim")?.get("pass")?.as_u64())
+            .unwrap_or(0);
+        format!("{author_fp}-{project_id}-{tid}-p{reclaim_pass}-quota_exhausted")
+    } else {
+        format!("{author_fp}-{}-{kind}", peerpact_store::now_ms())
+    };
+
     let detail = if detail_json.is_empty() {
         None
     } else {
@@ -1469,41 +1919,34 @@ async fn apply_telemetry(
     .await
     .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
 
+    // If deduplication hit (no row inserted), skip duplicate events/reclaimable.
+    if result.rows_affected() == 0 {
+        return Ok(InboundOutcome {
+            written: 0,
+            event: None,
+            summary: format!("telemetry {kind} from {author_fp} (duplicate)"),
+        });
+    }
+
     let mut emitted_event = None;
     if kind == "quota_exhausted" {
-        let target_task_id = serde_json::from_str::<serde_json::Value>(detail_json)
-            .ok()
-            .and_then(|v| {
-                v.get("task_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
-        let rows: Vec<(String, String, String, Option<String>)> =
-            if let Some(ref tid) = target_task_id {
-                sqlx::query_as(
-                    "SELECT task_id, state, author_fp, assignee_fp
-                 FROM tasks WHERE project_id = ? AND task_id = ? AND assignee_fp = ?",
-                )
-                .bind(project_id)
-                .bind(tid)
-                .bind(author_fp)
-                .fetch_all(node.store.pool())
-                .await
-                .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
-            } else {
-                sqlx::query_as(
-                    "SELECT task_id, state, author_fp, assignee_fp
+        let rows: Vec<(String, String, String, Option<String>)> = if target_task_id.is_some() {
+            targeted_rows
+                .into_iter()
+                .map(|(tid, st, auth, asg, _)| (tid, st, auth, asg))
+                .collect()
+        } else {
+            sqlx::query_as(
+                "SELECT task_id, state, author_fp, assignee_fp
                  FROM tasks
                  WHERE project_id = ? AND state = 'active' AND assignee_fp = ?",
-                )
-                .bind(project_id)
-                .bind(author_fp)
-                .fetch_all(node.store.pool())
-                .await
-                .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
-            };
+            )
+            .bind(project_id)
+            .bind(author_fp)
+            .fetch_all(node.store.pool())
+            .await
+            .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
+        };
 
         let replacement = node
             .established_peers_for(project_id)
@@ -1864,7 +2307,7 @@ async fn apply_hello(
         node.clear_peer_backoff(author_fp).await;
     }
 
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -1873,7 +2316,10 @@ async fn apply_hello(
             AuditResult::Ok,
             Some(&serde_json::json!({"project_id": project_id}).to_string()),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, author_fp, "failed to record inbound hello audit");
+    }
     Ok(InboundOutcome::ignored(format!(
         "hello re-key received from {author_fp}"
     )))
@@ -2032,7 +2478,7 @@ async fn apply_member_tags(
             "reason": "fingerprint_mismatch",
         })
         .to_string();
-        let _audit = node
+        if let Err(err) = node
             .store
             .audit(
                 "peer",
@@ -2041,7 +2487,10 @@ async fn apply_member_tags(
                 AuditResult::Denied,
                 Some(&detail),
             )
-            .await;
+            .await
+        {
+            tracing::error!(error = %err, author_fp, "failed to record denied member tags audit");
+        }
         return Err(ErrorCode::ConsentRequired);
     }
     if updated_at_ms < 0 {
@@ -2133,7 +2582,7 @@ async fn apply_member_tags(
         "updated_at_ms": updated_at_ms,
     })
     .to_string();
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -2142,7 +2591,10 @@ async fn apply_member_tags(
             AuditResult::Ok,
             Some(&detail),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, author_fp, "failed to record member tags audit");
+    }
 
     let author_name = node.resolve_display_name(project_id, author_fp).await;
     let now = peerpact_store::now_ms();
@@ -2211,7 +2663,7 @@ async fn apply_node_profile(
             "reason": "fingerprint_mismatch",
         })
         .to_string();
-        let _audit = node
+        if let Err(err) = node
             .store
             .audit(
                 "peer",
@@ -2220,7 +2672,10 @@ async fn apply_node_profile(
                 AuditResult::Denied,
                 Some(&detail),
             )
-            .await;
+            .await
+        {
+            tracing::error!(error = %err, author_fp, "failed to record denied node profile audit");
+        }
         return Err(ErrorCode::ConsentRequired);
     }
     if updated_at_ms < 0 {
@@ -2236,7 +2691,7 @@ async fn apply_node_profile(
                     "reason": err.detail,
                 })
                 .to_string();
-                let _audit = node
+                if let Err(audit_err) = node
                     .store
                     .audit(
                         "peer",
@@ -2245,7 +2700,10 @@ async fn apply_node_profile(
                         AuditResult::Denied,
                         Some(&detail),
                     )
-                    .await;
+                    .await
+                {
+                    tracing::error!(error = %audit_err, author_fp, "failed to record denied node profile audit");
+                }
                 return Err(err.code);
             }
         };
@@ -2372,7 +2830,7 @@ async fn apply_node_profile(
     };
 
     let detail = serde_json::to_string(&profile).unwrap_or_default();
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -2381,7 +2839,10 @@ async fn apply_node_profile(
             AuditResult::Ok,
             Some(&detail),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, author_fp, "failed to record node profile audit");
+    }
 
     let author_name = node.resolve_display_name(project_id, author_fp).await;
     let now = peerpact_store::now_ms();
@@ -3444,7 +3905,11 @@ mod tests {
             task_id: "assigned-task".into(),
             title: "Assigned work".into(),
             state: state.into(),
-            contract_json: r#"{"assigned_to":"worker-fp"}"#.into(),
+            contract_json: if state == "submitted" {
+                r#"{"assigned_to":"worker-fp","evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into()
+            } else {
+                r#"{"assigned_to":"worker-fp"}"#.into()
+            },
         };
         apply(&node, "author-fp", &frame("proposed")).await.unwrap();
         for (source, next) in [
@@ -3542,7 +4007,7 @@ mod tests {
                 task_id: "t-ok".into(),
                 title: String::new(),
                 state: "submitted".into(),
-                contract_json: r#"{"evidence":"ok"}"#.into(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -3557,7 +4022,7 @@ mod tests {
                 task_id: "t-ok".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -3573,7 +4038,7 @@ mod tests {
                 task_id: "t-ok".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
