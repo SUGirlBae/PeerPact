@@ -252,7 +252,7 @@ Use OS-protected secret stores and file descriptors/mechanisms supported by the 
 
 ## 9. Rollback drill and acceptance evidence
 
-A drill is required before M0 can claim recovery readiness. All runtime recovery checks below are verified on `M0_CODE_SHA`; the isolated source-SHA revert drill is pending Step 7.3.
+A drill is required before M0 can claim recovery readiness. All runtime recovery checks and the isolated source-SHA revert drill below are verified on `M0_CODE_SHA`.
 
 - [x] Build a hermetic previous and target cluster with ephemeral Ed25519 keys, canonical signed sums, attestation test evidence, stub binaries, and exact four-key plugin.
 - [x] Prove production attestation verification is invoked before extraction and rejects missing/malformed/wrong-digest/wrong-workflow/wrong-ref/wrong-or-missing-or-short commit claims; fake-`gh` installer fixtures pass valid and fail invalid claims with zero cluster mutation, and setting `PEERPACT_ALLOW_LOOPBACK_TEST_HTTP=1` does not bypass attestation for HTTPS/non-loopback endpoints.
@@ -267,7 +267,7 @@ A drill is required before M0 can claim recovery readiness. All runtime recovery
 - [x] Repeat recovery after interruption and prove idempotence, lock safety, journal preservation, and deterministic final state.
 - [x] Prove a valid rerun is idempotent and last-known-good never advances on failed/unknown health.
 - [x] Prove wrong signature, wrong attestation identity/tag/digest, coordinated asset+checksum tampering, malicious archive, and oversized stream cannot mutate the cluster.
-- [ ] Perform an isolated source-SHA revert drill and verify all affected gates at the exact revert commit.
+- [x] Perform an isolated source-SHA revert drill and verify all affected gates at the exact revert commit (`REVERT_SHA` `341994186bf8a6421e83146f557cded7e44cb8d4`; `cargo check --workspace --locked` exit 0; `node --test plugin/scripts/peer-ui.test.mjs` 31/31 pass; temp detached worktree removed).
 - [x] Inspect logs, state, journal, and evidence attachments for secret leakage.
 - [x] Obtain independent review of the drill and record residual platform limitations. No platform is inferred from another platform's result.
 
@@ -287,8 +287,8 @@ A drill is required before M0 can claim recovery readiness. All runtime recovery
 | Health generation and postcheck results | `healthCalls=2` (initial apply fail; rollback postcheck pass); manifest postcheck passed; LKG remained `v0.1.0` |
 | Database/config compatibility decision | No DB schema mutation in M0 runtime drill |
 | Final state (`rolled_back` or `failed/degraded`) | `rolled_back`; `pendingTransaction=null`; `recoveryStatus=rolled_back` |
-| Source revert SHA(s), new commit, and exact-final-SHA gate report | Pending Step 7.3 isolated revert drill; separate from runtime recovery |
-| Cleanup/process residual results | Temp dir removed (`cleanupOk=true`); 6s Windows soak 36/36 HTTP 200, 0 new console children |
+| Source revert SHA(s), new commit, and exact-final-SHA gate report | `M0_PROVENANCE_SHA` `15e479e02f41938efa80c8f4785cab13a9c1f863` + `M0_CODE_SHA` `b3b56ac3fe02e65a1222a0e55f3af38343ef0e5d` reverted newest-first → drill `REVERT_SHA` `341994186bf8a6421e83146f557cded7e44cb8d4`; `cargo check --workspace --locked` exit 0, `peer-ui.test.mjs` 31/31; separate from runtime recovery |
+| Cleanup/process residual results | Temp dir removed (`cleanupOk=true`); detached worktree removed; 6s Windows soak 36/36 HTTP 200, 0 new console children |
 | Secret-redaction review | Passed: private key kept in memory only; no tokens or secrets printed/logged |
 | Independent reviewer and residual risks | `#1112`, `#1113`, `#1115`, M0 Delta Auditor `1807b768-da58-49a9-9e7f-18f308d16342` (PASS, 0 High/Medium); macOS runner pending CI/M5 |
 

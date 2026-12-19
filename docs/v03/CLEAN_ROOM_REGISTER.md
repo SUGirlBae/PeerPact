@@ -1,7 +1,7 @@
 # PeerPact v0.3 — M0 Clean-Room and Governance Register
 
 > [!IMPORTANT]
-> M0 implementation and verification evidence are recorded below for code commit `b3b56ac3fe02e65a1222a0e55f3af38343ef0e5d`. The isolated source-SHA revert drill and final M0 seal remain pending until their evidence and commit SHAs are recorded.
+> M0 is **sealed** on `feat/peerpact-v03` with verified code commit `M0_CODE_SHA` `b3b56ac3fe02e65a1222a0e55f3af38343ef0e5d`, provenance/LKG drill commit `M0_PROVENANCE_SHA` `15e479e02f41938efa80c8f4785cab13a9c1f863`, isolated source-SHA revert drill commit `REVERT_SHA` `341994186bf8a6421e83146f557cded7e44cb8d4`, and final seal commit `M0_SEAL_SHA` recorded in `git log`.
 
 ## 0. Document control
 
@@ -16,8 +16,10 @@
 | Decision authority | PeerPact Owner, as recorded in the M0 campaign brief |
 | License boundary | PeerPact PolyForm Strict 1.0.0 and its `NOTICE`; no imported-code exception |
 | M0 code/test SHA | `b3b56ac3fe02e65a1222a0e55f3af38343ef0e5d` (`M0_CODE_SHA`) |
+| M0 provenance SHA | `15e479e02f41938efa80c8f4785cab13a9c1f863` (`M0_PROVENANCE_SHA`) |
+| Source revert drill SHA | `341994186bf8a6421e83146f557cded7e44cb8d4` (`REVERT_SHA`) in isolated detached worktree; reverted build passed `cargo check --workspace --locked` and `plugin/scripts/peer-ui.test.mjs` 31/31 |
 | Installed Windows binaries (`~/.cargo/bin/`) | `peerpact-node.exe` SHA-256 `39F10EE58B89F2415EF99EC178300DC595747DA474AE2ACDA9FF5968450FF5C9`; `peerpact-relay.exe` SHA-256 `2064186C38735B5D472E7682168EAAB18DF6A59079A25CC2B5620F6208360485` |
-| Evidence state | **M0 implementation gates verified; source-SHA revert drill and final seal pending** |
+| Evidence state | **Sealed — verified implementation, LKG rollback drill, source-SHA revert drill, and independent audits recorded** |
 
 Normative **must**, **must not**, and **required** statements are acceptance constraints. A planned path or command is an evidence locator, not a claim that the path exists or the command passed. The authoritative rollback procedure is [M0_ROLLBACK_RUNBOOK.md](M0_ROLLBACK_RUNBOOK.md).
 
@@ -424,9 +426,9 @@ The second command is an integration evidence step, not a claim that pre-existin
 - [x] Public-installer and host-adaptive IDs pass in Windows and WSL/Linux Node suites without skips; macOS runner remains pending CI/M5.
 - [x] Anti-green invalid modes fail for exact reasons; full E2E report is source-bound and has no unapproved skip.
 - [x] `plugin.json` remains exactly `author`, `homepage`, `name`, `repository`; PeerUI/runtime dependency and unsafe-Rust invariants are unchanged.
-- [ ] Last-known-good rollback drill and source-SHA revert drill have separate evidence; LKG drill is recorded, source-SHA drill pending Step 7.3.
+- [x] Last-known-good rollback drill (txId `12345678-1234-4234-8234-123456789abc`, `rolled_back`, restored identical hashes) and isolated source-SHA revert drill (`REVERT_SHA` `341994186bf8a6421e83146f557cded7e44cb8d4`; `cargo check --workspace --locked` and `peer-ui.test.mjs` 31/31 pass) have separate evidence without weakening trust or negatives.
 - [x] Independent CR-10 substantial-similarity review and Alibaba AST reviews are complete (see §3 and independent delta audit).
-- [ ] Coordinator updates milestone status only from these records. M0 final seal pending Step 7.3.
+- [x] Coordinator updated milestone status from these records; M0 is **sealed**.
 
 
 ### 7.3 Change control
