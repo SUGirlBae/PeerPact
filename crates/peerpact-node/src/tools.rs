@@ -12539,12 +12539,16 @@ impl Node {
             .await;
         }
         let rows = sqlx::query(
-            "SELECT o.msg_id, o.project_id, o.peer_fp, o.next_attempt_at,
-                    (instr(CAST(o.frame_blob AS TEXT), '\"kind\":\"hello\"') > 0) AS maybe_hello
-             FROM outbox o
-             WHERE o.acked_at IS NULL
-             ORDER BY o.rowid ASC
-             LIMIT 512",
+            "WITH ranked AS (
+                SELECT o.rowid, o.msg_id, o.project_id, o.peer_fp, o.next_attempt_at,
+                       (instr(CAST(o.frame_blob AS TEXT), '\"kind\":\"hello\"') > 0) AS maybe_hello,
+                       ROW_NUMBER() OVER (PARTITION BY LOWER(COALESCE(o.peer_fp,'')) ORDER BY o.rowid ASC) AS peer_rank
+                FROM outbox o
+                WHERE o.acked_at IS NULL
+             )
+             SELECT msg_id, project_id, peer_fp, next_attempt_at, maybe_hello
+             FROM ranked WHERE peer_rank <= 64 OR maybe_hello = 1
+             ORDER BY rowid ASC LIMIT 4096",
         )
         .fetch_all(self.store.pool())
         .await;
@@ -19343,5 +19347,78 @@ mod tests {
         let sess_c = st_c.find_session(&node_d.device_fp).unwrap();
         assert!(sess_c.unconfirmed_candidate_spec.is_none());
         assert!(sess_c.probe_rollback.is_none());
+    }
+
+    #[tokio::test]
+    async fn flush_outbox_once_fair_window_across_peers() {
+        struct FairSink {
+            hits: Mutex<HashMap<String, usize>>,
+        }
+        impl std::fmt::Debug for FairSink {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("FairSink").finish_non_exhaustive()
+            }
+        }
+        #[async_trait::async_trait]
+        impl FrameSink for FairSink {
+            async fn submit(
+                &self,
+                _project_id: &str,
+                to: &str,
+                _frame: &[u8],
+            ) -> Result<(), ErrorCode> {
+                if let Ok(mut guard) = self.hits.lock() {
+                    *guard.entry(to.to_owned()).or_insert(0) += 1;
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("replica.db")).await.unwrap();
+        let node = Node::new(
+            store,
+            Ports::default(),
+            "aabbccdd",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        let sink = Arc::new(FairSink {
+            hits: Mutex::new(HashMap::new()),
+        });
+        node.set_sink(Arc::clone(&sink) as Arc<dyn FrameSink>);
+
+        // 550 stale rows for a dead peer + 5 rows for a live peer.
+        // Old global `ORDER BY rowid ASC LIMIT 512`: all 512 slots go to the dead peer
+        // (lower rowids) and the live peer is starved forever. Per-peer fair window:
+        // each peer gets <= 64 rows, so the live peer's rows are always included.
+        for i in 0..550u32 {
+            node.store
+                .enqueue_to(&format!("dead-{i}"), "p1", Some("dead-peer"), b"{}")
+                .await
+                .unwrap();
+        }
+        for i in 0..5u32 {
+            node.store
+                .enqueue_to(&format!("live-{i}"), "p1", Some("live-peer"), b"{}")
+                .await
+                .unwrap();
+        }
+
+        let _report = node.flush_outbox_once().await;
+        let hits = sink.hits.lock().unwrap().clone();
+
+        // Live peer must not be starved by the dead peer's head-of-line blocking.
+        assert!(
+            hits.get("live-peer").copied().unwrap_or(0) > 0,
+            "live peer starved by dead peer head-of-line blocking: {hits:?}"
+        );
+        // Per-peer cap: dead peer delivers at most 64 rows in one pass.
+        assert!(
+            hits.get("dead-peer").copied().unwrap_or(0) <= 64,
+            "dead peer exceeded per-peer fair window: {hits:?}"
+        );
     }
 }

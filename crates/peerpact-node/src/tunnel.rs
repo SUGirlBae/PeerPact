@@ -35,6 +35,11 @@ pub const TUNNEL_WATCHDOG_INTERVAL_MS: u64 = 60_000;
 /// Minimum cooldown between automatic tunnel restarts (`120_000 ms`).
 pub const TUNNEL_RESTART_COOLDOWN_MS: i64 = 120_000;
 
+/// Consecutive unhealthy watchdog ticks required before restarting a still-alive
+/// cloudflared child. A child that has already exited may restart immediately
+/// (subject to cooldown).
+const CONSECUTIVE_UNHEALTHY_TICKS_BEFORE_RESTART: u32 = 3;
+
 const TUNNEL_CONFIG_KEY: &str = "tunnel.config";
 const TUNNEL_SUBDIR: &str = "tunnel";
 const CF_TOKEN_FILE: &str = "cf_token";
@@ -371,6 +376,7 @@ struct TunnelRuntime {
     captured_lines: Option<Arc<Mutex<VecDeque<String>>>>,
     last_restart_ms: i64,
     active_secret: Option<String>,
+    consecutive_unhealthy_ticks: u32,
 }
 
 /// Coordinates the embedded loopback ingress port and `cloudflared` / `tailscale` subprocesses.
@@ -403,6 +409,7 @@ impl TunnelManager {
                 captured_lines: None,
                 last_restart_ms: 0,
                 active_secret: None,
+                consecutive_unhealthy_ticks: 0,
             }),
             snapshot: std::sync::RwLock::new(initial),
         }
@@ -918,19 +925,45 @@ impl TunnelManager {
 
     /// Background watchdog tick: probes active tunnel and restarts if `auto_restart`
     /// is enabled and the restart cooldown has elapsed.
+    ///
+    /// A still-alive child is only restarted after
+    /// [`CONSECUTIVE_UNHEALTHY_TICKS_BEFORE_RESTART`] consecutive unhealthy ticks, so
+    /// a transient public-probe failure does not destroy a live tunnel URL. A child
+    /// that has already exited may restart immediately (subject to cooldown).
     pub async fn watchdog_tick(&self) {
         let st = self.status(true).await;
-        if !st.enabled || !st.auto_restart || st.healthy {
+        if !st.enabled || !st.auto_restart {
             return;
         }
+        if st.healthy {
+            let mut rt = self.runtime.lock().await;
+            rt.consecutive_unhealthy_ticks = 0;
+            return;
+        }
+
         let now = peerpact_store::now_ms();
-        let can_restart = {
-            let rt = self.runtime.lock().await;
-            now.saturating_sub(rt.last_restart_ms) >= TUNNEL_RESTART_COOLDOWN_MS
-        };
-        if !can_restart {
+        let mut rt = self.runtime.lock().await;
+
+        // `status(true)` already reaps an exited child (clearing `rt.child`). A live
+        // child must survive `CONSECUTIVE_UNHEALTHY_TICKS_BEFORE_RESTART` consecutive
+        // unhealthy ticks before we restart it; an exited child (no `rt.child`
+        // while a provider is set) restarts immediately.
+        let child_alive = rt.child.is_some();
+
+        if child_alive && now.saturating_sub(rt.last_restart_ms) < TUNNEL_RESTART_COOLDOWN_MS {
             return;
         }
+
+        if child_alive {
+            rt.consecutive_unhealthy_ticks = rt.consecutive_unhealthy_ticks.saturating_add(1);
+            if rt.consecutive_unhealthy_ticks < CONSECUTIVE_UNHEALTHY_TICKS_BEFORE_RESTART {
+                return;
+            }
+        }
+
+        // Restart: exited child (immediate) or live child after enough unhealthy ticks.
+        rt.consecutive_unhealthy_ticks = 0;
+        drop(rt);
 
         match st.provider.as_deref() {
             Some("cloudflare") => {
@@ -2104,7 +2137,7 @@ async fn probe_local_health(ingress_port: u16) -> bool {
 
 async fn probe_public_health(effective_url: &str) -> bool {
     let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
         .build()
     else {
         return false;
@@ -2462,5 +2495,51 @@ mod tests {
             parse_sha256_digest(digest).as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
+    }
+
+    #[tokio::test]
+    async fn watchdog_requires_consecutive_unhealthy_ticks_before_restart() {
+        std::env::set_var("PEERPACT_TUNNEL_SKIP_PUBLIC_PROBE", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("replica.db")).await.unwrap();
+        let manager = TunnelManager::new(store, Ports::default(), dir.path().join("tunnel-data"));
+
+        // No ingress port bound (port 0) -> local health probe fails; public probe
+        // is skipped via env var and effective_url is None -> tunnel unhealthy.
+        assert_eq!(manager.ingress_port(), 0);
+
+        // Seed the runtime: enabled + auto_restart, unhealthy, child still alive,
+        // cooldown long elapsed.
+        {
+            let mut rt = manager.runtime.lock().await;
+            rt.status.enabled = true;
+            rt.status.auto_restart = true;
+            rt.status.provider = Some("cloudflare".to_owned());
+            rt.status.mode = Some("quick".to_owned());
+            rt.last_restart_ms = 0;
+            let (guard, _state) = fake_guard(false);
+            rt.child = Some(guard);
+            rt.consecutive_unhealthy_ticks = 0;
+        }
+
+        // Tick 1: child alive, consecutive 0 -> 1, no restart.
+        manager.watchdog_tick().await;
+        assert_eq!(manager.runtime.lock().await.consecutive_unhealthy_ticks, 1);
+        assert!(manager.runtime.lock().await.child.is_some());
+
+        // Tick 2: consecutive 1 -> 2, no restart.
+        manager.watchdog_tick().await;
+        assert_eq!(manager.runtime.lock().await.consecutive_unhealthy_ticks, 2);
+        assert!(manager.runtime.lock().await.child.is_some());
+
+        // Tick 3: consecutive 2 -> 3, restart attempted. Fails at port validation
+        // (port 0 rejected) so no cloudflared download and no panic. Counter resets.
+        manager.watchdog_tick().await;
+        assert_eq!(manager.runtime.lock().await.consecutive_unhealthy_ticks, 0);
+        assert!(manager.runtime.lock().await.child.is_some());
+
+        // Tick 4: counter starts fresh at 0 -> 1, still no restart.
+        manager.watchdog_tick().await;
+        assert_eq!(manager.runtime.lock().await.consecutive_unhealthy_ticks, 1);
     }
 }

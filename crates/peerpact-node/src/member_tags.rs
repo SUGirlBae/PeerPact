@@ -56,10 +56,12 @@ pub struct MemberTagsUpdateParams {
     #[serde(default)]
     pub project_id: Option<String>,
     /// Target fingerprint (omit or pass local fingerprint to edit self tags).
-    #[serde(default)]
+    /// Accepted under the MCP alias `target_fp` as well as `fingerprint`.
+    #[serde(default, alias = "target_fp")]
     pub fingerprint: Option<String>,
     /// Replace the target tag bucket with these tags.
-    #[serde(default)]
+    /// Accepted under the MCP alias `set_tags` as well as `tags`.
+    #[serde(default, alias = "set_tags")]
     pub tags: Option<Vec<String>>,
     /// Add these tags to the target tag bucket.
     #[serde(default)]
@@ -901,5 +903,34 @@ mod tests {
             Some(("org.proj-1".to_owned(), "aabbccdd".to_owned()))
         );
         assert_eq!(parse_peer_member_tags_key("member_tags.onlyone"), None);
+    }
+
+    #[test]
+    fn member_tags_update_params_accepts_mcp_aliases() {
+        // MCP-style payload uses `set_tags` and `target_fp` instead of `tags`/`fingerprint`.
+        let params: MemberTagsUpdateParams = serde_json::from_str(
+            r#"{"project_id":"mesh-3node","set_tags":["rust","team:core"],"target_fp":"aabbccdd"}"#,
+        )
+        .unwrap();
+        assert_eq!(params.project_id.as_deref(), Some("mesh-3node"));
+        assert_eq!(params.fingerprint.as_deref(), Some("aabbccdd"));
+        assert_eq!(
+            params.tags,
+            Some(vec!["rust".to_owned(), "team:core".to_owned()])
+        );
+
+        // Canonical field names still work.
+        let params2: MemberTagsUpdateParams = serde_json::from_str(
+            r#"{"project_id":"mesh-3node","tags":["alpha"],"fingerprint":"11223344"}"#,
+        )
+        .unwrap();
+        assert_eq!(params2.tags, Some(vec!["alpha".to_owned()]));
+        assert_eq!(params2.fingerprint.as_deref(), Some("11223344"));
+
+        // Missing fields default to None.
+        let params3: MemberTagsUpdateParams =
+            serde_json::from_str(r#"{"project_id":"mesh-3node"}"#).unwrap();
+        assert_eq!(params3.fingerprint, None);
+        assert_eq!(params3.tags, None);
     }
 }
