@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use peerpact_store::schema::{
-    self, ADDITIVE_MIGRATIONS, ADDITIVE_TABLES_V2, ADDITIVE_TABLES_V3, BASE_TABLES_V1,
-    CURRENT_ADDITIVE_SCHEMA_VERSION,
+    self, ADDITIVE_MIGRATIONS, ADDITIVE_TABLES_V2, ADDITIVE_TABLES_V3, ADDITIVE_TABLES_V4,
+    BASE_TABLES_V1, CURRENT_ADDITIVE_SCHEMA_VERSION,
 };
 use peerpact_store::{Store, StoreError};
 
@@ -58,8 +58,9 @@ async fn v1_frozen_exact_13_and_additive_v3_tables_are_strict() {
     let all = all_table_strict_flags(&v3).await;
     assert_eq!(
         all.len(),
-        13 + 3 + 4,
-        "expected 20 tables total, got {all:?}"
+        13 + 3 + 4 + 2,
+        // OD-01 v4: 13 v1 + 3 v2 + 4 v3 + 2 v4 (checkpoint_projections, worktree_projections)
+        "expected 22 tables total, got {all:?}"
     );
     assert!(
         all.iter().all(|(_, strict)| *strict == 1),
@@ -70,7 +71,11 @@ async fn v1_frozen_exact_13_and_additive_v3_tables_are_strict() {
     for base in BASE_TABLES_V1 {
         assert!(names.iter().any(|n| n == base), "missing v1 table {base}");
     }
-    for add in ADDITIVE_TABLES_V2.iter().chain(ADDITIVE_TABLES_V3.iter()) {
+    for add in ADDITIVE_TABLES_V2
+        .iter()
+        .chain(ADDITIVE_TABLES_V3.iter())
+        .chain(ADDITIVE_TABLES_V4.iter())
+    {
         assert!(
             names.iter().any(|n| n == add),
             "missing additive table {add}"
@@ -86,7 +91,12 @@ async fn v1_frozen_exact_13_and_additive_v3_tables_are_strict() {
         schema::SCHEMA_V3_SQL.matches(") STRICT;").count(),
         ADDITIVE_TABLES_V3.len()
     );
-    assert_eq!(ADDITIVE_MIGRATIONS.len(), 2);
+    assert_eq!(
+        schema::SCHEMA_V4_SQL.matches(") STRICT;").count(),
+        ADDITIVE_TABLES_V4.len(),
+        "OD-01 v4 adds exactly two STRICT tables"
+    );
+    assert_eq!(ADDITIVE_MIGRATIONS.len(), 3);
 }
 
 #[tokio::test]
@@ -110,17 +120,18 @@ async fn additive_migration_is_stepwise_and_idempotent() {
         v1.apply_additive_migrations_up_to(2).await.expect("re v2"),
         2
     );
-    // Step to v3.
-    assert_eq!(v1.apply_additive_migrations().await.expect("to v3"), 3);
-    assert_eq!(v1.table_names().await.expect("t").len(), 20);
+    // Step to v4 (OD-01: additive v4 checkpoint/worktree projections).
+    assert_eq!(v1.apply_additive_migrations().await.expect("to v4"), 4);
+    assert_eq!(v1.additive_schema_version().await.expect("ver"), 4);
+    assert_eq!(v1.table_names().await.expect("t").len(), 22);
     drop(v1);
 
     // Re-open with additive migrations repeated is idempotent.
     let again = Store::open_with_additive_migrations(&path)
         .await
         .expect("reopen");
-    assert_eq!(again.additive_schema_version().await.expect("ver"), 3);
-    assert_eq!(again.table_names().await.expect("t").len(), 20);
+    assert_eq!(again.additive_schema_version().await.expect("ver"), 4);
+    assert_eq!(again.table_names().await.expect("t").len(), 22);
 }
 
 #[tokio::test]
@@ -139,7 +150,7 @@ async fn concurrent_open_with_additive_migrations_succeeds() {
     }
     for h in handles {
         let store = h.await.expect("join").expect("concurrent open");
-        assert_eq!(store.additive_schema_version().await.expect("ver"), 3);
+        assert_eq!(store.additive_schema_version().await.expect("ver"), 4);
     }
 }
 
@@ -149,8 +160,8 @@ async fn reopen_with_additive_migrations_skips_writes_under_lock() {
     let path = dir.path().join("mig_lock.db");
     let store = Store::open_with_additive_migrations(&path)
         .await
-        .expect("open v3");
-    assert_eq!(store.additive_schema_version().await.expect("ver"), 3);
+        .expect("open v4");
+    assert_eq!(store.additive_schema_version().await.expect("ver"), 4);
 
     let mut lock_conn = store.pool().acquire().await.expect("acquire");
     sqlx::query("BEGIN IMMEDIATE")
@@ -165,7 +176,7 @@ async fn reopen_with_additive_migrations_skips_writes_under_lock() {
     .await
     .expect("must not block under write lock")
     .expect("reopen");
-    assert_eq!(reopened.additive_schema_version().await.expect("ver"), 3);
+    assert_eq!(reopened.additive_schema_version().await.expect("ver"), 4);
 
     sqlx::query("ROLLBACK")
         .execute(&mut *lock_conn)
@@ -267,7 +278,7 @@ async fn newer_database_version_fails_closed_without_downgrade() {
             err1,
             StoreError::UnsupportedSchemaVersion {
                 found: 99,
-                max_supported: 3
+                max_supported: 4
             }
         ),
         "got {err1:?}"
@@ -280,7 +291,7 @@ async fn newer_database_version_fails_closed_without_downgrade() {
             err2,
             StoreError::UnsupportedSchemaVersion {
                 found: 99,
-                max_supported: 3
+                max_supported: 4
             }
         ),
         "got {err2:?}"

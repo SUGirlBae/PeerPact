@@ -53,14 +53,20 @@ pub const ADDITIVE_TABLES_V3: [&str; 4] = [
     "provider_session_projections",
 ];
 
+/// Additive v4 table names (`OD-01` approved allocation).
+pub const ADDITIVE_TABLES_V4: [&str; 2] = ["checkpoint_projections", "worktree_projections"];
+
 /// Embedded additive v2 DDL (strict tables, ledger, event journal, cursors).
 pub const SCHEMA_V2_SQL: &str = include_str!("schema_v2.sql");
 
 /// Embedded additive v3 DDL (strict local projections).
 pub const SCHEMA_V3_SQL: &str = include_str!("schema_v3.sql");
 
+/// Embedded additive v4 DDL (strict checkpoint and worktree projections).
+pub const SCHEMA_V4_SQL: &str = include_str!("schema_v4.sql");
+
 /// Highest additive schema version understood by this binary.
-pub const CURRENT_ADDITIVE_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_ADDITIVE_SCHEMA_VERSION: u32 = 4;
 
 /// One sequentially applied additive migration step.
 #[derive(Debug, Clone, Copy)]
@@ -74,7 +80,7 @@ pub struct MigrationSpec {
 }
 
 /// The ordered additive migrations shipped by this binary.
-pub const ADDITIVE_MIGRATIONS: [MigrationSpec; 2] = [
+pub const ADDITIVE_MIGRATIONS: [MigrationSpec; 3] = [
     MigrationSpec {
         version: 2,
         name: "additive_v2_event_store_and_migrations",
@@ -84,6 +90,11 @@ pub const ADDITIVE_MIGRATIONS: [MigrationSpec; 2] = [
         version: 3,
         name: "additive_v3_local_projections",
         sql: SCHEMA_V3_SQL,
+    },
+    MigrationSpec {
+        version: 4,
+        name: "additive_v4_checkpoint_and_worktree_projections",
+        sql: SCHEMA_V4_SQL,
     },
 ];
 

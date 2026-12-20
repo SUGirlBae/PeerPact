@@ -26,6 +26,8 @@ struct ProjectionTarget {
     turns: &'static str,
     turn_items: &'static str,
     provider_sessions: &'static str,
+    checkpoints: &'static str,
+    worktrees: &'static str,
 }
 
 const LIVE_TARGET: ProjectionTarget = ProjectionTarget {
@@ -33,6 +35,8 @@ const LIVE_TARGET: ProjectionTarget = ProjectionTarget {
     turns: "turn_projections",
     turn_items: "turn_item_projections",
     provider_sessions: "provider_session_projections",
+    checkpoints: "checkpoint_projections",
+    worktrees: "worktree_projections",
 };
 
 const SHADOW_TARGET: ProjectionTarget = ProjectionTarget {
@@ -40,6 +44,8 @@ const SHADOW_TARGET: ProjectionTarget = ProjectionTarget {
     turns: "temp._shadow_turn_projections",
     turn_items: "temp._shadow_turn_item_projections",
     provider_sessions: "temp._shadow_provider_session_projections",
+    checkpoints: "temp._shadow_checkpoint_projections",
+    worktrees: "temp._shadow_worktree_projections",
 };
 
 /// Persisted cursor row from `projection_cursors`.
@@ -80,6 +86,18 @@ pub struct ProjectionRebuildReport {
     /// New monotonic projection epoch after the atomic swap.
     pub new_projection_epoch: i64,
 }
+
+/// Result of a bounded `artifact_blobs` retention prune.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneBlobsOutcome {
+    /// Number of blob rows deleted.
+    pub pruned_count: u64,
+    /// Number of blobs retained after the prune.
+    pub retained_count: usize,
+}
+
+/// Maximum blobs deleted in a single [`Store::prune_unreferenced_diff_blobs`] call.
+const MAX_PRUNE_BLOBS_PER_CALL: usize = 10_000;
 
 /// Row in `thread_projections`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +195,52 @@ pub struct ProviderSessionProjection {
     pub state: String,
     /// Last event sequence touching this row.
     pub last_event_seq: i64,
+    /// Updated timestamp.
+    pub updated_at: i64,
+}
+
+/// Row in `checkpoint_projections`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointProjection {
+    /// Owner device fingerprint.
+    pub owner_fp: String,
+    /// Thread identifier.
+    pub thread_id: String,
+    /// Turn identifier.
+    pub turn_id: String,
+    /// Checkpoint identifier.
+    pub checkpoint_id: String,
+    /// Baseline turn identifier when captured.
+    pub baseline_turn_id: Option<String>,
+    /// Final turn identifier when finalized.
+    pub final_turn_id: Option<String>,
+    /// Lifecycle state (`captured` / `finalized`).
+    pub state: String,
+    /// Capture timestamp.
+    pub captured_at: i64,
+    /// Last event sequence touching this row.
+    pub last_event_seq: i64,
+}
+
+/// Row in `worktree_projections`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeProjection {
+    /// Owner device fingerprint.
+    pub owner_fp: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Worktree identifier.
+    pub worktree_id: String,
+    /// Git branch name.
+    pub branch: Option<String>,
+    /// Head checkpoint identifier.
+    pub head_checkpoint: Option<String>,
+    /// Lifecycle state (`active` / `closed`).
+    pub state: String,
+    /// Last event sequence touching this row.
+    pub last_event_seq: i64,
+    /// Creation timestamp.
+    pub created_at: i64,
     /// Updated timestamp.
     pub updated_at: i64,
 }
@@ -472,6 +536,164 @@ async fn apply_core_event_to_conn(
                 .bind(caps_json)
                 .bind(state)
                 .bind(ev.sequence)
+                .bind(ev.recorded_at)
+                .execute(&mut *conn)
+                .await?;
+        }
+        "checkpoint.created" | "checkpoint.finalized" => {
+            let Some(thread_id) = str_field(&ev.payload, "thread_id") else {
+                return Ok(());
+            };
+            let Some(turn_id) = str_field(&ev.payload, "turn_id") else {
+                return Ok(());
+            };
+            let Some(checkpoint_id) = str_field(&ev.payload, "checkpoint_id") else {
+                return Ok(());
+            };
+            let baseline_turn_id = str_field(&ev.payload, "baseline_turn_id");
+            let final_turn_id = str_field(&ev.payload, "final_turn_id");
+            let state = if ev.event_type == "checkpoint.finalized" {
+                "finalized"
+            } else {
+                "captured"
+            };
+            let sql = format!(
+                "INSERT INTO {} (
+                    owner_fp, thread_id, turn_id, checkpoint_id, baseline_turn_id,
+                    final_turn_id, state, captured_at, last_event_seq
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(owner_fp, thread_id, turn_id, checkpoint_id) DO UPDATE SET
+                    baseline_turn_id = COALESCE(excluded.baseline_turn_id, {t}.baseline_turn_id),
+                    final_turn_id = COALESCE(excluded.final_turn_id, {t}.final_turn_id),
+                    state = excluded.state,
+                    captured_at = excluded.captured_at,
+                    last_event_seq = excluded.last_event_seq",
+                target.checkpoints,
+                t = target.checkpoints
+            );
+            sqlx::query(&sql)
+                .bind(owner)
+                .bind(thread_id)
+                .bind(turn_id)
+                .bind(checkpoint_id)
+                .bind(baseline_turn_id)
+                .bind(final_turn_id)
+                .bind(state)
+                .bind(ev.recorded_at)
+                .bind(ev.sequence)
+                .execute(&mut *conn)
+                .await?;
+        }
+        "review.opened" | "review.updated" | "review.closed" => {
+            let Some(thread_id) = str_field(&ev.payload, "thread_id") else {
+                return Ok(());
+            };
+            let Some(turn_id) = str_field(&ev.payload, "turn_id") else {
+                return Ok(());
+            };
+            let checkpoint_id = str_field(&ev.payload, "checkpoint_id")
+                .or_else(|| str_field(&ev.payload, "review_id"))
+                .filter(|id| !id.is_empty());
+            let Some(checkpoint_id) = checkpoint_id else {
+                return Ok(());
+            };
+            let state = str_field(&ev.payload, "state").unwrap_or("open");
+            let sql = format!(
+                "INSERT INTO {} (
+                    owner_fp, thread_id, turn_id, checkpoint_id, baseline_turn_id,
+                    final_turn_id, state, captured_at, last_event_seq
+                 ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)
+                 ON CONFLICT(owner_fp, thread_id, turn_id, checkpoint_id) DO UPDATE SET
+                    state = excluded.state,
+                    captured_at = excluded.captured_at,
+                    last_event_seq = excluded.last_event_seq",
+                target.checkpoints,
+            );
+            sqlx::query(&sql)
+                .bind(owner)
+                .bind(thread_id)
+                .bind(turn_id)
+                .bind(checkpoint_id)
+                .bind(state)
+                .bind(ev.recorded_at)
+                .bind(ev.sequence)
+                .execute(&mut *conn)
+                .await?;
+        }
+        "git.ref_updated" | "git.checkout" | "git.branch_created" => {
+            let Some(project_id) = str_field(&ev.payload, "project_id") else {
+                return Ok(());
+            };
+            let Some(worktree_id) = str_field(&ev.payload, "worktree_id") else {
+                return Ok(());
+            };
+            let branch = str_field(&ev.payload, "branch");
+            let head_checkpoint = str_field(&ev.payload, "head_checkpoint");
+            let state = str_field(&ev.payload, "state").unwrap_or("active");
+            let sql = format!(
+                "INSERT INTO {} (
+                    owner_fp, project_id, worktree_id, branch, head_checkpoint,
+                    state, last_event_seq, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(owner_fp, project_id, worktree_id) DO UPDATE SET
+                    branch = COALESCE(excluded.branch, {t}.branch),
+                    head_checkpoint = COALESCE(excluded.head_checkpoint, {t}.head_checkpoint),
+                    state = excluded.state,
+                    last_event_seq = excluded.last_event_seq,
+                    updated_at = excluded.updated_at",
+                target.worktrees,
+                t = target.worktrees
+            );
+            sqlx::query(&sql)
+                .bind(owner)
+                .bind(project_id)
+                .bind(worktree_id)
+                .bind(branch)
+                .bind(head_checkpoint)
+                .bind(state)
+                .bind(ev.sequence)
+                .bind(ev.recorded_at)
+                .bind(ev.recorded_at)
+                .execute(&mut *conn)
+                .await?;
+        }
+        "worktree.opened" | "worktree.updated" | "worktree.closed" => {
+            let Some(project_id) = str_field(&ev.payload, "project_id") else {
+                return Ok(());
+            };
+            let Some(worktree_id) = str_field(&ev.payload, "worktree_id") else {
+                return Ok(());
+            };
+            let branch = str_field(&ev.payload, "branch");
+            let head_checkpoint = str_field(&ev.payload, "head_checkpoint");
+            let state = if ev.event_type == "worktree.closed" {
+                "closed"
+            } else {
+                str_field(&ev.payload, "state").unwrap_or("active")
+            };
+            let sql = format!(
+                "INSERT INTO {} (
+                    owner_fp, project_id, worktree_id, branch, head_checkpoint,
+                    state, last_event_seq, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(owner_fp, project_id, worktree_id) DO UPDATE SET
+                    branch = COALESCE(excluded.branch, {t}.branch),
+                    head_checkpoint = COALESCE(excluded.head_checkpoint, {t}.head_checkpoint),
+                    state = excluded.state,
+                    last_event_seq = excluded.last_event_seq,
+                    updated_at = excluded.updated_at",
+                target.worktrees,
+                t = target.worktrees
+            );
+            sqlx::query(&sql)
+                .bind(owner)
+                .bind(project_id)
+                .bind(worktree_id)
+                .bind(branch)
+                .bind(head_checkpoint)
+                .bind(state)
+                .bind(ev.sequence)
+                .bind(ev.recorded_at)
                 .bind(ev.recorded_at)
                 .execute(&mut *conn)
                 .await?;
@@ -824,6 +1046,30 @@ impl Store {
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY (owner_fp, provider_session_id)
                 )",
+                "CREATE TEMP TABLE _shadow_checkpoint_projections (
+                    owner_fp TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    checkpoint_id TEXT NOT NULL,
+                    baseline_turn_id TEXT,
+                    final_turn_id TEXT,
+                    state TEXT NOT NULL DEFAULT 'captured',
+                    captured_at INTEGER NOT NULL,
+                    last_event_seq INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (owner_fp, thread_id, turn_id, checkpoint_id)
+                )",
+                "CREATE TEMP TABLE _shadow_worktree_projections (
+                    owner_fp TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    worktree_id TEXT NOT NULL,
+                    branch TEXT,
+                    head_checkpoint TEXT,
+                    state TEXT NOT NULL DEFAULT 'active',
+                    last_event_seq INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (owner_fp, project_id, worktree_id)
+                )",
             ];
             for stmt in setup_shadow {
                 if let Err(err) = sqlx::query(stmt).execute(&mut *conn).await {
@@ -878,10 +1124,16 @@ impl Store {
                 "INSERT INTO turn_item_projections SELECT * FROM temp._shadow_turn_item_projections",
                 "DELETE FROM provider_session_projections",
                 "INSERT INTO provider_session_projections SELECT * FROM temp._shadow_provider_session_projections",
+                "DELETE FROM checkpoint_projections",
+                "INSERT INTO checkpoint_projections SELECT * FROM temp._shadow_checkpoint_projections",
+                "DELETE FROM worktree_projections",
+                "INSERT INTO worktree_projections SELECT * FROM temp._shadow_worktree_projections",
                 "DROP TABLE temp._shadow_thread_projections",
                 "DROP TABLE temp._shadow_turn_projections",
                 "DROP TABLE temp._shadow_turn_item_projections",
                 "DROP TABLE temp._shadow_provider_session_projections",
+                "DROP TABLE temp._shadow_checkpoint_projections",
+                "DROP TABLE temp._shadow_worktree_projections",
             ];
             for stmt in swap_stmts {
                 if let Err(err) = sqlx::query(stmt).execute(&mut *conn).await {
@@ -1119,5 +1371,207 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// List checkpoint projection rows for `owner_fp` ordered by `captured_at DESC`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Busy`].
+    pub async fn list_checkpoint_projections(
+        &self,
+        owner_fp: &str,
+    ) -> Result<Vec<CheckpointProjection>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT owner_fp, thread_id, turn_id, checkpoint_id, baseline_turn_id, \
+                final_turn_id, state, captured_at, last_event_seq \
+             FROM checkpoint_projections WHERE owner_fp = ? ORDER BY captured_at DESC, checkpoint_id ASC",
+        )
+        .bind(owner_fp)
+        .fetch_all(self.pool())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(CheckpointProjection {
+                owner_fp: row.try_get("owner_fp")?,
+                thread_id: row.try_get("thread_id")?,
+                turn_id: row.try_get("turn_id")?,
+                checkpoint_id: row.try_get("checkpoint_id")?,
+                baseline_turn_id: row.try_get("baseline_turn_id")?,
+                final_turn_id: row.try_get("final_turn_id")?,
+                state: row.try_get("state")?,
+                captured_at: row.try_get("captured_at")?,
+                last_event_seq: row.try_get("last_event_seq")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Get a single checkpoint projection row by its primary key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Busy`].
+    pub async fn get_checkpoint_projection(
+        &self,
+        owner_fp: &str,
+        thread_id: &str,
+        turn_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointProjection>, StoreError> {
+        let row = sqlx::query(
+            "SELECT owner_fp, thread_id, turn_id, checkpoint_id, baseline_turn_id, \
+                final_turn_id, state, captured_at, last_event_seq \
+             FROM checkpoint_projections \
+             WHERE owner_fp = ? AND thread_id = ? AND turn_id = ? AND checkpoint_id = ?",
+        )
+        .bind(owner_fp)
+        .bind(thread_id)
+        .bind(turn_id)
+        .bind(checkpoint_id)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(CheckpointProjection {
+            owner_fp: row.try_get("owner_fp")?,
+            thread_id: row.try_get("thread_id")?,
+            turn_id: row.try_get("turn_id")?,
+            checkpoint_id: row.try_get("checkpoint_id")?,
+            baseline_turn_id: row.try_get("baseline_turn_id")?,
+            final_turn_id: row.try_get("final_turn_id")?,
+            state: row.try_get("state")?,
+            captured_at: row.try_get("captured_at")?,
+            last_event_seq: row.try_get("last_event_seq")?,
+        }))
+    }
+
+    /// List worktree projection rows for `owner_fp` ordered by `updated_at DESC`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Busy`].
+    pub async fn list_worktree_projections(
+        &self,
+        owner_fp: &str,
+    ) -> Result<Vec<WorktreeProjection>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT owner_fp, project_id, worktree_id, branch, head_checkpoint, state, \
+                last_event_seq, created_at, updated_at \
+             FROM worktree_projections WHERE owner_fp = ? ORDER BY updated_at DESC, worktree_id ASC",
+        )
+        .bind(owner_fp)
+        .fetch_all(self.pool())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(WorktreeProjection {
+                owner_fp: row.try_get("owner_fp")?,
+                project_id: row.try_get("project_id")?,
+                worktree_id: row.try_get("worktree_id")?,
+                branch: row.try_get("branch")?,
+                head_checkpoint: row.try_get("head_checkpoint")?,
+                state: row.try_get("state")?,
+                last_event_seq: row.try_get("last_event_seq")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Get a single worktree projection row by its primary key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Busy`].
+    pub async fn get_worktree_projection(
+        &self,
+        owner_fp: &str,
+        project_id: &str,
+        worktree_id: &str,
+    ) -> Result<Option<WorktreeProjection>, StoreError> {
+        let row = sqlx::query(
+            "SELECT owner_fp, project_id, worktree_id, branch, head_checkpoint, state, \
+                last_event_seq, created_at, updated_at \
+             FROM worktree_projections \
+             WHERE owner_fp = ? AND project_id = ? AND worktree_id = ?",
+        )
+        .bind(owner_fp)
+        .bind(project_id)
+        .bind(worktree_id)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(WorktreeProjection {
+            owner_fp: row.try_get("owner_fp")?,
+            project_id: row.try_get("project_id")?,
+            worktree_id: row.try_get("worktree_id")?,
+            branch: row.try_get("branch")?,
+            head_checkpoint: row.try_get("head_checkpoint")?,
+            state: row.try_get("state")?,
+            last_event_seq: row.try_get("last_event_seq")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        }))
+    }
+
+    /// Bound `artifact_blobs` retention: delete the oldest unreferenced blobs
+    /// beyond `retain_count`, capped at [`MAX_PRUNE_BLOBS_PER_CALL`] per call so
+    /// a single invocation never removes more than the bounded batch.
+    ///
+    /// The most recent `retain_count` blobs by `created_at` are always retained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Busy`] or [`StoreError::Sqlx`].
+    pub async fn prune_unreferenced_diff_blobs(
+        &self,
+        retain_count: usize,
+    ) -> Result<PruneBlobsOutcome, StoreError> {
+        retry_on_busy(|| async {
+            let mut conn = self.pool.acquire().await?;
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+            let limit = i64::try_from(MAX_PRUNE_BLOBS_PER_CALL).unwrap_or(i64::MAX);
+            let offset = i64::try_from(retain_count).unwrap_or(i64::MAX);
+            let res = sqlx::query(
+                "DELETE FROM artifact_blobs WHERE hash IN (
+                    SELECT hash FROM artifact_blobs \
+                     ORDER BY created_at DESC, hash DESC \
+                     LIMIT ? OFFSET ?
+                )",
+            )
+            .bind(limit)
+            .bind(offset)
+            .execute(&mut *conn)
+            .await;
+
+            let pruned_count = match res {
+                Ok(r) => r.rows_affected(),
+                Err(err) => {
+                    let _rollback = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    return Err(StoreError::from(err));
+                }
+            };
+
+            let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifact_blobs")
+                .fetch_one(&mut *conn)
+                .await?;
+
+            if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                let _rollback = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(StoreError::from(err));
+            }
+
+            Ok(PruneBlobsOutcome {
+                pruned_count,
+                retained_count: remaining.try_into().unwrap_or(0),
+            })
+        })
+        .await
     }
 }
