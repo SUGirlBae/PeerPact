@@ -3,7 +3,7 @@
 // quota handoffs, and permission-aware hooks. Node.js standard library only.
 
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -554,6 +554,35 @@ export function diffWorktree(options = {}) {
   return runGit(['diff', '--no-ext-diff', base, '--', ...paths], { ...options, cwd: worktreePath });
 }
 
+export function reviewWorktree(options = {}) {
+  if (typeof options === 'string') options = { worktreePath: options };
+  object(options, 'review worktree options');
+  const cwd = safePath(options.cwd ?? process.cwd(), process.cwd(), 'repository cwd');
+  const worktreePath = boundedWorktreePath(options, cwd, true);
+  const base = gitRef(options.base ?? 'HEAD', 'review base');
+
+  const worktreeHead = runGit(['rev-parse', 'HEAD'], { ...options, cwd: worktreePath }).trim();
+  const destinationHead = runGit(['rev-parse', base], { ...options, cwd }).trim();
+
+  const committed = runGit(['diff', '--no-ext-diff', destinationHead, worktreeHead], { ...options, cwd: worktreePath });
+  const workingTree = runGit(['diff', '--no-ext-diff'], { ...options, cwd: worktreePath });
+
+  const aheadLog = runGit(['log', '--oneline', `${destinationHead}..${worktreeHead}`], { ...options, cwd: worktreePath });
+  const aheadCommits = aheadLog.trim() ? aheadLog.trim().split(/\r?\n/).filter(Boolean).length : 0;
+
+  const committedDiffSha256 = createHash('sha256').update(committed).digest('hex');
+
+  return {
+    committed,
+    working_tree: workingTree,
+    committed_diff_sha256: committedDiffSha256,
+    destination_head: destinationHead,
+    worktree_head: worktreeHead,
+    ahead_commits: aheadCommits,
+    can_integrate: aheadCommits > 0,
+  };
+}
+
 function samePath(left, right) {
   const a = path.resolve(left);
   const b = path.resolve(right);
@@ -571,6 +600,44 @@ export function integrateWorktree(options = {}) {
   if (!entry.head || !/^[0-9a-fA-F]{40,64}$/.test(entry.head)) {
     throw new Error('worktree does not have a valid commit head');
   }
+
+  if (options.expectedHeadSha !== undefined) {
+    if (typeof options.expectedHeadSha !== 'string' || !/^[0-9a-fA-F]{40,64}$/.test(options.expectedHeadSha)) {
+      throw new TypeError('expectedHeadSha must be a 40-64 character hex SHA');
+    }
+    if (entry.head !== options.expectedHeadSha) {
+      const error = new Error('worktree head has changed since review; re-review before integrating');
+      error.code = 'conflict_required';
+      throw error;
+    }
+  }
+
+  if (options.expectedDiffSha256 !== undefined) {
+    if (typeof options.expectedDiffSha256 !== 'string' || options.expectedDiffSha256.length !== 64) {
+      throw new TypeError('expectedDiffSha256 must be a 64-character hex digest');
+    }
+    const destinationHead = runGit(['rev-parse', 'HEAD'], { ...options, cwd }).trim();
+    const committed = runGit(['diff', '--no-ext-diff', destinationHead, entry.head], { ...options, cwd: worktreePath });
+    const actualSha = createHash('sha256').update(committed).digest('hex');
+    if (actualSha !== options.expectedDiffSha256) {
+      const error = new Error('committed diff has changed since review; re-review before integrating');
+      error.code = 'conflict_required';
+      throw error;
+    }
+  }
+
+  if (options.expectedDestinationHead !== undefined) {
+    if (typeof options.expectedDestinationHead !== 'string' || !/^[0-9a-fA-F]{40,64}$/.test(options.expectedDestinationHead)) {
+      throw new TypeError('expectedDestinationHead must be a 40-64 character hex SHA');
+    }
+    const destinationHead = runGit(['rev-parse', 'HEAD'], { ...options, cwd }).trim();
+    if (destinationHead !== options.expectedDestinationHead) {
+      const error = new Error('destination HEAD has changed since review; re-review before integrating');
+      error.code = 'conflict_required';
+      throw error;
+    }
+  }
+
   const status = runGit(['status', '--porcelain'], { ...options, cwd });
   if (status.trim() && options.allowDirty !== true) {
     throw new Error('destination worktree is dirty; commit or stash changes before integration');

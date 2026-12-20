@@ -110,6 +110,86 @@
             <button id="worktree-review-btn" type="button" class="primary-btn" data-vi="Xem xét và tích hợp">Review &amp; Integrate</button>
           </div>
           <div id="worktree-review-result" class="card-body"></div>
+
+          <!-- M2 Structured Review UI: Files / Checkpoints / Evidence tabs -->
+          <div id="m2-review-tabs" class="hidden" role="tablist" aria-label="M2 review sections">
+            <button type="button" role="tab" id="m2-tab-files" class="m2-tab active" data-tab="files" aria-selected="true">
+              <span>Files</span> <span id="m2-count-files" class="m2-tab-count">0</span>
+            </button>
+            <button type="button" role="tab" id="m2-tab-checkpoints" class="m2-tab" data-tab="checkpoints" aria-selected="false">
+              <span>Checkpoints</span> <span id="m2-count-checkpoints" class="m2-tab-count">0</span>
+            </button>
+            <button type="button" role="tab" id="m2-tab-evidence" class="m2-tab" data-tab="evidence" aria-selected="false">
+              <span>Evidence</span> <span id="m2-count-evidence" class="m2-tab-count">0</span>
+            </button>
+          </div>
+
+          <div id="m2-tabpanel-files" class="m2-tabpanel active" role="tabpanel" aria-labelledby="m2-tab-files">
+            <div class="m2-committed-section">
+              <h3 class="m2-section-title">Committed</h3>
+              <div id="m2-committed-files" class="m2-file-list"></div>
+            </div>
+            <div class="m2-working-tree-section">
+              <h3 class="m2-section-title">Working Tree</h3>
+              <div id="m2-working-tree-files" class="m2-file-list"></div>
+            </div>
+            <div id="m2-pagination" class="m2-pagination"></div>
+          </div>
+
+          <div id="m2-tabpanel-checkpoints" class="m2-tabpanel hidden" role="tabpanel" aria-labelledby="m2-tab-checkpoints">
+            <div id="m2-checkpoints-list" class="m2-checkpoint-list"></div>
+            <div class="m2-card-actions">
+              <button type="button" id="m2-checkpoint-capture-btn" class="ghost-btn sm">Capture Manual Checkpoint</button>
+              <button type="button" id="m2-checkpoint-restore-btn" class="ghost-btn sm">Restore to Temp</button>
+            </div>
+          </div>
+
+          <div id="m2-tabpanel-evidence" class="m2-tabpanel hidden" role="tabpanel" aria-labelledby="m2-tab-evidence">
+            <div id="m2-evidence-list" class="m2-evidence-list"></div>
+          </div>
+
+          <!-- M2 Inline Confirmation Panel -->
+          <div id="m2-confirm-panel" class="m2-confirm-panel hidden" role="dialog" aria-modal="true" aria-labelledby="m2-confirm-title">
+            <div class="m2-confirm-head">
+              <h3 id="m2-confirm-title" class="m2-confirm-title">Confirm Integration</h3>
+              <button type="button" id="m2-confirm-close" class="ghost-btn sm" aria-label="Close confirmation panel">×</button>
+            </div>
+            <div class="m2-confirm-fields">
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Branch</label>
+                <span id="m2-confirm-branch" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Base</label>
+                <span id="m2-confirm-base" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Expected Head SHA</label>
+                <span id="m2-confirm-head-sha" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Expected Diff SHA256</label>
+                <span id="m2-confirm-diff-sha" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Expected Destination Head</label>
+                <span id="m2-confirm-dest-head" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Strategy</label>
+                <span id="m2-confirm-strategy" class="m2-field-value">merge</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Dirty</label>
+                <span id="m2-confirm-dirty" class="m2-field-value">No</span>
+              </div>
+            </div>
+            <div class="m2-card-actions">
+              <button type="button" id="m2-confirm-cancel" class="ghost-btn sm">Cancel</button>
+              <button type="button" id="m2-confirm-integrate" class="primary-btn">Integrate</button>
+            </div>
+            <div id="m2-confirm-error" class="banner error hidden" role="alert"></div>
+          </div>
         </article>
         <article class="panel" id="hook-permission-card">
           <div class="card-head"><h2 class="section-title" data-vi="Hook và chế độ phân quyền">Hook &amp; Permission Mode</h2><span id="permission-status-pill" class="badge">auto</span></div>

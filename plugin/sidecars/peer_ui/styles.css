@@ -1248,3 +1248,260 @@ button:disabled {
 @media (max-height: 540px) {
   .header { position: relative; }
 }
+
+/* ---------- M2 Structured Review UI ---------- */
+
+.m2-tab {
+  position: relative;
+  border: 0;
+  background: transparent;
+  color: var(--pp-fg-muted);
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  border-bottom: 2px solid transparent;
+}
+
+.m2-tab:hover,
+.m2-tab.active {
+  color: var(--pp-fg);
+}
+
+.m2-tab.active {
+  border-bottom-color: var(--pp-primary);
+  color: var(--pp-primary);
+}
+
+.m2-tab-count {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--pp-fg-muted);
+}
+
+.m2-tabpanel {
+  display: none;
+  margin-top: 10px;
+}
+
+.m2-tabpanel.active {
+  display: block;
+}
+
+.m2-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pp-fg-2);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin: 10px 0 6px;
+}
+
+.m2-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--pp-border);
+  border-radius: 6px;
+  background: var(--pp-card);
+}
+
+.m2-file-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--pp-secondary);
+  font-size: 11px;
+}
+
+.m2-file-row:last-child { border-bottom: none; }
+.m2-file-row.working-tree { border-left: 3px solid var(--pp-warning); }
+
+.m2-file-status {
+  font-family: var(--pp-mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--pp-border);
+  background: var(--pp-fill);
+}
+
+.m2-file-status.added { color: var(--pp-success); border-color: color-mix(in srgb, var(--pp-success) 40%, transparent); }
+.m2-file-status.modified { color: var(--pp-primary); border-color: color-mix(in srgb, var(--pp-primary) 40%, transparent); }
+.m2-file-status.deleted { color: var(--pp-error); border-color: color-mix(in srgb, var(--pp-error) 40%, transparent); }
+
+.m2-file-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--pp-border);
+  background: var(--pp-fill);
+  color: var(--pp-fg-muted);
+}
+
+.m2-file-badge.binary { color: var(--pp-error); }
+.m2-file-badge.truncated { color: var(--pp-warning); }
+
+.m2-hunk {
+  font-family: var(--pp-mono);
+  font-size: 10px;
+  color: var(--pp-fg-muted);
+  margin: 2px 0 0 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.m2-hunk.old { color: var(--pp-error); }
+.m2-hunk.new { color: var(--pp-success); }
+
+.m2-pagination {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--pp-fg-muted);
+}
+
+.m2-pagination button {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.m2-pagination button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.m2-checkpoint-list,
+.m2-evidence-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.m2-checkpoint-row,
+.m2-evidence-row {
+  padding: 8px;
+  border: 1px solid var(--pp-border);
+  border-radius: 6px;
+  background: var(--pp-card);
+  font-size: 11px;
+}
+
+.m2-checkpoint-row.data,
+.m2-evidence-row.data {
+  border-left: 3px solid var(--pp-fg-faint);
+  opacity: 0.85;
+}
+
+.m2-checkpoint-meta,
+.m2-evidence-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+  color: var(--pp-fg-muted);
+}
+
+.m2-confirm-panel {
+  padding: 12px;
+  border: 1px solid var(--pp-card-border);
+  border-radius: 8px;
+  background: var(--pp-card);
+  margin-top: 10px;
+  max-width: 600px;
+}
+
+.m2-confirm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.m2-confirm-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.m2-confirm-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.m2-confirm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.m2-field-label {
+  font-size: 10px;
+  color: var(--pp-fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.m2-field-value {
+  font-family: var(--pp-mono);
+  font-size: 11px;
+  color: var(--pp-fg);
+  padding: 2px 6px;
+  border: 1px solid var(--pp-border);
+  border-radius: 4px;
+  background: var(--pp-bg);
+}
+
+.m2-confirm-panel .m2-card-actions {
+  margin-top: 0;
+}
+
+/* ---------- Worktree review cards (M2 keyboard-selectable) ---------- */
+
+.m2-worktree-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--pp-card-border);
+  border-radius: 8px;
+  background: var(--pp-card);
+  cursor: pointer;
+  outline: none;
+}
+
+.m2-worktree-card:focus-visible {
+  border-color: var(--pp-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--pp-primary) 35%, transparent);
+}
+
+.m2-worktree-card.selected {
+  border-color: var(--pp-primary);
+  background: color-mix(in srgb, var(--pp-primary) 8%, transparent);
+}
+
+.m2-worktree-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.m2-worktree-branch {
+  font-weight: 600;
+  color: var(--pp-fg);
+  overflow-wrap: anywhere;
+}
+
+.m2-worktree-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--pp-fg-muted);
+}
+
+.m2-worktree-meta .mono { font-size: 10px; }

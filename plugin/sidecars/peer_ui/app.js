@@ -3288,6 +3288,447 @@
   });
   void refreshDeck().finally(() => eventController.start());
   void refreshVersionInfo(false);
+
+  // =========================================================================
+  // M2 Structured Review UI
+  // =========================================================================
+
+  const m2 = (() => {
+    const state = {
+      worktrees: [],
+      selected: null,
+      activeTab: 'files',
+      review: null,
+      confirmOpen: false,
+    };
+
+    const els = {};
+    const cache = (id) => { els[id] = $(id); return els[id]; };
+
+    // --- el(): safe DOM builder (no HTML sink properties anywhere) -----------
+    function el(tag, props = {}, ...children) {
+      const node = document.createElement(tag);
+      if (props.id) node.id = props.id;
+      if (props.className) node.className = props.className;
+      if (props.attrs) {
+        for (const [k, v] of Object.entries(props.attrs)) {
+          if (v === null || v === undefined) continue;
+          if (k.startsWith('on') && typeof v === 'function') {
+            node.addEventListener(k.slice(2).toLowerCase(), v);
+          } else {
+            node.setAttribute(k, String(v));
+          }
+        }
+        delete props.attrs;
+      }
+      for (const [k, v] of Object.entries(props)) {
+        if (k === 'id' || k === 'className' || k === 'attrs') continue;
+        if (k === 'text') {
+          node.textContent = v;
+        } else if (k === 'html') {
+          // Forbidden: HTML sink property. Use text nodes only.
+          throw new Error('el(): html property is forbidden; use text or child nodes');
+        } else if (typeof v === 'function' && k.startsWith('on')) {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+      for (const child of children) {
+        if (child === null || child === undefined) continue;
+        if (typeof child === 'string') {
+          node.appendChild(document.createTextNode(child));
+        } else if (child instanceof Node) {
+          node.appendChild(child);
+        } else if (Array.isArray(child)) {
+          for (const c of child) {
+            if (c instanceof Node) node.appendChild(c);
+            else if (typeof c === 'string') node.appendChild(document.createTextNode(c));
+          }
+        }
+      }
+      return node;
+    }
+
+    function esc(text) {
+      return document.createTextNode(String(text ?? ''));
+    }
+
+    // --- render helpers ------------------------------------------------------
+    function badge(text, kind = '') {
+      const b = el('span', { className: `tag-pill ${kind}`, attrs: { role: 'button', 'aria-pressed': 'false' } });
+      b.textContent = text;
+      return b;
+    }
+
+    function metaRow(label, value) {
+      return el('div', { className: 'm2-worktree-meta' },
+        el('span', { className: 'm2-field-label', text: label }),
+        el('span', { className: 'mono', text: value })
+      );
+    }
+
+    // --- worktree card -------------------------------------------------------
+    function renderWorktreeCard(wt, selected) {
+      const card = el('article', {
+        className: `m2-worktree-card ${selected === wt.id ? 'selected' : ''}`,
+        attrs: {
+          'role': 'button',
+          'tabindex': '0',
+          'aria-selected': selected === wt.id ? 'true' : 'false',
+          'aria-label': `Worktree ${wt.branch || wt.path}`,
+        },
+      }, [
+        el('div', { className: 'm2-worktree-card-header' }, [
+          el('span', { className: 'm2-worktree-branch', text: wt.branch || '—' }),
+          el('span', { className: 'badge', text: wt.dirty ? 'dirty' : 'clean' }),
+        ]),
+        el('div', { className: 'm2-worktree-meta' }, [
+          el('span', { text: 'base:', className: 'm2-field-label' }),
+          el('span', { className: 'mono', text: wt.base || '—' }),
+          el('span', { text: 'head:', className: 'm2-field-label' }),
+          el('span', { className: 'mono', text: (wt.head || '').slice(0, 12) }),
+          el('span', { text: 'ahead:', className: 'm2-field-label' }),
+          el('span', { className: 'mono', text: String(wt.ahead ?? 0) }),
+          el('span', { text: 'behind:', className: 'm2-field-label' }),
+          el('span', { className: 'mono', text: String(wt.behind ?? 0) }),
+          el('span', { text: 'epoch:', className: 'm2-field-label' }),
+          el('span', { className: 'mono', text: String(wt.lease_epoch ?? '—') }),
+          el('span', { text: 'checkpoint:', className: 'm2-field-label' }),
+          el('span', { className: 'mono', text: wt.latest_checkpoint || 'none' }),
+        ]),
+      ]);
+
+      const select = () => {
+        state.selected = wt;
+        document.querySelectorAll('.m2-worktree-card').forEach((c) => {
+          c.classList.remove('selected');
+          c.setAttribute('aria-selected', 'false');
+        });
+        card.classList.add('selected');
+        card.setAttribute('aria-selected', 'true');
+        if (wt.review) {
+          renderReview(wt.review);
+          const panel = $('m2-review-tabs');
+          if (panel) panel.classList.remove('hidden');
+        }
+      };
+
+      card.addEventListener('click', select);
+      card.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          select();
+        }
+        if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          const cards = document.querySelectorAll('.m2-worktree-card');
+          const idx = Array.from(cards).indexOf(card);
+          const next = cards[(idx + 1) % cards.length];
+          if (next) next.focus();
+        }
+        if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          const cards = document.querySelectorAll('.m2-worktree-card');
+          const idx = Array.from(cards).indexOf(card);
+          const prev = cards[(idx - 1 + cards.length) % cards.length];
+          if (prev) prev.focus();
+        }
+      });
+
+      return card;
+    }
+
+    function renderWorktreeList() {
+      const container = $('worktree-list');
+      if (!container) return;
+      container.textContent = '';
+      for (const wt of state.worktrees) {
+        container.appendChild(renderWorktreeCard(wt, state.selected));
+      }
+    }
+
+    // --- review rendering (Files / Checkpoints / Evidence) ------------------
+    function renderReview(review) {
+      state.review = review;
+
+      // Files tab - separate committed vs working tree
+      const committedList = $('m2-committed-files');
+      const workingList = $('m2-working-tree-files');
+      if (committedList) {
+        committedList.textContent = '';
+        const files = review.committed_files || [];
+        for (const f of files) {
+          committedList.appendChild(renderFileRow(f, 'committed'));
+        }
+      }
+      if (workingList) {
+        workingList.textContent = '';
+        const files = review.working_tree_files || [];
+        for (const f of files) {
+          workingList.appendChild(renderFileRow(f, 'working-tree'));
+        }
+      }
+      const count = $('m2-count-files');
+      if (count) count.textContent = String((review.committed_files?.length ?? 0) + (review.working_tree_files?.length ?? 0));
+
+      // Checkpoints tab
+      const cpList = $('m2-checkpoints-list');
+      if (cpList) {
+        cpList.textContent = '';
+        const cps = review.checkpoints || [];
+        for (const cp of cps) {
+          cpList.appendChild(renderCheckpointRow(cp));
+        }
+      }
+      const cpCount = $('m2-count-checkpoints');
+      if (cpCount) cpCount.textContent = String(review.checkpoints?.length ?? 0);
+
+      // Evidence tab
+      const evList = $('m2-evidence-list');
+      if (evList) {
+        evList.textContent = '';
+        const ev = review.evidence || [];
+        for (const e of ev) {
+          evList.appendChild(renderEvidenceRow(e));
+        }
+      }
+      const evCount = $('m2-count-evidence');
+      if (evCount) evCount.textContent = String(review.evidence?.length ?? 0);
+    }
+
+    function renderFileRow(f, section) {
+      const row = el('div', {
+        className: `m2-file-row ${section === 'working-tree' ? 'working-tree' : ''}`,
+      }, [
+        el('div', [
+          el('span', { className: 'mono', text: f.path }),
+          f.hunks && f.hunks.length ? el('div', { className: 'm2-hunk', text: f.hunks.map((h) => h.text).join('\n') }) : null,
+        ]),
+        el('span', { className: `m2-file-status ${f.status || 'modified'}` }, f.status || 'modified'),
+        (f.binary ? el('span', { className: 'm2-file-badge binary', text: 'binary' }) : null),
+        (f.truncated ? el('span', { className: 'm2-file-badge truncated', text: 'truncated' }) : null),
+      ]);
+      return row;
+    }
+
+    function renderCheckpointRow(cp) {
+      const isData = cp.provenance === 'peer';
+      return el('div', {
+        className: `m2-checkpoint-row ${isData ? 'data' : ''}`,
+      }, [
+        el('div', [
+          el('strong', { text: cp.type || 'checkpoint' }),
+          el('span', { className: 'mono', text: ` · ${cp.id || '—'}` }),
+        ]),
+        el('div', { className: 'm2-checkpoint-meta' }, [
+          el('span', { text: `provenance: ${cp.provenance || '—'}` }),
+          el('span', { text: `captured: ${cp.captured_at || '—'}` }),
+          isData ? el('span', { className: 'badge', text: 'DATA (peer)' }) : null,
+        ]),
+      ]);
+    }
+
+    function renderEvidenceRow(e) {
+      const mismatch = e.verifier_fp && e.assignee_fp && e.verifier_fp !== e.assignee_fp;
+      return el('div', {
+        className: `m2-evidence-row ${mismatch ? 'data' : ''}`,
+      }, [
+        el('div', [
+          el('strong', { text: e.check_type || 'verification' }),
+          el('span', { className: 'mono', text: ` · ${e.status || '—'}` }),
+        ]),
+        el('div', { className: 'm2-evidence-meta' }, [
+          el('span', { text: `digest: ${e.digest || '—'}` }),
+          el('span', { text: `seq: #${e.seq || '—'}` }),
+          mismatch ? el('span', { className: 'badge error', text: 'verifier_fp != assignee_fp' }) : null,
+          el('span', { text: `risk: ${e.residual_risk || '—'}` }),
+        ]),
+      ]);
+    }
+
+    // --- confirmation panel --------------------------------------------------
+    function openConfirm(review) {
+      state.confirmOpen = true;
+      const panel = $('m2-confirm-panel');
+      const error = $('m2-confirm-error');
+      if (panel) panel.classList.remove('hidden');
+      if (error) error.classList.add('hidden');
+
+      const fields = {
+        'm2-confirm-branch': review.branch || '—',
+        'm2-confirm-base': review.base || '—',
+        'm2-confirm-head-sha': review.expected_head_sha || '—',
+        'm2-confirm-diff-sha': review.expected_diff_sha256 || '—',
+        'm2-confirm-dest-head': review.expected_destination_head || '—',
+        'm2-confirm-strategy': review.strategy || 'merge',
+        'm2-confirm-dirty': review.dirty ? 'Yes' : 'No',
+      };
+      for (const [id, value] of Object.entries(fields)) {
+        const el_ = $(id);
+        if (el_) el_.textContent = value;
+      }
+    }
+
+    function closeConfirm() {
+      state.confirmOpen = false;
+      const panel = $('m2-confirm-panel');
+      if (panel) panel.classList.add('hidden');
+    }
+
+    // --- API -----------------------------------------------------------------
+    async function reviewWorktree(worktreePath, workspace) {
+      try {
+        const res = await apiPost('/api/harness/integrate', {
+          action: 'review',
+          worktree_path: worktreePath,
+          workspace,
+        });
+        if (!res.ok) throw new Error(formatErrorReply(res));
+        return unwrapDeck(res.body) || {};
+      } catch (err) {
+        showToast(`Review failed: ${err.message}`);
+        throw err;
+      }
+    }
+
+    async function integrateWorktree(worktreePath, workspace, preconditions) {
+      try {
+        const res = await apiPost('/api/harness/integrate', {
+          action: 'integrate',
+          worktree_path: worktreePath,
+          workspace,
+          expected_head_sha: preconditions.expected_head_sha,
+          expected_diff_sha256: preconditions.expected_diff_sha256,
+          expected_destination_head: preconditions.expected_destination_head,
+          strategy: preconditions.strategy || 'merge',
+        });
+        if (res.status === 409) {
+          const errEl = $('m2-confirm-error');
+          if (errEl) {
+            errEl.classList.remove('hidden');
+            errEl.textContent = 'Conflict required: worktree or destination has changed. Re-review before integrating.';
+          }
+          showToast('Integration rejected: conflict_required');
+          return { ok: false, conflict_required: true };
+        }
+        if (!res.ok) throw new Error(formatErrorReply(res));
+        showToast('Worktree integrated successfully');
+        closeConfirm();
+        await refreshHarnessState();
+        return { ok: true, data: unwrapDeck(res.body) };
+      } catch (err) {
+        showToast(`Integrate failed: ${err.message}`);
+        throw err;
+      }
+    }
+
+    // --- init ----------------------------------------------------------------
+    const reviewBtn = $('worktree-review-btn');
+    if (reviewBtn) {
+      reviewBtn.addEventListener('click', async () => {
+        const branchInput = $('worktree-branch');
+        const pathInput = $('worktree-path');
+        const resultEl = $('worktree-review-result');
+        if (!pathInput || !resultEl) return;
+
+        const worktreePath = pathInput.value.trim();
+        const workspace = window.location?.pathname || '';
+        if (!worktreePath) {
+          showToast('Enter a worktree path first');
+          return;
+        }
+
+        try {
+          const review = await reviewWorktree(worktreePath, workspace);
+          state.worktrees = [{
+            id: worktreePath,
+            path: worktreePath,
+            branch: branchInput?.value || '—',
+            base: review.destination_head ? review.destination_head.slice(0, 12) : '—',
+            head: review.worktree_head ? review.worktree_head.slice(0, 12) : '—',
+            dirty: Boolean(review.working_tree && review.working_tree.trim()),
+            ahead: review.ahead_commits ?? 0,
+            behind: 0,
+            lease_epoch: '—',
+            latest_checkpoint: '—',
+            review,
+          }];
+          renderWorktreeList();
+          renderReview(review);
+          const tabs = $('m2-review-tabs');
+          if (tabs) tabs.classList.remove('hidden');
+        } catch {
+          // error already shown
+        }
+      });
+    }
+
+    // Tab switching
+    for (const tabId of ['m2-tab-files', 'm2-tab-checkpoints', 'm2-tab-evidence']) {
+      const tab = $(tabId);
+      if (tab) {
+        tab.addEventListener('click', () => {
+          const target = tab.dataset.tab;
+          state.activeTab = target;
+          document.querySelectorAll('.m2-tab').forEach((t) => {
+            t.classList.remove('active');
+            t.setAttribute('aria-selected', 'false');
+          });
+          tab.classList.add('active');
+          tab.setAttribute('aria-selected', 'true');
+          document.querySelectorAll('.m2-tabpanel').forEach((p) => {
+            p.classList.add('hidden');
+            p.classList.remove('active');
+          });
+          const panel = $(`m2-tabpanel-${target}`);
+          if (panel) {
+            panel.classList.remove('hidden');
+            panel.classList.add('active');
+          }
+        });
+        tab.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            tab.click();
+          }
+        });
+      }
+    }
+
+    // Confirm panel buttons
+    const confirmClose = $('m2-confirm-close');
+    const confirmCancel = $('m2-confirm-cancel');
+    const confirmIntegrate = $('m2-confirm-integrate');
+    if (confirmClose) confirmClose.addEventListener('click', closeConfirm);
+    if (confirmCancel) confirmCancel.addEventListener('click', closeConfirm);
+    if (confirmIntegrate) {
+      confirmIntegrate.addEventListener('click', async () => {
+        const wt = state.selected;
+        if (!wt || !wt.review) return;
+        const preconditions = {
+          expected_head_sha: wt.review.worktree_head,
+          expected_diff_sha256: wt.review.committed_diff_sha256,
+          expected_destination_head: wt.review.destination_head,
+          strategy: 'merge',
+        };
+        await integrateWorktree(wt.path, window.location?.pathname || '', preconditions);
+      });
+    }
+
+    return { renderWorktreeList, openConfirm, closeConfirm };
+  })();
+
+  // Wire worktree-create-btn to refresh M2 list after creation
+  const createBtn = $('worktree-create-btn');
+  if (createBtn) {
+    const origHandler = createBtn.onclick;
+    createBtn.addEventListener('click', async () => {
+      // Small delay to let the creation complete, then refresh
+      setTimeout(() => { void m2.renderWorktreeList(); }, 500);
+    });
+  }
+
   void refreshHarnessState();
   void refreshMeshStatus();
 })();

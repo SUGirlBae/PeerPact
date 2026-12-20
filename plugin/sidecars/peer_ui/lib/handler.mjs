@@ -715,6 +715,14 @@ export function createPeerUiHandler(options) {
             cwd: workspace,
             worktree_path: worktreePath,
             branch: data?.branch,
+            expectedHeadSha: data?.expected_head_sha ?? data?.expectedHeadSha,
+            expectedDiffSha256: data?.expected_diff_sha256 ?? data?.expectedDiffSha256,
+            expectedDestinationHead: data?.expected_destination_head ?? data?.expectedDestinationHead,
+            strategy: data?.strategy ?? 'merge',
+            message: data?.message,
+            allowDirty: data?.allow_dirty ?? data?.allowDirty === true,
+            remove: data?.remove === true,
+            forceRemove: data?.force_remove ?? data?.forceRemove === true,
           });
           return jsonReply(200, {
             ok: true,
@@ -725,7 +733,7 @@ export function createPeerUiHandler(options) {
             },
           });
         }
-        const diff = mgr.diffWorktree({
+        const review = mgr.reviewWorktree({
           cwd: workspace,
           worktree_path: worktreePath,
           base: data?.base,
@@ -733,9 +741,9 @@ export function createPeerUiHandler(options) {
         return jsonReply(200, {
           ok: true,
           data: {
-            diff,
-            summary: diff ? diff.slice(0, 4000) : 'No changes in worktree.',
-            can_integrate: Boolean(diff && diff.trim()),
+            ...review,
+            summary: (review.committed ?? '').slice(0, 4000),
+            can_integrate: review.can_integrate === true,
             fallback: true,
           },
         });
