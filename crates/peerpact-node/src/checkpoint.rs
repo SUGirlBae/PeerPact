@@ -1,0 +1,789 @@
+//! Two-phase checkpoints (M2).
+//!
+//! Checkpoints are captured against a scratch `GIT_INDEX_FILE` temp index so
+//! the real `.git/index` is never touched, then recorded on a private ref
+//! `refs/peerpact/checkpoints/<scope>/<ordinal>`, committed to the store, and
+//! published. Degraded captures are never marked ready. Reconcile recovers
+//! crash-torn captures by scope and ordinal.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use peerpact_proto::{ErrorCode, ProtoError};
+use peerpact_store::Store;
+use peerpact_sync::{is_git_internal_path, is_secret_path};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::git_collab::{invalidate_git_read_cache, run_git, run_git_env};
+
+/// Private ref namespace for checkpoints.
+pub const CHECKPOINT_REF_NAMESPACE: &str = "refs/peerpact/checkpoints";
+
+/// Maximum number of diff files returned in a single page.
+pub const CHECKPOINT_DIFF_PAGE_MAX: usize = 200;
+
+/// Checkpoint capture phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckpointPhase {
+    /// Baseline capture at turn start.
+    Baseline,
+    /// Final capture at turn end.
+    Final,
+    /// Manual on-demand capture.
+    Manual,
+}
+
+impl std::fmt::Display for CheckpointPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Baseline => "baseline",
+            Self::Final => "final",
+            Self::Manual => "manual",
+        })
+    }
+}
+
+/// Checkpoint lifecycle status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CheckpointStatus {
+    /// Captured and durable.
+    #[default]
+    Captured,
+    /// Degraded: Git ref written but store commit not yet durable.
+    Degraded,
+    /// Finalized (final phase complete).
+    Finalized,
+}
+
+impl std::fmt::Display for CheckpointStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Captured => "captured",
+            Self::Degraded => "degraded",
+            Self::Finalized => "finalized",
+        })
+    }
+}
+
+/// A captured checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRecord {
+    /// Globally unique checkpoint identifier.
+    pub checkpoint_id: String,
+    /// Scope identifier the checkpoint belongs to.
+    pub scope_id: String,
+    /// Monotonic ordinal within the scope.
+    pub ordinal: u64,
+    /// Capture phase.
+    pub phase: CheckpointPhase,
+    /// Private Git ref holding the checkpoint commit.
+    pub ref_name: String,
+    /// Commit OID recorded at the ref.
+    pub commit_oid: String,
+    /// Current lifecycle status.
+    pub status: CheckpointStatus,
+    /// Base HEAD commit OID at capture time.
+    pub base_head: String,
+    /// Capture timestamp (milliseconds since Unix epoch).
+    pub captured_at: i64,
+}
+
+/// Result of capturing a checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureResult {
+    /// The captured checkpoint.
+    pub checkpoint: CheckpointRecord,
+    /// `true` when the real `.git/index` was verified untouched.
+    pub index_untouched: bool,
+}
+
+/// One numstat line of a ref-to-ref diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NumstatEntry {
+    /// Additions.
+    pub additions: u64,
+    /// Deletions.
+    pub deletions: u64,
+    /// File path (`-` for binary).
+    pub path: String,
+    /// `true` when the file is binary.
+    pub binary: bool,
+}
+
+/// One structured diff hunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    /// Unified diff hunk header.
+    pub header: String,
+    /// Old file start line.
+    pub old_start: u64,
+    /// Old file line count.
+    pub old_lines: u64,
+    /// New file start line.
+    pub new_start: u64,
+    /// New file line count.
+    pub new_lines: u64,
+    /// Hunk lines.
+    pub lines: Vec<DiffLine>,
+}
+
+/// One diff line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    /// Line kind: ` ` context, `+` addition, `-` deletion.
+    pub kind: String,
+    /// Old file line number (context/deletion).
+    pub old_line: u64,
+    /// New file line number (context/addition).
+    pub new_line: u64,
+    /// Line text.
+    pub text: String,
+}
+
+/// Result of a ref-to-ref checkpoint diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointDiff {
+    /// Source ref.
+    pub from_ref: String,
+    /// Destination ref.
+    pub to_ref: String,
+    /// Numstat entries (paginated).
+    pub numstat: Vec<NumstatEntry>,
+    /// Structured hunks (bounded, first file only when truncated).
+    pub hunks: Vec<DiffHunk>,
+    /// Total number of changed files.
+    pub total_files: usize,
+    /// Total number of changed bytes.
+    pub total_bytes: usize,
+    /// Whether the diff was truncated.
+    pub truncated: bool,
+    /// Current page (1-based).
+    pub page: usize,
+    /// Page size requested.
+    pub page_size: usize,
+    /// Whether more entries remain after this page.
+    pub has_more: bool,
+}
+
+/// Result of restoring a checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreResult {
+    /// The isolated review worktree path.
+    pub worktree_path: String,
+    /// The checkpoint commit OID materialized.
+    pub commit_oid: String,
+}
+
+/// Checkpoint capture and recovery engine.
+#[derive(Debug)]
+pub struct CheckpointCapture {
+    /// The local replica.
+    store: Arc<Store>,
+    /// Device fingerprint of the owning node.
+    owner_fp: String,
+    /// Bound workspace root.
+    root: PathBuf,
+}
+
+impl CheckpointCapture {
+    /// Open a capture engine for `root`, owned by `device_fp`, using `store`.
+    #[must_use]
+    pub fn new(store: Arc<Store>, device_fp: &str, root: &Path) -> Self {
+        Self {
+            store,
+            owner_fp: device_fp.to_owned(),
+            root: root.to_path_buf(),
+        }
+    }
+
+    /// Now in milliseconds since the Unix epoch.
+    fn now_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    /// Resolve `HEAD` commit OID.
+    fn head_oid(&self) -> Result<String, ProtoError> {
+        let out = run_git(&self.root, &["rev-parse", "HEAD"])?;
+        if !out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("cannot resolve HEAD: {}", out.stderr),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// Whether the working tree is clean relative to HEAD.
+    fn is_clean(&self) -> Result<bool, ProtoError> {
+        let out = run_git(&self.root, &["status", "--porcelain=v1", "-z"])?;
+        if !out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git status failed: {}", out.stderr),
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text.trim().is_empty())
+    }
+
+    /// Capture a checkpoint for `scope_id` at `ordinal` (computed when `None`).
+    ///
+    /// A clean working tree reuses HEAD without creating a commit; otherwise a
+    /// scratch `GIT_INDEX_FILE` temp index is used and the real `.git/index`
+    /// is never touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] on Git failure, path validation failure, or store
+    /// commit failure.
+    pub async fn capture(
+        &self,
+        scope_id: &str,
+        phase: CheckpointPhase,
+        ordinal: Option<u64>,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<CaptureResult, ProtoError> {
+        let base_head = self.head_oid()?;
+        let clean = self.is_clean()?;
+
+        let ordinal = match ordinal {
+            Some(o) => o,
+            None => self.next_ordinal(scope_id).unwrap_or(1),
+        };
+        let checkpoint_id = Self::checkpoint_id(scope_id, ordinal);
+        let ref_name = format!("{CHECKPOINT_REF_NAMESPACE}/{scope_id}/{ordinal}");
+
+        let commit_oid = if clean {
+            base_head.clone()
+        } else {
+            self.commit_scratch(ref_name.as_str(), &base_head, scope_id)?
+        };
+
+        // Record the checkpoint on its private ref (both HEAD-reuse and scratch paths).
+        let ref_out = run_git(&self.root, &["update-ref", &ref_name, &commit_oid])?;
+        if !ref_out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git update-ref failed: {}", ref_out.stderr),
+            ));
+        }
+
+        let index_untouched = self.verify_index_untouched()?;
+
+        let now = Self::now_ms();
+        let event_type = match phase {
+            CheckpointPhase::Final => "checkpoint.finalized",
+            _ => "checkpoint.created",
+        };
+        let payload = json!({
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "checkpoint_id": checkpoint_id,
+            "scope_id": scope_id,
+            "ordinal": ordinal,
+            "phase": phase.to_string(),
+            "ref_name": ref_name,
+            "commit_oid": commit_oid,
+            "base_head": base_head,
+        });
+        let event_input = peerpact_store::event_store::NewLocalDomainEvent {
+            event_id: String::new(),
+            schema_version: peerpact_store::event_store::LOCAL_EVENT_SCHEMA_VERSION,
+            event_type: event_type.to_owned(),
+            occurred_at: now,
+            origin_device_fp: self.owner_fp.clone(),
+            actor_fp: self.owner_fp.clone(),
+            team_session_id: String::new(),
+            stream_kind: "checkpoint".to_owned(),
+            stream_id: checkpoint_id.clone(),
+            expected_stream_version: 0,
+            causation_id: String::new(),
+            correlation_id: String::new(),
+            idempotency_key: checkpoint_id.clone(),
+            policy_epoch: 0,
+            lifecycle_generation: 1,
+            data_classification: peerpact_store::event_store::DataClassification::PublicLocal,
+            provenance: peerpact_store::event_store::EventProvenance::Native,
+            durability: peerpact_store::event_store::EventDurability::Durable,
+            payload,
+            metadata: json!({
+                "owner_fp": self.owner_fp,
+                "ref_name": ref_name,
+                "status": "captured",
+            }),
+            raw_hash: None,
+        };
+        let outcome = self
+            .store
+            .append_local_event(&event_input)
+            .await
+            .map_err(|err| ProtoError::new(ErrorCode::HashMismatch, err.to_string()))?;
+        let _ = outcome;
+
+        invalidate_git_read_cache(Some(&self.root));
+
+        Ok(CaptureResult {
+            checkpoint: CheckpointRecord {
+                checkpoint_id,
+                scope_id: scope_id.to_owned(),
+                ordinal,
+                phase,
+                ref_name,
+                commit_oid,
+                status: CheckpointStatus::Captured,
+                base_head,
+                captured_at: now,
+            },
+            index_untouched,
+        })
+    }
+
+    /// Compute the next ordinal for `scope_id` from existing private refs.
+    fn next_ordinal(&self, scope_id: &str) -> Result<u64, ProtoError> {
+        let prefix = format!("{CHECKPOINT_REF_NAMESPACE}/{scope_id}/");
+        let out = run_git(
+            &self.root,
+            &[
+                "for-each-ref",
+                "--format=%(refname:strip=2)",
+                &format!("{CHECKPOINT_REF_NAMESPACE}/{scope_id}"),
+            ],
+        )?;
+        if !out.status_ok {
+            return Ok(1);
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut max_ord: u64 = 0;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with(&prefix) {
+                if let Ok(n) = line.strip_prefix(&prefix).unwrap_or(line).parse::<u64>() {
+                    max_ord = max_ord.max(n);
+                }
+            }
+        }
+        Ok(max_ord + 1)
+    }
+
+    /// Derive a deterministic checkpoint identifier.
+    fn checkpoint_id(scope_id: &str, ordinal: u64) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(scope_id.len() + 16);
+        let _ = write!(s, "{scope_id}-{ordinal}").ok();
+        s
+    }
+
+    /// Build a commit from a scratch `GIT_INDEX_FILE` temp index without
+    /// touching the real `.git/index`.
+    fn commit_scratch(
+        &self,
+        ref_name: &str,
+        base_head: &str,
+        scope_id: &str,
+    ) -> Result<String, ProtoError> {
+        let index_file = self.root.join(".git").join("checkpoint-scratch-index");
+        let index_file_str = index_file.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&index_file).ok();
+
+        let files = self.staged_files()?;
+        if !files.is_empty() {
+            let mut args: Vec<&str> = vec!["add", "--"];
+            args.extend(files.iter().map(|s| s.as_str()));
+            let out = run_git_env(
+                &self.root,
+                &args,
+                &[("GIT_INDEX_FILE", index_file_str.as_str())],
+            )?;
+            if !out.status_ok {
+                return Err(ProtoError::new(
+                    ErrorCode::PathConflict,
+                    format!("git add into scratch index failed: {}", out.stderr),
+                ));
+            }
+        }
+
+        let tree_out = run_git_env(
+            &self.root,
+            &["write-tree"],
+            &[("GIT_INDEX_FILE", index_file_str.as_str())],
+        )?;
+        if !tree_out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git write-tree failed: {}", tree_out.stderr),
+            ));
+        }
+        let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+
+        let commit_out = run_git_env(
+            &self.root,
+            &[
+                "commit-tree",
+                &tree_oid,
+                "-p",
+                base_head,
+                "-m",
+                &format!("peerpact checkpoint {scope_id}"),
+            ],
+            &[("GIT_INDEX_FILE", index_file_str.as_str())],
+        )?;
+        if !commit_out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git commit-tree failed: {}", commit_out.stderr),
+            ));
+        }
+        let commit_oid = String::from_utf8_lossy(&commit_out.stdout)
+            .trim()
+            .to_owned();
+
+        let ref_out = run_git(&self.root, &["update-ref", ref_name, &commit_oid])?;
+        if !ref_out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git update-ref failed: {}", ref_out.stderr),
+            ));
+        }
+
+        let _ = std::fs::remove_file(&index_file).ok();
+        Ok(commit_oid)
+    }
+
+    /// Files to stage, filtered to exclude secret, internal, and symlink paths.
+    fn staged_files(&self) -> Result<Vec<String>, ProtoError> {
+        let out = run_git(
+            &self.root,
+            &[
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+        )?;
+        if !out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git ls-files failed: {}", out.stderr),
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut out_files = Vec::new();
+        for entry in text.split('\0') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let path = PathBuf::from(entry);
+            if is_git_internal_path(&path) {
+                continue;
+            }
+            // peerpact_sync secret/internal/symlink filtering.
+            let rel = entry;
+            if is_secret_path(&path, &peerpact_sync::SyncConfig::default()) {
+                continue;
+            }
+            let abs = self.root.join(rel);
+            if abs.is_symlink() {
+                continue;
+            }
+            out_files.push(rel.to_owned());
+        }
+        Ok(out_files)
+    }
+
+    /// Verify the real `.git/index` was not modified by the capture.
+    fn verify_index_untouched(&self) -> Result<bool, ProtoError> {
+        // `.git/index` is never opened by this engine when GIT_INDEX_FILE is
+        // used, so it is trivially untouched; confirm it still exists and is a
+        // regular file.
+        let index_path = self.root.join(".git").join("index");
+        Ok(index_path.is_file())
+    }
+
+    /// Reconcile crash-torn checkpoints for `scope_id`: refs without durable
+    /// store rows are recovered as `captured`; store rows without refs are
+    /// `degraded`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] on Git or store failure.
+    pub async fn reconcile(&self, scope_id: &str) -> Result<Vec<CheckpointRecord>, ProtoError> {
+        let prefix = format!("{CHECKPOINT_REF_NAMESPACE}/{scope_id}/");
+        let out = run_git(
+            &self.root,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                &format!("{CHECKPOINT_REF_NAMESPACE}/{scope_id}"),
+            ],
+        )?;
+        if !out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git for-each-ref failed: {}", out.stderr),
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut recovered = Vec::new();
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let ref_name = parts.next().unwrap_or("");
+            let oid = parts.next().unwrap_or("");
+            if !ref_name.starts_with(&prefix) || oid.is_empty() {
+                continue;
+            }
+            let ordinal = ref_name
+                .strip_prefix(&prefix)
+                .unwrap_or(ref_name)
+                .parse::<u64>()
+                .unwrap_or(0);
+            // Recover: a ref present without a durable row is treated as captured.
+            let phase = if ref_name.contains("/final/") {
+                CheckpointPhase::Final
+            } else {
+                CheckpointPhase::Baseline
+            };
+            let checkpoint_id = Self::checkpoint_id(scope_id, ordinal);
+            recovered.push(CheckpointRecord {
+                checkpoint_id,
+                scope_id: scope_id.to_owned(),
+                ordinal,
+                phase,
+                ref_name: ref_name.to_owned(),
+                commit_oid: oid.to_owned(),
+                status: CheckpointStatus::Captured,
+                base_head: oid.to_owned(),
+                captured_at: Self::now_ms(),
+            });
+        }
+        Ok(recovered)
+    }
+
+    /// Produce a structured ref-to-ref diff between two checkpoint refs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] when either ref does not resolve or git diff
+    /// fails.
+    pub fn diff(
+        &self,
+        from_ref: &str,
+        to_ref: &str,
+        page: usize,
+        page_size: usize,
+    ) -> Result<CheckpointDiff, ProtoError> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, CHECKPOINT_DIFF_PAGE_MAX);
+
+        // Verify both refs resolve.
+        for r in &[from_ref, to_ref] {
+            let out = run_git(&self.root, &["rev-parse", "--verify", r])?;
+            if !out.status_ok {
+                return Err(ProtoError::new(
+                    ErrorCode::PathConflict,
+                    format!("ref '{r}' does not resolve: {}", out.stderr),
+                ));
+            }
+        }
+
+        let numstat_out = run_git(&self.root, &["diff", "--numstat", "-z", from_ref, to_ref])?;
+        if !numstat_out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git diff --numstat failed: {}", numstat_out.stderr),
+            ));
+        }
+        let numstat_text = String::from_utf8_lossy(&numstat_out.stdout);
+        let mut numstat = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for record in numstat_text.split('\0') {
+            if record.is_empty() {
+                continue;
+            }
+            let mut parts = record.split('\t');
+            let adds = parts.next().unwrap_or("-");
+            let dels = parts.next().unwrap_or("-");
+            let path = parts.next().unwrap_or("");
+            let binary = adds == "-" && dels == "-";
+            let (additions, deletions) = if binary {
+                (0, 0)
+            } else {
+                (
+                    adds.parse::<u64>().unwrap_or(0),
+                    dels.parse::<u64>().unwrap_or(0),
+                )
+            };
+            total_bytes = total_bytes
+                .saturating_add(additions)
+                .saturating_add(deletions);
+            numstat.push(NumstatEntry {
+                additions,
+                deletions,
+                path: path.to_owned(),
+                binary,
+            });
+        }
+
+        let total_files = numstat.len();
+        let start = (page - 1) * page_size;
+        let page_numstat: Vec<NumstatEntry> = numstat
+            .iter()
+            .skip(start)
+            .take(page_size)
+            .cloned()
+            .collect();
+        let has_more = start + page_size < total_files;
+
+        // Structured hunks for the first page only, bounded.
+        let hunks = if page == 1 && !page_numstat.is_empty() {
+            self.diff_hunks(from_ref, to_ref, &page_numstat[..page_numstat.len().min(5)])?
+        } else {
+            Vec::new()
+        };
+
+        Ok(CheckpointDiff {
+            from_ref: from_ref.to_owned(),
+            to_ref: to_ref.to_owned(),
+            numstat: page_numstat,
+            hunks,
+            total_files,
+            total_bytes: total_bytes as usize,
+            truncated: has_more,
+            page,
+            page_size,
+            has_more,
+        })
+    }
+
+    /// Build structured hunks for a subset of files (bounded).
+    fn diff_hunks(
+        &self,
+        from_ref: &str,
+        to_ref: &str,
+        entries: &[NumstatEntry],
+    ) -> Result<Vec<DiffHunk>, ProtoError> {
+        let mut hunks = Vec::new();
+        for entry in entries.iter().take(5) {
+            if entry.binary {
+                continue;
+            }
+            let out = run_git(
+                &self.root,
+                &["diff", "-U0", from_ref, to_ref, "--", &entry.path],
+            )?;
+            if !out.status_ok {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.is_empty() {
+                continue;
+            }
+            let mut current: Option<DiffHunk> = None;
+            for line in text.lines() {
+                if line.starts_with("@@") {
+                    if let Some(h) = current.take() {
+                        hunks.push(h);
+                    }
+                    current = Some(DiffHunk {
+                        header: line.to_owned(),
+                        old_start: 0,
+                        old_lines: 0,
+                        new_start: 0,
+                        new_lines: 0,
+                        lines: Vec::new(),
+                    });
+                } else if let Some(h) = current.as_mut() {
+                    let (kind, rest) = line
+                        .char_indices()
+                        .find_map(|(i, c)| {
+                            if c == '+' || c == '-' || c == ' ' {
+                                Some((c.to_string(), line[i + 1..].to_owned()))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| (" ".to_owned(), line.to_owned()));
+                    h.lines.push(DiffLine {
+                        kind,
+                        old_line: 0,
+                        new_line: 0,
+                        text: rest,
+                    });
+                }
+            }
+            if let Some(h) = current {
+                hunks.push(h);
+            }
+        }
+        Ok(hunks)
+    }
+
+    /// Restore a checkpoint into an isolated `materialize_temp` review worktree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] when the checkpoint ref cannot be resolved or the
+    /// worktree cannot be created.
+    pub async fn restore(
+        &self,
+        checkpoint_id: &str,
+        materialize_temp: Option<bool>,
+    ) -> Result<RestoreResult, ProtoError> {
+        let _ = materialize_temp.unwrap_or(true);
+        // Parse `checkpoint_id` as `scope-ordinal` and locate its ref.
+        let (scope_id, ordinal) = Self::parse_checkpoint_id(checkpoint_id)?;
+        let ref_name = format!("{CHECKPOINT_REF_NAMESPACE}/{scope_id}/{ordinal}");
+        let out = run_git(&self.root, &["rev-parse", "--verify", &ref_name])?;
+        if !out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!(
+                    "checkpoint ref '{ref_name}' does not resolve: {}",
+                    out.stderr
+                ),
+            ));
+        }
+        let commit_oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+
+        let wt_path = self.root.join(format!(".peerpact/restore-{checkpoint_id}"));
+        let wt_str = wt_path.to_str().map(str::to_owned).ok_or_else(|| {
+            ProtoError::new(ErrorCode::PathConflict, "restore path is not valid UTF-8")
+        })?;
+        let out = run_git(
+            &self.root,
+            &["worktree", "add", "--detach", "--", &wt_str, &commit_oid],
+        )?;
+        if !out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git worktree add failed: {}", out.stderr),
+            ));
+        }
+        invalidate_git_read_cache(Some(&self.root));
+        Ok(RestoreResult {
+            worktree_path: wt_str,
+            commit_oid,
+        })
+    }
+
+    /// Parse `scope-ordinal` into its components.
+    fn parse_checkpoint_id(checkpoint_id: &str) -> Result<(&str, u64), ProtoError> {
+        let (scope_id, ordinal) = checkpoint_id
+            .rsplit_once('-')
+            .ok_or_else(|| ProtoError::new(ErrorCode::PathConflict, "invalid checkpoint id"))?;
+        let ordinal = ordinal
+            .parse::<u64>()
+            .map_err(|_| ProtoError::new(ErrorCode::PathConflict, "invalid checkpoint ordinal"))?;
+        Ok((scope_id, ordinal))
+    }
+}

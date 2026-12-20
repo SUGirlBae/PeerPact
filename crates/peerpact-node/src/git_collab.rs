@@ -30,6 +30,10 @@ use peerpact_sync::{
     SyncConfig,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use blake3;
+use hex;
 
 use crate::peer::frame::PeerFrame;
 use crate::tools::Node;
@@ -56,10 +60,13 @@ const REV_FORBIDDEN_CHARS: [char; 15] = [
 
 /// Captured output from a `git` subprocess.
 #[derive(Debug, Clone)]
-struct GitOutput {
-    status_ok: bool,
-    stdout: Vec<u8>,
-    stderr: String,
+pub(crate) struct GitOutput {
+    /// Whether the subprocess exited successfully.
+    pub(crate) status_ok: bool,
+    /// Captured stdout bytes.
+    pub(crate) stdout: Vec<u8>,
+    /// Captured stderr text.
+    pub(crate) stderr: String,
 }
 
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -841,13 +848,30 @@ fn git_process_error(message: impl Into<String>) -> ProtoError {
 }
 
 /// Run `git` non-interactively in `dir` with explicit arguments (`shell = false`).
-fn run_git(dir: &Path, args: &[&str]) -> Result<GitOutput, ProtoError> {
+pub(crate) fn run_git(dir: &Path, args: &[&str]) -> Result<GitOutput, ProtoError> {
     run_git_bounded(
         dir,
         args,
         GIT_COMMAND_TIMEOUT,
         GIT_STDOUT_CAP,
         GIT_STDERR_CAP,
+        &[],
+    )
+}
+
+/// Run `git` with additional environment variables (e.g. a scratch `GIT_INDEX_FILE`).
+pub(crate) fn run_git_env(
+    dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<GitOutput, ProtoError> {
+    run_git_bounded(
+        dir,
+        args,
+        GIT_COMMAND_TIMEOUT,
+        GIT_STDOUT_CAP,
+        GIT_STDERR_CAP,
+        extra_env,
     )
 }
 
@@ -857,6 +881,7 @@ fn run_git_bounded(
     timeout: Duration,
     stdout_cap: usize,
     stderr_cap: usize,
+    extra_env: &[(&str, &str)],
 ) -> Result<GitOutput, ProtoError> {
     let mut cmd = no_window_command("git");
     cmd.current_dir(dir)
@@ -868,6 +893,9 @@ fn run_git_bounded(
         .env("GCM_INTERACTIVE", "never")
         .arg("-c")
         .arg("credential.helper=");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
     for arg in args {
         cmd.arg(arg);
     }
@@ -1101,7 +1129,7 @@ pub fn validate_branch_name(name: &str) -> Result<(), ProtoError> {
 }
 
 /// Validate a Git revision expression (`base_ref`, `head_ref`, `start_point`).
-fn validate_rev_expr(rev: &str) -> Result<(), ProtoError> {
+pub(crate) fn validate_rev_expr(rev: &str) -> Result<(), ProtoError> {
     if rev.is_empty() {
         return Err(ProtoError::new(
             ErrorCode::PathConflict,
@@ -3464,6 +3492,893 @@ pub fn git_harness_review_or_integrate(
     })
 }
 
+/// Structured review proposal for integrating an isolated worktree (M2).
+///
+/// The `committed` side reflects the worktree's committed delta against the
+/// destination `HEAD`; `working_tree` reflects uncommitted worktree changes and
+/// is strictly separated. `can_integrate` is true only when the destination is
+/// clean, the worktree is clean, and there is at least one commit ahead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewProposal {
+    /// Action executed (`"review"`).
+    pub action: String,
+    /// Workspace-relative worktree path.
+    pub worktree_path: String,
+    /// Attached branch name, if any.
+    pub branch: Option<String>,
+    /// Worktree `HEAD` commit OID, if any.
+    pub head: Option<String>,
+    /// Whether the worktree is clean and eligible for integration.
+    pub can_integrate: bool,
+    /// Whether integration into the workspace branch was completed.
+    pub integrated: bool,
+    /// Bounded unified diff against workspace `HEAD`.
+    pub diff: String,
+    /// Short human-readable summary.
+    pub summary: String,
+    /// Status or outcome message for UI display.
+    pub message: String,
+    /// Unique review identifier.
+    pub review_id: String,
+    /// Base reference the worktree was created from.
+    pub base_ref: String,
+    /// Base HEAD commit OID at provision time.
+    pub base_head: String,
+    /// Destination workspace HEAD commit OID.
+    pub destination_head: String,
+    /// Whether the destination workspace has uncommitted changes.
+    pub destination_dirty: bool,
+    /// Worktree `HEAD` commit OID.
+    pub worktree_head: String,
+    /// Whether the worktree has uncommitted changes.
+    pub worktree_dirty: bool,
+    /// Number of commits the worktree is ahead of the destination.
+    pub ahead_commits: usize,
+    /// Number of commits the worktree is behind the destination.
+    pub behind_commits: usize,
+    /// BLAKE3 digest of the committed diff.
+    pub committed_diff_sha256: String,
+    /// Committed (ahead) side of the review, strictly separated from working_tree.
+    pub committed: CommittedDiff,
+    /// Working-tree (uncommitted) side of the review, strictly separated from committed.
+    pub working_tree: WorkingTreeDiff,
+    /// Checkpoints associated with the review.
+    pub checkpoints: Vec<CheckpointSummary>,
+    /// Integrity evidence (R8: `verifier_fp != assignee_fp`).
+    pub evidence: Evidence,
+}
+
+/// The committed (ahead) side of a review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedDiff {
+    /// Number of commits ahead of the destination.
+    pub ahead_commits: usize,
+    /// BLAKE3 digest of the committed diff.
+    pub diff_sha256: String,
+    /// Total number of changed files.
+    pub total_files: usize,
+    /// Total number of changed bytes.
+    pub total_bytes: usize,
+    /// Whether the diff was truncated.
+    pub truncated: bool,
+    /// Current page (1-based).
+    pub page: usize,
+    /// Page size requested.
+    pub page_size: usize,
+    /// Whether more entries remain after this page.
+    pub has_more: bool,
+    /// Changed files with status and hunks.
+    pub files: Vec<CommittedFile>,
+}
+
+/// One committed file entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedFile {
+    /// File path.
+    pub path: String,
+    /// Change status (`A`, `M`, `D`, `R`, `C`, `??`).
+    pub status: String,
+    /// Additions.
+    pub additions: u64,
+    /// Deletions.
+    pub deletions: u64,
+    /// Whether the file is binary.
+    pub binary: bool,
+    /// Whether the file entry was truncated.
+    pub truncated: bool,
+    /// Structured diff hunks for this file.
+    pub hunks: Vec<ReviewHunk>,
+}
+
+/// One structured diff hunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewHunk {
+    /// Unified diff hunk header.
+    pub header: String,
+    /// Old file start line.
+    pub old_start: u64,
+    /// Old file line count.
+    pub old_lines: u64,
+    /// New file start line.
+    pub new_start: u64,
+    /// New file line count.
+    pub new_lines: u64,
+    /// Hunk lines.
+    pub lines: Vec<ReviewLine>,
+}
+
+/// One diff line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewLine {
+    /// Line kind: ` ` context, `+` addition, `-` deletion.
+    pub kind: String,
+    /// Old file line number.
+    pub old_line: u64,
+    /// New file line number.
+    pub new_line: u64,
+    /// Line text.
+    pub text: String,
+}
+
+/// The working-tree (uncommitted) side of a review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingTreeDiff {
+    /// Number of uncommitted changes ahead (0 for a clean worktree).
+    pub ahead_commits: usize,
+    /// BLAKE3 digest of the working-tree diff.
+    pub diff_sha256: String,
+    /// Total number of changed files.
+    pub total_files: usize,
+    /// Total number of changed bytes.
+    pub total_bytes: usize,
+    /// Whether the diff was truncated.
+    pub truncated: bool,
+    /// Current page (1-based).
+    pub page: usize,
+    /// Page size requested.
+    pub page_size: usize,
+    /// Whether more entries remain after this page.
+    pub has_more: bool,
+    /// Changed files.
+    pub files: Vec<WorkingTreeFile>,
+}
+
+/// One working-tree file entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingTreeFile {
+    /// File path.
+    pub path: String,
+    /// Change status.
+    pub status: String,
+    /// Additions.
+    pub additions: u64,
+    /// Deletions.
+    pub deletions: u64,
+    /// Whether the file is binary.
+    pub binary: bool,
+    /// Whether the file entry was truncated.
+    pub truncated: bool,
+}
+
+/// One checkpoint summary referenced by a review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointSummary {
+    /// Checkpoint identifier.
+    pub checkpoint_id: String,
+    /// Scope identifier.
+    pub scope_id: String,
+    /// Monotonic ordinal within the scope.
+    pub ordinal: u64,
+    /// Capture phase.
+    pub phase: String,
+    /// Lifecycle status.
+    pub status: String,
+    /// Private ref holding the checkpoint commit.
+    pub ref_name: String,
+}
+
+/// Integrity evidence for a review (R8: `verifier_fp != assignee_fp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    /// Verifier device fingerprint.
+    pub verifier_fp: String,
+    /// Assignee device fingerprint.
+    pub assignee_fp: String,
+    /// Whether verification was satisfied.
+    pub verified: bool,
+}
+
+/// Error returned when integrate preconditions fail validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrateError {
+    /// Protocol error code (`PathConflict`).
+    pub code: ErrorCode,
+    /// Structured conflict details returned to the caller.
+    pub conflict: serde_json::Value,
+}
+
+impl From<ProtoError> for IntegrateError {
+    fn from(err: ProtoError) -> Self {
+        Self {
+            code: err.code,
+            conflict: json!({
+                "error": err.detail,
+                "zero_mutation": true,
+            }),
+        }
+    }
+}
+
+/// Compute a structured review proposal for a registered worktree.
+///
+/// # Errors
+///
+/// Returns [`ProtoError`] on path/branch validation failure, unregistered
+/// worktree, or Git command failure.
+pub fn git_harness_review_proposal(
+    root: &Path,
+    rel_path: &str,
+    branch: Option<&str>,
+    assignee_fp: &str,
+    verifier_fp: &str,
+) -> Result<ReviewProposal, ProtoError> {
+    invalidate_git_read_cache(Some(root));
+    ensure_git_repo(root)?;
+    let (norm_rel, abs_path) = validate_harness_worktree_path(root, rel_path)?;
+    let clean_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => {
+            validate_branch_name(b)?;
+            Some(b)
+        }
+        None => None,
+    };
+    let abs_canon = abs_path.canonicalize().unwrap_or_else(|_| abs_path.clone());
+    let worktrees = git_harness_list_worktrees(root)?;
+    let entry = worktrees
+        .into_iter()
+        .find(|wt| {
+            let p = PathBuf::from(&wt.abs_path);
+            p.canonicalize().unwrap_or(p) == abs_canon || wt.path == norm_rel
+        })
+        .ok_or_else(|| {
+            ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("path '{norm_rel}' is not a registered git worktree"),
+            )
+        })?;
+    if let Some(expected_branch) = clean_branch {
+        if entry.branch.as_deref() != Some(expected_branch) {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "registered worktree branch does not match requested branch",
+            ));
+        }
+    }
+    let worktree_head = entry
+        .head
+        .clone()
+        .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            ProtoError::new(
+                ErrorCode::PathConflict,
+                "worktree does not have a valid commit head",
+            )
+        })?;
+
+    let dest_status = run_git(root, &["status", "--porcelain=v1", "-uall", "-z"])?;
+    if !dest_status.status_ok {
+        return Err(git_process_error(format!(
+            "destination git status failed: {}",
+            dest_status.stderr
+        )));
+    }
+    let dest_dirty = porcelain_v1_dirty(&dest_status.stdout, Some(&norm_rel))?;
+
+    let wt_status = run_git(&abs_path, &["status", "--porcelain=v1", "-uall", "-z"])?;
+    if !wt_status.status_ok {
+        return Err(git_process_error(format!(
+            "isolated worktree git status failed: {}",
+            wt_status.stderr
+        )));
+    }
+    let wt_dirty = porcelain_v1_dirty(&wt_status.stdout, None)?;
+
+    let destination_head = {
+        let out = run_git(root, &["rev-parse", "HEAD"])?;
+        if !out.status_ok {
+            return Err(git_process_error(format!(
+                "destination rev-parse HEAD failed: {}",
+                out.stderr
+            )));
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    let ahead_range = format!("HEAD..{worktree_head}");
+    let ahead_out = run_git(root, &["rev-list", "--count", &ahead_range])?;
+    let ahead_commits = if !ahead_out.status_ok {
+        0
+    } else {
+        std::str::from_utf8(&ahead_out.stdout)
+            .map(|s| s.trim().parse::<usize>().unwrap_or(0))
+            .unwrap_or(0)
+    };
+    let behind_range = format!("{worktree_head}..HEAD");
+    let behind_out = run_git(root, &["rev-list", "--count", &behind_range])?;
+    let behind_commits = if !behind_out.status_ok {
+        0
+    } else {
+        std::str::from_utf8(&behind_out.stdout)
+            .map(|s| s.trim().parse::<usize>().unwrap_or(0))
+            .unwrap_or(0)
+    };
+
+    let diff_out = run_git(root, &["diff", "--no-ext-diff", "HEAD", &worktree_head])?;
+    let committed_diff = if !diff_out.status_ok {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&diff_out.stdout).to_string()
+    };
+    let (committed_diff, _committed_truncated) =
+        truncate_utf8(&committed_diff, DEFAULT_DIFF_MAX_BYTES);
+    let committed_diff_sha256 = hex::encode(blake3::hash(committed_diff.as_bytes()).as_bytes());
+
+    let base_ref = entry
+        .branch
+        .as_deref()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "HEAD".to_owned());
+    let base_head = destination_head.clone();
+
+    let mut committed = build_committed_files(root, &worktree_head, &destination_head)?;
+    committed.ahead_commits = ahead_commits;
+    committed.diff_sha256 = committed_diff_sha256.clone();
+    let working_tree = build_working_tree_diff(&abs_path)?;
+
+    let can_integrate = !dest_dirty && !wt_dirty && ahead_commits > 0;
+    let summary = if can_integrate {
+        format!("{ahead_commits} commit(s) ahead; ready to integrate")
+    } else {
+        let mut notes = Vec::new();
+        notes.push(format!("{ahead_commits} commit(s) ahead of HEAD"));
+        if wt_dirty {
+            notes.push("worktree has uncommitted changes".to_owned());
+        }
+        if dest_dirty {
+            notes.push("destination workspace has uncommitted changes".to_owned());
+        }
+        if ahead_commits == 0 {
+            notes.push("no commits ahead of HEAD".to_owned());
+        }
+        notes.join(" · ")
+    };
+
+    let review_id = {
+        let hash = blake3::hash(format!("{norm_rel}{worktree_head}").as_bytes());
+        hex::encode(&hash.as_bytes()[..12])
+    };
+
+    let message = if committed_diff.is_empty() {
+        summary.clone()
+    } else {
+        format!("{summary}\n\n{committed_diff}")
+    };
+
+    Ok(ReviewProposal {
+        action: "review".to_owned(),
+        worktree_path: norm_rel,
+        branch: entry.branch,
+        head: Some(worktree_head.clone()),
+        can_integrate,
+        integrated: false,
+        diff: committed_diff.clone(),
+        summary: summary.clone(),
+        message,
+        review_id,
+        base_ref,
+        base_head,
+        destination_head,
+        destination_dirty: dest_dirty,
+        worktree_head,
+        worktree_dirty: wt_dirty,
+        ahead_commits,
+        behind_commits,
+        committed_diff_sha256,
+        committed,
+        working_tree,
+        checkpoints: Vec::new(),
+        evidence: Evidence {
+            verifier_fp: verifier_fp.to_owned(),
+            assignee_fp: assignee_fp.to_owned(),
+            verified: verifier_fp != assignee_fp && !verifier_fp.is_empty(),
+        },
+    })
+}
+
+/// Build the structured committed side of a review from `git diff --numstat`.
+fn build_committed_files(
+    root: &Path,
+    worktree_head: &str,
+    destination_head: &str,
+) -> Result<CommittedDiff, ProtoError> {
+    let range = format!("{destination_head}..{worktree_head}");
+    let ns_out = run_git(root, &["diff", "--numstat", "-z", &range])?;
+    if !ns_out.status_ok {
+        return Err(git_process_error(format!(
+            "git diff --numstat {range} failed: {}",
+            ns_out.stderr
+        )));
+    }
+    let ns_text = String::from_utf8_lossy(&ns_out.stdout);
+
+    let status_out = run_git(root, &["diff", "--name-status", "-z", &range])?;
+    if !status_out.status_ok {
+        return Err(git_process_error(format!(
+            "git diff --name-status {range} failed: {}",
+            status_out.stderr
+        )));
+    }
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    let mut status_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for record in status_text.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.splitn(2, '\t');
+        let status = parts.next().unwrap_or("").to_owned();
+        let path = parts.next().unwrap_or("").to_owned();
+        if !path.is_empty() {
+            status_map.insert(path, status);
+        }
+    }
+
+    const MAX_FILES: usize = 50;
+    const MAX_BYTES: usize = 64 * 1024;
+    let mut files = Vec::new();
+    let mut total_files: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut truncated = false;
+    for record in ns_text.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        if total_files >= MAX_FILES {
+            truncated = true;
+            break;
+        }
+        let mut parts = record.split('\t');
+        let adds = parts.next().unwrap_or("-");
+        let dels = parts.next().unwrap_or("-");
+        let path = parts.next().unwrap_or("");
+        if path.is_empty() {
+            continue;
+        }
+        let binary = adds == "-" && dels == "-";
+        let (additions, deletions) = if binary {
+            (0, 0)
+        } else {
+            (
+                adds.parse::<u64>().unwrap_or(0),
+                dels.parse::<u64>().unwrap_or(0),
+            )
+        };
+        total_bytes = total_bytes
+            .saturating_add(additions as usize)
+            .saturating_add(deletions as usize);
+        if total_bytes > MAX_BYTES {
+            truncated = true;
+            break;
+        }
+        let status = status_map
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| "M".to_owned());
+        let hunks = build_committed_hunks(root, &range, path)?;
+        total_files += 1;
+        files.push(CommittedFile {
+            path: path.to_owned(),
+            status,
+            additions,
+            deletions,
+            binary,
+            truncated: false,
+            hunks,
+        });
+    }
+    Ok(CommittedDiff {
+        ahead_commits: 0,
+        diff_sha256: String::new(),
+        total_files,
+        total_bytes,
+        truncated,
+        page: 1,
+        page_size: MAX_FILES,
+        has_more: truncated || files.len() >= MAX_FILES,
+        files,
+    })
+}
+
+/// Build structured hunks for one committed file (bounded).
+fn build_committed_hunks(
+    root: &Path,
+    range: &str,
+    path: &str,
+) -> Result<Vec<ReviewHunk>, ProtoError> {
+    let out = run_git(root, &["diff", "-U0", range, "--", path])?;
+    if !out.status_ok {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut hunks = Vec::new();
+    let mut current: Option<ReviewHunk> = None;
+    for line in text.lines() {
+        if line.starts_with("@@") {
+            if let Some(h) = current.take() {
+                hunks.push(h);
+            }
+            // Parse `@@ -old_start,old_lines +new_start,new_lines @@`.
+            let header = line.to_owned();
+            let (old_start, old_lines, new_start, new_lines) = parse_hunk_header(&header);
+            current = Some(ReviewHunk {
+                header,
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                lines: Vec::new(),
+            });
+        } else if let Some(h) = current.as_mut() {
+            let (kind, rest) = parse_diff_line(line);
+            h.lines.push(ReviewLine {
+                kind,
+                old_line: 0,
+                new_line: 0,
+                text: rest,
+            });
+        }
+    }
+    if let Some(h) = current {
+        hunks.push(h);
+    }
+    Ok(hunks)
+}
+
+/// Parse a unified diff hunk header.
+fn parse_hunk_header(header: &str) -> (u64, u64, u64, u64) {
+    let mut old_start = 0u64;
+    let mut old_lines = 0u64;
+    let mut new_start = 0u64;
+    let mut new_lines = 0u64;
+    if let Some(rest) = header.strip_prefix("@@ ") {
+        let parts: Vec<&str> = rest.split(' ').collect();
+        for part in parts {
+            if let Some(rest) = part.strip_prefix('-') {
+                let nums: Vec<&str> = rest.split(',').collect();
+                old_start = nums
+                    .first()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                old_lines = nums.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+            } else if let Some(rest) = part.strip_prefix('+') {
+                let nums: Vec<&str> = rest.split(',').collect();
+                new_start = nums
+                    .first()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                new_lines = nums.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+            }
+        }
+    }
+    (old_start, old_lines, new_start, new_lines)
+}
+
+/// Parse a unified diff line.
+fn parse_diff_line(line: &str) -> (String, String) {
+    let kind = line
+        .chars()
+        .next()
+        .map_or(" ".to_owned(), |c| c.to_string());
+    let rest = line.get(1..).unwrap_or("").to_owned();
+    (kind, rest)
+}
+
+/// Build the working-tree (uncommitted) side of a review.
+fn build_working_tree_diff(abs_path: &Path) -> Result<WorkingTreeDiff, ProtoError> {
+    let out = run_git(abs_path, &["diff", "--numstat", "-z"])?;
+    if !out.status_ok {
+        return Err(git_process_error(format!(
+            "working tree git diff --numstat failed: {}",
+            out.stderr
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut files = Vec::new();
+    let mut total_files: usize = 0;
+    let mut total_bytes: usize = 0;
+    for record in text.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.split('\t');
+        let adds = parts.next().unwrap_or("-");
+        let dels = parts.next().unwrap_or("-");
+        let path = parts.next().unwrap_or("");
+        if path.is_empty() {
+            continue;
+        }
+        let binary = adds == "-" && dels == "-";
+        let (additions, deletions) = if binary {
+            (0, 0)
+        } else {
+            (
+                adds.parse::<u64>().unwrap_or(0),
+                dels.parse::<u64>().unwrap_or(0),
+            )
+        };
+        total_bytes = total_bytes
+            .saturating_add(additions as usize)
+            .saturating_add(deletions as usize);
+        total_files += 1;
+        files.push(WorkingTreeFile {
+            path: path.to_owned(),
+            status: "M".to_owned(),
+            additions,
+            deletions,
+            binary,
+            truncated: false,
+        });
+    }
+    let diff_sha256 = hex::encode(blake3::hash(text.as_bytes()).as_bytes());
+    Ok(WorkingTreeDiff {
+        ahead_commits: 0,
+        diff_sha256,
+        total_files,
+        total_bytes,
+        truncated: false,
+        page: 1,
+        page_size: files.len().max(1),
+        has_more: false,
+        files,
+    })
+}
+
+/// Validate integrate preconditions right before `git merge`, then merge.
+///
+/// Returns an [`IntegrateError`] (mapped to HTTP `409` by the server) when any
+/// precondition is stale or dirty, with **zero Git mutation**.
+/// # Errors
+///
+/// Returns [`IntegrateError`] when any precondition is stale or dirty, or
+/// when Git fails, with `zero_mutation` set appropriately.
+pub fn git_harness_integrate_validated(
+    root: &Path,
+    rel_path: &str,
+    expected_head_sha: &str,
+    expected_diff_sha256: &str,
+    expected_destination_head: &str,
+    strategy: Option<&str>,
+) -> Result<GitHarnessIntegrateResult, IntegrateError> {
+    ensure_git_repo(root)?;
+    let (norm_rel, abs_path) = match validate_harness_worktree_path(root, rel_path) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(IntegrateError {
+                code: err.code,
+                conflict: json!({
+                    "error": err.detail,
+                    "zero_mutation": true,
+                }),
+            })
+        }
+    };
+    let abs_canon = abs_path.canonicalize().unwrap_or_else(|_| abs_path.clone());
+    let worktrees = match git_harness_list_worktrees(root) {
+        Ok(w) => w,
+        Err(err) => {
+            return Err(IntegrateError {
+                code: err.code,
+                conflict: json!({
+                    "error": err.detail,
+                    "zero_mutation": true,
+                }),
+            })
+        }
+    };
+    let entry = worktrees
+        .into_iter()
+        .find(|wt| {
+            let p = PathBuf::from(&wt.abs_path);
+            p.canonicalize().unwrap_or(p) == abs_canon || wt.path == norm_rel
+        })
+        .ok_or_else(|| IntegrateError {
+            code: ErrorCode::PathConflict,
+            conflict: json!({
+                "error": format!("path '{norm_rel}' is not a registered git worktree"),
+                "zero_mutation": true,
+            }),
+        })?;
+    let worktree_head = entry
+        .head
+        .clone()
+        .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| IntegrateError {
+            code: ErrorCode::PathConflict,
+            conflict: json!({
+                "error": "worktree does not have a valid commit head",
+                "zero_mutation": true,
+            }),
+        })?;
+
+    let destination_head = {
+        let out = match run_git(root, &["rev-parse", "HEAD"]) {
+            Ok(o) => o,
+            Err(err) => {
+                return Err(IntegrateError {
+                    code: err.code,
+                    conflict: json!({
+                        "error": err.detail,
+                        "zero_mutation": true,
+                    }),
+                })
+            }
+        };
+        if !out.status_ok {
+            return Err(IntegrateError {
+                code: ErrorCode::PathConflict,
+                conflict: json!({
+                    "error": "destination rev-parse HEAD failed",
+                    "zero_mutation": true,
+                }),
+            });
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // Compute current diff digest for staleness comparison.
+    let _range = format!("HEAD..{worktree_head}");
+    let diff_out = match run_git(root, &["diff", "--no-ext-diff", "HEAD", &worktree_head]) {
+        Ok(o) => o,
+        Err(err) => {
+            return Err(IntegrateError {
+                code: err.code,
+                conflict: json!({
+                    "error": err.detail,
+                    "zero_mutation": true,
+                }),
+            })
+        }
+    };
+    let current_diff = if !diff_out.status_ok {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&diff_out.stdout).to_string()
+    };
+    let current_diff_sha256 = hex::encode(blake3::hash(current_diff.as_bytes()).as_bytes());
+
+    let mut conflict = serde_json::Map::new();
+    conflict.insert("zero_mutation".to_owned(), json!(true));
+    conflict.insert("worktree_path".to_owned(), json!(norm_rel));
+    conflict.insert("expected_head_sha".to_owned(), json!(expected_head_sha));
+    conflict.insert("actual_head_sha".to_owned(), json!(worktree_head));
+    conflict.insert(
+        "expected_diff_sha256".to_owned(),
+        json!(expected_diff_sha256),
+    );
+    conflict.insert("actual_diff_sha256".to_owned(), json!(current_diff_sha256));
+    conflict.insert(
+        "expected_destination_head".to_owned(),
+        json!(expected_destination_head),
+    );
+    conflict.insert(
+        "actual_destination_head".to_owned(),
+        json!(destination_head),
+    );
+
+    let mut stale = false;
+    if !expected_head_sha.is_empty() && expected_head_sha != worktree_head {
+        conflict.insert("head_stale".to_owned(), json!(true));
+        stale = true;
+    }
+    if !expected_diff_sha256.is_empty() && expected_diff_sha256 != current_diff_sha256 {
+        conflict.insert("diff_stale".to_owned(), json!(true));
+        stale = true;
+    }
+    if !expected_destination_head.is_empty() && expected_destination_head != destination_head {
+        conflict.insert("destination_stale".to_owned(), json!(true));
+        stale = true;
+    }
+
+    // Dirty check (no git mutation yet).
+    let dest_status = match run_git(root, &["status", "--porcelain=v1", "-uall", "-z"]) {
+        Ok(o) => o,
+        Err(err) => {
+            return Err(IntegrateError {
+                code: err.code,
+                conflict: json!({
+                    "error": err.detail,
+                    "zero_mutation": true,
+                }),
+            })
+        }
+    };
+    let dest_dirty = if dest_status.status_ok {
+        porcelain_v1_dirty(&dest_status.stdout, Some(&norm_rel)).unwrap_or(false)
+    } else {
+        true
+    };
+    if dest_dirty {
+        conflict.insert("destination_dirty".to_owned(), json!(true));
+        stale = true;
+    }
+
+    if stale {
+        return Err(IntegrateError {
+            code: ErrorCode::PathConflict,
+            conflict: serde_json::Value::Object(conflict),
+        });
+    }
+
+    let strat = strategy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("merge");
+    if strat != "merge" && strat != "ff-only" {
+        return Err(IntegrateError {
+            code: ErrorCode::ConsentRequired,
+            conflict: json!({
+                "error": "strategy must be 'merge' or 'ff-only'",
+                "zero_mutation": true,
+            }),
+        });
+    }
+    let merge_flag = if strat == "ff-only" {
+        "--ff-only"
+    } else {
+        "--no-ff"
+    };
+    let merge_res = run_git(
+        root,
+        &["merge", merge_flag, "--no-edit", "--", &worktree_head],
+    );
+    let merge_out = match merge_res {
+        Ok(o) => o,
+        Err(err) => {
+            return Err(IntegrateError {
+                code: err.code,
+                conflict: json!({
+                    "error": err.detail,
+                    "zero_mutation": false,
+                }),
+            })
+        }
+    };
+    if !merge_out.status_ok {
+        return Err(IntegrateError {
+            code: ErrorCode::PathConflict,
+            conflict: json!({
+                "error": format!("git merge failed: {}", merge_out.stderr),
+                "zero_mutation": false,
+            }),
+        });
+    }
+    invalidate_git_read_cache(Some(root));
+    let short_head = &worktree_head[..worktree_head.len().min(8)];
+    let branch_label = entry.branch.as_deref().unwrap_or(short_head);
+    let message = format!("Integrated {branch_label} ({short_head}) via {strat}");
+    Ok(GitHarnessIntegrateResult {
+        action: "integrate".to_owned(),
+        worktree_path: norm_rel,
+        branch: entry.branch,
+        head: Some(worktree_head),
+        can_integrate: true,
+        integrated: true,
+        diff: current_diff,
+        summary: message.clone(),
+        message,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
@@ -3696,6 +4611,7 @@ mod tests {
             GIT_COMMAND_TIMEOUT,
             4,
             1024,
+            &[],
         )
         .expect_err("oversized stdout must terminate git");
         assert!(error.to_string().contains("truncated=true"));
