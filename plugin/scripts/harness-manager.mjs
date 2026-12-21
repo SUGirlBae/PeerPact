@@ -8,6 +8,157 @@ import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// ---- Pure-JS BLAKE3 (zero npm deps), consistent with crates/peerpact-node (blake3 crate).
+// Field names keep the historical `committed_diff_sha256`/`diff_sha256` spelling, but the
+// digest is BLAKE3 (32 bytes, 64 hex chars) to match the Rust side. ----
+const BLAKE3_IV = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+const MSG_PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const CHUNK_LEN = 1024;
+const BLOCK_LEN = 64;
+const FLAG_CHUNK_START = 0x01;
+const FLAG_CHUNK_END = 0x02;
+const FLAG_PARENT = 0x04;
+const FLAG_ROOT = 0x08;
+
+function rotl32(x, n) { return ((x << n) | (x >>> (32 - n))) >>> 0; }
+function rotr32(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
+function load32LE(buf, offset) {
+  return (buf[offset] | (buf[offset + 1] << 8) | (buf[offset + 2] << 16) | (buf[offset + 3] << 24)) >>> 0;
+}
+function store32LE(buf, offset, v) {
+  buf[offset] = v & 0xff;
+  buf[offset + 1] = (v >>> 8) & 0xff;
+  buf[offset + 2] = (v >>> 16) & 0xff;
+  buf[offset + 3] = (v >>> 24) & 0xff;
+}
+function G(v, a, b, c, d, x, y) {
+  v[a] = (v[a] + v[b] + x) >>> 0;
+  v[d] = rotr32(v[d] ^ v[a], 16);
+  v[c] = (v[c] + v[d]) >>> 0;
+  v[b] = rotr32(v[b] ^ v[c], 12);
+  v[a] = (v[a] + v[b] + y) >>> 0;
+  v[d] = rotr32(v[d] ^ v[a], 8);
+  v[c] = (v[c] + v[d]) >>> 0;
+  v[b] = rotr32(v[b] ^ v[c], 7);
+}
+function compressBlock(cv, blockWords, counter, blockLen, flags) {
+  const v = new Uint32Array(16);
+  for (let i = 0; i < 8; i++) v[i] = cv[i];
+  for (let i = 0; i < 4; i++) v[i + 8] = BLAKE3_IV[i];
+  v[12] = counter & 0xffffffff;
+  v[13] = ((counter / 0x100000000) | 0) >>> 0;
+  v[14] = blockLen;
+  v[15] = flags;
+  const m = new Uint32Array(16);
+  for (let i = 0; i < 16; i++) m[i] = blockWords[i];
+  for (let round = 0; round < 7; round++) {
+    G(v, 0, 4, 8, 12, m[0], m[1]);
+    G(v, 1, 5, 9, 13, m[2], m[3]);
+    G(v, 2, 6, 10, 14, m[4], m[5]);
+    G(v, 3, 7, 11, 15, m[6], m[7]);
+    G(v, 0, 5, 10, 15, m[8], m[9]);
+    G(v, 1, 6, 11, 12, m[10], m[11]);
+    G(v, 2, 7, 8, 13, m[12], m[13]);
+    G(v, 3, 4, 9, 14, m[14], m[15]);
+    if (round < 6) {
+      const tmp = new Uint32Array(16);
+      for (let i = 0; i < 16; i++) tmp[i] = m[MSG_PERMUTATION[i]];
+      m.set(tmp);
+    }
+  }
+  const out = new Uint32Array(8);
+  for (let i = 0; i < 8; i++) out[i] = (v[i] ^ v[i + 8]) >>> 0;
+  return out;
+}
+function chunkCV(bytes, counter, isLastChunk) {
+  const n = bytes.length;
+  const nBlocks = Math.max(1, Math.ceil(n / BLOCK_LEN));
+  let cv = new Uint32Array(BLAKE3_IV);
+  for (let bi = 0; bi < nBlocks; bi++) {
+    const start = bi * BLOCK_LEN;
+    const end = Math.min(start + BLOCK_LEN, n);
+    const blockWords = new Uint32Array(16);
+    for (let i = 0; i < 16; i++) {
+      const byteOff = start + i * 4;
+      let w = 0;
+      for (let b = 0; b < 4 && byteOff + b < n; b++) w |= bytes[byteOff + b] << (8 * b);
+      blockWords[i] = w >>> 0;
+    }
+    let bflags = 0;
+    if (bi === 0) bflags |= FLAG_CHUNK_START;
+    if (bi === nBlocks - 1) bflags |= FLAG_CHUNK_END;
+    if (isLastChunk && bi === nBlocks - 1) bflags |= FLAG_ROOT;
+    cv = compressBlock(cv, blockWords, counter, end - start, bflags);
+  }
+  return cv;
+}
+function parentCV(left, right, isRoot) {
+  const blockWords = new Uint32Array(16);
+  for (let i = 0; i < 8; i++) blockWords[i] = left[i];
+  for (let i = 0; i < 8; i++) blockWords[i + 8] = right[i];
+  return compressBlock(new Uint32Array(BLAKE3_IV), blockWords, 0, 64, FLAG_PARENT | (isRoot ? FLAG_ROOT : 0));
+}
+function hexDigest(u32) {
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 8; i++) store32LE(out, i * 4, u32[i]);
+  let s = '';
+  for (let i = 0; i < 32; i++) s += out[i].toString(16).padStart(2, '0');
+  return s;
+}
+function encodeUtf8(value) {
+  if (typeof value === 'string') {
+    return new TextEncoder().encode(value);
+  }
+  if (value instanceof Uint8Array) return value;
+  return new Uint8Array(0);
+}
+
+/**
+ * BLAKE3 256-bit digest as lowercase hex (64 chars). Matches the Rust
+ * `blake3::hash(...)` used for `committed_diff_sha256` / `diff_sha256`.
+ */
+export function blake3Hex(value) {
+  const bytes = encodeUtf8(value);
+  const n = bytes.length;
+  const numChunks = Math.max(1, Math.ceil(n / CHUNK_LEN));
+  let rootCv;
+  if (numChunks === 1) {
+    const cv = chunkCV(bytes, 0, true);
+    return hexDigest(cv);
+  }
+  const stack = [];
+  for (let ci = 0; ci < numChunks; ci++) {
+    const start = ci * CHUNK_LEN;
+    const end = Math.min(start + CHUNK_LEN, n);
+    let newCv = chunkCV(bytes.subarray(start, end), ci, false);
+    if (ci < numChunks - 1) {
+      let totalChunks = ci + 1;
+      while ((totalChunks & 1) === 0) {
+        newCv = parentCV(stack.pop(), newCv, false);
+        totalChunks = Math.floor(totalChunks / 2);
+      }
+      stack.push(newCv);
+    } else {
+      while (stack.length > 1) {
+        newCv = parentCV(stack.pop(), newCv, false);
+      }
+      rootCv = parentCV(stack.pop(), newCv, true);
+    }
+  }
+  let hex = '';
+  for (let i = 0; i < 8; i++) {
+    const w = rootCv[i];
+    hex += (w & 0xff).toString(16).padStart(2, '0')
+      + ((w >>> 8) & 0xff).toString(16).padStart(2, '0')
+      + ((w >>> 16) & 0xff).toString(16).padStart(2, '0')
+      + ((w >>> 24) & 0xff).toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
 export const HARNESS_STATE_VERSION = 1;
 export const DEFAULT_QUOTA_URL = 'http://127.0.0.1:24180/api/v1/overview';
 export const DEFAULT_QUOTA_TIMEOUT_MS = 800;
@@ -554,6 +705,59 @@ export function diffWorktree(options = {}) {
   return runGit(['diff', '--no-ext-diff', base, '--', ...paths], { ...options, cwd: worktreePath });
 }
 
+const DIFF_MAX_BYTES = 256 * 1024;
+
+function truncateUtf8Bytes(value, maxBytes) {
+  const buf = encodeUtf8(value);
+  if (buf.length <= maxBytes) return value;
+  let cut = maxBytes;
+  while (cut > 0 && (buf[cut] & 0xc0) === 0x80) cut -= 1;
+  return new TextDecoder().decode(buf.subarray(0, cut));
+}
+
+function parseNumstat(output) {
+  const files = [];
+  const text = String(output ?? '');
+  for (const record of text.split('\0')) {
+    if (!record) continue;
+    const parts = record.split('\t');
+    const adds = parts[0] ?? '-';
+    const dels = parts[1] ?? '-';
+    const path = parts[2] ?? '';
+    if (!path) continue;
+    const binary = adds === '-' && dels === '-';
+    files.push({
+      path,
+      status: binary ? 'B' : 'M',
+      additions: binary ? 0 : Number(adds) || 0,
+      deletions: binary ? 0 : Number(dels) || 0,
+      binary,
+    });
+  }
+  return files;
+}
+
+function buildDiffFiles(diffText) {
+  const files = [];
+  let current = null;
+  for (const line of String(diffText ?? '').split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      if (current) files.push(current);
+      const m = line.match(/diff --git\s+(?:a\/)?(.+?)\s+(?:b\/)?(.+?)\s*$/);
+      current = { path: (m && m[2]) || 'unknown', status: 'M', additions: 0, deletions: 0, binary: false, hunks: [] };
+    } else if (line.startsWith('@@') && current) {
+      current.hunks.push({ header: line, text: line, old_start: 0, old_lines: 0, new_start: 0, new_lines: 0, lines: [] });
+    } else if (current && current.hunks.length && current.hunks[current.hunks.length - 1]) {
+      const last = current.hunks[current.hunks.length - 1];
+      last.text += '\n' + line;
+      const kind = line.startsWith('+') ? 'addition' : line.startsWith('-') ? 'deletion' : 'context';
+      last.lines.push({ kind, text: line.slice(1), old_line: 0, new_line: 0 });
+    }
+  }
+  if (current) files.push(current);
+  return files;
+}
+
 export function reviewWorktree(options = {}) {
   if (typeof options === 'string') options = { worktreePath: options };
   object(options, 'review worktree options');
@@ -564,22 +768,90 @@ export function reviewWorktree(options = {}) {
   const worktreeHead = runGit(['rev-parse', 'HEAD'], { ...options, cwd: worktreePath }).trim();
   const destinationHead = runGit(['rev-parse', base], { ...options, cwd }).trim();
 
-  const committed = runGit(['diff', '--no-ext-diff', destinationHead, worktreeHead], { ...options, cwd: worktreePath });
-  const workingTree = runGit(['diff', '--no-ext-diff'], { ...options, cwd: worktreePath });
+  const committedRaw = runGit(['diff', '--no-ext-diff', destinationHead, worktreeHead], { ...options, cwd: worktreePath });
+  const workingTreeRaw = runGit(['diff', '--no-ext-diff'], { ...options, cwd: worktreePath });
+
+  const committed = truncateUtf8Bytes(committedRaw, DIFF_MAX_BYTES);
+  const workingTree = truncateUtf8Bytes(workingTreeRaw, DIFF_MAX_BYTES);
+
+  const committedDiffSha256 = blake3Hex(committedRaw);
 
   const aheadLog = runGit(['log', '--oneline', `${destinationHead}..${worktreeHead}`], { ...options, cwd: worktreePath });
   const aheadCommits = aheadLog.trim() ? aheadLog.trim().split(/\r?\n/).filter(Boolean).length : 0;
+  const behindLog = runGit(['log', '--oneline', `${worktreeHead}..${destinationHead}`], { ...options, cwd: worktreePath });
+  const behindCommits = behindLog.trim() ? behindLog.trim().split(/\r?\n/).filter(Boolean).length : 0;
 
-  const committedDiffSha256 = createHash('sha256').update(committed).digest('hex');
+  const wtDirty = workingTree.trim().length > 0;
+  let destDirty = false;
+  try {
+    const status = runGit(['status', '--porcelain=v1', '-z'], { ...options, cwd });
+    const worktreeRel = path.relative(cwd, worktreePath);
+    const relSep = worktreeRel ? `${worktreeRel}${path.sep}` : '';
+    const worktreesDir = `${'.worktrees'}${path.sep}`;
+    for (const record of status.split('\0')) {
+      if (!record) continue;
+      const filePath = record.length > 3 ? record.slice(3) : '';
+      if (
+        filePath === worktreeRel
+        || filePath.startsWith(relSep)
+        || filePath === '.worktrees'
+        || filePath.startsWith(worktreesDir)
+      ) {
+        continue;
+      }
+      destDirty = true;
+      break;
+    }
+  } catch { destDirty = true; }
+
+  const canIntegrate = !destDirty && !wtDirty && aheadCommits > 0;
+
+  let branch = null;
+  try {
+    branch = runGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], { ...options, cwd: worktreePath }).trim() || null;
+  } catch { branch = null; }
+
+  const committedFiles = buildDiffFiles(committed);
+  const workingTreeFiles = buildDiffFiles(workingTree);
+
+  const reviewId = blake3Hex(`${worktreePath}${worktreeHead}`).slice(0, 12);
 
   return {
-    committed,
-    working_tree: workingTree,
-    committed_diff_sha256: committedDiffSha256,
-    destination_head: destinationHead,
+    action: 'review',
+    worktree_path: worktreePath,
+    worktree_id: worktreePath,
+    branch,
+    base,
+    head: worktreeHead,
     worktree_head: worktreeHead,
+    destination_head: destinationHead,
+    base_head: destinationHead,
+    committed_diff_sha256: committedDiffSha256,
+    committed: committed,
+    working_tree: workingTree,
+    diff: committed,
+    summary: canIntegrate ? `${aheadCommits} commit(s) ahead; ready to integrate` : (aheadCommits === 0 ? 'no commits ahead of HEAD' : 'not ready to integrate'),
+    message: committed ? `${canIntegrate ? 'ready' : 'not ready'}\n\n${committed}` : (canIntegrate ? `${aheadCommits} commit(s) ahead; ready to integrate` : 'no commits ahead of HEAD'),
+    can_integrate: canIntegrate,
+    integrated: false,
     ahead_commits: aheadCommits,
-    can_integrate: aheadCommits > 0,
+    behind_commits: behindCommits,
+    dirty: wtDirty,
+    destination_dirty: destDirty,
+    worktree_dirty: wtDirty,
+    strategy: 'merge',
+    review_id: reviewId,
+    lease_epoch: null,
+    committed_files: committedFiles,
+    working_tree_files: workingTreeFiles,
+    checkpoints: [],
+    evidence: { verifier_fp: 'peerpact-verifier', assignee_fp: '', verified: false },
+    page: 1,
+    page_size: committedFiles.length,
+    has_more: false,
+    total_files: committedFiles.length,
+    total_bytes: committed.length,
+    truncated: committedRaw.length !== committed.length,
   };
 }
 
@@ -618,7 +890,7 @@ export function integrateWorktree(options = {}) {
     }
     const destinationHead = runGit(['rev-parse', 'HEAD'], { ...options, cwd }).trim();
     const committed = runGit(['diff', '--no-ext-diff', destinationHead, entry.head], { ...options, cwd: worktreePath });
-    const actualSha = createHash('sha256').update(committed).digest('hex');
+    const actualSha = blake3Hex(committed);
     if (actualSha !== options.expectedDiffSha256) {
       const error = new Error('committed diff has changed since review; re-review before integrating');
       error.code = 'conflict_required';
@@ -656,7 +928,7 @@ export function integrateWorktree(options = {}) {
     runGit(removeArgs, { ...options, cwd });
     removed = true;
   }
-  return { integrated: true, worktreePath, branch: entry.branch, commit: entry.head, strategy, output, removed };
+  return { integrated: true, worktreePath, worktree_id: worktreePath, branch: entry.branch, commit: entry.head, lease_epoch: options.lease_epoch ?? null, strategy, output, removed };
 }
 
 function capsuleTarget(options) {

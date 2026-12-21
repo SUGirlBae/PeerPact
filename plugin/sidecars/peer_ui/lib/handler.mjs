@@ -703,7 +703,7 @@ export function createPeerUiHandler(options) {
       }
     }
 
-    if (upperMethod === 'POST' && pathname === '/api/harness/integrate') {
+    if (upperMethod === 'POST' && (pathname === '/api/harness/integrate' || pathname === '/api/harness/integrate/action')) {
       if (!workspace) {
         return jsonReply(400, { ok: false, error: 'workspace_not_bound', message: 'A bound workspace directory is required to review or integrate a worktree' });
       }
@@ -748,6 +748,9 @@ export function createPeerUiHandler(options) {
           },
         });
       } catch (error) {
+        if (error?.code === 'conflict_required') {
+          return jsonReply(409, { ok: false, error: 'conflict_required', message: error.message });
+        }
         return jsonReply(400, { ok: false, error: 'worktree_integrate_failed', message: error?.message || 'Worktree action failed' });
       }
     }

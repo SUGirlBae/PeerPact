@@ -2799,7 +2799,7 @@ async fn harness_state_handler(
             )
             .await
             {
-                Ok(r) => r,
+                Ok(r) => r.with_ui_events(Arc::new(state.node.ui_events.clone())),
                 Err(err) => {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -3464,7 +3464,7 @@ async fn harness_worktree_action_handler(
     )
     .await
     {
-        Ok(r) => r,
+        Ok(r) => r.with_ui_events(Arc::new(state.node.ui_events.clone())),
         Err(err) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3736,17 +3736,44 @@ async fn harness_integrate_action_handler(
                 return (status, Json(mcp::err(err.code, err.detail))).into_response();
             }
         };
+        let abs_wt = crate::git_collab::validate_harness_worktree_path(&root, rel_path)
+            .map(|(_, p)| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| {
+                root.join(&proposal.worktree_path)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let wt_id = LeaseRegistry::worktree_id_for(&abs_wt);
+        let lease_epoch = match LeaseRegistry::new(
+            Arc::new(state.node.store.clone()),
+            device_fp,
+            &root,
+            DEFAULT_LEASE_TTL_SECONDS,
+        )
+        .await
+        {
+            Ok(reg) => reg
+                .get_lease(&wt_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|l| l.lease_epoch),
+            Err(_) => None,
+        };
         let mut value = serde_json::to_value(&proposal).unwrap_or_else(|_| json!({}));
         if let Some(obj) = value.as_object_mut() {
             obj.insert("project_id".to_owned(), json!(project_id));
             obj.insert("base_ref".to_owned(), json!(proposal.base_ref));
             obj.insert("base_head".to_owned(), json!(proposal.base_head));
+            obj.insert("worktree_id".to_owned(), json!(wt_id));
+            obj.insert("lease_epoch".to_owned(), json!(lease_epoch));
         }
         _ = _device_fp;
         return (StatusCode::OK, Json(mcp::ok(value))).into_response();
     }
 
     // `integrate`: validate preconditions right before git merge.
+    let mut lease_epoch: u64 = 0;
     if let Some(worktree_id) = req.worktree_id.as_deref() {
         let registry = match LeaseRegistry::new(
             Arc::new(state.node.store.clone()),
@@ -3756,7 +3783,7 @@ async fn harness_integrate_action_handler(
         )
         .await
         {
-            Ok(r) => r,
+            Ok(r) => r.with_ui_events(Arc::new(state.node.ui_events.clone())),
             Err(err) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3813,6 +3840,7 @@ async fn harness_integrate_action_handler(
                     .into_response();
             }
         }
+        lease_epoch = lease.lease_epoch;
     }
 
     let result = git_harness_integrate_validated(
@@ -3821,8 +3849,12 @@ async fn harness_integrate_action_handler(
         req.expected_head_sha.as_deref().unwrap_or(""),
         req.expected_diff_sha256.as_deref().unwrap_or(""),
         req.expected_destination_head.as_deref().unwrap_or(""),
+        req.review_id.as_deref().unwrap_or(""),
+        lease_epoch,
+        &state.node.store,
         req.strategy.as_deref(),
-    );
+    )
+    .await;
     match result {
         Ok(outcome) => {
             let mut value = serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}));
@@ -4198,6 +4230,18 @@ struct HarnessSagaCommitBody {
     lease_epoch: Option<u64>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    /// Commit SHA produced by the commit side effect.
+    #[serde(default)]
+    commit_sha: Option<String>,
+    /// Source ref being integrated.
+    #[serde(default)]
+    source_ref: Option<String>,
+    /// Hook digest recorded at commit time.
+    #[serde(default)]
+    hook_digest: Option<String>,
+    /// Request IDs associated with the side effects.
+    #[serde(default)]
+    request_ids: Vec<String>,
 }
 
 /// Saga state machine (in-process, persisted lightly in local_device KV).
@@ -4211,10 +4255,24 @@ pub struct SagaStatus {
     pub branch: Option<String>,
     /// Head commit OID.
     pub head: Option<String>,
+    /// Commit SHA produced by the commit side effect.
+    pub commit_sha: Option<String>,
+    /// Source ref being integrated.
+    pub source_ref: Option<String>,
     /// Whether push was confirmed.
     pub push_confirmed: bool,
+    /// Remote ref pushed to.
+    pub remote_ref: Option<String>,
+    /// Remote commit SHA pushed.
+    pub remote_sha: Option<String>,
     /// Whether a PR was opened.
     pub pr_opened: bool,
+    /// PR identity (number/URL) when a PR was opened.
+    pub pr_identity: Option<String>,
+    /// Request IDs associated with the side effects.
+    pub request_ids: Vec<String>,
+    /// Hook digest recorded at commit time.
+    pub hook_digest: Option<String>,
     /// Terminal outcome when failed/compensated.
     pub outcome: Option<String>,
 }
@@ -4248,15 +4306,20 @@ async fn harness_saga_commit_handler(
         );
         format!("saga-{prefix}")
     });
-    let _index_digest = req.index_digest;
-    let _diff_hash = req.diff_hash;
     let status = SagaStatus {
         saga_id: saga_id.clone(),
         state: "Prepared".to_owned(),
         branch: req.branch,
         head: req.head,
+        commit_sha: req.commit_sha,
+        source_ref: req.source_ref,
         push_confirmed: false,
+        remote_ref: None,
+        remote_sha: None,
         pr_opened: false,
+        pr_identity: None,
+        request_ids: req.request_ids,
+        hook_digest: req.hook_digest,
         outcome: None,
     };
     let key = format!("saga.status.{saga_id}");
@@ -4300,6 +4363,27 @@ struct HarnessSagaAdvanceBody {
     saga_id: String,
     #[serde(default)]
     to: Option<String>,
+    /// Commit SHA produced by the commit side effect.
+    #[serde(default)]
+    commit_sha: Option<String>,
+    /// Source ref being integrated.
+    #[serde(default)]
+    source_ref: Option<String>,
+    /// Remote ref pushed to.
+    #[serde(default)]
+    remote_ref: Option<String>,
+    /// Remote commit SHA pushed.
+    #[serde(default)]
+    remote_sha: Option<String>,
+    /// PR identity when a PR was opened.
+    #[serde(default)]
+    pr_identity: Option<String>,
+    /// Request IDs associated with the side effects.
+    #[serde(default)]
+    request_ids: Vec<String>,
+    /// Hook digest recorded at commit time.
+    #[serde(default)]
+    hook_digest: Option<String>,
 }
 
 async fn harness_saga_advance_handler(
@@ -4326,8 +4410,15 @@ async fn harness_saga_advance_handler(
             state: "Prepared".to_owned(),
             branch: None,
             head: None,
+            commit_sha: None,
+            source_ref: None,
             push_confirmed: false,
+            remote_ref: None,
+            remote_sha: None,
             pr_opened: false,
+            pr_identity: None,
+            request_ids: Vec::new(),
+            hook_digest: None,
             outcome: None,
         }),
         _ => SagaStatus {
@@ -4335,8 +4426,15 @@ async fn harness_saga_advance_handler(
             state: "Prepared".to_owned(),
             branch: None,
             head: None,
+            commit_sha: None,
+            source_ref: None,
             push_confirmed: false,
+            remote_ref: None,
+            remote_sha: None,
             pr_opened: false,
+            pr_identity: None,
+            request_ids: Vec::new(),
+            hook_digest: None,
             outcome: None,
         },
     };
@@ -4353,9 +4451,20 @@ async fn harness_saga_advance_handler(
     };
     if target == "push" {
         status.push_confirmed = true;
+        status.remote_ref = req.remote_ref.clone();
+        status.remote_sha = req.remote_sha.clone();
     }
     if target == "pr" {
         status.pr_opened = true;
+        status.pr_identity = req.pr_identity.clone();
+    }
+    if target == "commit" {
+        status.commit_sha = req.commit_sha.clone();
+        status.source_ref = req.source_ref.clone();
+        status.hook_digest = req.hook_digest.clone();
+    }
+    if !req.request_ids.is_empty() {
+        status.request_ids = req.request_ids.clone();
     }
     let value = serde_json::to_string(&status).unwrap_or_default();
     if let Err(err) = state.node.store.set_local(&key, &value).await {

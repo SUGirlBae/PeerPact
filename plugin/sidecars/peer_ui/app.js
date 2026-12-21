@@ -3455,22 +3455,22 @@
       // Files tab - separate committed vs working tree
       const committedList = $('m2-committed-files');
       const workingList = $('m2-working-tree-files');
+      const committedFiles = review.committed_files ?? review.committed?.files ?? [];
+      const workingFiles = review.working_tree_files ?? review.working_tree?.files ?? [];
       if (committedList) {
         committedList.textContent = '';
-        const files = review.committed_files || [];
-        for (const f of files) {
+        for (const f of committedFiles) {
           committedList.appendChild(renderFileRow(f, 'committed'));
         }
       }
       if (workingList) {
         workingList.textContent = '';
-        const files = review.working_tree_files || [];
-        for (const f of files) {
+        for (const f of workingFiles) {
           workingList.appendChild(renderFileRow(f, 'working-tree'));
         }
       }
       const count = $('m2-count-files');
-      if (count) count.textContent = String((review.committed_files?.length ?? 0) + (review.working_tree_files?.length ?? 0));
+      if (count) count.textContent = String(committedFiles.length + workingFiles.length);
 
       // Checkpoints tab
       const cpList = $('m2-checkpoints-list');
@@ -3486,15 +3486,19 @@
 
       // Evidence tab
       const evList = $('m2-evidence-list');
+      const ev = Array.isArray(review.evidence)
+        ? review.evidence
+        : review.evidence && typeof review.evidence === 'object'
+          ? [review.evidence]
+          : [];
       if (evList) {
         evList.textContent = '';
-        const ev = review.evidence || [];
         for (const e of ev) {
           evList.appendChild(renderEvidenceRow(e));
         }
       }
       const evCount = $('m2-count-evidence');
-      if (evCount) evCount.textContent = String(review.evidence?.length ?? 0);
+      if (evCount) evCount.textContent = String(ev.length);
     }
 
     function renderFileRow(f, section) {
@@ -3503,7 +3507,14 @@
       }, [
         el('div', [
           el('span', { className: 'mono', text: f.path }),
-          f.hunks && f.hunks.length ? el('div', { className: 'm2-hunk', text: f.hunks.map((h) => h.text).join('\n') }) : null,
+          f.hunks && f.hunks.length
+            ? el('div', {
+                className: 'm2-hunk',
+                text: f.hunks
+                  .map((h) => h.text || [h.header, ...(h.lines || []).map((l) => `${l.kind || ''}${l.text || ''}`)].filter(Boolean).join('\n'))
+                  .join('\n'),
+              })
+            : null,
         ]),
         el('span', { className: `m2-file-status ${f.status || 'modified'}` }, f.status || 'modified'),
         (f.binary ? el('span', { className: 'm2-file-badge binary', text: 'binary' }) : null),
@@ -3530,18 +3541,18 @@
     }
 
     function renderEvidenceRow(e) {
-      const mismatch = e.verifier_fp && e.assignee_fp && e.verifier_fp !== e.assignee_fp;
+      const selfVerify = Boolean(e.verifier_fp && e.assignee_fp && e.verifier_fp === e.assignee_fp);
       return el('div', {
-        className: `m2-evidence-row ${mismatch ? 'data' : ''}`,
+        className: `m2-evidence-row ${selfVerify ? 'error' : 'data'}`,
       }, [
         el('div', [
           el('strong', { text: e.check_type || 'verification' }),
-          el('span', { className: 'mono', text: ` · ${e.status || '—'}` }),
+          el('span', { className: 'mono', text: ` · ${e.status || (e.verified ? 'verified' : 'unverified')}` }),
         ]),
         el('div', { className: 'm2-evidence-meta' }, [
           el('span', { text: `digest: ${e.digest || '—'}` }),
           el('span', { text: `seq: #${e.seq || '—'}` }),
-          mismatch ? el('span', { className: 'badge error', text: 'verifier_fp != assignee_fp' }) : null,
+          selfVerify ? el('span', { className: 'badge error', text: 'self-verify forbidden (R8)' }) : null,
           el('span', { text: `risk: ${e.residual_risk || '—'}` }),
         ]),
       ]);
@@ -3557,12 +3568,12 @@
 
       const fields = {
         'm2-confirm-branch': review.branch || '—',
-        'm2-confirm-base': review.base || '—',
-        'm2-confirm-head-sha': review.expected_head_sha || '—',
-        'm2-confirm-diff-sha': review.expected_diff_sha256 || '—',
-        'm2-confirm-dest-head': review.expected_destination_head || '—',
+        'm2-confirm-base': review.base_ref ?? (review.base || '—'),
+        'm2-confirm-head-sha': review.worktree_head || review.expected_head_sha || '—',
+        'm2-confirm-diff-sha': review.committed_diff_sha256 || review.expected_diff_sha256 || '—',
+        'm2-confirm-dest-head': review.destination_head || review.expected_destination_head || '—',
         'm2-confirm-strategy': review.strategy || 'merge',
-        'm2-confirm-dirty': review.dirty ? 'Yes' : 'No',
+        'm2-confirm-dirty': review.worktree_dirty ? 'Yes' : review.dirty ? 'Yes' : 'No',
       };
       for (const [id, value] of Object.entries(fields)) {
         const el_ = $(id);
@@ -3579,10 +3590,11 @@
     // --- API -----------------------------------------------------------------
     async function reviewWorktree(worktreePath, workspace) {
       try {
-        const res = await apiPost('/api/harness/integrate', {
+        const res = await apiPost('/api/harness/integrate/action', {
           action: 'review',
           worktree_path: worktreePath,
-          workspace,
+          ...projectScope(),
+          ...(workspace ? { workspace } : {}),
         });
         if (!res.ok) throw new Error(formatErrorReply(res));
         return unwrapDeck(res.body) || {};
@@ -3594,14 +3606,18 @@
 
     async function integrateWorktree(worktreePath, workspace, preconditions) {
       try {
-        const res = await apiPost('/api/harness/integrate', {
+        const res = await apiPost('/api/harness/integrate/action', {
           action: 'integrate',
+          review_id: preconditions.review_id,
           worktree_path: worktreePath,
-          workspace,
+          worktree_id: preconditions.worktree_id,
+          lease_epoch: preconditions.lease_epoch,
+          ...(workspace ? { workspace } : {}),
           expected_head_sha: preconditions.expected_head_sha,
           expected_diff_sha256: preconditions.expected_diff_sha256,
           expected_destination_head: preconditions.expected_destination_head,
           strategy: preconditions.strategy || 'merge',
+          project_id: preconditions.project_id,
         });
         if (res.status === 409) {
           const errEl = $('m2-confirm-error');
@@ -3633,7 +3649,7 @@
         if (!pathInput || !resultEl) return;
 
         const worktreePath = pathInput.value.trim();
-        const workspace = window.location?.pathname || '';
+        const workspace = '';
         if (!worktreePath) {
           showToast('Enter a worktree path first');
           return;
@@ -3647,10 +3663,11 @@
             branch: branchInput?.value || '—',
             base: review.destination_head ? review.destination_head.slice(0, 12) : '—',
             head: review.worktree_head ? review.worktree_head.slice(0, 12) : '—',
-            dirty: Boolean(review.working_tree && review.working_tree.trim()),
+            dirty: Boolean(review.worktree_dirty ?? review.dirty ?? (typeof review.working_tree === 'string' ? review.working_tree.trim() : (review.working_tree?.total_files > 0))),
             ahead: review.ahead_commits ?? 0,
             behind: 0,
-            lease_epoch: '—',
+            worktree_id: review.worktree_id ?? worktreePath,
+            lease_epoch: review.lease_epoch ?? '—',
             latest_checkpoint: '—',
             review,
           }];
@@ -3707,12 +3724,16 @@
         const wt = state.selected;
         if (!wt || !wt.review) return;
         const preconditions = {
+          review_id: wt.review.review_id,
+          worktree_id: wt.review.worktree_id ?? wt.path,
+          lease_epoch: wt.review.lease_epoch,
           expected_head_sha: wt.review.worktree_head,
           expected_diff_sha256: wt.review.committed_diff_sha256,
           expected_destination_head: wt.review.destination_head,
           strategy: 'merge',
+          ...projectScope(),
         };
-        await integrateWorktree(wt.path, window.location?.pathname || '', preconditions);
+        await integrateWorktree(wt.path, '', preconditions);
       });
     }
 

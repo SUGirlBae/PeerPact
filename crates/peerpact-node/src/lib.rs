@@ -29,6 +29,7 @@
 //!   relay listeners ([`peer::server`]).
 
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
 pub mod blob;
 pub mod checkpoint;

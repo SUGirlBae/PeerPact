@@ -24,7 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use peerpact_proto::{ErrorCode, ProtoError, MAX_CONTROL_FRAME_BYTES};
-use peerpact_store::AuditResult;
+use peerpact_store::{AuditResult, Store};
 use peerpact_sync::{
     is_git_internal_path, is_secret_path, load_config, normalize_rel_path, validate_rel_path,
     SyncConfig,
@@ -3819,9 +3819,9 @@ pub fn git_harness_review_proposal(
     } else {
         String::from_utf8_lossy(&diff_out.stdout).to_string()
     };
+    let committed_diff_sha256 = hex::encode(blake3::hash(committed_diff.as_bytes()).as_bytes());
     let (committed_diff, _committed_truncated) =
         truncate_utf8(&committed_diff, DEFAULT_DIFF_MAX_BYTES);
-    let committed_diff_sha256 = hex::encode(blake3::hash(committed_diff.as_bytes()).as_bytes());
 
     let base_ref = entry
         .branch
@@ -4151,12 +4151,16 @@ fn build_working_tree_diff(abs_path: &Path) -> Result<WorkingTreeDiff, ProtoErro
 ///
 /// Returns [`IntegrateError`] when any precondition is stale or dirty, or
 /// when Git fails, with `zero_mutation` set appropriately.
-pub fn git_harness_integrate_validated(
+#[allow(clippy::too_many_arguments)]
+pub async fn git_harness_integrate_validated(
     root: &Path,
     rel_path: &str,
     expected_head_sha: &str,
     expected_diff_sha256: &str,
     expected_destination_head: &str,
+    expected_review_id: &str,
+    expected_lease_epoch: u64,
+    store: &Store,
     strategy: Option<&str>,
 ) -> Result<GitHarnessIntegrateResult, IntegrateError> {
     ensure_git_repo(root)?;
@@ -4310,6 +4314,44 @@ pub fn git_harness_integrate_validated(
     if dest_dirty {
         conflict.insert("destination_dirty".to_owned(), json!(true));
         stale = true;
+    }
+
+    // Re-verify the review identity immediately before the merge: the review id
+    // is bound to (worktree path, worktree head). A stale review id means the
+    // worktree moved since review; abort with zero Git mutation.
+    let review_id = hex::encode(
+        &blake3::hash(format!("{norm_rel}{worktree_head}").as_bytes()).as_bytes()[..12],
+    );
+    if !expected_review_id.is_empty() && expected_review_id != review_id {
+        conflict.insert("review_stale".to_owned(), json!(true));
+        conflict.insert("expected_review_id".to_owned(), json!(expected_review_id));
+        conflict.insert("actual_review_id".to_owned(), json!(review_id));
+        stale = true;
+    }
+
+    // Re-verify the lease epoch immediately before the merge (R2 fencing). A
+    // stale epoch means the lease was renewed or released since review; abort
+    // with zero Git mutation.
+    if expected_lease_epoch != 0 {
+        let worktree_id =
+            hex::encode(&blake3::hash(abs_path.to_string_lossy().as_bytes()).as_bytes()[..8]);
+        let key = format!("worktree.lease.{worktree_id}");
+        let current_epoch = match store.get_local(&key).await {
+            Ok(Some(raw)) => serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v["lease_epoch"].as_u64())
+                .unwrap_or(0),
+            Ok(None) | Err(_) => 0,
+        };
+        if current_epoch != expected_lease_epoch {
+            conflict.insert("lease_epoch_stale".to_owned(), json!(true));
+            conflict.insert(
+                "expected_lease_epoch".to_owned(),
+                json!(expected_lease_epoch),
+            );
+            conflict.insert("actual_lease_epoch".to_owned(), json!(current_epoch));
+            stale = true;
+        }
     }
 
     if stale {

@@ -16,6 +16,7 @@ import {
   listWorktrees,
   parseWorktreeList,
   runGit,
+  blake3Hex,
 } from './harness-manager.mjs';
 import { createPeerUiHandler } from '../sidecars/peer_ui/lib/handler.mjs';
 
@@ -84,18 +85,54 @@ test('reviewWorktree returns committed vs working-tree separation with hashes an
 
   assert.ok(review.committed_diff_sha256, 'committed_diff_sha256 must be present');
   assert.equal(typeof review.committed_diff_sha256, 'string');
-  assert.equal(review.committed_diff_sha256.length, 64, 'sha256 digest must be 64 hex chars');
+  assert.equal(review.committed_diff_sha256.length, 64, 'committed_diff_sha256 must be 64 hex chars');
   assert.equal(
     review.committed_diff_sha256,
-    createHash('sha256').update(review.committed ?? '').digest('hex'),
-    'committed_diff_sha256 must match sha256 of committed diff',
+    blake3Hex(review.committed ?? ''),
+    'committed_diff_sha256 must be the BLAKE3 digest of the committed diff (consistent with Rust side)',
   );
   assert.equal(review.destination_head, headBefore, 'destination_head should be main HEAD');
   assert.equal(review.worktree_head, afterHead, 'worktree_head should be worktree HEAD');
   assert.ok(Number.isInteger(review.ahead_commits) && review.ahead_commits >= 1, 'ahead_commits must be >= 1');
-  assert.equal(review.can_integrate, true, 'can_integrate must be true when ahead commits exist');
+  assert.equal(review.can_integrate, true, 'can_integrate must be true when ahead commits exist and tree is clean');
   assert.ok(typeof review.committed === 'string');
   assert.ok(typeof review.working_tree === 'string');
+
+  // M2 structured review contract (ReviewProposal shape)
+  assert.equal(review.action, 'review');
+  assert.ok(typeof review.review_id === 'string' && review.review_id.length === 12, 'review_id must be a 12-char id');
+  assert.equal(review.worktree_path, wt, 'worktree_path must be set');
+  assert.ok(typeof review.worktree_id === 'string' && review.worktree_id.length > 0, 'worktree_id must be present');
+  assert.equal(review.base, 'main', 'base must equal the requested base ref');
+  assert.equal(review.destination_head, headBefore, 'destination_head must be present');
+  assert.equal(review.dirty, false, 'dirty must be false for a clean worktree');
+  assert.equal(review.strategy, 'merge', 'strategy must default to merge');
+  assert.ok(Array.isArray(review.committed_files), 'committed_files must be an array');
+  assert.ok(Array.isArray(review.working_tree_files), 'working_tree_files must be an array');
+  assert.ok(Array.isArray(review.checkpoints), 'checkpoints must be an array');
+  assert.ok(review.evidence && typeof review.evidence === 'object', 'evidence must be an object');
+  assert.ok(typeof review.evidence.verifier_fp === 'string', 'evidence.verifier_fp must be present');
+  assert.ok(typeof review.evidence.assignee_fp === 'string', 'evidence.assignee_fp must be present');
+  assert.ok(typeof review.evidence.verified === 'boolean', 'evidence.verified must be a boolean');
+});
+
+test('blake3Hex matches Rust blake3::hash test vectors', (t) => {
+  const bytes = (n) => new Uint8Array(Array.from({ length: n }, (_, i) => i % 251));
+  const vectors = [
+    ['', 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262'],
+    ['abc', '6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85'],
+    [bytes(64), '4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98'],
+    [bytes(65), 'de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee'],
+    [bytes(1024), '42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7'],
+    [bytes(1025), 'd00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444'],
+  ];
+  for (const [input, expected] of vectors) {
+    assert.equal(
+      blake3Hex(input),
+      expected,
+      `blake3Hex must match Rust blake3::hash for ${typeof input === 'string' ? JSON.stringify(input) : input.length + ' bytes'}`,
+    );
+  }
 });
 
 test('reviewWorktree: uncommitted diff with 0 ahead commits => can_integrate false', (t) => {
@@ -415,6 +452,54 @@ test('handler /api/harness/integrate with integrate action routes through proxy 
 
   assert.equal(reply.status, 200);
   assert.equal(proxied.length, 1);
+});
+
+test('handler /api/harness/integrate/action proxies preconditions and returns 409 on conflict', async () => {
+  const proxied = [];
+  const handler = createPeerUiHandler({
+    nodeClient: {
+      hasValidToken: () => true,
+      proxy: async (method, route, data) => {
+        proxied.push([method, route, data]);
+        if (data.action === 'integrate' && data.expected_head_sha === 'stale') {
+          return { status: 409, body: { ok: false, error: 'conflict_required', message: 'stale head' } };
+        }
+        return { status: 200, body: { ok: true, data: { integrated: true } } };
+      },
+    },
+    harnessManager: null,
+  });
+
+  let reply = await handler.dispatch({
+    method: 'POST',
+    url: '/api/harness/integrate/action',
+    body: JSON.stringify({
+      action: 'integrate',
+      worktree_path: 'worktrees/x',
+      review_id: 'abc123def4',
+      worktree_id: 'wt-1',
+      lease_epoch: 3,
+      expected_head_sha: 'a'.repeat(40),
+      expected_diff_sha256: 'b'.repeat(64),
+      expected_destination_head: 'c'.repeat(40),
+      strategy: 'merge',
+    }),
+  });
+  assert.equal(reply.status, 200);
+  assert.equal(proxied.length, 1);
+  assert.equal(proxied[0][1], '/api/harness/integrate/action');
+  assert.equal(proxied[0][2].review_id, 'abc123def4');
+  assert.equal(proxied[0][2].worktree_id, 'wt-1');
+  assert.equal(proxied[0][2].lease_epoch, 3);
+
+  reply = await handler.dispatch({
+    method: 'POST',
+    url: '/api/harness/integrate/action',
+    body: JSON.stringify({ action: 'integrate', worktree_path: 'worktrees/x', expected_head_sha: 'stale' }),
+  });
+  assert.equal(reply.status, 409);
+  assert.equal(reply.body.ok, false);
+  assert.equal(reply.body.error, 'conflict_required');
 });
 
 // ---------------------------------------------------------------------------

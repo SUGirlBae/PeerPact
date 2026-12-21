@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex as TokioMutex;
 
+use crate::events::{UiEvent, UiEventStream};
 use crate::git_collab::{
     git_harness_create_worktree, invalidate_git_read_cache, run_git, validate_harness_worktree_path,
 };
@@ -141,6 +142,9 @@ pub struct LeaseRegistry {
     locks: Arc<Mutex<LeaseLockMap>>,
     /// Lease time-to-live in seconds.
     lease_ttl_seconds: i64,
+    /// Optional UI event stream. When set, a `worktree.claimed` invalidation is
+    /// published after the durable claim commits (INV-11).
+    ui_events: Option<Arc<UiEventStream>>,
 }
 
 impl LeaseRegistry {
@@ -164,7 +168,15 @@ impl LeaseRegistry {
             common_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
             lease_ttl_seconds,
+            ui_events: None,
         })
+    }
+
+    /// Attach a UI event stream so a `worktree.claimed` invalidation is
+    /// published after the durable claim commits (INV-11).
+    pub fn with_ui_events(mut self, stream: Arc<UiEventStream>) -> Self {
+        self.ui_events = Some(stream);
+        self
     }
 
     /// Resolve the Git common directory for `root`.
@@ -428,7 +440,24 @@ impl LeaseRegistry {
 
         self.write_claim_durable(&lease).await?;
 
-        // Publish after commit (INV-11), then invalidate the Git read cache.
+        // Publish after commit (INV-11): a `worktree.claimed` UI invalidation is
+        // published only once the durable claim has committed, then invalidate
+        // the Git read cache.
+        if let Some(stream) = &self.ui_events {
+            let now = Self::now_ms();
+            stream.push(UiEvent {
+                ui_event_seq: 0,
+                origin_device_fp: self.owner_fp.clone(),
+                project_id: lease.project_id.clone(),
+                panel: "peers".to_owned(),
+                kind: WORKTREE_CLAIMED_EVENT.to_owned(),
+                entity_id: Some(lease.worktree_id.clone()),
+                durable: true,
+                projection_epoch: stream.projection_epoch(),
+                occurred_at: now,
+                durable_seq: None,
+            });
+        }
         invalidate_git_read_cache(Some(&self.root));
 
         Ok(ProvisionResult {
@@ -438,7 +467,8 @@ impl LeaseRegistry {
     }
 
     /// Derive a stable worktree identifier from its absolute path.
-    fn worktree_id_for(abs_path: &str) -> String {
+    #[must_use]
+    pub fn worktree_id_for(abs_path: &str) -> String {
         let hash = blake3::hash(abs_path.as_bytes());
         hex::encode(&hash.as_bytes()[..8])
     }

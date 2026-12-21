@@ -9,9 +9,19 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static RESTORE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn restore_lock_for(root: &Path) -> Arc<Mutex<()>> {
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let map = RESTORE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 use peerpact_proto::{ErrorCode, ProtoError};
 use peerpact_store::Store;
@@ -190,6 +200,20 @@ pub struct CheckpointCapture {
     root: PathBuf,
 }
 
+/// RAII guard for a scratch `GIT_INDEX_FILE` temp index.
+///
+/// The temp index is removed on `Drop`, so it is cleaned up on every error
+/// path and the real `.git/index` is never touched.
+struct ScratchIndex {
+    path: PathBuf,
+}
+
+impl Drop for ScratchIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path).ok();
+    }
+}
+
 impl CheckpointCapture {
     /// Open a capture engine for `root`, owned by `device_fp`, using `store`.
     #[must_use]
@@ -255,6 +279,12 @@ impl CheckpointCapture {
         let base_head = self.head_oid()?;
         let clean = self.is_clean()?;
 
+        // Snapshot the real `.git/index` before capture so capture integrity can
+        // be proven. The real index is never opened by this engine (scratch
+        // `GIT_INDEX_FILE` is used), so it must be identical before and after;
+        // otherwise the checkpoint is `Degraded`, never `Captured`/ready.
+        let index_before = self.real_index_staged_entries()?;
+
         let ordinal = match ordinal {
             Some(o) => o,
             None => self.next_ordinal(scope_id).unwrap_or(1),
@@ -277,7 +307,8 @@ impl CheckpointCapture {
             ));
         }
 
-        let index_untouched = self.verify_index_untouched()?;
+        let index_after = self.real_index_staged_entries()?;
+        let index_untouched = index_before == index_after;
 
         let now = Self::now_ms();
         let event_type = match phase {
@@ -339,7 +370,11 @@ impl CheckpointCapture {
                 phase,
                 ref_name,
                 commit_oid,
-                status: CheckpointStatus::Captured,
+                status: if index_untouched {
+                    CheckpointStatus::Captured
+                } else {
+                    CheckpointStatus::Degraded
+                },
                 base_head,
                 captured_at: now,
             },
@@ -383,16 +418,39 @@ impl CheckpointCapture {
     }
 
     /// Build a commit from a scratch `GIT_INDEX_FILE` temp index without
-    /// touching the real `.git/index`.
+    /// touching the real `.git/index`. The temp index is removed on every error
+    /// path via the [`ScratchIndex`] guard.
     fn commit_scratch(
         &self,
         ref_name: &str,
         base_head: &str,
         scope_id: &str,
     ) -> Result<String, ProtoError> {
-        let index_file = self.root.join(".git").join("checkpoint-scratch-index");
-        let index_file_str = index_file.to_string_lossy().into_owned();
+        let git_dir_out = run_git(&self.root, &["rev-parse", "--git-dir"])?;
+        let git_dir = if git_dir_out.status_ok {
+            let raw = String::from_utf8_lossy(&git_dir_out.stdout)
+                .trim()
+                .to_owned();
+            let p = PathBuf::from(&raw);
+            if p.is_absolute() {
+                p
+            } else {
+                self.root.join(p)
+            }
+        } else {
+            self.root.join(".git")
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let index_file = git_dir.join(format!(
+            "checkpoint-scratch-index-{}-{nanos}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&index_file).ok();
+        let index_file_str = index_file.to_string_lossy().into_owned();
+        let _guard = ScratchIndex { path: index_file };
 
         let files = self.staged_files()?;
         if !files.is_empty() {
@@ -454,7 +512,6 @@ impl CheckpointCapture {
             ));
         }
 
-        let _ = std::fs::remove_file(&index_file).ok();
         Ok(commit_oid)
     }
 
@@ -501,13 +558,18 @@ impl CheckpointCapture {
         Ok(out_files)
     }
 
-    /// Verify the real `.git/index` was not modified by the capture.
-    fn verify_index_untouched(&self) -> Result<bool, ProtoError> {
-        // `.git/index` is never opened by this engine when GIT_INDEX_FILE is
-        // used, so it is trivially untouched; confirm it still exists and is a
-        // regular file.
-        let index_path = self.root.join(".git").join("index");
-        Ok(index_path.is_file())
+    /// Snapshot the real `.git/index` staged entries to prove the capture never
+    /// touched it. `git ls-files --cached -z` is read-only and lists the durable
+    /// staged entry set.
+    fn real_index_staged_entries(&self) -> Result<String, ProtoError> {
+        let out = run_git(&self.root, &["ls-files", "--cached", "-z"])?;
+        if !out.status_ok {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                format!("git ls-files failed: {}", out.stderr),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// Reconcile crash-torn checkpoints for `scope_id`: refs without durable
@@ -563,6 +625,46 @@ impl CheckpointCapture {
                 commit_oid: oid.to_owned(),
                 status: CheckpointStatus::Captured,
                 base_head: oid.to_owned(),
+                captured_at: Self::now_ms(),
+            });
+        }
+
+        // Store rows without refs: a durable checkpoint row whose git ref is
+        // missing is `Degraded` (integrity unproven), never `Captured`/ready.
+        let stream_versions = peerpact_store::event_store::stream_versions_summary(&self.store)
+            .await
+            .map_err(|err| {
+                ProtoError::new(
+                    ErrorCode::PathConflict,
+                    format!("stream versions summary failed: {err}"),
+                )
+            })?;
+        for ((kind, stream_id), _version) in stream_versions {
+            if kind != "checkpoint" || !stream_id.starts_with(&format!("{scope_id}-")) {
+                continue;
+            }
+            let ordinal = stream_id
+                .strip_prefix(&format!("{scope_id}-"))
+                .and_then(|rest| rest.parse::<u64>().ok())
+                .unwrap_or(0);
+            let ref_name = format!("{CHECKPOINT_REF_NAMESPACE}/{scope_id}/{ordinal}");
+            let out = match run_git(&self.root, &["rev-parse", "--verify", &ref_name]) {
+                Ok(o) => o,
+                Err(_) => continue,
+            };
+            if out.status_ok {
+                continue; // ref exists: not a row without a ref
+            }
+            let checkpoint_id = Self::checkpoint_id(scope_id, ordinal);
+            recovered.push(CheckpointRecord {
+                checkpoint_id,
+                scope_id: scope_id.to_owned(),
+                ordinal,
+                phase: CheckpointPhase::Baseline,
+                ref_name,
+                commit_oid: String::new(),
+                status: CheckpointStatus::Degraded,
+                base_head: String::new(),
                 captured_at: Self::now_ms(),
             });
         }
@@ -739,10 +841,23 @@ impl CheckpointCapture {
         checkpoint_id: &str,
         materialize_temp: Option<bool>,
     ) -> Result<RestoreResult, ProtoError> {
-        let _ = materialize_temp.unwrap_or(true);
+        // Explicit consent: materialize only when the caller opts in.
+        if materialize_temp != Some(true) {
+            return Err(ProtoError::new(
+                ErrorCode::ConsentRequired,
+                "restore requires explicit consent (materialize_temp=true)",
+            ));
+        }
+        // No overlapping writer: serialize concurrent restores per canonical root.
+        let restore_lock = restore_lock_for(&self.root);
+        let _guard = restore_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Parse `checkpoint_id` as `scope-ordinal` and locate its ref.
         let (scope_id, ordinal) = Self::parse_checkpoint_id(checkpoint_id)?;
         let ref_name = format!("{CHECKPOINT_REF_NAMESPACE}/{scope_id}/{ordinal}");
+        // Pre-rewind snapshot: validate the checkpoint ref resolves before
+        // materializing anything.
         let out = run_git(&self.root, &["rev-parse", "--verify", &ref_name])?;
         if !out.status_ok {
             return Err(ProtoError::new(
@@ -759,6 +874,8 @@ impl CheckpointCapture {
         let wt_str = wt_path.to_str().map(str::to_owned).ok_or_else(|| {
             ProtoError::new(ErrorCode::PathConflict, "restore path is not valid UTF-8")
         })?;
+        // No `git clean -fdx` and no shared reset: materialize into an isolated
+        // detached review worktree only.
         let out = run_git(
             &self.root,
             &["worktree", "add", "--detach", "--", &wt_str, &commit_oid],

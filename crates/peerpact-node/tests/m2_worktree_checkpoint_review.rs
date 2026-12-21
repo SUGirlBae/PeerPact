@@ -8,13 +8,15 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use peerpact_node::checkpoint::{CheckpointCapture, CheckpointPhase};
+use peerpact_node::events::UiEventStream;
 use peerpact_node::git_collab::{
     git_harness_integrate_validated, git_harness_review_proposal, validate_harness_worktree_path,
 };
-use peerpact_node::server::ApiState;
+use peerpact_node::server::{ApiState, SagaStatus};
 use peerpact_node::tools::{Node, Ports};
 use peerpact_node::worktree_lease::{LeaseRegistry, DEFAULT_LEASE_TTL_SECONDS};
 use peerpact_node::PeerFrame;
@@ -535,8 +537,12 @@ async fn integrate_stale_precondition_returns_409_conflict_with_zero_mutation() 
         "0000000000000000000000000000000000000000", // wrong head
         "",
         "",
+        "", // review_id: not enforced
+        0,  // lease_epoch: not enforced
+        &store,
         None,
     )
+    .await
     .expect_err("stale head must conflict");
     assert_eq!(err.code, ErrorCode::PathConflict);
     assert!(err.conflict["zero_mutation"] == json!(true));
@@ -554,8 +560,12 @@ async fn integrate_stale_precondition_returns_409_conflict_with_zero_mutation() 
         &head,
         "",
         &before_head,
+        "", // review_id: not enforced
+        result.lease.lease_epoch,
+        &store,
         Some("merge"),
     )
+    .await
     .expect("valid integrate merges");
     assert!(outcome.integrated);
     assert_eq!(outcome.head.as_deref(), Some(head.as_str()));
@@ -591,4 +601,257 @@ async fn state_endpoint_shape_is_additive() {
     };
     let _v: Value = json!({ "ok": true });
     let _ = (_state, _frame, _v);
+}
+
+#[tokio::test]
+async fn checkpoint_scratch_index_is_removed_after_capture() {
+    // (1) scratch GIT_INDEX_FILE temp index is cleaned up on every path and the
+    // real .git/index is never touched; (3) capture reports Captured only when
+    // integrity is proven (index untouched).
+    let repo = init_repo();
+    let (store, _data) = make_store().await;
+    let capture = CheckpointCapture::new(Arc::new(store.clone()), OWNER, repo.path());
+
+    std::fs::write(repo.path().join("dirty.txt"), "dirty\n").expect("write dirty");
+    raw_git(repo.path(), &["add", "dirty.txt"]);
+
+    let result = capture
+        .capture(
+            "scope-scratch",
+            CheckpointPhase::Baseline,
+            None,
+            "t",
+            "turn",
+        )
+        .await
+        .expect("capture");
+
+    assert!(result.index_untouched, "real .git/index must be untouched");
+    assert_eq!(
+        result.checkpoint.status,
+        peerpact_node::checkpoint::CheckpointStatus::Captured
+    );
+    let has_scratch = std::fs::read_dir(repo.path().join(".git"))
+        .expect("read .git dir")
+        .filter_map(Result::ok)
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("checkpoint-scratch-index")
+        });
+    assert!(!has_scratch, "scratch GIT_INDEX_FILE must be cleaned up");
+}
+
+#[tokio::test]
+async fn lease_provision_publishes_ui_event_after_durable_commit() {
+    // (2) INV-11: UI event stream is published AFTER the durable DB claim.
+    let repo = init_repo();
+    let (store, _data) = make_store().await;
+    let ui_events = Arc::new(UiEventStream::new());
+    let reg = LeaseRegistry::new(
+        Arc::new(store.clone()),
+        OWNER,
+        repo.path(),
+        DEFAULT_LEASE_TTL_SECONDS,
+    )
+    .await
+    .expect("registry")
+    .with_ui_events(ui_events.clone());
+
+    let _result = reg
+        .provision("proj-1", "feature/publish", "worktrees/publish", None)
+        .await
+        .expect("provision");
+
+    let events = ui_events.pending_after(0, 10);
+    assert!(
+        events.iter().any(|e| e.kind == "worktree.claimed"),
+        "expected worktree.claimed UI event after commit, got {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_marks_store_rows_without_refs_as_degraded() {
+    // (4) reconcile must handle store rows without refs (Degraded), not only
+    // refs without rows (Captured).
+    let repo = init_repo();
+    let (store, _data) = make_store().await;
+    let capture = CheckpointCapture::new(Arc::new(store.clone()), OWNER, repo.path());
+
+    let created = capture
+        .capture("scope-d", CheckpointPhase::Baseline, Some(7), "t", "turn")
+        .await
+        .expect("capture");
+    assert_eq!(
+        created.checkpoint.status,
+        peerpact_node::checkpoint::CheckpointStatus::Captured
+    );
+
+    // Tear: git ref deleted but the durable store row remains.
+    raw_git(
+        repo.path(),
+        &["update-ref", "-d", &created.checkpoint.ref_name],
+    );
+
+    let recovered = capture.reconcile("scope-d").await.expect("reconcile");
+    assert!(
+        recovered.iter().any(|r| {
+            r.ordinal == 7 && r.status == peerpact_node::checkpoint::CheckpointStatus::Degraded
+        }),
+        "expected row-without-ref to be Degraded, got {recovered:?}"
+    );
+}
+
+#[tokio::test]
+async fn restore_requires_explicit_consent() {
+    // (5) restore guard: explicit consent required to materialize.
+    let repo = init_repo();
+    let (store, _data) = make_store().await;
+    let capture = CheckpointCapture::new(Arc::new(store.clone()), OWNER, repo.path());
+
+    let created = capture
+        .capture("scope-consent", CheckpointPhase::Manual, None, "t", "turn")
+        .await
+        .expect("capture");
+
+    let err = capture
+        .restore(&created.checkpoint.checkpoint_id, None)
+        .await
+        .expect_err("restore without consent must be refused");
+    assert_eq!(err.code, ErrorCode::ConsentRequired);
+
+    let restored = capture
+        .restore(&created.checkpoint.checkpoint_id, Some(true))
+        .await
+        .expect("restore with consent");
+    assert!(!restored.worktree_path.is_empty());
+    assert_eq!(restored.commit_oid, created.checkpoint.commit_oid);
+}
+
+#[tokio::test]
+async fn integrate_stale_review_id_conflicts_with_zero_mutation() {
+    // (6) integrate_validated re-verifies review_id before the merge; conflict
+    // with zero Git mutation on stale.
+    let repo = init_repo();
+    let (store, _data) = make_store().await;
+    let reg = registry(&store, repo.path()).await;
+
+    let result = reg
+        .provision("proj-1", "feature", "worktrees/review-stale", None)
+        .await
+        .expect("provision");
+    let wt = repo.path().join("worktrees/review-stale");
+    std::fs::write(wt.join("f.txt"), "f\n").expect("write f");
+    raw_git(wt.as_path(), &["add", "f.txt"]);
+    raw_git(wt.as_path(), &["commit", "-m", "f"]);
+    let head = raw_git(wt.as_path(), &["rev-parse", "HEAD"]);
+    let before_head = raw_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    let err = git_harness_integrate_validated(
+        repo.path(),
+        "worktrees/review-stale",
+        &head,
+        "",
+        &before_head,
+        "wrong-review-id",
+        result.lease.lease_epoch,
+        &store,
+        Some("merge"),
+    )
+    .await
+    .expect_err("stale review id must conflict");
+    assert_eq!(err.code, ErrorCode::PathConflict);
+    assert!(err.conflict["zero_mutation"] == json!(true));
+    assert!(err.conflict["review_stale"] == json!(true));
+
+    let after_head = raw_git(repo.path(), &["rev-parse", "HEAD"]);
+    assert_eq!(before_head, after_head, "HEAD must not move on conflict");
+}
+
+#[tokio::test]
+async fn integrate_stale_lease_epoch_conflicts_with_zero_mutation() {
+    // (6) integrate_validated re-verifies lease_epoch before the merge; conflict
+    // with zero Git mutation on stale.
+    let repo = init_repo();
+    let (store, _data) = make_store().await;
+    let reg = registry(&store, repo.path()).await;
+
+    let result = reg
+        .provision("proj-1", "feature", "worktrees/epoch-stale", None)
+        .await
+        .expect("provision");
+    let epoch1 = result.lease.lease_epoch;
+    let renewed = reg
+        .renew(&result.lease.worktree_id, epoch1)
+        .await
+        .expect("renew");
+    assert_eq!(renewed.lease.lease_epoch, epoch1 + 1);
+
+    let wt = repo.path().join("worktrees/epoch-stale");
+    let head = raw_git(wt.as_path(), &["rev-parse", "HEAD"]);
+    let before_head = raw_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    let err = git_harness_integrate_validated(
+        repo.path(),
+        "worktrees/epoch-stale",
+        &head,
+        "",
+        &before_head,
+        "",     // review_id not enforced
+        epoch1, // stale epoch
+        &store,
+        Some("merge"),
+    )
+    .await
+    .expect_err("stale lease epoch must conflict");
+    assert_eq!(err.code, ErrorCode::PathConflict);
+    assert!(err.conflict["zero_mutation"] == json!(true));
+    assert!(err.conflict["lease_epoch_stale"] == json!(true));
+
+    let after_head = raw_git(repo.path(), &["rev-parse", "HEAD"]);
+    assert_eq!(before_head, after_head, "HEAD must not move on conflict");
+}
+
+#[tokio::test]
+async fn saga_side_effects_are_persisted() {
+    // (8) saga side effects (commit SHA, source ref, request IDs, hook digest)
+    // are persisted alongside the state-machine status.
+    let (store, _data) = make_store().await;
+    let key = "saga.status.test-saga";
+    let status = SagaStatus {
+        saga_id: "test-saga".into(),
+        state: "CommitCreated".into(),
+        branch: Some("feature".into()),
+        head: Some("abc".into()),
+        commit_sha: Some("commit-sha".into()),
+        source_ref: Some("refs/heads/feature".into()),
+        push_confirmed: false,
+        remote_ref: None,
+        remote_sha: None,
+        pr_opened: false,
+        pr_identity: None,
+        request_ids: vec!["req-1".into()],
+        hook_digest: Some("digest".into()),
+        outcome: None,
+    };
+    store
+        .set_local(key, &serde_json::to_string(&status).expect("serialize"))
+        .await
+        .expect("persist saga status");
+
+    let back: SagaStatus = serde_json::from_str(
+        &store
+            .get_local(key)
+            .await
+            .expect("read saga status")
+            .expect("saga status present"),
+    )
+    .expect("deserialize saga status");
+
+    assert_eq!(back.commit_sha, Some("commit-sha".into()));
+    assert_eq!(back.source_ref, Some("refs/heads/feature".into()));
+    assert_eq!(back.request_ids, vec!["req-1".to_string()]);
+    assert_eq!(back.hook_digest, Some("digest".into()));
+    assert!(!back.push_confirmed);
+    assert_eq!(back.state, "CommitCreated");
 }
