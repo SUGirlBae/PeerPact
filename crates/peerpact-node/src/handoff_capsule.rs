@@ -289,7 +289,7 @@ pub fn verify_handoff_capsule(
 ///
 /// JSON-serialises the capsule, computes a BLAKE3 digest of the bytes, and
 /// attaches them as a [`BoardAttachment`] with MIME [`HANDOFF_CAPSULE_V2_MIME`]
-/// plus a [`BoardMarker`] of kind [`CAPSULE_MARKER_KIND`]. The capsule bytes
+/// plus a [`BoardMarker`] of kind `CAPSULE_MARKER_KIND`. The capsule bytes
 /// must not exceed [`MAX_CAPSULE_BYTES`].
 ///
 /// # Errors

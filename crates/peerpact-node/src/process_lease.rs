@@ -273,8 +273,8 @@ pub fn read_linux_boot_id() -> Option<String> {
 ///
 /// The `comm` field (field 2) may contain spaces and parentheses, so we locate
 /// the final `)` and split the remainder on ASCII whitespace:
-/// tokens[0] = field 3 (state), tokens[1] = field 4 (ppid),
-/// tokens[19] = field 22 (starttime).
+/// `tokens[0]` = field 3 (state), `tokens[1]` = field 4 (ppid),
+/// `tokens[19]` = field 22 (starttime).
 pub fn parse_proc_stat(raw: &str) -> Option<ProcStatInfo> {
     let rparen = raw.rfind(')')?;
     let rest = &raw[rparen + 1..];
