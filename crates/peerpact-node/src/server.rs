@@ -447,6 +447,7 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/wake/revoke", post(wake_revoke_handler))
         .route("/v1/wake/next", get(wake_next_handler))
         .route("/v1/wake/claim", post(wake_claim_handler))
+        .route("/v1/wake/check", post(wake_check_handler))
         .route("/v1/wake/settle", post(wake_settle_handler))
         .route("/v1/tools", get(tools_list_handler))
         .route("/v1/tools/:name", post(tool_call_handler))
@@ -1059,6 +1060,15 @@ async fn wake_claim_handler(
             .await
             .map(|nonce| json!({"claimNonce":nonce})),
     )
+}
+async fn wake_check_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<crate::direct_wake::ReservedCheck>,
+) -> impl IntoResponse {
+    if state.control_token.is_none() {
+        return wake_response(Err::<(), _>(peerpact_proto::ErrorCode::ConsentRequired));
+    }
+    wake_response(crate::direct_wake::check_reserved(&state.node, body).await)
 }
 async fn wake_settle_handler(
     State(state): State<ApiState>,

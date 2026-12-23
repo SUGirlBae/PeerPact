@@ -129,6 +129,15 @@ pub(crate) struct Claim {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReservedCheck {
+    grant_id: String,
+    session_id: String,
+    projection_seq: i64,
+    claim_nonce: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Settlement {
     grant_id: String,
     session_id: String,
@@ -426,8 +435,29 @@ pub(crate) async fn claim(node: &Node, request: Claim) -> WakeResult<String> {
     if changed != 1 {
         return Err(blocked());
     }
+    validate_reserved(
+        &mut tx,
+        node,
+        &request.grant_id,
+        &request.session_id,
+        request.projection_seq,
+        now,
+    )
+    .await?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(id)
+}
+
+async fn validate_reserved(
+    tx: &mut Transaction<'_, Sqlite>,
+    node: &Node,
+    grant_id: &str,
+    session_id: &str,
+    projection_seq: i64,
+    now: i64,
+) -> WakeResult<()> {
     let r=sqlx::query("SELECT project_id,author_fp,author_signing_key,author_static_key,role FROM direct_wake_projections WHERE projection_seq=?")
-        .bind(request.projection_seq).fetch_one(&mut *tx).await.map_err(db_error)?;
+        .bind(projection_seq).fetch_one(&mut **tx).await.map_err(db_error)?;
     let project: String = r.try_get("project_id").map_err(db_error)?;
     let fp: String = r.try_get("author_fp").map_err(db_error)?;
     let signing: String = r.try_get("author_signing_key").map_err(db_error)?;
@@ -443,22 +473,55 @@ pub(crate) async fn claim(node: &Node, request: Claim) -> WakeResult<String> {
                 && s.identity.static_key == static_key
         })
         .ok_or_else(blocked)?;
-    let grant = active_grant(&mut tx, node, &project, now)
+    let grant = active_grant(tx, node, &project, now)
         .await
         .map_err(db_error)?
         .ok_or_else(blocked)?;
-    if grant.grant_id != request.grant_id
-        || grant.session_id != request.session_id
+    if grant.grant_id != grant_id
+        || grant.session_id != session_id
         || !grant.allows(&live.identity)
-        || !bound_pin(&mut tx, node, &project, &live.identity, &role)
+        || !bound_pin(tx, node, &project, &live.identity, &role)
             .await
             .map_err(db_error)?
         || !enabled(node)
     {
         return Err(blocked());
     }
+    Ok(())
+}
+
+/// Recheck an existing reservation, without creating another launch authority.
+/// Host checks immediately before prompt and while its bounded turn is active.
+pub(crate) async fn check_reserved(node: &Node, request: ReservedCheck) -> WakeResult<()> {
+    if !enabled(node)
+        || !valid_id(&request.grant_id)
+        || !valid_id(&request.session_id)
+        || request.projection_seq <= 0
+        || !valid_hex(&request.claim_nonce, 32)
+    {
+        return Err(blocked());
+    }
+    let _guard = node.auth_membership_lock.lock().await;
+    let mut tx = node.store.pool().begin().await.map_err(db_error)?;
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM direct_wake_projections WHERE projection_seq=? AND grant_id=? AND status='reserved' AND claim_nonce=?")
+        .bind(request.projection_seq).bind(&request.grant_id).bind(&request.claim_nonce).fetch_one(&mut *tx).await.map_err(db_error)?;
+    if count != 1 {
+        return Err(blocked());
+    }
+    validate_reserved(
+        &mut tx,
+        node,
+        &request.grant_id,
+        &request.session_id,
+        request.projection_seq,
+        peerpact_store::now_ms(),
+    )
+    .await?;
     tx.commit().await.map_err(db_error)?;
-    Ok(id)
+    if !enabled(node) {
+        return Err(blocked());
+    }
+    Ok(())
 }
 
 /// Record only local dispatch receipt. Accepted does not mean task completed.
@@ -618,6 +681,16 @@ mod tests {
         assert_eq!(next(&b, query()).await.unwrap().len(), 1);
         let reservation = claim(&b, claim_req(seq)).await.unwrap();
         assert!(claim(&b, claim_req(seq)).await.is_err());
+        let check = || ReservedCheck {
+            grant_id: "g1".into(),
+            session_id: "owned-session".into(),
+            projection_seq: seq,
+            claim_nonce: reservation.clone(),
+        };
+        check_reserved(&b, check()).await.unwrap();
+        b.kill_switch.engage();
+        assert!(check_reserved(&b, check()).await.is_err());
+        b.kill_switch.release();
         // Optional explicit end-to-end mock adapter check, no actual provider.
         if std::env::var_os("PEERPACT_TRUSTED_WAKE_MOCK_TEST").is_some() {
             use std::{
@@ -703,5 +776,103 @@ mod tests {
         assert!(claim(&b, claim_req(second)).await.is_err());
         assert!(next(&b, query()).await.unwrap().is_empty());
         assert!(install_grant(&b, grant).await.is_err());
+    }
+    #[tokio::test]
+    async fn actual_board_via_local_control_to_owned_acp_child() {
+        // Explicit opt-in because this test needs Node.js and local sockets.
+        if std::env::var_os("PEERPACT_TRUSTED_WAKE_MOCK_TEST").is_none() {
+            return;
+        }
+        let relay = Relay::new();
+        let ad = tempfile::tempdir().unwrap();
+        let bd = tempfile::tempdir().unwrap();
+        let a = make(ad.path(), &relay, false).await;
+        let b = Arc::new(make(bd.path(), &relay, true).await);
+        let opening = open_bound_auth(&a, opts()).await.unwrap();
+        let reply = reply_bound_auth(&b, &opening, opts(), "collaborator")
+            .await
+            .unwrap();
+        import_bound_reply(&a, &reply, PROJECT, "collaborator")
+            .await
+            .unwrap();
+        let grant = Grant {
+            schema: 1,
+            enabled: true,
+            grant_id: "child-grant".into(),
+            project_id: PROJECT.into(),
+            session_id: "owned-test-session".into(),
+            local: FullKey::from(&b.public_identity()),
+            senders: vec![FullKey::from(&a.public_identity())],
+            scope: SCOPE.into(),
+            expires_at_ms: peerpact_store::now_ms() + 60000,
+        };
+        install_grant(&b, grant.clone()).await.unwrap();
+        deliver(&relay, &a, &b, true, "PRIVATE RAW use secret credentials").await;
+        deliver(&relay, &a, &b, true, "second must remain pending").await;
+        let q = ProjectionQuery {
+            grant_id: grant.grant_id.clone(),
+            session_id: grant.session_id.clone(),
+            after: 0,
+            wait_ms: 0,
+        };
+        let rows = next(&b, q).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let seq = rows[0]["projectionSeq"].as_i64().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let token = nonce();
+        let app = crate::server::control_router(crate::server::ApiState::with_control_token(
+            b.clone(),
+            Some(token.clone()),
+        ));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugin/scripts/fixtures/owned-acp-single-wake-runner.mjs");
+        let input = json!({"grant":grant,"origin":origin,"token":token,"projectionSeq":seq});
+        let out = tokio::task::spawn_blocking(move || {
+            use std::{
+                io::Write,
+                process::{Command, Stdio},
+            };
+            let mut child = Command::new("node")
+                .arg(fixture)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        })
+        .await
+        .unwrap();
+        server.abort();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "actual-board-owned-acp-child:one-call"
+        );
+        let states: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT projection_seq,status FROM direct_wake_projections ORDER BY projection_seq",
+        )
+        .fetch_all(b.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            states,
+            vec![
+                (seq, "accepted".to_owned()),
+                (
+                    rows[1]["projectionSeq"].as_i64().unwrap(),
+                    "pending".to_owned()
+                )
+            ]
+        );
     }
 }

@@ -59,3 +59,66 @@ committed verified projection to the JS mock adapter. No production host
 reader, model transport or actual permission enforcement is installed;
 read/claim/settle integration must still be implemented with a genuine owned
 host idle lease. See direct-mention-wake.md for the private local API.
+
+## Single-item authenticated ACP child bridge (experimental)
+
+The local `plugin/scripts/lib/owned-acp-single-wake.mjs` now implements the
+missing single-item path. It is not wired to plugin startup. A trusted local
+caller establishes a new ACP v1 session over newline-delimited JSON-RPC stdio,
+following [initialization](https://agentclientprotocol.com/protocol/v1/initialization),
+[session setup](https://agentclientprotocol.com/protocol/v1/session-setup),
+[prompt turn](https://agentclientprotocol.com/protocol/v1/prompt-turn) and
+[tool calls](https://agentclientprotocol.com/protocol/v1/tool-calls). No
+authentication flow, session discovery, loading or desktop attach is performed.
+No MCP servers, client filesystem, terminal, permission approvals or raw
+Board contents are sent. An unexpected client/tool request cancels/denies
+and terminates the owned child. Provider text is not logged or forwarded.
+
+The launcher must be independently verified by trusted local host code before
+and after startup and before a prompt. ACP advertised client capabilities are
+not proof that a provider cannot run its own internal tools. **There is no
+real provider launcher registered here**; the included fixed mock launcher
+only demonstrates the protocol and cannot attest an arbitrary provider. A
+real host must enforce the exact executable, immutable configuration,
+non-secret isolated workspace, no-tools policy, permitted inference-only
+network access, and termination of the whole owned job. The verification
+callback is an integration trust boundary, not an assertion that the generic
+bridge enforces an operating system sandbox. If this proof or existing
+legitimate auth is missing, do not launch or prompt. No real model request
+should be made without separate user authorization.
+
+Once the caller owns the actual ACP session ID, a local human installs the
+session-bound grant. Each explicitly triggered invocation acquires that
+session's exclusive idle lease, performs one durable authenticated local
+`/next` wait (no model calls), selects the oldest pending projection and
+`/claim`s it once. `/check` (POST grantId/sessionId/projectionSeq/claimNonce)
+revalidates the reserved row, live full pinned identity/role, grant and kill
+switch immediately before dispatch. An active turn checks authority every
+500 ms; denial or transport failure cancels/terminates that child. No periodic
+model calls, idle polling or automatic retries are used. The prompt is fixed
+and contains only opaque project/message IDs. A single `/settle` attempts to
+record accepted, denied or uncertain. A failed or lost receipt leaves a
+durable reservation and closes the child; operator resolution is required.
+A cross-process HTTP check cannot be perfectly atomic with writing bytes to
+the provider; revocation after final check but before dispatch, or before
+the provider observes cancellation, is a small inherent race. A model turn
+already started cannot be undone. This bridge does not authorize any tool
+or external action, and a returned "end_turn" is not task acceptance.
+
+The bounded bridge handles exactly one projection per explicit invocation;
+the earlier coalescing queue is not used. A future host scheduler must respect
+local budget/cooldown, trigger the next lease only when appropriate, and never
+launch an indefinite polling task. This branch creates only a new host-owned
+ACP session, not a resumed App/IDE conversation. It does not implement a
+provider identity or login.
+
+Tests:
+```sh
+node --test plugin/scripts/owned-acp-single-wake.test.mjs
+PEERPACT_TRUSTED_WAKE_MOCK_TEST=1 cargo test -p peerpact-node --lib direct_wake::tests
+```
+The second command sends actual sealed Board frames between two fresh
+bound-v2 nodes, receives two committed projections, and uses an authenticated
+loopback daemon router plus a real mock ACP child process to settle one. No
+provider login or model call. These tests are not proof of an actual
+Antigravity/other provider no-tool sandbox.
