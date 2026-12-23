@@ -1,0 +1,753 @@
+diff --git a/crates/peerpact-node/src/artifact_transfer.rs b/crates/peerpact-node/src/artifact_transfer.rs
+index d4eb567..532656c 100644
+--- a/crates/peerpact-node/src/artifact_transfer.rs
++++ b/crates/peerpact-node/src/artifact_transfer.rs
+@@ -19,6 +19,43 @@ const CHUNK: usize = 64 * 1024;
+ const MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
+ const MAX_RECORDS: usize = 16;
+ const MAX_ACTIVE: usize = 2;
++// Distinct byte credit for authenticated artifact data, not model/Board messages.
++// A full chunk is charged for both Pull and Data to bound response amplification.
++const PEER_BYTES_PER_SECOND: u64 = 8 * 1024 * 1024;
++const NODE_BYTES_PER_SECOND: u64 = 16 * 1024 * 1024;
++const REQUEST_RETRY_MS: i64 = 15_000;
++const MAX_RETRIES: u8 = 5;
++#[derive(Debug, Default)]
++pub(crate) struct BulkBudget {
++    second: i64,
++    node_bytes: u64,
++    peers: std::collections::HashMap<String, u64>,
++}
++impl BulkBudget {
++    fn admit(&mut self, peer: &str, now_ms: i64) -> Result<()> {
++        let second = now_ms.div_euclid(1000);
++        if second != self.second {
++            self.second = second;
++            self.node_bytes = 0;
++            self.peers.clear();
++        }
++        let bytes = CHUNK as u64;
++        if self.node_bytes.saturating_add(bytes) > NODE_BYTES_PER_SECOND {
++            return Err(ErrorCode::RateLimited);
++        }
++        if self.peers.len() >= MAX_RECORDS && !self.peers.contains_key(peer) {
++            return Err(ErrorCode::RateLimited);
++        }
++        let used = self.peers.entry(peer.into()).or_default();
++        if used.saturating_add(bytes) > PEER_BYTES_PER_SECOND {
++            return Err(ErrorCode::RateLimited);
++        }
++        *used += bytes;
++        self.node_bytes += bytes;
++        Ok(())
++    }
++}
++
+ const LIFE_MS: i64 = 24 * 60 * 60 * 1000;
+ type Result<T> = std::result::Result<T, ErrorCode>;
+ fn io<T>(r: std::io::Result<T>) -> Result<T> {
+@@ -123,6 +160,7 @@ impl Packet {
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "snake_case")]
+ enum State {
++    Preparing,
+     Offered,
+     Sending,
+     Receiving,
+@@ -136,6 +174,8 @@ struct Record {
+     peer: PublicIdentity,
+     #[serde(default)]
+     incoming: bool,
++    #[serde(default)]
++    auto: bool,
+     state: State,
+     next: u32,
+     requested: Option<u32>,
+@@ -158,6 +198,20 @@ fn dir(node: &Node) -> Result<PathBuf> {
+         .ok_or(ErrorCode::PathEscape)?
+         .join("artifact-transfer-v1");
+     io(fs::create_dir_all(&root))?;
++    let meta = io(fs::symlink_metadata(&root))?;
++    if !meta.is_dir() || meta.file_type().is_symlink() {
++        return Err(ErrorCode::PathEscape);
++    }
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        if meta.permissions().mode() & 0o077 != 0 {
++            io(fs::set_permissions(
++                &root,
++                fs::Permissions::from_mode(0o700),
++            ))?;
++        }
++    }
+     Ok(root)
+ }
+ fn record_path(root: &Path, id: &str) -> Result<PathBuf> {
+@@ -206,8 +260,9 @@ fn records(root: &Path) -> Result<Vec<Record>> {
+             .and_then(|v| v.to_str())
+             .ok_or(ErrorCode::HashMismatch)?;
+         let mut r = read(root, id)?;
+-        if r.expires < now()
+-            && matches!(r.state, State::Offered | State::Receiving | State::Sending)
++        if r.state == State::Preparing
++            || (r.expires < now()
++                && matches!(r.state, State::Offered | State::Receiving | State::Sending))
+         {
+             r.state = State::Cancelled;
+             r.requested = None;
+@@ -240,6 +295,29 @@ fn capacity(root: &Path, active: bool) -> Result<()> {
+     }
+     Ok(())
+ }
++fn active_capacity(root: &Path, project: &str, size: u64) -> Result<()> {
++    if size > MAX_FILE {
++        return Err(ErrorCode::RateLimited);
++    }
++    let all = records(root)?;
++    let active = all
++        .iter()
++        .filter(|r| matches!(r.state, State::Sending | State::Receiving))
++        .collect::<Vec<_>>();
++    let project_bytes = active
++        .iter()
++        .filter(|r| r.project == project)
++        .map(|r| r.offer.size)
++        .sum::<u64>();
++    let node_bytes = active.iter().map(|r| r.offer.size).sum::<u64>();
++    if active.len() >= MAX_ACTIVE
++        || project_bytes.saturating_add(size) > MAX_FILE
++        || node_bytes.saturating_add(size) > MAX_FILE * MAX_ACTIVE as u64
++    {
++        return Err(ErrorCode::RateLimited);
++    }
++    Ok(())
++}
+ fn path(root: &Path, rel: &str) -> Result<PathBuf> {
+     if rel.len() > 1024 {
+         return Err(ErrorCode::ConsentRequired);
+@@ -327,8 +405,25 @@ fn frame(project: &str, packet: Packet) -> PeerFrame {
+         packet,
+     }
+ }
++fn schedule_pull(r: &mut Record) -> Result<Option<Packet>> {
++    if r.state != State::Receiving || r.next >= r.offer.total() {
++        return Ok(None);
++    }
++    if r.requested.is_some()
++        && (now().saturating_sub(r.request_at) < REQUEST_RETRY_MS || r.retries >= MAX_RETRIES)
++    {
++        return Ok(None);
++    }
++    r.requested = Some(r.next);
++    r.request_at = now();
++    r.retries += 1;
++    Ok(Some(Packet::Pull {
++        id: r.offer.id.clone(),
++        index: r.next,
++    }))
++}
+ fn status(r: &Record) -> Value {
+-    json!({"id":r.offer.id,"hash":r.offer.hash,"size_bytes":r.offer.size,"name":r.offer.name,"state":r.state,"received_chunks":r.next,"total_chunks":r.offer.total(),"requested":r.requested})
++    json!({"id":r.offer.id,"hash":r.offer.hash,"size_bytes":r.offer.size,"name":r.offer.name,"state":r.state,"received_chunks":r.next,"total_chunks":r.offer.total(),"requested":r.requested,"auto":r.auto,"paused":r.retries>=MAX_RETRIES})
+ }
+ fn finish(node: &Node, root: &Path, r: &mut Record) -> Result<()> {
+     let p = partial(root, &r.offer.id);
+@@ -389,6 +484,12 @@ fn materialize(node: &Node, root: &Path, r: &Record, dest: &str) -> Result<()> {
+         if path(root, dest)? != dst {
+             return Err(ErrorCode::PathEscape);
+         }
++        node.kill_switch.guard()?;
++        if !pin(node, &r.project, &r.peer.fingerprint.to_hex())
++            .is_ok_and(|p| r.matches(&r.project, &p))
++        {
++            return Err(ErrorCode::ConsentRequired);
++        }
+         io(fs::hard_link(&tmp, &dst))
+     })();
+     let _ignored = fs::remove_file(tmp);
+@@ -416,16 +517,26 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
+         None
+     };
+     let root = dir(node)?;
+-    // State changes are synchronous and bounded; never hold this lock while network I/O runs.
+-    let (r, outbound) = {
++    // Preserve the explicit workspace-binding guard while bounded filesystem I/O runs
++    // on the blocking pool. No model or network waits while artifact_lock is held.
++    let workspace = scope.as_ref().map(|s| s.root.clone());
++    let work_node = node.clone();
++    let work_args = args.clone();
++    let work_project = project.to_owned();
++    let work_action = action.to_owned();
++    let work_root = root.clone();
++    enum Phase {
++        Immediate(Value),
++        Transfer(Record, Option<Packet>),
++    }
++    let phase=tokio::task::spawn_blocking(move||->Result<Phase>{
++        let node=&work_node;let args=&work_args;let project=work_project.as_str();let action=work_action.as_str();let root=work_root;
+         let _guard = node
+             .artifact_lock
+             .lock()
+             .map_err(|_| ErrorCode::RateLimited)?;
+         if action == "list" {
+-            return Ok(
+-                json!({"transfers":records(&root)?.iter().filter(|r|r.project==project).map(status).collect::<Vec<_>>() }),
+-            );
++            return Ok(Phase::Immediate(json!({"transfers":records(&root)?.iter().filter(|r|r.project==project).map(status).collect::<Vec<_>>() })));
+         }
+         if action == "offer" {
+             capacity(&root, true)?;
+@@ -438,40 +549,25 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
+                 .get("rel_path")
+                 .and_then(Value::as_str)
+                 .ok_or(ErrorCode::ConsentRequired)?;
+-            let src = path(&scope.as_ref().ok_or(ErrorCode::ConsentRequired)?.root, rel)?;
+-            let id = hex::encode(crate::manual_auth::generate_epoch_salt());
+-            let p = partial(&root, &id);
+-            let (hash, size) = match snapshot(&src, &p) {
+-                Ok(v) => v,
+-                Err(e) => {
+-                    let _ignored = fs::remove_file(p);
+-                    return Err(e);
+-                }
+-            };
+-            let offer = Offer {
+-                id,
+-                hash,
+-                size,
+-                name: rel.into(),
+-            };
+-            offer.validate()?;
+-            let r = Record {
+-                offer: offer.clone(),
+-                project: project.into(),
+-                peer,
+-                incoming: false,
+-                state: State::Sending,
+-                next: 0,
+-                requested: None,
+-                request_at: 0,
+-                retries: 0,
+-                expires: now() + LIFE_MS,
+-            };
+-            if let Err(e) = save(&root, &r) {
+-                let _ignored = fs::remove_file(p);
+-                return Err(e);
+-            }
+-            (r, Some(Packet::Offer { offer }))
++            let src = path(workspace.as_deref().ok_or(ErrorCode::ConsentRequired)?, rel)?;
++            let size=io(fs::metadata(&src))?.len();
++            active_capacity(&root,project,size)?;
++            let id=hex::encode(crate::manual_auth::generate_epoch_salt());
++            let p=partial(&root,&id);
++            let mut r=Record{offer:Offer{id:id.clone(),hash:"00".repeat(32),size,name:rel.into()},project:project.into(),peer,
++                incoming:false,auto:false,state:State::Preparing,next:0,requested:None,request_at:0,retries:0,expires:now()+LIFE_MS};
++            save(&root,&r)?;
++            let copied=snapshot(&src,&p);
++            let result=(||{
++                let (hash,actual_size)=copied?;
++                if actual_size!=size{return Err(ErrorCode::HashMismatch)}
++                node.kill_switch.guard()?;
++                if !pin(node,project,&r.peer.fingerprint.to_hex()).is_ok_and(|p|r.matches(project,&p)){return Err(ErrorCode::ConsentRequired)}
++                r.offer.hash=hash;r.state=State::Sending;r.offer.validate()?;save(&root,&r)?;Ok(())
++            })();
++            if let Err(e)=result{r.state=State::Cancelled;let _saved=save(&root,&r);let _cleanup=fs::remove_file(p);return Err(e)}
++            let offer=r.offer.clone();
++            Ok(Phase::Transfer(r,Some(Packet::Offer { offer })))
+         } else {
+             let id = args
+                 .get("id")
+@@ -482,7 +578,7 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
+                 return Err(ErrorCode::ConsentRequired);
+             }
+             if action == "status" {
+-                return Ok(status(&r));
++                return Ok(Phase::Immediate(status(&r)));
+             }
+             let live_pin = pin(node, project, &r.peer.fingerprint.to_hex())
+                 .is_ok_and(|p| r.matches(project, &p));
+@@ -491,40 +587,39 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
+             }
+             let packet = match action {
+                 "accept" if r.state == State::Offered => {
+-                    if records(&root)?
+-                        .iter()
+-                        .filter(|x| matches!(x.state, State::Sending | State::Receiving))
+-                        .count()
+-                        >= MAX_ACTIVE
+-                    {
+-                        return Err(ErrorCode::RateLimited);
+-                    }
++                    active_capacity(&root,project,r.offer.size)?;
+                     let p = partial(&root, id);
+                     io(OpenOptions::new().write(true).create_new(true).open(p))?;
+                     r.state = State::Receiving;
++                    r.auto = args.get("auto").and_then(Value::as_bool).unwrap_or(false);
++                    let packet = if r.auto { schedule_pull(&mut r)? } else { None };
+                     save(&root, &r)?;
+-                    None
++                    packet
+                 }
+                 "pull" if r.state == State::Receiving => {
+                     if r.next == r.offer.total() {
+                         finish(node, &root, &mut r)?;
+                         Some(Packet::Complete { id: id.into() })
+                     } else {
+-                        if r.requested.is_some()
+-                            && (now().saturating_sub(r.request_at) < 15_000 || r.retries >= 5)
+-                        {
+-                            return Err(ErrorCode::RateLimited);
+-                        }
+-                        r.requested = Some(r.next);
+-                        r.request_at = now();
+-                        r.retries += 1;
++                        let p = schedule_pull(&mut r)?.ok_or(ErrorCode::RateLimited)?;
+                         save(&root, &r)?;
+-                        Some(Packet::Pull {
+-                            id: id.into(),
+-                            index: r.next,
+-                        })
++                        Some(p)
+                     }
+                 }
++                "resume" if r.state == State::Receiving => {
++                    // Explicit new local action renews the bounded retry budget.
++                    r.auto = true;
++                    r.requested = None;
++                    r.retries = 0;
++                    let p = schedule_pull(&mut r)?;
++                    save(&root, &r)?;
++                    p
++                }
++                "pause" if r.state == State::Receiving => {
++                    r.auto = false;
++                    save(&root, &r)?;
++                    None
++                }
+                 "cancel"
+                     if matches!(r.state, State::Offered | State::Sending | State::Receiving) =>
+                 {
+@@ -541,7 +636,7 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
+                         .ok_or(ErrorCode::ConsentRequired)?;
+                     materialize(
+                         node,
+-                        &scope.as_ref().ok_or(ErrorCode::ConsentRequired)?.root,
++                        workspace.as_deref().ok_or(ErrorCode::ConsentRequired)?,
+                         &r,
+                         dest,
+                     )?;
+@@ -555,8 +650,12 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
+                 }),
+                 _ => return Err(ErrorCode::ConsentRequired),
+             };
+-            (r, packet)
++            Ok(Phase::Transfer(r,packet))
+         }
++    }).await.map_err(|_|ErrorCode::HashMismatch)??;
++    let (r, outbound) = match phase {
++        Phase::Immediate(v) => return Ok(v),
++        Phase::Transfer(r, p) => (r, p),
+     };
+     if let Some(packet) = outbound {
+         if !node
+@@ -588,12 +687,24 @@ pub(crate) async fn inbound(
+     let root = dir(node)?;
+     let id = packet.id();
+     record_path(&root, id)?;
+-    let out = {
++    let work_node = node.clone();
++    let work_root = root.clone();
++    let work_packet = packet.clone();
++    let work_peer = peer.clone();
++    let work_project = project.to_owned();
++    let work_id = id.to_owned();
++    let out = tokio::task::spawn_blocking(move || -> Result<Option<Packet>> {
++        let node = &work_node;
++        let root = work_root;
++        let packet = &work_packet;
++        let peer = work_peer;
++        let project = work_project.as_str();
++        let id = work_id.as_str();
+         let _guard = node
+             .artifact_lock
+             .lock()
+             .map_err(|_| ErrorCode::RateLimited)?;
+-        match packet {
++        let response = match packet {
+             Packet::Offer { offer } => {
+                 offer.validate()?;
+                 if record_path(&root, id)?.exists() {
+@@ -611,6 +722,7 @@ pub(crate) async fn inbound(
+                             project: project.into(),
+                             peer: peer.clone(),
+                             incoming: true,
++                            auto: false,
+                             state: State::Offered,
+                             next: 0,
+                             requested: None,
+@@ -669,7 +781,7 @@ pub(crate) async fn inbound(
+                     {
+                         return Err(ErrorCode::HashMismatch);
+                     }
+-                    return Ok(InboundOutcome::ignored("artifact already complete"));
++                    return Ok(None);
+                 }
+                 if !r.incoming || r.state != State::Receiving {
+                     return Err(ErrorCode::ConsentRequired);
+@@ -687,7 +799,7 @@ pub(crate) async fn inbound(
+                     {
+                         return Err(ErrorCode::HashMismatch);
+                     }
+-                    return Ok(InboundOutcome::ignored("artifact chunk already committed"));
++                    return Ok(None);
+                 }
+                 if r.requested != Some(*index)
+                     || *index != r.next
+@@ -713,6 +825,10 @@ pub(crate) async fn inbound(
+                 if r.next == r.offer.total() {
+                     finish(node, &root, &mut r)?;
+                     Some(Packet::Complete { id: id.into() })
++                } else if r.auto {
++                    let p = schedule_pull(&mut r)?;
++                    save(&root, &r)?;
++                    p
+                 } else {
+                     None
+                 }
+@@ -745,8 +861,11 @@ pub(crate) async fn inbound(
+                 }
+                 None
+             }
+-        }
+-    };
++        };
++        Ok(response)
++    })
++    .await
++    .map_err(|_| ErrorCode::HashMismatch)??;
+     if let Some(p) = out {
+         let body = frame(project, p);
+         let fp = peer.fingerprint.to_hex();
+@@ -759,6 +878,145 @@ pub(crate) async fn inbound(
+     Ok(InboundOutcome::ignored("artifact state updated"))
+ }
+ 
++/// Rate-classify only exact, current, consented file packets. Unsolicited
++/// packets, offers/cancels, and agent messages still use the ordinary limiter.
++/// Inbound processing rechecks the same pin and transfer record before I/O.
++pub(crate) fn admit_bulk(
++    node: &Node,
++    project: &str,
++    packet: &Packet,
++    auth: Option<&crate::direct_wake::AuthenticatedBoard>,
++) -> Result<bool> {
++    let Some(auth) = auth else { return Ok(false) };
++    let Ok(peer) = pin(node, project, &auth.identity.fingerprint.to_hex()) else {
++        return Ok(false);
++    };
++    if auth.identity != peer
++        || auth.project_id != project
++        || !matches!(auth.role.as_str(), "owner" | "collaborator")
++    {
++        return Ok(false);
++    }
++    if !matches!(packet, Packet::Pull { .. } | Packet::Data { .. }) {
++        return Ok(false);
++    }
++    let _guard = node
++        .artifact_lock
++        .try_lock()
++        .map_err(|_| ErrorCode::RateLimited)?;
++    let root = dir(node)?;
++    let Ok(r) = read(&root, packet.id()) else {
++        return Ok(false);
++    };
++    if !r.matches(project, &peer) {
++        return Ok(false);
++    }
++    let authorized = match packet {
++        Packet::Pull { index, .. } => {
++            !r.incoming
++                && r.state == State::Sending
++                && r.offer.len(*index).is_ok()
++                && (*index == r.next || index.saturating_add(1) == r.next)
++        }
++        Packet::Data {
++            index, bytes_hex, ..
++        } => {
++            r.incoming
++                && r.state == State::Receiving
++                && r.requested == Some(*index)
++                && r.next == *index
++                && r.offer.len(*index).is_ok_and(|n| bytes_hex.len() == n * 2)
++        }
++        _ => false,
++    };
++    if !authorized {
++        return Ok(false);
++    }
++    node.artifact_bulk
++        .lock()
++        .map_err(|_| ErrorCode::RateLimited)?
++        .admit(&peer.signing_key, now())?;
++    Ok(true)
++}
++
++/// Called by the already-existing daemon outbox tick, not by an AI loop.
++/// Only locally accepted auto transfers can enqueue one outstanding pull.
++/// A failed route leaves the same durable request pending, retries bounded.
++pub(crate) async fn reconcile(node: &Node) {
++    if node.kill_switch.guard().is_err() {
++        return;
++    }
++    let Ok(root) = dir(node) else { return };
++    let candidates = {
++        let Ok(_guard) = node.artifact_lock.try_lock() else {
++            return;
++        };
++        let Ok(all) = records(&root) else { return };
++        all.into_iter()
++            .filter(|r| r.auto && r.state == State::Receiving)
++            .collect::<Vec<_>>()
++    };
++    for r in candidates {
++        let fp = r.peer.fingerprint.to_hex();
++        if !pin(node, &r.project, &fp).is_ok_and(|p| r.matches(&r.project, &p)) {
++            if let Ok(_guard) = node.artifact_lock.try_lock() {
++                if let Ok(mut current) = read(&root, &r.offer.id) {
++                    if current.state == State::Receiving {
++                        current.state = State::Cancelled;
++                        current.auto = false;
++                        if save(&root, &current).is_ok() {
++                            let _cleanup = fs::remove_file(partial(&root, &r.offer.id));
++                        }
++                    }
++                }
++            }
++            continue;
++        }
++        // Do not accumulate redundant durable requests while earlier delivery is pending.
++        let pending = sqlx::query_scalar::<_, i64>(
++            "SELECT COUNT(*) FROM outbox WHERE acked_at IS NULL AND project_id=? AND peer_fp=?",
++        )
++        .bind(&r.project)
++        .bind(&fp)
++        .fetch_one(node.store.pool())
++        .await;
++        if !pending.is_ok_and(|n| n == 0) {
++            continue;
++        }
++        let work = {
++            let Ok(_guard) = node.artifact_lock.try_lock() else {
++                continue;
++            };
++            let Ok(mut curr) = read(&root, &r.offer.id) else {
++                continue;
++            };
++            if !curr.auto || curr.state != State::Receiving || !curr.matches(&r.project, &r.peer) {
++                continue;
++            }
++            let packet = if curr.next == curr.offer.total() {
++                if finish(node, &root, &mut curr).is_ok() {
++                    Some(Packet::Complete {
++                        id: curr.offer.id.clone(),
++                    })
++                } else {
++                    None
++                }
++            } else {
++                schedule_pull(&mut curr).ok().flatten()
++            };
++            if packet.is_some() && save(&root, &curr).is_err() {
++                continue;
++            }
++            packet.map(|packet| (curr.peer, curr.project, packet))
++        };
++        if let Some((peer, project, packet)) = work {
++            let _queued = node
++                .enqueue_graph_frame_to(&project, &peer, &frame(&project, packet))
++                .await;
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/peerpact-node/src/mcp.rs b/crates/peerpact-node/src/mcp.rs
+index 4d62338..9319cab 100644
+--- a/crates/peerpact-node/src/mcp.rs
++++ b/crates/peerpact-node/src/mcp.rs
+@@ -1331,11 +1331,12 @@ pub const TOOLS: [ToolSpec; 52] = [
+     ToolSpec {
+         name: "peerpact_artifact_transfer",
+         group: ToolGroup::File,
+-        summary: "Explicit scoped artifact offer, accept, pull, status, list, cancel, materialize or reoffer",
++        summary: "Explicit scoped artifact offer, accept, pull, pause, resume, status, list, cancel, materialize or reoffer",
+         required: &["action", "project_id"],
+         optional: &[
+           ToolArgSpec { name: "peer_fp", json_type: "string", description: "Recipient fingerprint for offer" },
+           ToolArgSpec { name: "id", json_type: "string", description: "Transfer ID" },
++          ToolArgSpec { name: "auto", json_type: "boolean", description: "Explicit auto-pull permission on accept" },
+           ToolArgSpec { name: "rel_path", json_type: "string", description: "Explicit local workspace path" },
+         ],
+     },
+diff --git a/crates/peerpact-node/src/tools.rs b/crates/peerpact-node/src/tools.rs
+index 4e0f895..f11a420 100644
+--- a/crates/peerpact-node/src/tools.rs
++++ b/crates/peerpact-node/src/tools.rs
+@@ -1060,6 +1060,7 @@ pub struct Node {
+     /// Content-addressed blobs.
+     pub blobs: BlobStore,
+     pub(crate) artifact_lock: Arc<Mutex<()>>,
++    pub(crate) artifact_bulk: Arc<Mutex<crate::artifact_transfer::BulkBudget>>,
+     /// Bind addresses.
+     pub ports: Ports,
+     /// This node's fingerprint.
+@@ -1193,6 +1194,7 @@ impl Node {
+             ui_events,
+             blobs,
+             artifact_lock: Arc::new(Mutex::new(())),
++            artifact_bulk: Arc::new(Mutex::new(crate::artifact_transfer::BulkBudget::default())),
+             ports,
+             device_fp,
+             identity,
+@@ -13228,11 +13230,6 @@ impl Node {
+                     "superseded hello frame on previous session ignored",
+                 ));
+             }
+-            if !is_hello_body {
+-                self.rate_limiter
+-                    .admit(&sender, &session_project, peerpact_store::now_ms())
+-                    .map_err(|_| ErrorCode::RateLimited)?;
+-            }
+             let wake_auth =
+                 opened_identity
+                     .clone()
+@@ -13244,6 +13241,13 @@ impl Node {
+                             .to_hex()
+                             .to_string(),
+                     });
++            let file_bulk=match &opened.body {
++                PeerFrame::Artifact{project_id,packet}=>crate::artifact_transfer::admit_bulk(self,project_id,packet,wake_auth.as_ref())?,
++                _=>false,
++            };
++            if !is_hello_body&&!file_bulk {
++                self.rate_limiter.admit(&sender,&session_project,peerpact_store::now_ms()).map_err(|_|ErrorCode::RateLimited)?;
++            }
+             let outcome = match sync::apply_with_prev_hello_locked(
+                 self,
+                 &sender,
+@@ -15707,6 +15711,7 @@ impl Node {
+     /// spin the loop or block the rows behind it.
+     pub async fn flush_outbox(&self) -> usize {
+         crate::graph_observation::reconcile(self).await;
++        crate::artifact_transfer::reconcile(self).await;
+         let mut total_sent = 0usize;
+         for _ in 0..=(crate::manual_auth::MAX_EXPORT_SALTS + 4) {
+             for (proj, peer_fp) in self.pending_reconcile_peers() {
+diff --git a/crates/peerpact-node/tests/two_node_e2e.rs b/crates/peerpact-node/tests/two_node_e2e.rs
+index 0755978..b913fe9 100644
+--- a/crates/peerpact-node/tests/two_node_e2e.rs
++++ b/crates/peerpact-node/tests/two_node_e2e.rs
+@@ -597,6 +597,86 @@ async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
+     assert_eq!(blake3::hash(&received), blake3::hash(&bytes));
+     let overwrite=b.call("peerpact_artifact_transfer",&json!({"action":"materialize","id":id,"project_id":PROJECT_ID,"rel_path":"report.bin"})).await;
+     assert!(!mcp::is_ok(&overwrite));
++    // Fifty chunks exceed the ordinary 30-frame/minute loop breaker; the
++    // explicitly accepted data lane must finish without model polling.
++    let large_bytes = (0..50 * 65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
++    std::fs::write(ad.path().join("workspace/auto.bin"), &large_bytes).unwrap();
++    let offered = call(
++        &a,
++        json!({"action":"offer","rel_path":"auto.bin","peer_fp":b.device_fp}),
++    )
++    .await;
++    let auto_id = offered["id"].as_str().unwrap().to_owned();
++    assert_eq!(deliver(&relay, &b).await, 1);
++    call(&b, json!({"action":"accept","id":auto_id,"auto":true})).await;
++    for _ in 0..30 {
++        assert_eq!(deliver(&relay, &a).await, 1);
++        assert_eq!(deliver(&relay, &b).await, 1);
++    }
++    assert_eq!(
++        call(&b, json!({"action":"status","id":auto_id})).await["received_chunks"],
++        30
++    );
++    // Deliberately lose the outstanding auto pull after the relay acknowledged
++    // it, then restart the receiver. No code calls "pull" or "resume" again.
++    assert_eq!(drain_and_ack(&relay, PROJECT_ID, &a.device_fp).len(), 1);
++    let fp = b.device_fp.clone();
++    drop(b);
++    b = setup(&relay, &url, bd.path()).await;
++    assert_eq!(b.device_fp, fp);
++    assert_eq!(b.restore_persisted_sessions().await.unwrap(), 1);
++    assert_eq!(
++        call(&b, json!({"action":"status","id":auto_id})).await["received_chunks"],
++        30
++    );
++    let mut recovered = 0;
++    for _ in 0..120 {
++        let _flushed = b.flush_outbox().await;
++        recovered = deliver(&relay, &a).await;
++        if recovered > 0 {
++            break;
++        }
++        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
++    }
++    assert_eq!(
++        recovered, 1,
++        "auto retry did not restore the outstanding pull"
++    );
++    assert_eq!(deliver(&relay, &b).await, 1);
++    for _ in 31..50 {
++        assert_eq!(deliver(&relay, &a).await, 1);
++        assert_eq!(deliver(&relay, &b).await, 1);
++    }
++    assert_eq!(deliver(&relay, &a).await, 1);
++    assert_eq!(
++        call(&b, json!({"action":"status","id":auto_id})).await["state"],
++        "complete"
++    );
++    call(
++        &b,
++        json!({"action":"materialize","id":auto_id,"rel_path":"auto.bin"}),
++    )
++    .await;
++    assert_eq!(
++        blake3::hash(&std::fs::read(bd.path().join("workspace/auto.bin")).unwrap()),
++        blake3::hash(&large_bytes)
++    );
++    // Agent-message rate limits remain independent; explicitly exhaust the normal
++    // receive bucket after the transfer, then a signed Board frame must be refused.
++    for _ in 0..30 {
++        let _admitted = b
++            .rate_limiter
++            .admit(&a.device_fp, PROJECT_ID, peerpact_store::now_ms());
++    }
++    let board=a.call("peerpact_board_post",&json!({"project_id":PROJECT_ID,"channel":"general","text":"ordinary loop breaker still applies"})).await;
++    assert!(mcp::is_ok(&board), "{board}");
++    let messages = drain_and_ack(&relay, PROJECT_ID, &b.device_fp);
++    assert_eq!(messages.len(), 1);
++    let sealed: SealedFrame = serde_json::from_slice(&messages[0].ciphertext).unwrap();
++    assert_eq!(
++        b.handle_inbound_frame(&sealed).await.unwrap_err(),
++        ErrorCode::RateLimited
++    );
+     let cd = tempfile::tempdir().unwrap();
+     let c = setup(&relay, &url, cd.path()).await;
+     pair_nodes(&b, &c, &relay, PROJECT_ID).await;
+diff --git a/plugin/adapters/deepseek/tools-openai.json b/plugin/adapters/deepseek/tools-openai.json
+index 9b9e9f5..2f3c608 100644
+--- a/plugin/adapters/deepseek/tools-openai.json
++++ b/plugin/adapters/deepseek/tools-openai.json
+@@ -947,7 +947,7 @@
+     "type": "function",
+     "function": {
+       "name": "peerpact_artifact_transfer",
+-      "description": "Explicit scoped artifact offer, accept, pull, status, list, cancel, materialize or reoffer",
++      "description": "Explicit scoped artifact offer, accept, pull, pause, resume, status, list, cancel, materialize or reoffer",
+       "parameters": {
+         "type": "object",
+         "properties": {
