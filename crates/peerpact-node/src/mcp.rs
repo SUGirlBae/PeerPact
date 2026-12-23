@@ -1185,6 +1185,9 @@ pub const TOOLS: [ToolSpec; 51] = [
         summary: "Export a signed manual peer auth card or recipient-bound discovery roster",
         required: &["format"],
         optional: &[
+            ToolArgSpec { name: "bound_mode", json_type: "string", description: "Explicit v2 pairing: open or reply (JSON only; new peers only)" },
+            ToolArgSpec { name: "bound_opening", json_type: "string", description: "Exact signed v2 opening JSON, required for bound reply" },
+            ToolArgSpec { name: "role", json_type: "string", description: "Explicit local role granted to opening issuer on bound reply" },
             ToolArgSpec {
                 name: "roster_recipient",
                 json_type: "string",
@@ -1249,6 +1252,7 @@ pub const TOOLS: [ToolSpec; 51] = [
         summary: "Verify/import auth cards, or discover from an explicit owner-sponsored roster without pinning",
         required: &[],
         optional: &[
+            ToolArgSpec { name: "bound_mode", json_type: "string", description: "Explicit v2 pairing: reply (single JSON reply for exact locally issued opening; no Hello)" },
             ToolArgSpec {
                 name: "roster_sponsor",
                 json_type: "string",

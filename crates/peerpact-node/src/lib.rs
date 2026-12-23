@@ -32,6 +32,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blob;
+pub mod bound_auth;
 pub mod checkpoint;
 pub mod control_ws;
 pub mod egress_guard;

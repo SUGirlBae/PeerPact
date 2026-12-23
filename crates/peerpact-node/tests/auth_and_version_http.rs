@@ -1843,3 +1843,92 @@ async fn bulk_auth_http_preserves_single_response_and_reports_indexed_results() 
     assert_eq!(body["data"]["imported"], true);
     assert_eq!(body["data"]["peer_fp"], single.fingerprint);
 }
+
+#[tokio::test]
+async fn explicit_bound_auth_rest_routes_and_capability() {
+    let (opener, _odir) = make_node("bound-opener", 0).await;
+    let (responder, _rdir) = make_node("bound-responder", 0).await;
+    let token = "bound-http-test";
+    let oa = control_router(ApiState::with_control_token(
+        Arc::clone(&opener),
+        Some(token.to_owned()),
+    ));
+    let ra = control_router(ApiState::with_control_token(
+        Arc::clone(&responder),
+        Some(token.to_owned()),
+    ));
+    let project = "bound-http-lab";
+    let opening_body =
+        json!({"format":"json","bound_mode":"open","project_id":project,"ttl_secs":600})
+            .to_string();
+    let (unauth, _) = http_req(
+        oa.clone(),
+        "POST",
+        "/v1/auth/export",
+        None,
+        Some(&opening_body),
+    )
+    .await;
+    assert_ne!(unauth, StatusCode::OK);
+    let (status, out) = http_req(
+        oa.clone(),
+        "POST",
+        "/v1/auth/export",
+        Some(token),
+        Some(&opening_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["data"]["bound_mode"], "open");
+    assert_eq!(out["data"]["content"], out["data"]["card_text"]);
+    assert_eq!(out["data"]["peer_fp"], opener.device_fp);
+    let content = out["data"]["content"].as_str().unwrap();
+    let reply_body=json!({"format":"json","bound_mode":"reply","project_id":project,"bound_opening":content,"role":"observer"}).to_string();
+    let (status, reply) = http_req(
+        ra.clone(),
+        "POST",
+        "/v1/auth/export",
+        Some(token),
+        Some(&reply_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["peer_fp"], responder.device_fp);
+    assert_eq!(reply["data"]["bound_mode"], "reply");
+    let mut broken = reply["data"]["card"].clone();
+    broken["opening"]["card"]["unsigned_extension"] = json!("unknown");
+    let denied=json!({"bound_mode":"reply","project_id":project,"content":broken.to_string(),"role":"observer"}).to_string();
+    let (status, _) = http_req(
+        oa.clone(),
+        "POST",
+        "/v1/auth/import",
+        Some(token),
+        Some(&denied),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let import_body=json!({"bound_mode":"reply","project_id":project,"format":"json","content":reply["data"]["content"],"role":"observer"}).to_string();
+    let (status, imported) = http_req(
+        oa.clone(),
+        "POST",
+        "/v1/auth/import",
+        Some(token),
+        Some(&import_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["data"]["session_established"], true);
+    assert_eq!(imported["data"]["pair_queued"], false);
+    assert_eq!(imported["data"]["peer_fp"], responder.device_fp);
+    assert_eq!(imported["data"]["role"], "observer");
+    let (status, deck) = http_req(
+        oa,
+        "GET",
+        &format!("/v1/deck?project_id={project}"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deck}");
+    assert_eq!(deck["data"]["capabilities"]["bound_auth_v2"], true);
+}

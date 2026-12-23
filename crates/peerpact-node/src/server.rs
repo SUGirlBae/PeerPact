@@ -1676,6 +1676,7 @@ async fn deck_handler(
                 "plugin_update": false,
                 "open_in_browser": false,
                 "clipboard_backend": false,
+                "bound_auth_v2": true,
             }),
         );
         object.insert("tunnel".to_owned(), json!(tunnel_snap));
@@ -2187,6 +2188,12 @@ async fn peer_route_handler(
 #[derive(Debug, Default, Deserialize)]
 struct AuthExportHttpBody {
     #[serde(default)]
+    bound_mode: Option<String>,
+    #[serde(default)]
+    bound_opening: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
     format: Option<String>,
     #[serde(default)]
     ttl_secs: Option<i64>,
@@ -2221,6 +2228,43 @@ async fn auth_export_handler(State(state): State<ApiState>, body: Bytes) -> impl
             }
         }
     };
+    if req.bound_mode.is_some() || req.bound_opening.is_some() {
+        let mut result = state
+            .node
+            .call(
+                "peerpact_auth_export",
+                &json!({
+                    "format":req.format, "bound_mode": req.bound_mode,
+                    "bound_opening": req.bound_opening, "role":req.role,
+                    "ttl_secs":req.ttl_secs,"endpoint":req.endpoint,"relay_url":req.relay_url,
+                    "display_name":req.display_name,"github_username":req.github_username,
+                    "project_id":req.project_id,"include_pair_code":req.include_pair_code,
+                }),
+            )
+            .await;
+        if mcp::is_ok(&result) {
+            let data = &mut result["data"];
+            let local_card = if data["bound_mode"] == "open" {
+                data["card"]["card"].clone()
+            } else {
+                data["card"]["responder"].clone()
+            };
+            data["card_text"] = data["content"].clone();
+            for (target, source) in [
+                ("peer_fp", "fingerprint"),
+                ("display_name", "display_name"),
+                ("endpoint", "peer_endpoint"),
+                ("relay_url", "relay_url"),
+                ("expires_at_ms", "expires_at_ms"),
+                ("project_id", "project_id"),
+            ] {
+                data[target] = local_card[source].clone();
+            }
+            data["tunnel_injected"] = json!(false);
+            return (StatusCode::OK, Json(result));
+        }
+        return (StatusCode::BAD_REQUEST, Json(result));
+    }
     let fmt = match crate::manual_auth::AuthFormat::parse(req.format.as_deref().unwrap_or("md")) {
         Ok(f) => f,
         Err(err) => {
@@ -2266,6 +2310,8 @@ async fn auth_export_handler(State(state): State<ApiState>, body: Bytes) -> impl
 #[derive(Debug, Default, Deserialize)]
 struct AuthImportHttpBody {
     #[serde(default)]
+    bound_mode: Option<String>,
+    #[serde(default)]
     content: String,
     #[serde(default)]
     project_id: Option<String>,
@@ -2298,6 +2344,33 @@ async fn auth_import_handler(State(state): State<ApiState>, body: Bytes) -> impl
                 "content must not be empty",
             )),
         );
+    }
+    if let Some(mode) = req.bound_mode {
+        if req.format.as_deref().is_some_and(|f| f != "json") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    "bound reply must be JSON",
+                )),
+            );
+        }
+        let result = state
+            .node
+            .call(
+                "peerpact_auth_import",
+                &json!({
+                    "bound_mode":mode,"content":req.content,"project_id":req.project_id,
+                    "role":req.role,"accept_pair":req.accept_pair,
+                }),
+            )
+            .await;
+        let status = if mcp::is_ok(&result) {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return (status, Json(result));
     }
     let format = match req.format.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match crate::manual_auth::AuthFormat::parse(raw) {

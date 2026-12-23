@@ -578,9 +578,50 @@
           <div id="mesh-peer-list" class="stack"></div>
         </article>
 
+        <article class="panel" id="bound-auth-card">
+          <div class="card-head"><h2 class="section-title" data-vi="Ghép đôi v2 cho nút mới">New peer pairing v2 (recommended)</h2><span id="bound-auth-capability" class="badge">Checking support…</span></div>
+          <p class="hint" data-vi="Cả hai nút cần hỗ trợ v2. Trao đổi hai lượt mời và phản hồi đã ký; chỉ dùng cho nút mới. Không tự chạy agent.">Both nodes must support v2. Exchange one invitation and one signed reply privately; fresh peers only. No agent is started.</p>
+          <div id="bound-auth-controls" class="form-grid hidden">
+            <div class="form-row">
+              <label class="field"><span class="field-label" data-vi="Mã dự án (bắt buộc)">Project ID (required)</span><input id="bound-project" class="input" type="text" list="project-filter-options" placeholder="Exact shared project" autocomplete="off"></label>
+              <label class="field"><span class="field-label" data-vi="Thời hạn">Lifetime</span><select id="bound-ttl" class="input"><option value="300">5 minutes</option><option value="600" selected>10 minutes</option></select></label>
+            </div>
+            <div class="form-row">
+              <label class="field"><span class="field-label" data-vi="Đường chuyển tiếp HTTPS (tùy chọn)">HTTPS relay (optional)</span><input id="bound-relay" class="input" type="url" placeholder="https://relay.example" autocomplete="off"></label>
+              <label class="field"><span class="field-label" data-vi="Điểm cuối trực tiếp (tùy chọn)">Direct endpoint (optional)</span><input id="bound-endpoint" class="input" type="text" placeholder="host:8788" autocomplete="off"></label>
+            </div>
+            <p class="hint" data-vi="Cần URL relay hoặc điểm cuối trực tiếp có thể truy cập.">Provide a reachable relay URL or direct endpoint; public-link setup can fill the relay.</p>
+            <form id="bound-open-form" class="form-grid">
+              <h3 class="section-title" data-vi="1. Máy mời: tạo lời mời">1. Inviter: create signed invitation</h3>
+              <button id="bound-open-btn" type="submit" class="primary-btn" data-vi="Tạo lời mời v2">Create v2 invitation</button>
+            </form>
+            <form id="bound-reply-form" class="form-grid">
+              <h3 class="section-title" data-vi="2. Máy nhận: tạo phản hồi">2. Recipient: generate signed reply</h3>
+              <label class="field"><span class="field-label" data-vi="Dán toàn bộ lời mời">Paste complete invitation JSON</span><textarea id="bound-opening-input" class="input textarea mono" rows="4" autocomplete="off" spellcheck="false"></textarea></label>
+              <div id="bound-opening-preview" class="card-body" aria-live="polite"></div>
+              <label class="field"><span class="field-label" data-vi="Vai trò cấp cho máy mời">Grant inviter role locally</span><select id="bound-reply-role" class="input"><option value="observer" selected>observer</option><option value="collaborator">collaborator</option><option value="owner">owner</option></select></label>
+              <label class="toggle"><input id="bound-opening-confirm" type="checkbox"><span data-vi="Tôi xác minh toàn bộ khóa ký và dự án qua kênh tin cậy, đồng ý cấp vai trò đã chọn.">I verified the full signing key and project through a trusted channel and approve this role.</span></label>
+              <button id="bound-reply-btn" type="submit" class="primary-btn" data-vi="Tạo phản hồi v2">Generate v2 reply</button>
+            </form>
+            <form id="bound-import-form" class="form-grid">
+              <h3 class="section-title" data-vi="3. Máy mời: nhập phản hồi">3. Inviter: import signed reply</h3>
+              <label class="field"><span class="field-label" data-vi="Dán toàn bộ phản hồi">Paste complete reply JSON</span><textarea id="bound-reply-input" class="input textarea mono" rows="4" autocomplete="off" spellcheck="false"></textarea></label>
+              <div id="bound-reply-preview" class="card-body" aria-live="polite"></div>
+              <label class="field"><span class="field-label" data-vi="Vai trò cấp cho máy nhận">Grant recipient role locally</span><select id="bound-import-role" class="input"><option value="observer" selected>observer</option><option value="collaborator">collaborator</option><option value="owner">owner</option></select></label>
+              <label class="toggle"><input id="bound-reply-confirm" type="checkbox"><span data-vi="Tôi xác minh khóa ký, dự án, lời mời của mình và đồng ý cấp vai trò đã chọn.">I verified both full signing keys, the project and my opening, and approve this role.</span></label>
+              <button id="bound-import-btn" type="submit" class="primary-btn" data-vi="Nhập phản hồi v2">Import v2 reply</button>
+            </form>
+            <label class="field"><span class="field-label" data-vi="Thẻ JSON đã ký (chỉ chia sẻ riêng với nút đích)">Complete signed JSON (share privately with intended peer only)</span><textarea id="bound-auth-output" class="input textarea mono" rows="5" readonly autocomplete="off" spellcheck="false"></textarea></label>
+            <button id="bound-copy-btn" type="button" class="ghost-btn" disabled data-vi="Sao chép thẻ đã ký">Copy signed JSON</button>
+            <div id="bound-local-preview" class="card-body"></div>
+            <div id="bound-auth-result" class="card-body" aria-live="polite"></div>
+            <p class="hint" data-vi="Đã ghép đôi không đồng nghĩa đang trực tuyến. Sau khi nhập phản hồi, thử gửi Board và kiểm tra phản hồi.">Pinned is not online. After reply import, send a Board message and verify the peer's reply.</p>
+          </div>
+        </article>
+
         <article class="panel" id="auth-export-card">
           <div class="card-head">
-            <h2 class="section-title" data-vi="Tạo và sao chép peerpact-auth">Generate &amp; Copy peerpact-auth</h2>
+            <h2 class="section-title" data-vi="Tạo thẻ v1 cũ (chỉ tương thích)">Legacy v1 card (compatibility only)</h2>
             <span id="auth-export-tunnel-badge" class="badge hidden"></span>
           </div>
           <form id="auth-export-form" class="form-grid">
@@ -628,7 +669,7 @@
         </article>
 
         <article class="panel" id="auth-import-card">
-          <h2 class="section-title" data-vi="Dán thẻ peerpact-auth của nút khác để kết nối">Paste Peer peerpact-auth to Connect</h2>
+          <h2 class="section-title" data-vi="Nhập thẻ v1 cũ (chỉ tương thích)">Import legacy v1 card (compatibility only)</h2>
           <form id="auth-import-form" class="form-grid">
             <label class="field">
               <span class="field-label" data-vi="Thẻ nút (.md / .txt / .json)">Peer Card (.md / .txt / .json)</span>

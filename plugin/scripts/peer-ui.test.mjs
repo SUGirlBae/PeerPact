@@ -101,13 +101,14 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
           res.end(JSON.stringify({
             ok: true,
             data: {
-              device_fp: 'aa11bb22',
+              device_fp: state.boundIdentity?.fingerprint || 'aa11bb22',
+              ...(state.boundIdentity ? {capabilities:{bound_auth_v2:true}} : {}),
               killed: state.killed,
               transport_state: 'online',
               project_id: 'proj-1',
               projects: ['proj-1','proj-2','#13 · peerpact-observe-1223:general','peerpact-observe-1223','legit: space'].map(project_id=>({project_id})),
               local_node: {
-                fingerprint: 'aa11bb22',
+                fingerprint: state.boundIdentity?.fingerprint || 'aa11bb22',
                 display_name: 'Local',
                 project_id: 'proj-1',
                 workspace_root: '/repo',
@@ -298,6 +299,15 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
 
         if (req.method === 'POST' && parsedUrl.pathname === '/v1/auth/export') {
           const body = raw ? JSON.parse(raw) : {};
+          if (body.bound_mode && state.boundIdentity) {
+            state.mutations.push({tool:'bound_export',body});
+            const opening={format:'peerpact-bound-opening-v2',card:state.boundIdentity,signature:'a'.repeat(128)};
+            const card=body.bound_mode==='open'?opening:{format:'peerpact-bound-reply-v2',opening:JSON.parse(body.bound_opening),responder:state.boundIdentity,signature:'b'.repeat(128)};
+            if (body.bound_mode==='open') state.boundOpening=card;
+            else state.boundPinned=true;
+            res.writeHead(200, {'content-type':'application/json'});
+            res.end(JSON.stringify({ok:true,data:{bound_mode:body.bound_mode,format:'json',content:JSON.stringify(card),card}}));return;
+          }
           const tunnelUrl = state.tunnel?.enabled ? state.tunnel.effective_url : null;
           const relayUrl = body.relay_url || tunnelUrl || null;
           const card = {
@@ -319,6 +329,18 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
 
         if (req.method === 'POST' && parsedUrl.pathname === '/v1/auth/import') {
           const body = raw ? JSON.parse(raw) : {};
+          if (body.bound_mode && state.boundIdentity) {
+            state.mutations.push({tool:'bound_import',body});
+            const card=JSON.parse(body.content);
+            if ((state.boundConsumed && (state.boundImportedRole!==body.role || state.boundImportedContent!==body.content)) || card.opening.signature!==state.boundOpening?.signature) {
+              res.writeHead(400, {'content-type':'application/json'});
+              // The UI must not echo arbitrary response messages.
+              res.end(JSON.stringify({ok:false,error:{code:'consent_required',message:'raw-private-looking-value'}}));return;
+            }
+            state.boundConsumed=true; state.boundImportedRole=body.role; state.boundImportedContent=body.content;
+            res.writeHead(200, {'content-type':'application/json'});
+            res.end(JSON.stringify({ok:true,data:{bound_mode:'reply',project_id:body.project_id,peer_fp:card.responder.fingerprint,trust_state:'pinned',session_established:true,pair_queued:false,role:body.role}}));return;
+          }
           const role = body.role || 'observer';
           if (!['observer', 'collaborator', 'owner'].includes(role)) {
             res.writeHead(400, { 'content-type': 'application/json' });
@@ -2558,4 +2580,77 @@ test('embedded Board receives project events without Refresh and binds drafts/re
   } finally {
     frontend?.dispose(); await server.close(); await mock.close();
   }
+});
+
+test('two manual v2 UI panels exchange exact signed wrappers via typed auth routes; explicit project, role and unverified online state',async()=>{
+  const a=await startMockNode(), b=await startMockNode();
+  const identity=(fp,ch)=>({schema:1,format_version:'peerpact-peer-auth-v1',project_id:'team-lab',fingerprint:fp,signing_key:ch.repeat(64),static_key:'3'.repeat(64),display_name:'<img src=x>',os_arch:'linux-x86_64',auth_epoch_salt:'4'.repeat(32),expires_at_ms:Date.now()+300000,signature:'5'.repeat(128)});
+  a.state.boundIdentity=identity('aa11bb22','1');b.state.boundIdentity=identity('ee33ff44','2');
+  const aClient=createNodeClient({port:a.port,token:SECRET_TOKEN}),bClient=createNodeClient({port:b.port,token:SECRET_TOKEN});
+  const as=await startPeerUiServer(createPeerUiHandler({nodeClient:aClient})),bs=await startPeerUiServer(createPeerUiHandler({nodeClient:bClient}));
+  let af,bf;
+  try {
+    af=await evalPeerUiFrontend(`http://127.0.0.1:${as.port}`);bf=await evalPeerUiFrontend(`http://127.0.0.1:${bs.port}`);
+    await af.click('#tabbtn-connect');await bf.click('#tabbtn-connect');
+    for(const f of [af,bf]) {
+      assert.equal(f.getById('bound-auth-controls').classList.contains('hidden'),false);
+      f.setValue('#bound-project','team-lab');f.setValue('#bound-relay','https://relay.example.test');
+    }
+    await af.submit('#bound-open-form');
+    const opening=af.getById('bound-auth-output').value;
+    assert.equal(JSON.parse(opening).format,'peerpact-bound-opening-v2');
+    assert.match(af.getById('bound-auth-result').textContent,/no remote peer is pinned/);
+    assert.equal(a.state.mutations.filter(m=>m.tool==='bound_export').length,1);
+    assert.equal(Object.hasOwn(a.state.mutations.find(m=>m.tool==='bound_export').body,'role'),false);
+    bf.setValue('#bound-opening-input',opening);
+    assert.match(bf.getById('bound-opening-preview').textContent,new RegExp('1'.repeat(64)));
+    assert.equal(bf.querySelectorAll('img').length,0);
+    await bf.submit('#bound-reply-form');
+    assert.equal(b.state.mutations.filter(m=>m.tool==='bound_export').length,0);
+    bf.setValue('#bound-project','other-project');
+    bf.setValue('#bound-opening-input',opening);
+    bf.getById('bound-opening-confirm').checked=true;
+    await bf.submit('#bound-reply-form');
+    assert.equal(b.state.mutations.filter(m=>m.tool==='bound_export').length,0);
+    assert.match(bf.getById('bound-auth-result').textContent,/different-project/);
+    bf.setValue('#bound-project','team-lab');bf.setValue('#bound-opening-input',opening);
+    bf.setValue('#bound-reply-role','collaborator');
+    assert.equal(bf.getById('bound-opening-confirm').checked,false);
+    bf.getById('bound-opening-confirm').checked=true;
+    await bf.submit('#bound-reply-form');
+    const reply=bf.getById('bound-auth-output').value;
+    assert.equal(JSON.parse(reply).format,'peerpact-bound-reply-v2');
+    assert.equal(b.state.boundPinned,true);
+    const reqB=b.state.mutations.find(m=>m.tool==='bound_export').body;
+    assert.equal(reqB.bound_opening,opening);assert.equal(reqB.role,'collaborator');
+    assert.equal(reqB.project_id,'team-lab');assert.equal(Object.hasOwn(reqB,'accept_pair'),false);
+    assert.match(bf.getById('bound-auth-result').textContent,/must import it.*Online not verified/);
+    af.setValue('#bound-reply-input',reply);
+    assert.match(af.getById('bound-reply-preview').textContent,new RegExp('2'.repeat(64)));
+    assert.equal(af.getById('bound-import-role').value,'observer');
+    await af.submit('#bound-import-form');assert.equal(a.state.boundConsumed,undefined);
+    af.getById('bound-reply-confirm').checked=true;await af.submit('#bound-import-form');
+    const reqA=a.state.mutations.find(m=>m.tool==='bound_import').body;
+    assert.equal(reqA.content,reply);assert.equal(reqA.role,'observer');assert.equal(reqA.project_id,'team-lab');
+    assert.deepEqual(Object.keys(reqA).sort(),['bound_mode','content','project_id','role']);
+    assert.match(af.getById('bound-auth-result').textContent,/session established and pinned.*Online delivery not verified/);
+    af.getById('bound-reply-confirm').checked=true;await af.submit('#bound-import-form');
+    assert.match(af.getById('bound-auth-result').textContent,/session established and pinned/);
+    af.setValue('#bound-import-role','owner');
+    assert.equal(af.getById('bound-reply-confirm').checked,false);
+    af.getById('bound-reply-confirm').checked=true;await af.submit('#bound-import-form');
+    assert.match(af.getById('bound-auth-result').textContent,/Pairing refused/);
+    assert.doesNotMatch(af.getById('bound-auth-result').textContent,/raw-private-looking-value/);
+    af.setValue('#auth-import-input',reply);await af.submit('#auth-import-form');
+    assert.equal(a.state.importedCards.length,0);
+    assert.match(af.getById('toast').textContent,/v2 pairing panel/);
+    const count=a.state.mutations.length;
+    const invalid=await aClient.authExport({format:'json',project_id:'team-lab',bound_mode:'open',ttl_secs:601});
+    assert.equal(invalid.status,400);
+    const mixed=await aClient.authImport({bound_mode:'reply',project_id:'team-lab',content:reply,role:'observer',accept_pair:true});
+    assert.equal(mixed.status,400);
+    const noRole=await aClient.authImport({bound_mode:'reply',project_id:'team-lab',content:reply});
+    assert.equal(noRole.status,400);assert.equal(a.state.mutations.length,count);
+    assert.deepEqual(af.getErrors(),[]);assert.deepEqual(bf.getErrors(),[]);
+  }finally {af?.dispose();bf?.dispose();await as.close();await bs.close();await a.close();await b.close();}
 });

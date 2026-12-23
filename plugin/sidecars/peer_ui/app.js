@@ -1274,6 +1274,12 @@
     const releaseAvailable = Boolean(uiState.versionInfo?.release_available ?? uiState.versionInfo?.has_update);
     quick?.classList.toggle('hidden', !pluginUpdate || !releaseAvailable);
 
+    const bound = hasCapability('bound_auth_v2');
+    $('bound-auth-controls')?.classList.toggle('hidden', !bound);
+    if ($('bound-auth-capability')) {
+      $('bound-auth-capability').textContent = bound ? tr('v2 supported','Hỗ trợ v2') : tr('Requires a v2 daemon on both nodes','Cần daemon hỗ trợ v2 trên cả hai nút');
+      $('bound-auth-capability').className = bound ? 'badge ok' : 'badge warning';
+    }
     const remoteFork = hasCapability('remote_fork');
     $('session-fork-card')?.classList.toggle('hidden', !remoteFork);
     const forkBtn = $('session-fork-btn');
@@ -2871,6 +2877,11 @@
     const url = activeUrl(status);
     if (!url) { showToast(tr('Public URL is not ready. Check tunnel status and retry.', 'URL công khai chưa sẵn sàng. Kiểm tra đường hầm rồi thử lại.')); return; }
     if (cancelled()) return;
+    if (hasCapability('bound_auth_v2')) {
+      $('bound-relay').value = url;
+      $('bound-auth-result').textContent = tr('Public relay available. Select the shared project and create a v2 invitation.', 'Relay công khai đã sẵn sàng. Chọn dự án chung và tạo lời mời v2.');
+      return;
+    }
     await runAction($('auth-export-btn'), () => generateCard(url));
   }
 
@@ -3341,6 +3352,7 @@
     uiState.permissionDirty = false;
     $('auth-export-output').value = '';
     $('auth-export-copy-btn').disabled = true;
+    resetBoundProject(uiState.projectFilter.trim());
     $('auth-export-project').value = '';
     $('session-fork-peer').value = '';
     $('worktree-review-result').textContent = '';
@@ -3842,6 +3854,166 @@
     if (info) renderTailscaleCheck(info);
   });
 
+  // Explicit recipient-bound pairing. The browser previews only public identity
+  // fields; the daemon owns signature verification and session state.
+  let boundRevision = 0;
+  let boundBusy = false;
+  let boundLocalOpening = null;
+  const boundKinds = {open:'peerpact-bound-opening-v2',reply:'peerpact-bound-reply-v2'};
+  const keyHex = (value, length) => typeof value === 'string' && value.length === length && /^[a-f0-9]+$/i.test(value);
+  const boundProjectValid = id => typeof id === 'string' && id === id.trim() && id.length > 0 && new TextEncoder().encode(id).length <= 128 && !/[\p{Cc}\p{Cf}]/u.test(id) && !/^#\d+\s*·\s*.+:/.test(id);
+  function parseBoundCard(text, kind, project) {
+    if (typeof text !== 'string' || !text.trim() || new TextEncoder().encode(text).length > 32768) throw Error('Complete JSON card required (max 32 KiB).');
+    let card; try {card=JSON.parse(text);} catch {throw Error('Invalid JSON; paste the complete signed card.');}
+    const exactKeys = (v, keys) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === keys.length && keys.every(k=>Object.hasOwn(v,k));
+    const nested = v => {
+      const allowed = ['schema','format_version','project_id','fingerprint','signing_key','static_key','display_name','github_username','os_arch','peer_endpoint','relay_url','auth_epoch_salt','expires_at_ms','signature'];
+      if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k=>!allowed.includes(k)) || v.schema !== 1 || v.format_version !== 'peerpact-peer-auth-v1'
+          || !boundProjectValid(v.project_id) || v.project_id !== project || !keyHex(v.fingerprint,8) || !keyHex(v.signing_key,64) || !keyHex(v.static_key,64)
+          || !keyHex(v.auth_epoch_salt,32) || !keyHex(v.signature,128) || !Number.isSafeInteger(v.expires_at_ms) || v.expires_at_ms <= Date.now()
+          || typeof v.display_name !== 'string' || typeof v.os_arch !== 'string') throw Error('Invalid, expired, or different-project public identity; verify the exact project and card.');
+      return v;
+    };
+    const opening = v => {
+      if (!exactKeys(v,['format','card','signature']) || v.format !== boundKinds.open || !keyHex(v.signature,128)) throw Error('Expected a complete signed v2 invitation, not a legacy card.');
+      return nested(v.card);
+    };
+    if (!boundProjectValid(project)) throw Error('Enter the exact shared Project ID first.');
+    if (kind === 'open') return {raw:card,issuer:opening(card)};
+    if (!exactKeys(card,['format','opening','responder','signature']) || card.format !== boundKinds.reply || !keyHex(card.signature,128)) throw Error('Expected a complete signed recipient-bound v2 reply.');
+    return {raw:card,issuer:opening(card.opening),responder:nested(card.responder)};
+  }
+  function showBoundIdentity(container, parsed, prefix = '') {
+    const lines = [];
+    for (const [label, identity] of [['Inviter',parsed.issuer],['Recipient',parsed.responder]]) {
+      if (!identity) continue;
+      lines.push(`${label}: ${identity.display_name} (${identity.fingerprint})`,
+        `Project: ${identity.project_id}`,`Full signing key: ${identity.signing_key}`,`Full static key: ${identity.static_key}`,
+        `Expires: ${new Date(identity.expires_at_ms).toLocaleString()}`);
+    }
+    container.textContent = [prefix,...lines].filter(Boolean).join('\n');
+    container.style.whiteSpace='pre-wrap'; container.style.overflowWrap='anywhere';
+  }
+  function clearBoundOutput() {
+    $('bound-auth-output').value='';
+    $('bound-copy-btn').disabled=true;
+    $('bound-local-preview').textContent='';
+  }
+  function resetBoundProject(value) {
+    boundRevision++;
+    boundLocalOpening=null;
+    $('bound-project').value=value;
+    clearBoundOutput();
+    for (const id of ['bound-opening-input','bound-reply-input']) $(id).value='';
+    for (const id of ['bound-opening-confirm','bound-reply-confirm']) $(id).checked=false;
+    for (const id of ['bound-opening-preview','bound-reply-preview','bound-auth-result']) $(id).textContent='';
+    if (boundBusy) $('bound-auth-result').textContent='A pairing request for the previous project may still finish. Check that project before retrying.';
+  }
+  function previewBoundInput(kind) {
+    const isOpen=kind==='open', text=$(isOpen?'bound-opening-input':'bound-reply-input').value, output=$(isOpen?'bound-opening-preview':'bound-reply-preview');
+    $(isOpen?'bound-opening-confirm':'bound-reply-confirm').checked=false;
+    output.textContent='';
+    if (!text.trim()) return;
+    try { showBoundIdentity(output,parseBoundCard(text,kind,$('bound-project').value.trim()),'Unverified preview. Verify full identity via trusted channel; daemon validates signatures.'); }
+    catch(e) {output.textContent=e.message;}
+  }
+  function boundOptions() {
+    const project_id=$('bound-project').value.trim();
+    if (!boundProjectValid(project_id)) throw Error('Enter a valid exact shared Project ID.');
+    const ttl_secs=Number($('bound-ttl').value);
+    if (![300,600].includes(ttl_secs)) throw Error('Choose a valid short lifetime.');
+    const relay_url=$('bound-relay').value.trim(),endpoint=$('bound-endpoint').value.trim();
+    if (relay_url && !tunnelUrl(relay_url)) throw Error('Use a valid HTTPS relay URL.');
+    if (!relay_url && !endpoint) throw Error('Enter a reachable relay URL or direct endpoint; use the public-link setup if needed.');
+    return {format:'json',project_id,ttl_secs,...(relay_url?{relay_url}:{}),...(endpoint?{endpoint}:{})};
+  }
+  function boundError(reply) {
+    // No raw body or pasted card is echoed to screen/log/toast.
+    const raw=reply?.body?.error, code=typeof raw==='object'?raw?.code:raw;
+    const safe=typeof code==='string' && /^[a-zA-Z0-9_-]{1,64}$/.test(code)?code:'request_failed';
+    return `Pairing refused (${safe}). Check project, expiry, signature, existing/revoked peer or consumed invitation. Do not reset or fall back to legacy.`;
+  }
+  function boundRole(id) {
+    const role=$(id).value;
+    if (!['observer','collaborator','owner'].includes(role)) throw Error('Choose an explicit local role.');
+    return role;
+  }
+  async function submitBound(mode) {
+    if (!hasCapability('bound_auth_v2') || boundBusy) return;
+    boundBusy=true;
+    const locked=['bound-project','bound-ttl','bound-relay','bound-endpoint','bound-opening-input','bound-reply-input','bound-reply-role','bound-import-role','bound-opening-confirm','bound-reply-confirm'];
+    for (const id of locked) $(id).disabled=true;
+    const revision=boundRevision;
+    const result=$('bound-auth-result');
+    result.textContent='';
+    const project=$('bound-project').value.trim();
+    try {
+      if (!boundProjectValid(project)) throw Error('Enter a valid exact shared Project ID.');
+      if (mode==='import') {
+        const content=$('bound-reply-input').value;
+        const parsed=parseBoundCard(content,'reply',project);
+        if (!$('bound-reply-confirm').checked) throw Error('Verify the identities and approve the selected role first.');
+        const fp=uiState.deck?.device_fp || uiState.deck?.local_node?.fingerprint;
+        if (fp && parsed.issuer.fingerprint !== fp) throw Error('Reply addresses another local identity.');
+        if (boundLocalOpening && (parsed.raw.opening.signature!==boundLocalOpening.raw.signature || parsed.issuer.signing_key!==boundLocalOpening.issuer.signing_key)) throw Error('Reply does not match the local invitation shown in this panel.');
+        const role=boundRole('bound-import-role');
+        const res=await apiPost('/api/actions/auth-import',{bound_mode:'reply',project_id:project,content,role});
+        if (revision!==boundRevision) return;
+        const data=unwrapDeck(res.body)||{};
+        if (!res.ok) throw Error(boundError(res));
+        if (data.bound_mode!=='reply'||data.project_id!==project||data.peer_fp!==parsed.responder.fingerprint||data.trust_state!=='pinned'||data.session_established!==true||data.pair_queued!==false||data.role!==role) throw Error('Daemon response did not confirm the exact pairing; check peers before retry.');
+        result.textContent=`Authenticated session established and pinned: ${parsed.responder.fingerprint} · role ${role} · project ${project}. Online delivery not verified. Send a targeted Board message and verify a reply.`;
+        $('bound-reply-confirm').checked=false;
+        await refreshDeck(); return;
+      }
+      const payload={...boundOptions(),bound_mode:mode};
+      let intended=null;
+      if (mode==='reply') {
+        const opening=$('bound-opening-input').value;
+        intended=parseBoundCard(opening,'open',project);
+        if (!$('bound-opening-confirm').checked) throw Error('Verify the inviter identity and approve the selected role first.');
+        const local=uiState.deck?.device_fp || uiState.deck?.local_node?.fingerprint;
+        if (local && local===intended.issuer.fingerprint) throw Error('Do not reply to your own invitation.');
+        payload.bound_opening=opening; payload.role=boundRole('bound-reply-role');
+      } else {
+        // One opening per fresh peer. Creating another discards only the visible
+        // copy, never revokes/resets an already-established daemon session.
+        clearBoundOutput(); boundLocalOpening=null;
+      }
+      const res=await apiPost('/api/actions/auth-export',payload);
+      if (revision!==boundRevision) return;
+      const data=unwrapDeck(res.body)||{};
+      if (!res.ok) throw Error(boundError(res));
+      if (data.bound_mode!==mode || data.format!=='json'||typeof data.content!=='string') throw Error('Daemon did not return the requested v2 card. Both nodes must support v2.');
+      const parsed=parseBoundCard(data.content,mode,project);
+      const local=uiState.deck?.device_fp || uiState.deck?.local_node?.fingerprint;
+      if (local && (mode==='open'?parsed.issuer.fingerprint:parsed.responder.fingerprint)!==local) throw Error('Daemon returned a card for another identity.');
+      if (intended && (parsed.raw.opening.signature!==intended.raw.signature || parsed.issuer.signing_key!==intended.issuer.signing_key)) throw Error('Daemon reply did not match the exact invitation.');
+      $('bound-auth-output').value=data.content; $('bound-copy-btn').disabled=false;
+      showBoundIdentity($('bound-local-preview'),parsed,'Public identity in daemon-generated signed card:');
+      if (mode==='open') {
+        boundLocalOpening=parsed;
+        result.textContent='Invitation created; no remote peer is pinned by this step. Share this complete JSON privately and wait for its signed reply.';
+      } else {
+        $('bound-opening-confirm').checked=false;
+        result.textContent=`Inviter pinned locally with role ${payload.role}. Send this complete signed reply back; the inviter must import it before testing delivery. Online not verified.`;
+        await refreshDeck();
+      }
+    } catch(e) { if (revision===boundRevision) result.textContent=e.message; }
+    finally {boundBusy=false; for (const id of locked) $(id).disabled=false;}
+  }
+  $('bound-project').addEventListener('change',()=>{const next=$('bound-project').value.trim();resetBoundProject(next);});
+  for (const [id,kind] of [['bound-opening-input','open'],['bound-reply-input','reply']]) {
+    $(id).addEventListener('input',()=>{boundRevision++;previewBoundInput(kind);});
+    $(id).addEventListener('change',()=>previewBoundInput(kind));
+  }
+  $('bound-reply-role').addEventListener('change',()=>{$('bound-opening-confirm').checked=false;});
+  $('bound-import-role').addEventListener('change',()=>{$('bound-reply-confirm').checked=false;});
+  for (const [form,btn,mode] of [['bound-open-form','bound-open-btn','open'],['bound-reply-form','bound-reply-btn','reply'],['bound-import-form','bound-import-btn','import']]) {
+    $(form).addEventListener('submit',event=>{event.preventDefault();return runAction($(btn),()=>submitBound(mode));});
+  }
+  onAction('bound-copy-btn',()=>copyTextWithFallback($('bound-auth-output').value,'v2 signed JSON',true));
+
   async function generateCard(relayUrl = '') {
     const format = ['md', 'txt', 'json'].includes($('auth-export-format').value) ? $('auth-export-format').value : 'md';
     const ttl = Number($('auth-export-ttl').value);
@@ -3892,6 +4064,11 @@
       const content = $('auth-import-input')?.value.trim() || '';
       if (!content) {
         showToast('Paste a peerpact-auth card first');
+        return;
+      }
+      let inputFormat; try { inputFormat=JSON.parse(content)?.format; } catch { /* legacy text or markdown */ }
+      if (Object.values(boundKinds).includes(inputFormat)) {
+        showToast('Use the v2 pairing panel for signed v2 invitations/replies, not legacy import.');
         return;
       }
       const role = normalizeAuthRole($('auth-import-role')?.value);

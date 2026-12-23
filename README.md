@@ -398,3 +398,6 @@ PeerPact is owned by **SUGirlBae** (`Copyright (c) 2026 SUGirlBae`) and, effecti
 - **Prohibited without written permission from SUGirlBae:** Commercial use, redistribution, and distributing modifications or derivative works.
 
 See [LICENSE](LICENSE) for the full license text, [NOTICE](NOTICE) for copyright and attribution notices, and [CONTRIBUTING.md](CONTRIBUTING.md) for the upstream contribution policy and inbound contributor license grant (developers proposing changes or customizations must contribute them upstream via Pull Request; commercial licenses require contacting **SUGirlBae**).
+
+
+**Opt-in recipient-bound pairing v2 (GUI/CLI/MCP):** [new-peer setup and safety limits](docs/bound-auth-v2.md). Existing v1 pins and legacy Quick Connect remain unchanged.

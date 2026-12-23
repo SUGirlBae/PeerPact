@@ -1,4 +1,10 @@
-# Recipient-bound manual pairing: protocol design (not implemented)
+# Recipient-bound manual pairing: design and baseline defect
+
+Implementation note: the first v2 milestone intentionally uses a distinct
+single-use opening wrapper, not a provisional v1 import, so it can atomically
+create a new peer and never replace any existing session. See
+[GUI/CLI/MCP operation](../bound-auth-v2.md). The future authenticated rekey
+work in this design remains unimplemented. No existing v1 peer is automatically upgraded.
 
 Baseline: 7f9a5144. The preserved fixture `fixtures/salt_order_repro.rs.txt`
 is deliberately not discovered by Cargo: two baseline regression expectations

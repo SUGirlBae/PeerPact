@@ -447,6 +447,60 @@ enum AuthCommand {
         #[arg(long)]
         accept_pair: bool,
     },
+    /// Create a single-use v2 opening (requires running daemon, no peer created).
+    BoundOpen {
+        /// Exact project ID.
+        #[arg(long)]
+        project_id: String,
+        /// Explicit public relay URL.
+        #[arg(long)]
+        relay_url: Option<String>,
+        /// Explicit public direct endpoint.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional display name.
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Opening lifetime in seconds (1–600).
+        #[arg(long, default_value_t = 600)]
+        ttl_secs: i64,
+    },
+    /// Explicitly grant a role to a new opener and create its signed v2 reply.
+    BoundReply {
+        /// Exact project ID.
+        #[arg(long)]
+        project_id: String,
+        /// Signed opening JSON file, or - for stdin.
+        #[arg(long = "in")]
+        in_path: PathBuf,
+        /// Local role granted to opener.
+        #[arg(long)]
+        role: String,
+        /// Explicit public relay URL.
+        #[arg(long)]
+        relay_url: Option<String>,
+        /// Explicit public direct endpoint.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional display name.
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Reply lifetime in seconds (1–600; never exceeds opening).
+        #[arg(long, default_value_t = 600)]
+        ttl_secs: i64,
+    },
+    /// Consume one exact local opening using its signed v2 reply.
+    BoundImport {
+        /// Exact project ID.
+        #[arg(long)]
+        project_id: String,
+        /// Signed reply JSON file, or - for stdin.
+        #[arg(long = "in")]
+        in_path: PathBuf,
+        /// Local role granted to responder.
+        #[arg(long)]
+        role: String,
+    },
     /// Sign a bounded, recipient-specific discovery roster of already-pinned members.
     RosterExport {
         /// Exact shared project.
@@ -527,6 +581,54 @@ impl AuthCommand {
                 }),
             ),
 
+            Self::BoundOpen {
+                project_id,
+                relay_url,
+                endpoint,
+                display_name,
+                ttl_secs,
+            } => (
+                "peerpact_auth_export",
+                json!({"format":"json","bound_mode":"open","project_id":project_id,
+                    "relay_url":relay_url,"endpoint":endpoint,"display_name":display_name,"ttl_secs":ttl_secs}),
+            ),
+            Self::BoundReply {
+                project_id,
+                in_path,
+                role,
+                relay_url,
+                endpoint,
+                display_name,
+                ttl_secs,
+            } => {
+                let opening = if in_path == Path::new("-") {
+                    stdin_text(32_768)?
+                } else {
+                    peerpact_node::manual_auth::read_card_file(&path(in_path)?)?
+                };
+                (
+                    "peerpact_auth_export",
+                    json!({"format":"json","bound_mode":"reply","project_id":project_id,
+                    "bound_opening":opening,"role":role,"relay_url":relay_url,"endpoint":endpoint,
+                    "display_name":display_name,"ttl_secs":ttl_secs}),
+                )
+            }
+            Self::BoundImport {
+                project_id,
+                in_path,
+                role,
+            } => {
+                let reply = if in_path == Path::new("-") {
+                    stdin_text(32_768)?
+                } else {
+                    peerpact_node::manual_auth::read_card_file(&path(in_path)?)?
+                };
+                (
+                    "peerpact_auth_import",
+                    json!({"bound_mode":"reply","project_id":project_id,
+                    "content":reply,"role":role}),
+                )
+            }
             Self::RosterExport {
                 project_id,
                 recipient,
@@ -752,6 +854,19 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         _ => None,
     };
     if let Some((tool, args)) = &fallback {
+        if args.get("bound_mode").is_some() {
+            let result = daemon_http(
+                ports.mcp,
+                resolve_control_token(&data_dir).as_deref(),
+                &format!("/v1/tools/{tool}"),
+                Some(args),
+                None,
+                Duration::from_secs(30),
+            )
+            .await?
+            .ok_or("bound auth requires running peerpact-node serve")?;
+            return print_control_result(&result, json_output);
+        }
         let explicit_port =
             cli.mcp_port.is_some() || std::env::var_os("PEERPACT_PORT_MCP").is_some();
         if let Some(result) =

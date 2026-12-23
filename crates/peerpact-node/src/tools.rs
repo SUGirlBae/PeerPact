@@ -3273,6 +3273,12 @@ impl Node {
                 }
                 let membership_guard = self.auth_membership_lock.lock().await;
                 let peer_fp = peer.fingerprint.to_hex();
+                if let Err(code) = self.refuse_legacy_bound_pair(&peer_fp).await {
+                    return mcp::err(
+                        code,
+                        "recipient-bound peer requires explicit authenticated rekey",
+                    );
+                }
                 let (persisted_extra_snaps, persisted_was_revoked) = self
                     .load_persisted_session_snapshots_for_reconcile(&peer_fp, &response.project_id)
                     .await;
@@ -8214,7 +8220,101 @@ impl Node {
         }
     }
 
+    async fn bound_auth_export_tool(&self, args: &Value, mode: &str) -> Value {
+        let Some(project) = str_arg(args, "project_id") else {
+            return mcp::err(
+                ErrorCode::ConsentRequired,
+                "bound pairing requires exact project_id",
+            );
+        };
+        if str_arg(args, "format") != Some("json")
+            || args.get("path").is_some_and(|v| !v.is_null())
+            || args.get("roster_recipient").is_some_and(|v| !v.is_null())
+            || args
+                .get("roster_cards_content")
+                .is_some_and(|v| !v.is_null())
+            || args.get("roster_cards_path").is_some_and(|v| !v.is_null())
+            || args.get("github_username").is_some_and(|v| !v.is_null())
+            || bool_arg(args, "include_pair_code").unwrap_or(false)
+        {
+            return mcp::err(
+                ErrorCode::ConsentRequired,
+                "bound pairing is explicit JSON only; no legacy/roster options",
+            );
+        }
+        let opts = crate::bound_auth::BoundAuthOptions {
+            project_id: project.to_owned(),
+            display_name: str_arg(args, "display_name")
+                .unwrap_or(&self.device_fp)
+                .to_owned(),
+            peer_endpoint: str_arg(args, "endpoint").map(str::to_owned),
+            relay_url: str_arg(args, "relay_url").map(str::to_owned),
+            ttl_secs: i64_arg(args, "ttl_secs").unwrap_or(600),
+        };
+        let result = match mode {
+            "open" => {
+                if args.get("bound_opening").is_some_and(|v| !v.is_null())
+                    || args.get("role").is_some_and(|v| !v.is_null())
+                {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        "opening does not accept a recipient or role",
+                    );
+                }
+                crate::bound_auth::open_bound_auth(self, opts)
+                    .await
+                    .and_then(|card| {
+                        serde_json::to_value(card).map_err(|_| {
+                            manual_auth::AuthError::InvalidFormat("encoding failed".to_owned())
+                        })
+                    })
+            }
+            "reply" => {
+                let (Some(raw), Some(role)) =
+                    (str_arg(args, "bound_opening"), str_arg(args, "role"))
+                else {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        "reply requires exact signed opening and explicit local role",
+                    );
+                };
+                if raw.len() > 32_768 {
+                    return mcp::err(ErrorCode::ConsentRequired, "bound opening too large");
+                }
+                let Ok(opening) = crate::bound_auth::BoundOpening::parse(raw) else {
+                    return mcp::err(ErrorCode::ConsentRequired, "invalid bound opening JSON");
+                };
+                crate::bound_auth::reply_bound_auth(self, &opening, opts, role)
+                    .await
+                    .and_then(|card| {
+                        serde_json::to_value(card).map_err(|_| {
+                            manual_auth::AuthError::InvalidFormat("encoding failed".to_owned())
+                        })
+                    })
+            }
+            _ => return mcp::err(ErrorCode::ConsentRequired, "unsupported bound export mode"),
+        };
+        match result {
+            Ok(card) => mcp::ok(
+                json!({"format":"json","bound_mode":mode,"content":card.to_string(),"card":card}),
+            ),
+            Err(err) => mcp::err_with_hint(err.code(), err.to_string(), err.hint()),
+        }
+    }
+
     async fn auth_export_tool(&self, args: &Value) -> Value {
+        if args.get("bound_mode").is_some_and(|v| !v.is_null()) {
+            let Some(mode) = str_arg(args, "bound_mode") else {
+                return mcp::err(ErrorCode::ConsentRequired, "invalid bound export mode");
+            };
+            return self.bound_auth_export_tool(args, mode).await;
+        }
+        if args.get("bound_opening").is_some_and(|v| !v.is_null()) {
+            return mcp::err(
+                ErrorCode::ConsentRequired,
+                "bound opening requires explicit bound mode",
+            );
+        }
         if let Some(recipient) = str_arg(args, "roster_recipient") {
             let Some(project) = str_arg(args, "project_id") else {
                 return mcp::err(
@@ -8278,6 +8378,49 @@ impl Node {
     }
 
     async fn auth_import_tool(&self, args: &Value) -> Value {
+        if args.get("bound_mode").is_some_and(|v| !v.is_null()) {
+            let Some(mode) = str_arg(args, "bound_mode") else {
+                return mcp::err(ErrorCode::ConsentRequired, "invalid bound import mode");
+            };
+            let (Some(project), Some(raw), Some(role)) = (
+                str_arg(args, "project_id"),
+                str_arg(args, "content"),
+                str_arg(args, "role"),
+            ) else {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "bound reply import requires project_id, content and explicit local role",
+                );
+            };
+            if mode != "reply"
+                || args
+                    .get("format")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some("json"))
+                || raw.len() > 32_768
+                || args.get("path").is_some_and(|v| !v.is_null())
+                || args.get("cards").is_some_and(|v| !v.is_null())
+                || args.get("roster_sponsor").is_some_and(|v| !v.is_null())
+                || bool_arg(args, "roster_list").unwrap_or(false)
+                || bool_arg(args, "accept_pair").unwrap_or(false)
+            {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "bound reply import accepts one explicit JSON reply only without Hello",
+                );
+            }
+            let Ok(reply) = crate::bound_auth::BoundReply::parse(raw) else {
+                return mcp::err(ErrorCode::ConsentRequired, "invalid bound reply JSON");
+            };
+            return match crate::bound_auth::import_bound_reply(self, &reply, project, role).await {
+                Ok(()) => mcp::ok(
+                    json!({"bound_mode":"reply","peer_fp": reply.responder().fingerprint,
+                    "project_id":project,"trust_state":"pinned","session_established":true,"pair_queued":false,
+                    "imported":true,"role":role,"display_name":reply.responder().display_name,
+                    "endpoint":reply.responder().peer_endpoint,"relay_url":reply.responder().relay_url}),
+                ),
+                Err(err) => mcp::err_with_hint(err.code(), err.to_string(), err.hint()),
+            };
+        }
         let roster_list = bool_arg(args, "roster_list").unwrap_or(false);
         if roster_list || str_arg(args, "roster_sponsor").is_some() {
             let (Some(project), Some(sponsor)) =
@@ -8563,6 +8706,269 @@ impl Node {
                 Err(err)
             }
         }
+    }
+
+    // Caller holds the membership lock. Legacy card and SPAKE2 paths must not
+    // overwrite a v2 transcript/session; an explicit v2 rekey is separate work.
+    async fn refuse_legacy_bound_pair(&self, peer_fp: &str) -> Result<(), ErrorCode> {
+        if self
+            .store
+            .get_local(&format!("bound_pair.v2.{peer_fp}"))
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?
+            .is_some()
+        {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        Ok(())
+    }
+
+    /// Commit a fresh bound transcript, membership, routes and session as one
+    /// transaction. No existing peer/session is ever replaced by this path.
+    pub(crate) async fn commit_bound_fresh(
+        &self,
+        peer: &PublicIdentity,
+        card: &manual_auth::ManualPeerAuthCard,
+        role: &str,
+        reply: &crate::bound_auth::BoundReply,
+        session: Session,
+        accept_reply: bool,
+    ) -> Result<crate::bound_auth::BoundReply, manual_auth::AuthError> {
+        use manual_auth::AuthError;
+        use sqlx::Row;
+        let fail = |reason: &str| AuthError::InvalidFormat(reason.to_owned());
+        if !matches!(role, "owner" | "collaborator" | "observer") {
+            return Err(AuthError::InvalidRole(role.to_owned()));
+        }
+        let peer_fp = peer.fingerprint.to_hex();
+        let _membership_guard = self.auth_membership_lock.lock().await;
+        let _access = self.peer_mutation_access_async(&peer_fp).await;
+        let now = peerpact_store::now_ms();
+        let (opener, responder) = reply.verify(now)?;
+        let (expected_peer, expected_local) = if accept_reply {
+            (&responder, &opener)
+        } else {
+            (&opener, &responder)
+        };
+        if expected_peer != peer
+            || *expected_local != self.public_identity()
+            || card.project_id != reply.opening().issuer().project_id
+            || peer_fp == self.device_fp
+        {
+            return Err(fail("bound transcript identity mismatch"));
+        }
+        let marker = format!("bound_pair.v2.{peer_fp}");
+        let session_key = format!("session.{peer_fp}");
+        let mut tx = self
+            .store
+            .pool()
+            .begin()
+            .await
+            .map_err(|_| fail("bound store unavailable"))?;
+        let stored_marker: Option<String> =
+            sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                .bind(&marker)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| fail("bound store unavailable"))?;
+        let rows = sqlx::query(
+            "SELECT project_id, role, pubkey, trust_state FROM peers WHERE LOWER(fingerprint) = ?",
+        )
+        .bind(&peer_fp)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| fail("bound membership unavailable"))?;
+        let live = self.live_peer_session_status(&peer_fp);
+        let stored_session: Option<String> =
+            sqlx::query_scalar("SELECT v FROM local_device WHERE LOWER(k) = LOWER(?)")
+                .bind(&session_key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| fail("bound session unavailable"))?;
+        let pubkey =
+            hex::decode(&peer.signing_key).map_err(|_| fail("bound signing key invalid"))?;
+
+        if let Some(encoded) = stored_marker {
+            let record: crate::bound_auth::BoundRecord = serde_json::from_str(&encoded)
+                .map_err(|_| fail("invalid durable bound transcript"))?;
+            let same = if accept_reply {
+                record.reply == *reply
+            } else {
+                record.reply.opening() == reply.opening()
+            };
+            let (old_open, old_reply) = record.reply.verify(now)?;
+            let (old_peer, old_local) = if accept_reply {
+                (old_reply, old_open)
+            } else {
+                (old_open, old_reply)
+            };
+            let durable = stored_session
+                .as_ref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .ok_or_else(|| fail("bound session missing"))?;
+            let durable_identity = durable
+                .get("identity")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<PublicIdentity>(v).ok());
+            let current = rows.len() == 1
+                && rows.iter().all(|r| {
+                    r.get::<String, _>("project_id") == card.project_id
+                        && r.get::<String, _>("role") == role
+                        && r.get::<Vec<u8>, _>("pubkey") == pubkey
+                        && r.get::<String, _>("trust_state") == "pinned"
+                })
+                && durable_identity.as_ref() == Some(peer)
+                && durable.get("role").and_then(Value::as_str) == Some(role)
+                && durable.get("project_id").and_then(Value::as_str) == Some(&card.project_id)
+                && durable.get("revoked").and_then(Value::as_bool) == Some(false)
+                && durable.get("snapshot").is_some_and(|s| !s.is_null())
+                && live.as_ref().is_some_and(|s| {
+                    !s.revoked
+                        && s.has_session
+                        && s.identity == *peer
+                        && s.project_id == card.project_id
+                });
+            if !same
+                || old_peer != *peer
+                || old_local != self.public_identity()
+                || record.local_role != role
+                || !current
+            {
+                return Err(fail("bound pairing already exists, changed or revoked"));
+            }
+            // Exact retry returns the ORIGINAL reply without modifying counters,
+            // routes, session, or project, including after a daemon restart.
+            return Ok(record.reply);
+        }
+        let outbox_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE LOWER(peer_fp) = ?")
+                .bind(&peer_fp)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| fail("bound outbox unavailable"))?;
+        if !rows.is_empty() || live.is_some() || stored_session.is_some() || outbox_count != 0 {
+            return Err(fail(
+                "existing peer/session requires explicit authenticated rekey",
+            ));
+        }
+        // Reject any stale per-peer routes rather than adopting them.
+        let route_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM local_device WHERE LOWER(k) = LOWER(?) OR LOWER(k) = LOWER(?)",
+        )
+        .bind(format!("peer_endpoint.{peer_fp}"))
+        .bind(format!("peer_relay.{peer_fp}"))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| fail("bound routes unavailable"))?;
+        if route_count != 0 {
+            return Err(fail(
+                "existing peer routes require explicit authenticated rekey",
+            ));
+        }
+        let legacy_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM local_device
+             WHERE (k LIKE 'auth_peer_salt.%' OR k LIKE 'auth_peer_own_salt.%'
+                OR k LIKE 'auth_effective_salt.%' OR k LIKE 'auth_peer_pub.%'
+                OR k LIKE 'auth_seen_peer_salts.%' OR k LIKE 'auth_unconfirmed_peer_salts.%')
+             AND LOWER(substr(k, -9)) = ?",
+        )
+        .bind(format!(".{peer_fp}"))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| fail("legacy auth history unavailable"))?;
+        if legacy_count != 0 {
+            return Err(fail(
+                "existing legacy auth history requires explicit authenticated rekey",
+            ));
+        }
+        if accept_reply {
+            let key = crate::bound_auth::opening_key(reply.opening())?;
+            let encoded = serde_json::to_string(reply.opening())
+                .map_err(|_| fail("opening encoding failed"))?;
+            // Consume the exact locally-issued opening, in this same transaction.
+            // A competing respondent cannot claim it after this transaction.
+            let deleted = sqlx::query("DELETE FROM local_device WHERE k = ? AND v = ?")
+                .bind(key)
+                .bind(encoded)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| fail("opening consumption failed"))?;
+            if deleted.rows_affected() != 1 {
+                return Err(fail("opening unknown, expired, or already consumed"));
+            }
+        }
+        sqlx::query("INSERT INTO projects (project_id,name,last_seq,created_at,updated_at) VALUES (?,?,0,?,?) ON CONFLICT(project_id) DO NOTHING")
+            .bind(&card.project_id).bind(&card.project_id).bind(now).bind(now)
+            .execute(&mut *tx).await.map_err(|_| fail("bound project persistence failed"))?;
+        sqlx::query("INSERT INTO peers (project_id,fingerprint,display_name,github_username,os_arch,role,pubkey,paired_at,last_seen_at,trust_state) VALUES (?,?,?,?,?,?,?,?,?,'pinned')")
+            .bind(&card.project_id).bind(&peer_fp).bind(&card.display_name)
+            .bind(card.github_username.as_deref()).bind(&card.os_arch).bind(role)
+            .bind(pubkey).bind(now).bind(now)
+            .execute(&mut *tx).await.map_err(|_| fail("bound membership persistence failed"))?;
+        let payload = json!({
+            "identity": peer, "role": role, "project_id": card.project_id,
+            "revoked": false, "snapshot": session.snapshot(), "session_epoch": 0
+        })
+        .to_string();
+        let record = serde_json::to_string(&crate::bound_auth::BoundRecord {
+            reply: reply.clone(),
+            local_role: role.to_owned(),
+        })
+        .map_err(|_| fail("bound transcript encoding failed"))?;
+        let mut records = vec![(marker, record), (session_key, payload)];
+        if let Some(endpoint) = &card.peer_endpoint {
+            records.push((format!("peer_endpoint.{peer_fp}"), endpoint.clone()));
+        }
+        if let Some(relay) = &card.relay_url {
+            records.push((format!("peer_relay.{peer_fp}"), relay.clone()));
+        }
+        for (key, value) in records {
+            sqlx::query("INSERT INTO local_device (k,v) VALUES (?,?)")
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| fail("bound transcript persistence failed"))?;
+        }
+        sqlx::query("INSERT INTO audit_log (actor,action,target,result,detail_json,created_at) VALUES ('user','auth.bound_pair',?,'ok',?,?)")
+            .bind(&peer_fp).bind(json!({"project_id": card.project_id, "role": role, "accept_reply": accept_reply}).to_string())
+            .bind(now).execute(&mut *tx).await.map_err(|_| fail("bound audit persistence failed"))?;
+        tx.commit()
+            .await
+            .map_err(|_| fail("bound pair atomic commit failed"))?;
+        // The durable snapshot exists before the in-memory route becomes usable.
+        // The peer lock excludes all competing seal/open operations.
+        self.install_persisted_session_full_unlocked(
+            peer,
+            &card.project_id,
+            role,
+            session,
+            &[],
+            0,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+        );
+        if !self.live_peer_session_status(&peer_fp).is_some_and(|s| {
+            s.has_session && !s.revoked && s.identity == *peer && s.project_id == card.project_id
+        }) {
+            return Err(fail(
+                "bound pairing persisted; restart daemon to restore session",
+            ));
+        }
+        if let Some(endpoint) = &card.peer_endpoint {
+            if let Err(err) = self.peer.direct_sink.register_endpoint(&peer_fp, endpoint) {
+                tracing::debug!(peer_fp, %err, "bound peer endpoint is not direct host:port");
+            }
+        }
+        if let Some(relay) = &card.relay_url {
+            self.register_peer_relay(&peer_fp, relay);
+        }
+        self.record_relay_project(&card.project_id);
+        self.notify_relay_projects();
+        Ok(reply.clone())
     }
 
     pub(crate) fn live_peer_session_status(&self, peer_fp: &str) -> Option<LiveSessionStatus> {
@@ -15092,6 +15498,7 @@ impl Node {
                 let _persisted = self.persist_host_sessions().await;
                 let membership_guard = self.auth_membership_lock.lock().await;
                 let fingerprint = established.peer.fingerprint.to_hex();
+                self.refuse_legacy_bound_pair(&fingerprint).await?;
                 let (persisted_extra_snaps, persisted_was_revoked) = self
                     .load_persisted_session_snapshots_for_reconcile(
                         &fingerprint,

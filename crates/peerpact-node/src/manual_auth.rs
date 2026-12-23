@@ -1406,6 +1406,17 @@ async fn import_card_locked(
     }
 
     let peer_fp_hex = peer_pub.fingerprint.to_hex();
+    if node
+        .store
+        .get_local(&format!("bound_pair.v2.{peer_fp_hex}"))
+        .await
+        .map_err(|err| AuthError::Store(err.to_string()))?
+        .is_some()
+    {
+        return Err(AuthError::InvalidFormat(
+            "legacy card cannot replace recipient-bound pairing".to_owned(),
+        ));
+    }
     let pubkey_bytes = decode_hex_32(&peer_pub.signing_key, "signing_key")?;
     let peer_salt_bytes = decode_hex_16(&card.auth_epoch_salt, "auth_epoch_salt")?;
 
@@ -2532,7 +2543,7 @@ fn combine_pair_salts(
     hasher.finalize().as_bytes().to_vec()
 }
 
-fn generate_epoch_salt() -> [u8; 16] {
+pub(crate) fn generate_epoch_salt() -> [u8; 16] {
     let ephemeral = Identity::generate();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"peerpact-auth-epoch-salt-v1:");
@@ -2821,7 +2832,12 @@ fn unescape_kv(value: &str) -> Result<String, AuthError> {
     Ok(out)
 }
 
-pub(crate) fn read_card_file(path: &Path) -> Result<String, AuthError> {
+/// Read a bounded regular authentication card file without following a symlink.
+///
+/// # Errors
+///
+/// Rejects non-regular files, symlinks, oversized input and I/O errors.
+pub fn read_card_file(path: &Path) -> Result<String, AuthError> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|err| AuthError::Io(format!("{}: {err}", path.display())))?;
     if meta.file_type().is_symlink() {

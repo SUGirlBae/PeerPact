@@ -128,6 +128,33 @@ function parseBaseTarget(options = {}, env = process.env) {
   return { host, port, basePath: '' };
 }
 
+function boundAuthRequest(params, importing = false) {
+  const reject = message => ({ok:false,status:400,body:{ok:false,error:'invalid_request',message},data:null,error:'invalid_request'});
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return reject('Invalid bound pairing request');
+  const mode = params.bound_mode;
+  if ((importing && mode !== 'reply') || (!importing && !['open','reply'].includes(mode))) return reject('Invalid bound pairing mode');
+  const allowed = importing ? ['bound_mode','project_id','content','role']
+    : ['bound_mode','project_id','format','ttl_secs','endpoint','relay_url','display_name',...(mode === 'reply' ? ['bound_opening','role'] : [])];
+  if (Object.keys(params).some(k=>!allowed.includes(k))) return reject('Do not mix bound pairing with legacy or bulk parameters');
+  const project = params.project_id;
+  if (typeof project !== 'string' || !project || project !== project.trim() || Buffer.byteLength(project,'utf8') > 128 || /[\p{Cc}\p{Cf}]/u.test(project)) return reject('A valid explicit project is required');
+  const validRole = ['observer','collaborator','owner'].includes(params.role);
+  const card = importing ? params.content : params.bound_opening;
+  if (mode === 'reply' && (!validRole || typeof card !== 'string' || !card.trim() || Buffer.byteLength(card,'utf8') > 32768)) return reject('A complete bounded card and explicit role are required');
+  if (importing) return {body:{bound_mode:'reply',project_id:project,content:card,role:params.role}};
+  if (params.format !== 'json' || (params.ttl_secs !== undefined && (!Number.isInteger(params.ttl_secs) || params.ttl_secs < 1 || params.ttl_secs > 600))) return reject('Bound pairing requires JSON and TTL 1–600 seconds');
+  const body = {bound_mode:mode,format:'json',project_id:project};
+  if (params.ttl_secs !== undefined) body.ttl_secs=params.ttl_secs;
+  for (const field of ['endpoint','relay_url','display_name']) {
+    if (params[field] !== undefined) {
+      if (typeof params[field] !== 'string' || !params[field].trim()) return reject('Invalid bound route/display option');
+      body[field]=params[field];
+    }
+  }
+  if (mode === 'reply') { body.bound_opening=card; body.role=params.role; }
+  return {body};
+}
+
 function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : '';
 }
@@ -973,6 +1000,10 @@ export function createNodeClient(options = {}) {
      */
     authExport(params = {}) {
       if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      if (Object.hasOwn(params ?? {},'bound_mode')) {
+        const parsed=boundAuthRequest(params);
+        return parsed.ok === false ? Promise.resolve(parsed) : requestJson('POST','/v1/auth/export',parsed.body);
+      }
       const format = nonEmptyString(params?.format);
       if (format && !['md', 'txt', 'json'].includes(format)) {
         return Promise.resolve({
@@ -1013,6 +1044,10 @@ export function createNodeClient(options = {}) {
      */
     authImport(params = {}) {
       if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      if (Object.hasOwn(params ?? {},'bound_mode')) {
+        const parsed=boundAuthRequest(params,true);
+        return parsed.ok === false ? Promise.resolve(parsed) : requestJson('POST','/v1/auth/import',parsed.body);
+      }
       const content = nonEmptyString(params?.content);
       if (!content) {
         return Promise.resolve({
