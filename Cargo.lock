@@ -1391,14 +1391,18 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hex",
+ "hyper-util",
  "peerpact-proto",
  "rand 0.8.8",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
+ "tower-service",
  "tracing",
 ]
 
