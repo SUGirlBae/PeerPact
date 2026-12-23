@@ -423,6 +423,54 @@ async fn connect_proxy(proxy: &Intercept, origin: Uri) -> Result<tokio::net::Tcp
         .map_err(|_| ErrorCode::NotPaired)
 }
 
+/// Shared managed relay capability. It exposes no credential via Debug and
+/// rejects expiry/unavailability instead of silently sending anonymously.
+#[derive(Clone, Default)]
+pub struct ManagedBearer {
+    state: Arc<std::sync::RwLock<Option<(String, u64)>>>,
+}
+impl ManagedBearer {
+    /// Publish the committed credential and its exact expiration.
+    pub fn replace(&self, credential: String, expires_at_ms: u64) -> Result<(), WireError> {
+        if credential.len() != 64
+            || !credential
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(WireError::Io("invalid managed relay credential".into()));
+        }
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| WireError::Io("managed relay lock".into()))?;
+        *state = Some((credential, expires_at_ms));
+        Ok(())
+    }
+    /// Fail closed until a durable current credential has been confirmed.
+    pub fn clear(&self) {
+        if let Ok(mut state) = self.state.write() {
+            *state = None;
+        }
+    }
+    fn current(&self) -> Result<String, WireError> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|state| {
+                state
+                    .as_ref()
+                    .filter(|(_, expires)| *expires > now_ms())
+                    .map(|(token, _)| token.clone())
+            })
+            .ok_or_else(|| WireError::Io("managed relay credential unavailable".into()))
+    }
+}
+impl std::fmt::Debug for ManagedBearer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ManagedBearer(redacted)")
+    }
+}
+
 /// The relay path: submit over HTTP, receive over WebSocket with a drain fallback.
 pub struct RelayHttpWsTransport {
     client: reqwest::Client,
@@ -433,6 +481,7 @@ pub struct RelayHttpWsTransport {
     remote_fp: String,
     signing_key: Option<SigningKey>,
     bearer_token: Option<String>,
+    managed_bearer: Option<ManagedBearer>,
     sender_gate: Arc<RelaySenderGate>,
     retry: Mutex<RetryState>,
     heartbeat: Mutex<HeartbeatMonitor>,
@@ -448,7 +497,10 @@ impl std::fmt::Debug for RelayHttpWsTransport {
             .field("local_fp", &self.local_fp)
             .field("remote_fp", &self.remote_fp)
             .field("has_signing_key", &self.signing_key.is_some())
-            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field(
+                "has_bearer_token",
+                &(self.bearer_token.is_some() || self.managed_bearer.is_some()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -521,6 +573,7 @@ impl RelayHttpWsTransport {
             remote_fp,
             signing_key: None,
             bearer_token: None,
+            managed_bearer: None,
             sender_gate: Arc::new(RelaySenderGate::default()),
             retry: Mutex::new(RetryState::default()),
             heartbeat: Mutex::new(HeartbeatMonitor::new(now_ms())),
@@ -548,10 +601,83 @@ impl RelayHttpWsTransport {
     /// Attach an optional shared relay bearer token (`Authorization: Bearer <token>`).
     #[must_use]
     pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.managed_bearer = None;
         self.bearer_token = token
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
         self
+    }
+
+    /// Attach a shared native managed credential, replacing any static bearer.
+    #[must_use]
+    pub fn with_managed_bearer(mut self, bearer: ManagedBearer) -> Self {
+        self.bearer_token = None;
+        self.managed_bearer = Some(bearer);
+        self
+    }
+
+    fn current_bearer(&self) -> Result<Option<String>, WireError> {
+        match &self.managed_bearer {
+            Some(source) => source.current().map(Some),
+            None => Ok(self.bearer_token.clone()),
+        }
+    }
+
+    /// Send only a typed lifecycle control request through the same verified
+    /// HTTPS/CONNECT client and exact configured origin. No arbitrary URL,
+    /// fallback, redirect, raw errors, or response payload logging.
+    pub async fn renewal_request(
+        &self,
+        action: &str,
+        credential: &str,
+        body: &serde_json::Value,
+    ) -> Result<(u16, Option<serde_json::Value>), WireError> {
+        if !matches!(action, "challenge" | "rotate")
+            || credential.len() != 64
+            || !credential
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(WireError::Io("invalid renewal request".into()));
+        }
+        let url = reqwest::Url::parse(&self.base_url)
+            .map_err(|_| WireError::Io("invalid renewal origin".into()))?;
+        if url.scheme() != "https"
+            && !(url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
+        {
+            return Err(WireError::Io("invalid renewal origin".into()));
+        }
+        let endpoint = format!("{}/v1/relay/renew-{action}", self.base_url);
+        let mut response = self
+            .client
+            .post(endpoint)
+            .bearer_auth(credential)
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| WireError::Io("renewal request interrupted".into()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Ok((status, None));
+        }
+        const MAX: usize = 4096;
+        if response.content_length().is_some_and(|n| n > MAX as u64) {
+            return Err(WireError::Decode("renewal response too large".into()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| WireError::Io("renewal response interrupted".into()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX {
+                return Err(WireError::Decode("renewal response too large".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let decoded = serde_json::from_slice(&bytes)
+            .map_err(|_| WireError::Decode("invalid renewal response".into()))?;
+        Ok((status, Some(decoded)))
     }
 
     /// The base URL, without a trailing slash.
@@ -585,11 +711,14 @@ impl RelayHttpWsTransport {
             .map(|guard| now.saturating_sub(guard.silence_ms(now)))
     }
 
-    fn apply_bearer(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.bearer_token {
+    fn apply_bearer(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, WireError> {
+        Ok(match self.current_bearer()? {
             Some(token) => req.bearer_auth(token),
             None => req,
-        }
+        })
     }
 
     fn sign_headers(
@@ -685,7 +814,7 @@ impl RelayHttpWsTransport {
             .as_str()
             .into_client_request()
             .map_err(|_| ErrorCode::VersionUnsupported)?;
-        if let Some(token) = &self.bearer_token {
+        if let Some(token) = self.current_bearer().map_err(ErrorCode::from)? {
             let value = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| ErrorCode::VersionUnsupported)?;
             request.headers_mut().insert(AUTHORIZATION, value);
@@ -824,7 +953,7 @@ impl RelayHttpWsTransport {
                 obj.insert("sig_hex".to_owned(), serde_json::json!(sig_hex));
             }
         }
-        let req = self.apply_bearer(self.client.post(&url).json(&body));
+        let req = self.apply_bearer(self.client.post(&url).json(&body))?;
         let response = req.send().await.map_err(|err| relay_http_error(&err))?;
         let response = expect_success(response).await?;
         if let Ok(value) = response.json::<serde_json::Value>().await {
@@ -891,7 +1020,7 @@ impl RelayHttpWsTransport {
                 obj.insert("sig_hex".to_owned(), serde_json::json!(sig_hex));
             }
         }
-        let req = self.apply_bearer(self.client.post(&url).json(&body));
+        let req = self.apply_bearer(self.client.post(&url).json(&body))?;
         req.send()
             .await
             .map_err(|err| WireError::Io(err.to_string()))
@@ -1009,7 +1138,9 @@ impl RelayHttpWsTransport {
             .client
             .get(&url)
             .query(&[("project_id", &self.project_id), ("peer", &self.local_fp)]);
-        let req = self.apply_bearer(self.sign_headers(req, "drain", None));
+        let req = self
+            .apply_bearer(self.sign_headers(req, "drain", None))
+            .map_err(ErrorCode::from)?;
         let response = req
             .send()
             .await
@@ -1046,7 +1177,9 @@ impl RelayHttpWsTransport {
             "watermark": watermark,
         });
         let req = self.client.post(&url).json(&body);
-        let req = self.apply_bearer(self.sign_headers(req, "ack", Some(watermark)));
+        let req = self
+            .apply_bearer(self.sign_headers(req, "ack", Some(watermark)))
+            .map_err(ErrorCode::from)?;
         let response = req
             .send()
             .await

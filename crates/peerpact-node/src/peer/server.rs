@@ -23,8 +23,8 @@ use std::sync::Arc;
 use peerpact_proto::ErrorCode;
 use peerpact_relay::Relay;
 use peerpact_transport::wire::{
-    DirectTcpTransport, InboundFrame, RelayHttpWsTransport, RelaySenderGate, RelayWsEvent,
-    RelayWsStream, WireError, DRAIN_POLL_MAX, DRAIN_POLL_MIN, WS_IDLE_TIMEOUT,
+    DirectTcpTransport, InboundFrame, ManagedBearer, RelayHttpWsTransport, RelaySenderGate,
+    RelayWsEvent, RelayWsStream, WireError, DRAIN_POLL_MAX, DRAIN_POLL_MIN, WS_IDLE_TIMEOUT,
     WS_KEEPALIVE_INTERVAL,
 };
 use peerpact_transport::{Transport, TransportKind, TransportState};
@@ -268,7 +268,6 @@ impl FrameSink for InProcessRelaySink {
 /// use, so each peer gets an independent circuit breaker. Watermark allocation
 /// and HTTP submission instead share one [`RelaySenderGate`] per project because
 /// the relay keys replay protection by `(project_id, from)`, across destinations.
-#[derive(Debug)]
 pub struct RelayHttpSink {
     base_url: String,
     project_id: String,
@@ -276,8 +275,22 @@ pub struct RelayHttpSink {
     local_fp: String,
     signing_key: Option<[u8; 32]>,
     bearer_token: Option<String>,
+    managed_bearer: Option<ManagedBearer>,
     peers: std::sync::Mutex<HashMap<(String, String), Arc<RelayHttpWsTransport>>>,
     project_gates: std::sync::Mutex<HashMap<String, Arc<RelaySenderGate>>>,
+}
+
+impl std::fmt::Debug for RelayHttpSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayHttpSink")
+            .field("project_id", &self.project_id)
+            .field("local_fp", &self.local_fp)
+            .field(
+                "has_bearer",
+                &(self.bearer_token.is_some() || self.managed_bearer.is_some()),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl RelayHttpSink {
@@ -308,6 +321,7 @@ impl RelayHttpSink {
             local_fp: local_fp.into(),
             signing_key: None,
             bearer_token: None,
+            managed_bearer: None,
             peers: std::sync::Mutex::new(HashMap::new()),
             project_gates: std::sync::Mutex::new(HashMap::new()),
         })
@@ -323,9 +337,16 @@ impl RelayHttpSink {
     /// Attach an optional shared relay bearer token (`Authorization: Bearer <token>`).
     #[must_use]
     pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.managed_bearer = None;
         self.bearer_token = token
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        self
+    }
+
+    fn with_managed_bearer(mut self, source: ManagedBearer) -> Self {
+        self.bearer_token = None;
+        self.managed_bearer = Some(source);
         self
     }
 
@@ -383,7 +404,9 @@ impl RelayHttpSink {
         if let Some(secret) = self.signing_key {
             transport = transport.with_signing_key(secret);
         }
-        if self.bearer_token.is_some() {
+        if let Some(source) = &self.managed_bearer {
+            transport = transport.with_managed_bearer(source.clone());
+        } else if self.bearer_token.is_some() {
             transport = transport.with_bearer_token(self.bearer_token.clone());
         }
         let transport = Arc::new(transport);
@@ -743,6 +766,12 @@ impl CompositeSink {
         bearer_token: Option<String>,
     ) -> Result<Arc<RelayHttpSink>, ErrorCode> {
         let normalised = normalise_relay_url(base_url);
+        if managed_renewal_requested()
+            && bearer_token.is_none()
+            && relay_url().is_some_and(|shared| same_hosted_relay_origin(&shared, &normalised))
+        {
+            return Err(ErrorCode::NotPaired);
+        }
         let cache_key = format!("{normalised}|{}", bearer_token.as_deref().unwrap_or(""));
         if let Ok(guard) = self.dynamic_relays.lock() {
             if let Some(existing) = guard.get(&cache_key) {
@@ -1395,9 +1424,22 @@ pub async fn spawn_with_ingress(node: SharedNode, ingress: Option<Relay>) -> Pee
     }
 
     let mut default_relay = None;
-    if let Some(base_url) =
-        relay_url().filter(|url| !hosted_ws_only() || hosted_configuration(url).is_some())
-    {
+    let requested_renewal = managed_renewal_requested();
+    let base = relay_url().filter(|url| !hosted_ws_only() || hosted_configuration(url).is_some());
+    let renewal = if requested_renewal {
+        base.as_deref().and_then(|url| {
+            if !hosted_ws_only() {
+                return None;
+            }
+            let project = hosted_configuration(url)?;
+            open_managed_renewal(&node, url, &project)
+        })
+    } else {
+        None
+    };
+    // Invalid/unsupported managed setup cannot silently revert to the static
+    // bootstrap bearer. Direct and unrelated explicitly configured routes remain.
+    if let Some(base_url) = base.filter(|_| !requested_renewal || renewal.is_some()) {
         let project_scope = if hosted_ws_only() {
             hosted_configuration(&base_url)
         } else {
@@ -1406,23 +1448,28 @@ pub async fn spawn_with_ingress(node: SharedNode, ingress: Option<Relay>) -> Pee
         let default_project = project_scope.as_deref().unwrap_or("default");
         match RelayHttpSink::new(base_url.clone(), default_project, node.device_fp.clone()) {
             Ok(relay_sink) => {
-                default_relay = Some(
-                    relay_sink
-                        .with_signing_key(node.signing_secret_bytes())
-                        .with_bearer_token(relay_token())
-                        .with_project_scope(project_scope),
-                );
-                tasks.push(tokio::spawn(serve_relay_client(
+                let mut sink = relay_sink
+                    .with_signing_key(node.signing_secret_bytes())
+                    .with_project_scope(project_scope);
+                if let Some(manager) = &renewal {
+                    sink = sink.with_managed_bearer(managed_source(manager));
+                } else {
+                    sink = sink.with_bearer_token(relay_token());
+                }
+                default_relay = Some(sink);
+                tasks.push(tokio::spawn(serve_relay_client_managed(
                     Arc::clone(&node),
                     base_url,
+                    renewal,
                 )));
                 state = TransportState::from_kind(TransportKind::RelayWsHttp);
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "PEERPACT_RELAY_URL is not a usable URL");
-            }
+            Err(_) => tracing::warn!("PEERPACT_RELAY_URL is not a usable URL"),
         }
     } else {
+        if requested_renewal {
+            tracing::warn!("managed hosted relay unavailable; shared route disabled");
+        }
         tasks.push(tokio::spawn(serve_direct_outbox_retry(Arc::clone(&node))));
     }
 
@@ -1847,8 +1894,52 @@ fn hosted_ws_only() -> bool {
     relay_poll_only_value(std::env::var("PEERPACT_RELAY_WS_ONLY").ok().as_deref())
 }
 
+fn managed_renewal_requested() -> bool {
+    relay_poll_only_value(
+        std::env::var("PEERPACT_RELAY_MANAGED_RENEWAL")
+            .ok()
+            .as_deref(),
+    )
+}
+
+#[cfg(unix)]
+type HostedRenewal = Arc<crate::hosted_renewal::Manager>;
+#[cfg(not(unix))]
+#[derive(Clone)]
+struct HostedRenewal;
+
+#[cfg(unix)]
+fn open_managed_renewal(node: &SharedNode, url: &str, project: &str) -> Option<HostedRenewal> {
+    let signing = ed25519_dalek::SigningKey::from_bytes(&node.signing_secret_bytes());
+    let scope = crate::hosted_renewal::Scope::configured(url, project, &node.device_fp, &signing)?;
+    crate::hosted_renewal::Manager::open(&node.data_dir(), scope, signing, relay_token())
+        .ok()
+        .map(Arc::new)
+}
+#[cfg(not(unix))]
+fn open_managed_renewal(_node: &SharedNode, _url: &str, _project: &str) -> Option<HostedRenewal> {
+    None
+}
+#[cfg(unix)]
+fn managed_source(manager: &HostedRenewal) -> ManagedBearer {
+    manager.source()
+}
+#[cfg(not(unix))]
+fn managed_source(_manager: &HostedRenewal) -> ManagedBearer {
+    ManagedBearer::default()
+}
+#[cfg(unix)]
+async fn ensure_managed_renewal(manager: &HostedRenewal, transport: &RelayHttpWsTransport) {
+    let _result = manager.ensure(transport).await;
+}
+#[cfg(not(unix))]
+async fn ensure_managed_renewal(_manager: &HostedRenewal, _transport: &RelayHttpWsTransport) {}
+
 fn hosted_configuration(url: &str) -> Option<String> {
-    if relay_poll_only() || hosted_alias(url).is_none() || relay_token().is_none() {
+    if relay_poll_only()
+        || hosted_alias(url).is_none()
+        || (!managed_renewal_requested() && relay_token().is_none())
+    {
         return None;
     }
     let project = std::env::var("PEERPACT_RELAY_PROJECT_ID").ok()?;
@@ -1896,7 +1987,12 @@ fn hosted_ws_backoff(failures: u32) -> std::time::Duration {
     std::time::Duration::from_secs(seconds.min(300))
 }
 
-async fn serve_hosted_ws_only(node: SharedNode, base_url: String, project_id: String) {
+async fn serve_hosted_ws_only(
+    node: SharedNode,
+    base_url: String,
+    project_id: String,
+    renewal: Option<HostedRenewal>,
+) {
     let route = "shared_relay";
     let transport = match RelayHttpWsTransport::new(
         normalise_relay_url(&base_url),
@@ -1904,9 +2000,14 @@ async fn serve_hosted_ws_only(node: SharedNode, base_url: String, project_id: St
         node.device_fp.clone(),
         node.device_fp.clone(),
     ) {
-        Ok(transport) => transport
-            .with_signing_key(node.signing_secret_bytes())
-            .with_bearer_token(relay_token()),
+        Ok(transport) => {
+            let transport = transport.with_signing_key(node.signing_secret_bytes());
+            if let Some(manager) = &renewal {
+                transport.with_managed_bearer(managed_source(manager))
+            } else {
+                transport.with_bearer_token(relay_token())
+            }
+        }
         Err(_) => return,
     };
     let _guard = RelayTelemetryGuard {
@@ -1921,6 +2022,9 @@ async fn serve_hosted_ws_only(node: SharedNode, base_url: String, project_id: St
             node.set_transport_state(TransportState::OfflineOutbox);
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             continue;
+        }
+        if let Some(manager) = &renewal {
+            ensure_managed_renewal(manager, &transport).await;
         }
         let connection = if transport.register().await.is_ok() {
             transport.connect_ws().await.ok()
@@ -1981,10 +2085,17 @@ async fn serve_hosted_ws_only(node: SharedNode, base_url: String, project_id: St
     }
 }
 
-async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_id: String) {
+async fn serve_project_relay_inbox(
+    node: SharedNode,
+    base_url: String,
+    project_id: String,
+    renewal: Option<HostedRenewal>,
+) {
     if hosted_ws_only() {
         if hosted_configuration(&base_url).as_deref() == Some(project_id.as_str()) {
-            serve_hosted_ws_only(node, base_url, project_id).await;
+            if !managed_renewal_requested() || renewal.is_some() {
+                serve_hosted_ws_only(node, base_url, project_id, renewal).await;
+            }
         }
         return;
     }
@@ -2757,6 +2868,14 @@ pub async fn serve_dynamic_tunnel_and_peer_relays(node: SharedNode) {
 /// A poll failure is logged once per state change, not once per interval: a relay
 /// that is down for an hour must not fill the operator's disk with the same line.
 pub async fn serve_relay_client(node: SharedNode, base_url: String) {
+    serve_relay_client_managed(node, base_url, None).await;
+}
+
+async fn serve_relay_client_managed(
+    node: SharedNode,
+    base_url: String,
+    renewal: Option<HostedRenewal>,
+) {
     let mut project_tasks = TaskAbortGuard::<String>(HashMap::new());
     let mut notify_rx = node.subscribe_relay_projects();
     let mut flush_tick = tokio::time::interval(FLUSH_RETRY_INTERVAL);
@@ -2784,6 +2903,7 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
                     Arc::clone(&node),
                     base_url.clone(),
                     pid,
+                    renewal.clone(),
                 ))
             });
         }

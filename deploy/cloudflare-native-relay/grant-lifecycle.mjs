@@ -64,10 +64,10 @@ export class GrantLifecycle {
    const m=this.authorized(row,digest,'challenge',now);
    if(!m)return {status:401};
    if(proof.epoch!==m.epoch||proof.serial!==m.serial||(m.rotated_at!==null&&now<m.rotated_at)||(m.challenge_issued!==null&&now<m.challenge_issued))return {status:409};
-   if(m.challenge&&m.challenge_until>now)return {status:200,challenge:m.challenge,challenge_until:m.challenge_until,epoch:m.epoch,serial:m.serial,renewable_until:m.renewable_until};
+   if(m.challenge&&m.challenge_until>now)return {status:200,challenge:m.challenge,challenge_until:m.challenge_until,epoch:m.epoch,serial:m.serial,expires:m.expires,renewable_until:m.renewable_until};
    const value=nonce(),until=Math.min(now+CHALLENGE_MS,m.renewable_until);
    this.run('UPDATE membership SET challenge=?,challenge_issued=?,challenge_until=? WHERE alias=?',value,now,until,row.nodeId);
-   return {status:200,challenge:value,challenge_until:until,epoch:m.epoch,serial:m.serial,renewable_until:m.renewable_until};
+   return {status:200,challenge:value,challenge_until:until,epoch:m.epoch,serial:m.serial,expires:m.expires,renewable_until:m.renewable_until};
   });
  }
  rotate(row,digest,proof,now=Date.now()){

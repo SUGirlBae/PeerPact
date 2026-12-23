@@ -1276,6 +1276,7 @@ dependencies = [
  "blake3",
  "clap",
  "ed25519-dalek",
+ "fs4",
  "futures-util",
  "hex",
  "http-body-util",

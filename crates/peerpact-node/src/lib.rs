@@ -41,6 +41,8 @@ pub mod git_collab;
 pub mod graph;
 pub mod handoff_capsule;
 pub mod identity;
+#[cfg(unix)]
+pub(crate) mod hosted_renewal;
 pub mod killswitch;
 pub mod manual_auth;
 pub mod mcp;

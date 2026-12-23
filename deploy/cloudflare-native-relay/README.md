@@ -339,9 +339,8 @@ stable 64-lowercase-hex relay audience identifier. The operator approves
 each full key/project once with a monotonically increasing positive epoch,
 short initial access expiry, and finite hard `renewableUntilMs` (max 90
 days). No external project creation/signup or Cloudflare account credential
-is provided to clients. The current client does not yet automate renewal;
-the following server protocol is a reviewed local slice for later native
-client implementation:
+is provided to clients. The following server protocol underlies the separate opt-in native POSIX
+managed-renewal client described below; no production deployment:
 
 ```sh
 node deploy/cloudflare-native-relay/issue-closed-beta.mjs issue-lifecycle \
@@ -409,9 +408,9 @@ before DO authorization, not a signed short-lived edge capability. Hostile
 traffic to known aliases could spend DO/Worker invocations. Before any
 public lifecycle trial, add an independently verified signed edge access
 grant or approved pre-Worker access gate and monitor actual Free usage.
-Current node auto-renewal, atomic protected pending credential recovery
-across Windows/Linux/macOS, machine-specific operator UX and retention
-policy are not implemented. No public exposure or production default until
+Native POSIX managed renewal exists as a local-tested option below; Windows
+ACL/DPAPI, macOS runtime validation, machine-specific operator UX, signed
+edge access capability and retention policy remain unresolved. No public exposure or production default until
 those gates. Direct/P2P, self-host, legacy HTTP/WSS and static closed beta
 remain independently available; no silent fallback.
 
@@ -432,3 +431,85 @@ run also tested refusal of lifecycle-to-static config downgrade. Synthetic plain
 credentials were absent from inspected persisted SQLite fixture files. Deterministic
 SQLite clock tests cover exact expiry boundaries, minimum rotation
 interval, in-project digest conflicts, clock rollback, and epoch/audience/horizon CAS.
+
+## Native managed renewal (experimental POSIX client)
+
+This option is **off by default** and requires the explicitly selected
+hosted WSS-only route, exact operator-admitted project, stable alias tied
+to the node's full signing key, relay audience, epoch and finite horizon.
+Use secure local bootstrap injection; never paste credentials into shell
+history, Board, logs or repository. The operator's lifecycle public grant
+contains epoch/initial access expiry/renewable horizon; its private
+recipient credential is separate. Configuration names:
+
+```
+PEERPACT_RELAY_MANAGED_RENEWAL=1
+PEERPACT_RELAY_WS_ONLY=1
+PEERPACT_RELAY_PROJECT_ID=<exact-approved-project>
+PEERPACT_RELAY_URL=https://<approved-host>/n/<own-full-key-alias>
+PEERPACT_RELAY_RENEWAL_AUDIENCE=<operator-approved-64hex-audience>
+PEERPACT_RELAY_RENEWAL_EPOCH=<operator-membership-epoch>
+PEERPACT_RELAY_RENEWAL_INITIAL_EXPIRES_MS=<operator-grant-expiresAtMs>
+PEERPACT_RELAY_RENEWAL_UNTIL_MS=<operator-grant-renewableUntilMs>
+PEERPACT_RELAY_TOKEN=<secure initial credential, first initialization only>
+```
+
+The first native initialization under the private node data directory
+creates `hosted-renewal-v1/` (0700), lifetime OS-locked `credential.lock`
+and checksummed `credential.v1` (0600). POSIX only: local filesystems with
+atomic rename and file/parent fsync; hard links, symlinks, unsafe modes,
+missing lock beside state, corruption, scope mismatch, second active
+writer and unavailable state are refused, not reset. The current and
+pending raw credentials must remain locally available for restart
+recovery; protected file permissions are not disk encryption or
+protection from a compromised OS administrator. No plaintext credentials
+go to the replica DB, normal logs or relay. Once initialized, the
+bootstrap environment token is not used on restart; do not reset the
+state file or change the grant/epoch silently. Explicit operator
+re-admission/migration UI is future work.
+
+The receiver checks renewal at ordinary WSS reconnect/lease cadence,
+not an idle HTTP poll. At about half-day before expiry it asks a signed
+challenge, generates a fresh local secret, writes/fsyncs pending state
+*before* the signed rotate request, pauses data auth while commit is
+ambiguous, and only after verified response atomically promotes the new
+credential. Existing cached outbound transports and receiver share an
+expiring in-memory bearer source; project sender-watermark gate remains
+intact, no static-token or anonymous fallback. If response is lost, the
+native client retries the same persisted signed proof with old/pending
+credential. If grace already elapsed, a signed challenge with the
+pending credential and next serial proves the committed generation;
+old-generation challenge with a **different server nonce** is required
+before dropping an abandoned pending credential (old nonce might still
+commit if an earlier request is in flight). The server challenge response
+includes current access expiry for this recovery. Revoked/expired
+membership, disk uncertainty or invalid config fail closed and queue
+outbox locally. Existing connection backoff is bounded; no indefinite
+grant issuance beyond operator-approved horizon. Kill switch stops
+renewal activity. No raw account credential or model inference.
+
+**Platform limits**: Linux POSIX build and actual local workerd test
+verified; macOS uses the same POSIX implementation but runtime/ACL tests
+remain unverified. Windows managed renewal explicitly fails closed and
+does not fall back to a static/bootstrap token until a reviewed OS
+credential storage/DPAPI or ACL implementation and crash recovery tests
+are available. Normal direct/P2P, self-host and manually scoped
+closed-beta modes remain supported independently. This is not a
+cross-platform production default.
+
+Local acceptance command:
+
+```sh
+PEERPACT_TEST_TOOLS=<isolated-tool-dir> PEERPACT_TEST_BIN_DIR=<native-build-dir>   node deploy/cloudflare-native-relay/actual-managed-renewal-local.mjs
+```
+
+Actual two rebuilt Rust V2 nodes through real local workerd: one successful
+server CAS response deliberately lost, A daemon stopped/restarted
+without bootstrap token, exact pending credential and expiry recovered,
+both WSS sessions then received reciprocal Board and offline/restart
+markers exactly once; 3 Board submits/pushes/socket ACKs, no HTTP drains
+or HTTP ACKs, 25-second idle zero HTTP attempts/reconnects, 11 total HTTP
+attempts/3 upgrades including renewal. Credentials in test output are
+redacted. Actual public managed renewal, public lifecycle edge access
+protections, macOS/Windows validation and provider billing/abuse proof
+remain outstanding; do not publish this as developer-operated default.
