@@ -36,6 +36,8 @@
 
 #![deny(missing_docs)]
 
+mod archive;
+pub use archive::ArchivePolicy;
 pub mod watermark;
 
 #[cfg(unix)]
@@ -119,6 +121,9 @@ pub enum RelayError {
     /// A durable relay has reached its configured snapshot capacity.
     #[error("durable relay storage is full")]
     StorageFull,
+    /// Opaque archive admission is missing a pinned sender or recipient.
+    #[error("archive project requires registered sender and recipient")]
+    ArchiveAdmissionDenied,
     /// Durable state could not be committed safely.
     #[error("durable relay storage unavailable")]
     StorageUnavailable,
@@ -327,6 +332,7 @@ struct RelayInner {
     mailboxes: HashMap<(String, String), Mailbox>,
     delivered_watermarks: HashMap<(String, String), u64>,
     pinned_pubkeys: HashMap<(String, String), [u8; 32]>,
+    archive: Option<archive::ArchiveJournal>,
     log: Vec<LogRecord>,
 }
 
@@ -393,6 +399,36 @@ impl Relay {
         config: RelayAuthConfig,
         directory: &std::path::Path,
     ) -> std::io::Result<Self> {
+        Self::open_persistence(config, directory, None)
+    }
+
+    /// Explicit experimental project transport archive on the same durable
+    /// transaction as mailbox submit. This retains ciphertext after ACK; it
+    /// cannot restore application state or decrypt pairwise frames. A locally
+    /// approved policy and separately obtained participant consent are required.
+    ///
+    /// # Errors
+    /// Unsafe or corrupt state, absent signed/bearer transport admission,
+    /// unsupported platform, locked state, or changed archive policy.
+    pub fn with_persistence_and_opaque_archive(
+        config: RelayAuthConfig,
+        directory: &std::path::Path,
+        archive_policy: ArchivePolicy,
+    ) -> std::io::Result<Self> {
+        Self::open_persistence(config, directory, Some(archive_policy))
+    }
+
+    fn open_persistence(
+        config: RelayAuthConfig,
+        directory: &std::path::Path,
+        archive_policy: Option<ArchivePolicy>,
+    ) -> std::io::Result<Self> {
+        if archive_policy.is_some() && config.bearer_token.as_deref().is_none_or(|token| token.trim().is_empty()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "opaque archive requires transport bearer admission",
+            ));
+        }
         if !config.require_peer_auth {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -401,7 +437,26 @@ impl Relay {
         }
         #[cfg(unix)]
         {
-            let (store, state) = durable::DurableStore::open(directory)?;
+            let (store, mut state) = durable::DurableStore::open(directory)?;
+            // An archive policy, once persisted, cannot silently disappear,
+            // broaden/change project retention, or discard data on restart.
+            match (&state.archive, archive_policy) {
+                (None, None) => {}
+                (None, Some(policy)) => {
+                    state.archive = Some(archive::ArchiveJournal::new(policy, now_ms())?);
+                    store.save(&state).map_err(std::io::Error::other)?;
+                }
+                (Some(journal), Some(policy)) if journal.policy == policy => {
+                    if let Some(pruned) = journal.plan_prune(now_ms()).map_err(std::io::Error::other)? {
+                        state.archive = Some(pruned);
+                        store.save(&state).map_err(std::io::Error::other)?;
+                    }
+                }
+                _ => return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "persisted opaque archive policy differs; refusing implicit reset",
+                )),
+            }
             let mut relay = Self::with_auth(config);
             relay.inner = Arc::new(Mutex::new(state));
             relay.durable = Some(Arc::new(store));
@@ -410,11 +465,37 @@ impl Relay {
         #[cfg(not(unix))]
         {
             let _directory = directory;
+            let _archive_policy = archive_policy;
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "durable relay state is not supported on this platform",
             ))
         }
+    }
+
+    /// Expire due records for the explicitly authorized transport archive.
+    /// Called by the private server's bounded local maintenance timer. The
+    /// normal relay without archive never mutates state here.
+    ///
+    /// # Errors
+    /// Invalid clock or durable commit not established; no later success is
+    /// implied. Unchanged archive incurs no write.
+    pub fn prune_expired_opaque_archive(&self) -> Result<(), RelayError> {
+        self.prune_archive_at(now_ms())
+    }
+
+    fn prune_archive_at(&self, now: u64) -> Result<(), RelayError> {
+        let mut inner = self.inner.lock().map_err(|_| RelayError::StorageUnavailable)?;
+        self.check_storage()?;
+        let Some(archive) = &inner.archive else {
+            return Ok(());
+        };
+        let Some(next) = archive.plan_prune(now)? else {
+            return Ok(());
+        };
+        let previous = self.before_mutation(&inner);
+        inner.archive = Some(next);
+        self.commit_mutation(&mut inner, previous)
     }
 
     fn check_storage(&self) -> Result<(), RelayError> {
@@ -579,13 +660,6 @@ impl Relay {
         }
 
         let delivery_seq = peerpact_relay_core::next_delivery_sequence(mailbox.next_delivery_seq).ok_or(RelayError::StorageFull)?;
-        let previous = self.before_mutation(&inner);
-        let mailbox = inner
-            .mailboxes
-            .get_mut(&mailbox_key)
-            .ok_or(RelayError::StorageUnavailable)?;
-        mailbox.next_delivery_seq = delivery_seq;
-
         let forwarded = Forwarded::new(
             project_id.to_owned(),
             from.to_owned(),
@@ -594,8 +668,38 @@ impl Relay {
             ciphertext.to_vec(),
         )
         .with_delivery_seq(delivery_seq);
+
+        // Archive only the separately opted project, and only when both
+        // mailbox identities have registered full pinned signing keys. The
+        // HTTP handler still verifies the sender's signed request. Neither
+        // relay bearer alone nor a peer's arbitrary project claim opts in.
+        // Calculate the entire mutation before advancing any counters; if
+        // retention capacity or the clock refuses, nothing has been written.
+        let archive_update = if let Some(journal) = inner.archive.as_ref()
+            .filter(|journal| journal.policy.project_id() == project_id)
+        {
+            if !inner.pinned_pubkeys.contains_key(&sender_key)
+                || !inner.pinned_pubkeys.contains_key(&mailbox_key)
+            {
+                return Err(RelayError::ArchiveAdmissionDenied);
+            }
+            Some(journal.plan_append(&forwarded, to, now_ms())?)
+        } else {
+            None
+        };
+        let previous = self.before_mutation(&inner);
+        let mailbox = inner
+            .mailboxes
+            .get_mut(&mailbox_key)
+            .ok_or(RelayError::StorageUnavailable)?;
+        mailbox.next_delivery_seq = delivery_seq;
         mailbox.frames.push(forwarded.clone());
         inner.watermarks.insert(sender_key, watermark);
+        if let Some(archive) = archive_update {
+            inner.archive = Some(archive);
+        }
+        // A single durable snapshot commit covers mailbox, sender watermark,
+        // delivery sequence and archive; ACK later only prunes the mailbox.
         self.commit_mutation(&mut inner, previous)?;
         inner.log(LogRecord {
             event: "accept".to_owned(),
@@ -767,6 +871,31 @@ impl Relay {
     }
 }
 
+/// Export one opaque transport archive from its **stopped** durable server
+/// with a locally authorized private scope/destination grant file. This does
+/// not activate a relay, create a project backup key, expose an HTTP admin
+/// endpoint, or repair/replay a recipient session.
+///
+/// # Errors
+/// Live lock, platform, scope/time/privacy/destination validation, storage or
+/// export failure. It never overwrites an existing output.
+pub fn export_local_opaque_transport_archive(
+    state_dir: &std::path::Path,
+    project: &str,
+    grant_file: &std::path::Path,
+    output: &std::path::Path,
+) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        archive::local_export::export(state_dir, project, grant_file, output, now_ms())
+    }
+    #[cfg(not(unix))]
+    {
+        let _unused = (state_dir, project, grant_file, output);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "durable archive unsupported on this platform"))
+    }
+}
+
 /// Build the relay's HTTP router, including the WebSocket push surface.
 pub fn relay_router(relay: Relay) -> Router {
     let protected = Router::new()
@@ -841,6 +970,7 @@ fn relay_refusal(err: &RelayError) -> Refusal {
         RelayError::BadIdentifier(_) => StatusCode::BAD_REQUEST,
         RelayError::UnknownMailbox(_) => StatusCode::NOT_FOUND,
         RelayError::MailboxFull(_) | RelayError::StorageFull => StatusCode::TOO_MANY_REQUESTS,
+        RelayError::ArchiveAdmissionDenied => StatusCode::FORBIDDEN,
         RelayError::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         RelayError::FutureAck => StatusCode::BAD_REQUEST,
     };

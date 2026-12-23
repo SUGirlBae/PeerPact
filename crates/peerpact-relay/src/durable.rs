@@ -30,6 +30,10 @@ struct SnapshotRef<'a> {
     mailboxes: Vec<(&'a Key, &'a Mailbox)>,
     delivered: Vec<(&'a Key, &'a u64)>,
     pins: Vec<(&'a Key, &'a [u8; 32])>,
+    // Old snapshots contain no field. Non-opted projects retain the old
+    // serialized shape so a legacy relay does not silently adopt an archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive: Option<&'a crate::archive::ArchiveJournal>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +43,8 @@ struct Snapshot {
     mailboxes: Vec<(Key, Mailbox)>,
     delivered: Vec<(Key, u64)>,
     pins: Vec<(Key, [u8; 32])>,
+    #[serde(default)]
+    archive: Option<crate::archive::ArchiveJournal>,
 }
 
 impl<'a> From<&'a RelayInner> for SnapshotRef<'a> {
@@ -48,6 +54,7 @@ impl<'a> From<&'a RelayInner> for SnapshotRef<'a> {
             mailboxes: inner.mailboxes.iter().collect(),
             delivered: inner.delivered_watermarks.iter().collect(),
             pins: inner.pinned_pubkeys.iter().collect(),
+            archive: inner.archive.as_ref(),
         }
     }
 }
@@ -72,6 +79,7 @@ impl Snapshot {
             mailboxes: unique(self.mailboxes)?,
             delivered_watermarks: unique(self.delivered)?,
             pinned_pubkeys: unique(self.pins)?,
+            archive: self.archive,
             log: Vec::new(),
         };
         for key in inner.watermarks.keys().chain(inner.mailboxes.keys()) {
@@ -115,6 +123,9 @@ impl Snapshot {
                     return Err(invalid("invalid durable mailbox frame"));
                 }
             }
+        }
+        if let Some(archive) = &inner.archive {
+            archive.validate_against(&inner)?;
         }
         Ok(inner)
     }
