@@ -288,15 +288,29 @@ impl CheckpointCapture {
 
         let ordinal = match ordinal {
             Some(o) => o,
-            None => self.next_ordinal(scope_id).unwrap_or(1),
+            None => self.next_ordinal(scope_id)?,
         };
         let checkpoint_id = Self::checkpoint_id(scope_id, ordinal);
         let ref_name = format!("{CHECKPOINT_REF_NAMESPACE}/{scope_id}/{ordinal}");
+        if ordinal == 0 {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "checkpoint ordinal must be positive",
+            ));
+        }
+        let exists = run_git(&self.root, &["show-ref", "--verify", "--quiet", &ref_name])?;
+        let prior_row: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM local_domain_events WHERE stream_kind='checkpoint' AND stream_id=?").bind(&checkpoint_id).fetch_one(self.store.pool()).await.map_err(|e| ProtoError::new(ErrorCode::HashMismatch,e.to_string()))?;
+        if exists.status_ok || prior_row != 0 {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "checkpoint ordinal already exists; choose a new ordinal or reconcile",
+            ));
+        }
 
         let commit_oid = if clean {
             base_head.clone()
         } else {
-            self.commit_scratch(ref_name.as_str(), &base_head, scope_id)?
+            self.commit_scratch(&base_head, scope_id)?
         };
 
         // Record the checkpoint on its private ref (both HEAD-reuse and scratch paths).
@@ -363,7 +377,12 @@ impl CheckpointCapture {
             .append_local_event(&event_input)
             .await
             .map_err(|err| ProtoError::new(ErrorCode::HashMismatch, err.to_string()))?;
-        let _outcome = outcome;
+        if outcome.is_duplicate {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "checkpoint ordinal concurrently committed; reconcile first",
+            ));
+        }
 
         // Upsert checkpoint_projections row so /v1/harness/state and /v1/harness/
         // checkpoints reflect captured checkpoints at runtime.
@@ -378,7 +397,11 @@ impl CheckpointCapture {
         invalidate_git_read_cache(Some(&self.root));
 
         // Record the checkpoint on its private ref (after durable store write; M4).
-        let ref_out = run_git(&self.root, &["update-ref", "--", &ref_name, &commit_oid])?;
+        let zero = "0".repeat(commit_oid.len());
+        let ref_out = run_git(
+            &self.root,
+            &["update-ref", "--", &ref_name, &commit_oid, &zero],
+        )?;
         if !ref_out.status_ok {
             return Err(ProtoError::new(
                 ErrorCode::PathConflict,
@@ -448,12 +471,7 @@ impl CheckpointCapture {
     /// touching the real `.git/index`. The scratch index is seeded from `HEAD`
     /// first so that unchanged tracked files are included in the tree, then the
     /// temp index is removed on every error path via the [`ScratchIndex`] guard.
-    fn commit_scratch(
-        &self,
-        ref_name: &str,
-        base_head: &str,
-        scope_id: &str,
-    ) -> Result<String, ProtoError> {
+    fn commit_scratch(&self, base_head: &str, scope_id: &str) -> Result<String, ProtoError> {
         let git_dir_out = run_git(&self.root, &["rev-parse", "--git-dir"])?;
         let git_dir = if git_dir_out.status_ok {
             let raw = String::from_utf8_lossy(&git_dir_out.stdout)
@@ -499,7 +517,7 @@ impl CheckpointCapture {
 
         let files = self.staged_files()?;
         if !files.is_empty() {
-            let mut args: Vec<&str> = vec!["add", "--"];
+            let mut args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
             args.extend(files.iter().map(|s| s.as_str()));
             let out = run_git_env(
                 &self.root,
@@ -549,14 +567,6 @@ impl CheckpointCapture {
             .trim()
             .to_owned();
 
-        let ref_out = run_git(&self.root, &["update-ref", ref_name, &commit_oid])?;
-        if !ref_out.status_ok {
-            return Err(ProtoError::new(
-                ErrorCode::PathConflict,
-                format!("git update-ref failed: {}", ref_out.stderr),
-            ));
-        }
-
         Ok(commit_oid)
     }
 
@@ -578,10 +588,20 @@ impl CheckpointCapture {
                 format!("git ls-files failed: {}", out.stderr),
             ));
         }
+        // Do not snapshot nested registered worktrees as gitlinks or include
+        // another session's files while capturing the parent checkout.
+        let current = self
+            .root
+            .canonicalize()
+            .map_err(|_| ProtoError::new(ErrorCode::PathEscape, "checkpoint workspace missing"))?;
+        let nested = crate::git_collab::git_harness_list_worktrees(&self.root)?
+            .into_iter()
+            .filter_map(|wt| PathBuf::from(wt.abs_path).canonicalize().ok())
+            .filter(|path| path != &current && path.starts_with(&current))
+            .collect::<Vec<_>>();
         let text = String::from_utf8_lossy(&out.stdout);
         let mut out_files = Vec::new();
         for entry in text.split('\0') {
-            let entry = entry.trim();
             if entry.is_empty() {
                 continue;
             }
@@ -594,8 +614,8 @@ impl CheckpointCapture {
             if is_secret_path(&path, &peerpact_sync::SyncConfig::default()) {
                 continue;
             }
-            let abs = self.root.join(rel);
-            if abs.is_symlink() {
+            let abs = current.join(rel);
+            if nested.iter().any(|path| abs.starts_with(path)) || abs.is_symlink() {
                 continue;
             }
             out_files.push(rel.to_owned());
@@ -607,7 +627,7 @@ impl CheckpointCapture {
     /// touched it. `git ls-files --cached -z` is read-only and lists the durable
     /// staged entry set.
     fn real_index_staged_entries(&self) -> Result<String, ProtoError> {
-        let out = run_git(&self.root, &["ls-files", "--cached", "-z"])?;
+        let out = run_git(&self.root, &["ls-files", "--stage", "-z"])?;
         if !out.status_ok {
             return Err(ProtoError::new(
                 ErrorCode::PathConflict,
@@ -951,6 +971,16 @@ impl CheckpointCapture {
         checkpoint_id: &str,
         materialize_temp: Option<bool>,
     ) -> Result<RestoreResult, ProtoError> {
+        self.restore_verified(checkpoint_id, materialize_temp, None)
+            .await
+    }
+
+    pub(crate) async fn restore_verified(
+        &self,
+        checkpoint_id: &str,
+        materialize_temp: Option<bool>,
+        expected_oid: Option<&str>,
+    ) -> Result<RestoreResult, ProtoError> {
         // Explicit consent: materialize only when the caller opts in.
         if materialize_temp != Some(true) {
             return Err(ProtoError::new(
@@ -980,7 +1010,31 @@ impl CheckpointCapture {
         }
         let commit_oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
 
-        let wt_path = self.root.join(format!(".peerpact/restore-{checkpoint_id}"));
+        if expected_oid.is_some_and(|expected| expected != commit_oid) {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "checkpoint commit proof changed before restore",
+            ));
+        }
+        let parent = self.root.join(".peerpact");
+        if let Ok(meta) = std::fs::symlink_metadata(&parent) {
+            if !meta.is_dir()
+                || meta.file_type().is_symlink()
+                || parent.canonicalize().ok().as_deref() != Some(&parent)
+            {
+                return Err(ProtoError::new(
+                    ErrorCode::SymlinkRefused,
+                    "restore parent is not a canonical local directory",
+                ));
+            }
+        }
+        let wt_path = parent.join(format!("restore-{checkpoint_id}"));
+        if std::fs::symlink_metadata(&wt_path).is_ok() {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "restore destination already exists; retained without changes",
+            ));
+        }
         let wt_str = wt_path.to_str().map(str::to_owned).ok_or_else(|| {
             ProtoError::new(ErrorCode::PathConflict, "restore path is not valid UTF-8")
         })?;

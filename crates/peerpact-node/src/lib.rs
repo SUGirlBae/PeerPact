@@ -34,6 +34,7 @@
 pub mod blob;
 pub mod bound_auth;
 pub mod checkpoint;
+mod checkpoint_scope;
 pub mod control_ws;
 mod direct_wake;
 pub mod egress_guard;

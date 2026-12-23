@@ -3602,40 +3602,70 @@ async fn harness_state_handler(
                     state: l.state.as_str().to_owned(),
                 })
                 .collect();
-            let scoped_threads: Vec<String> = match sqlx::query_scalar(
-                "SELECT thread_id FROM thread_projections WHERE owner_fp=? AND project_id=?",
-            )
-            .bind(&device_fp)
-            .bind(project_id.as_deref().unwrap_or("default"))
-            .fetch_all(state.node.store.pool())
-            .await
-            {
-                Ok(rows) => rows,
-                Err(_) => Vec::new(),
-            };
-            let checkpoints_out: Vec<HarnessCheckpointSummary> = match state
-                .node
-                .store
-                .list_checkpoint_projections(&device_fp)
-                .await
-            {
-                Ok(rows) => rows
-                    .into_iter()
-                    .filter(|r| scoped_threads.contains(&r.thread_id))
-                    .map(|r| HarnessCheckpointSummary {
-                        checkpoint_id: r.checkpoint_id.clone(),
-                        scope_id: r.turn_id.clone(),
-                        ordinal: 0,
-                        phase: "manual".to_owned(),
-                        status: r.state,
-                        ref_name: format!(
-                            "refs/peerpact/checkpoints/{}/{}",
-                            r.turn_id, r.checkpoint_id
-                        ),
-                    })
-                    .collect(),
-                Err(_) => Vec::new(),
-            };
+            // Checkpoint IDs now bind the exact project/checkout and live worktree epoch.
+            // Do not guess legacy ownership from a thread ID or fabricate a ref.
+            let mut checkpoints_out = Vec::<HarnessCheckpointSummary>::new();
+            if let Some(scope) = scope.as_ref() {
+                let mut contexts = Vec::new();
+                if let Ok(ctx) =
+                    crate::checkpoint_scope::resolve(&state.node, scope, &Default::default(), false)
+                        .await
+                {
+                    contexts.push(ctx);
+                }
+                for lease in &lease_list {
+                    let target = crate::checkpoint_scope::Target {
+                        worktree_id: Some(lease.worktree_id.clone()),
+                        lease_epoch: Some(lease.lease_epoch),
+                        ..Default::default()
+                    };
+                    if let Ok(ctx) =
+                        crate::checkpoint_scope::resolve(&state.node, scope, &target, false).await
+                    {
+                        contexts.push(ctx);
+                    }
+                }
+                if let Ok(rows) = state
+                    .node
+                    .store
+                    .list_checkpoint_projections(&device_fp)
+                    .await
+                {
+                    for row in rows {
+                        if checkpoints_out.len() >= 32 {
+                            break;
+                        }
+                        let Some(ctx) = contexts
+                            .iter()
+                            .find(|ctx| ctx.checkpoint_ref(&row.checkpoint_id).is_ok())
+                        else {
+                            continue;
+                        };
+                        let Ok(ref_name) = ctx.checkpoint_ref(&row.checkpoint_id) else {
+                            continue;
+                        };
+                        let Some((scope_id, ordinal)) = row.checkpoint_id.rsplit_once('-') else {
+                            continue;
+                        };
+                        let proof = ctx.proof(&state.node, &row.checkpoint_id).await.ok();
+                        checkpoints_out.push(HarnessCheckpointSummary {
+                            checkpoint_id: row.checkpoint_id.clone(),
+                            scope_id: scope_id.to_owned(),
+                            ordinal: ordinal.parse::<u64>().unwrap_or(0),
+                            phase: proof
+                                .as_ref()
+                                .map(|p| p.phase.to_string())
+                                .unwrap_or_else(|| "unknown".to_owned()),
+                            status: if proof.is_some() {
+                                row.state
+                            } else {
+                                "degraded".to_owned()
+                            },
+                            ref_name,
+                        });
+                    }
+                }
+            }
             (worktrees, wt_states, leases_out, checkpoints_out)
         }
         None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
@@ -3671,6 +3701,7 @@ async fn harness_state_handler(
             "latest_checkpoint_status": checkpoints.first().map(|c| c.status.as_str()),
             "leases": leases,
             "checkpoints": checkpoints,
+            "checkpoint_preview_limit": 32,
             "permission_mode": permission_mode,
             "hooks_enabled": hooks_enabled,
             "permissions": {
@@ -4726,40 +4757,101 @@ async fn harness_integrate_action_handler(
 }
 
 /// Checkpoint capture request body.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
+#[derive(Deserialize)]
 struct HarnessCheckpointCaptureBody {
-    #[serde(default)]
     project_id: Option<String>,
-    #[serde(default)]
     workspace: Option<String>,
-    #[serde(default)]
     scope_id: Option<String>,
-    #[serde(default)]
     phase: Option<String>,
-    #[serde(default)]
     ordinal: Option<u64>,
-    #[serde(default)]
     thread_id: Option<String>,
-    #[serde(default)]
     turn_id: Option<String>,
+    #[serde(flatten)]
+    target: crate::checkpoint_scope::Target,
 }
 
-/// `GET /v1/harness/checkpoints` — list checkpoints for the owner.
+fn scoped_checkpoint_error(err: peerpact_proto::ProtoError) -> Response {
+    (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response()
+}
+fn invalid_checkpoint_request() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(mcp::err(
+            peerpact_proto::ErrorCode::ConsentRequired,
+            "invalid scoped checkpoint/saga request",
+        )),
+    )
+        .into_response()
+}
+
+async fn scoped_checkpoint_operation(
+    node: &Node,
+    project: Option<&str>,
+    workspace: Option<&str>,
+    target: &crate::checkpoint_scope::Target,
+    writer: bool,
+) -> Result<
+    (
+        crate::tools::GitWorkspaceScope,
+        crate::checkpoint_scope::Context,
+        tokio::sync::OwnedMutexGuard<()>,
+    ),
+    Response,
+> {
+    let scope = scoped_harness_workspace(node, project, workspace).await?;
+    let guard = node.git_workspace_lock(&scope.root).lock_owned().await;
+    if writer {
+        check_harness_mutation(node, Some(&scope.project_id)).await?;
+    }
+    let ctx = crate::checkpoint_scope::resolve(node, &scope, target, writer)
+        .await
+        .map_err(scoped_checkpoint_error)?;
+    Ok((scope, ctx, guard))
+}
+
+#[derive(Deserialize)]
+struct HarnessCheckpointQuery {
+    project_id: Option<String>,
+    workspace: Option<String>,
+    worktree_id: Option<String>,
+    lease_epoch: Option<u64>,
+    from: Option<String>,
+    to: Option<String>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+}
+
+impl HarnessCheckpointQuery {
+    fn target(&self) -> crate::checkpoint_scope::Target {
+        crate::checkpoint_scope::Target {
+            worktree_id: self.worktree_id.clone(),
+            lease_epoch: self.lease_epoch,
+            ..Default::default()
+        }
+    }
+}
+
+/// `GET /v1/harness/checkpoints` — list only checkpoints in the exact local scope.
 async fn harness_checkpoints_handler(
     State(state): State<ApiState>,
-    Query(query): Query<crate::server::HarnessStateQuery>,
+    Query(query): Query<HarnessCheckpointQuery>,
 ) -> impl IntoResponse {
-    if let Err(err_resp) =
-        crate::server::check_harness_workspace(&state.node, query.workspace.as_deref())
+    let (scope, ctx, _guard) = match scoped_checkpoint_operation(
+        &state.node,
+        query.project_id.as_deref(),
+        query.workspace.as_deref(),
+        &query.target(),
+        false,
+    )
+    .await
     {
-        return err_resp;
-    }
-    let device_fp = state.node.device_fp.as_str();
+        Ok(x) => x,
+        Err(response) => return response,
+    };
     let rows = match state
         .node
         .store
-        .list_checkpoint_projections(device_fp)
+        .list_checkpoint_projections(&state.node.device_fp)
         .await
     {
         Ok(rows) => rows,
@@ -4771,354 +4863,292 @@ async fn harness_checkpoints_handler(
                     err.to_string(),
                 )),
             )
-                .into_response();
+                .into_response()
         }
     };
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(32).clamp(1, 64);
+    let mut checkpoints = Vec::new();
+    let mut matching = rows
+        .into_iter()
+        .filter(|row| ctx.checkpoint_ref(&row.checkpoint_id).is_ok())
+        .skip(page.saturating_sub(1).saturating_mul(page_size));
+    for row in matching.by_ref().take(page_size) {
+        let Ok(reference) = ctx.checkpoint_ref(&row.checkpoint_id) else {
+            continue;
+        };
+        let proven = ctx.proof(&state.node, &row.checkpoint_id).await.ok();
+        let Some((scope_id, ordinal)) = row.checkpoint_id.rsplit_once('-') else {
+            continue;
+        };
+        checkpoints.push(json!({
+            "checkpoint_id": row.checkpoint_id,
+            "scope_id": scope_id,
+            "ordinal": ordinal.parse::<u64>().unwrap_or(0),
+            "phase": proven.as_ref().map(|p|p.phase.to_string()).unwrap_or_else(||"unknown".to_owned()),
+            "status": if proven.is_some() {row.state.as_str()} else {"degraded"},
+            "ref_name": reference,
+            "commit_oid": proven.map(|p|p.oid),
+        }));
+    }
     (
         StatusCode::OK,
-        Json(mcp::ok(json!({
-            "checkpoints": rows.into_iter().map(|r| {
-                // Derive ordinal truthfully from checkpoint_id ("scope-ordinal") rather than fabricating 0.
-                let ordinal = r
-                    .checkpoint_id
-                    .rsplit_once('-')
-                    .and_then(|(_, ord)| ord.parse::<u64>().ok())
-                    .unwrap_or(0u64);
-                // Phase is derivable from baseline/final turn IDs stored at capture time.
-                let phase = if r.final_turn_id.is_some() && !r.final_turn_id.as_deref().unwrap_or("").is_empty()
-                {
-                    "final"
-                } else {
-                    "baseline"
-                };
-                let scope_id = r.checkpoint_id.rsplit_once('-').map(|(scope, _)| scope).unwrap_or(&r.checkpoint_id);
-                json!({
-                    "checkpoint_id": r.checkpoint_id,
-                    "scope_id": scope_id,
-                    "ordinal": ordinal,
-                    "phase": phase,
-                    "status": r.state,
-                    "ref_name": format!("refs/peerpact/checkpoints/{scope_id}/{ordinal}"),
-                })
-            }).collect::<Vec<_>>(),
-        }))),
+        Json(mcp::ok(
+            json!({"project_id":scope.project_id,"checkpoints":checkpoints,"page":page,"page_size":page_size,"has_more":matching.next().is_some()}),
+        )),
     )
         .into_response()
 }
 
-/// `POST /v1/harness/checkpoints/capture` — capture a 2-phase checkpoint.
+/// `POST /v1/harness/checkpoints/capture` — scoped immutable checkpoint.
 async fn harness_checkpoint_capture_handler(
     State(state): State<ApiState>,
     body: Bytes,
 ) -> impl IntoResponse {
     let req: HarnessCheckpointCaptureBody = match serde_json::from_slice(&body) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(mcp::err(
-                    peerpact_proto::ErrorCode::ConsentRequired,
-                    format!("invalid checkpoint capture payload: {err}"),
-                )),
-            )
-                .into_response();
-        }
+        Ok(x) => x,
+        Err(_) => return invalid_checkpoint_request(),
     };
-    if let Err(err_resp) =
-        crate::server::check_harness_workspace(&state.node, req.workspace.as_deref())
+    let (scope, ctx, _guard) = match scoped_checkpoint_operation(
+        &state.node,
+        req.project_id.as_deref(),
+        req.workspace.as_deref(),
+        &req.target,
+        true,
+    )
+    .await
     {
-        return err_resp;
-    }
-    if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await {
-        return err_resp;
-    }
-    let Some(root) = state.node.workspace_root() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::ConsentRequired,
-                "No workspace is bound; bind a workspace first",
-            )),
-        )
-            .into_response();
+        Ok(x) => x,
+        Err(response) => return response,
     };
-    let device_fp = state.node.device_fp.as_str();
-    let scope_id = req
-        .scope_id
-        .as_deref()
-        .unwrap_or(project_id_from(&req.project_id));
+    let label = req.scope_id.as_deref().unwrap_or(&scope.project_id);
+    let namespace = match ctx.checkpoint_scope(label) {
+        Ok(x) => x,
+        Err(e) => return scoped_checkpoint_error(e),
+    };
     let phase = match req.phase.as_deref().unwrap_or("baseline") {
         "final" => CheckpointPhase::Final,
         "manual" => CheckpointPhase::Manual,
-        _ => CheckpointPhase::Baseline,
+        "baseline" => CheckpointPhase::Baseline,
+        _ => return invalid_checkpoint_request(),
     };
-    let thread_id = req.thread_id.as_deref().unwrap_or("default");
-    let turn_id = req.turn_id.as_deref().unwrap_or("default");
-    let capture = CheckpointCapture::new(Arc::new(state.node.store.clone()), device_fp, &root);
+    let capture = CheckpointCapture::new(
+        Arc::new(state.node.store.clone()),
+        &state.node.device_fp,
+        &ctx.root,
+    );
     match capture
-        .capture(scope_id, phase, req.ordinal, thread_id, turn_id)
+        .capture(
+            &namespace,
+            phase,
+            req.ordinal,
+            req.thread_id.as_deref().unwrap_or("default"),
+            req.turn_id.as_deref().unwrap_or("default"),
+        )
         .await
     {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(mcp::ok(json!({
-                "project_id": req.project_id,
-                "checkpoint": result.checkpoint,
-                "index_untouched": result.index_untouched,
-            }))),
-        )
-            .into_response(),
-        Err(err) => {
-            let status = match err.code {
-                peerpact_proto::ErrorCode::PathConflict => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(mcp::err(err.code, err.detail))).into_response()
+        Ok(result) => {
+            if !result.index_untouched
+                || ctx
+                    .proof(&state.node, &result.checkpoint.checkpoint_id)
+                    .await
+                    .is_err()
+            {
+                return scoped_checkpoint_error(peerpact_proto::ProtoError::new(
+                    peerpact_proto::ErrorCode::PathConflict,
+                    "capture is degraded; not authorized for restore",
+                ));
+            }
+            state.node.notify_ui(
+                &scope.project_id,
+                "workflow",
+                "checkpoint.captured",
+                Some(result.checkpoint.checkpoint_id.clone()),
+                true,
+                None,
+            );
+            (StatusCode::OK,Json(mcp::ok(json!({"project_id":scope.project_id,"scope_label":label,"checkpoint":result.checkpoint,"index_untouched":result.index_untouched})))).into_response()
         }
+        Err(e) => scoped_checkpoint_error(e),
     }
 }
 
-/// `POST /v1/harness/checkpoints/reconcile` — crash recovery by scope_id+ordinal.
+/// Reconcile only the chosen scoped namespace; never promote an unproven ref.
 async fn harness_checkpoint_reconcile_handler(
     State(state): State<ApiState>,
     body: Bytes,
 ) -> impl IntoResponse {
     let req: HarnessCheckpointCaptureBody = match serde_json::from_slice(&body) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(mcp::err(
-                    peerpact_proto::ErrorCode::ConsentRequired,
-                    format!("invalid checkpoint reconcile payload: {err}"),
-                )),
-            )
-                .into_response();
-        }
+        Ok(x) => x,
+        Err(_) => return invalid_checkpoint_request(),
     };
-    if let Err(err_resp) =
-        crate::server::check_harness_workspace(&state.node, req.workspace.as_deref())
+    let (scope, ctx, _guard) = match scoped_checkpoint_operation(
+        &state.node,
+        req.project_id.as_deref(),
+        req.workspace.as_deref(),
+        &req.target,
+        false,
+    )
+    .await
     {
-        return err_resp;
-    }
-    if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await {
-        return err_resp;
-    }
-    let Some(root) = state.node.workspace_root() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::ConsentRequired,
-                "No workspace is bound; bind a workspace first",
-            )),
-        )
-            .into_response();
+        Ok(x) => x,
+        Err(response) => return response,
     };
-    let device_fp = state.node.device_fp.as_str();
-    let scope_id = req
-        .scope_id
-        .as_deref()
-        .unwrap_or(project_id_from(&req.project_id));
-    let capture = CheckpointCapture::new(Arc::new(state.node.store.clone()), device_fp, &root);
-    match capture.reconcile(scope_id).await {
-        Ok(recovered) => (
-            StatusCode::OK,
-            Json(mcp::ok(json!({
-                "project_id": req.project_id,
-                "scope_id": scope_id,
-                "recovered": recovered.iter().map(|r| json!({
-                    "checkpoint_id": r.checkpoint_id,
-                    "ordinal": r.ordinal,
-                    "phase": r.phase.to_string(),
-                    "status": r.status.to_string(),
-                    "commit_oid": r.commit_oid,
-                })).collect::<Vec<_>>(),
-            }))),
-        )
-            .into_response(),
-        Err(err) => {
-            let status = match err.code {
-                peerpact_proto::ErrorCode::PathConflict => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(mcp::err(err.code, err.detail))).into_response()
+    let namespace = match ctx.checkpoint_scope(req.scope_id.as_deref().unwrap_or(&scope.project_id))
+    {
+        Ok(x) => x,
+        Err(e) => return scoped_checkpoint_error(e),
+    };
+    let capture = CheckpointCapture::new(
+        Arc::new(state.node.store.clone()),
+        &state.node.device_fp,
+        &ctx.root,
+    );
+    match capture.reconcile(&namespace).await {
+        Ok(mut recovered) => {
+            for record in &mut recovered {
+                match ctx.proof(&state.node, &record.checkpoint_id).await {
+                    Ok(proof) => {
+                        record.phase = proof.phase;
+                        record.base_head = proof.base_head;
+                        record.commit_oid = proof.oid;
+                    }
+                    Err(_) => {
+                        record.status = crate::checkpoint::CheckpointStatus::Degraded;
+                        record.commit_oid.clear();
+                    }
+                }
+            }
+            (StatusCode::OK,Json(mcp::ok(json!({"project_id":scope.project_id,"scope_id":namespace,"recovered":recovered.iter().map(|r| json!({"checkpoint_id":r.checkpoint_id,"scope_id":r.scope_id,"ordinal":r.ordinal,"phase":if r.status==crate::checkpoint::CheckpointStatus::Degraded {"unknown".to_owned()}else{r.phase.to_string()},"status":r.status.to_string(),"commit_oid":r.commit_oid,"ref_name":r.ref_name})).collect::<Vec<_>>()})))).into_response()
         }
+        Err(e) => scoped_checkpoint_error(e),
     }
 }
 
-/// `GET /v1/harness/checkpoints/diff` — paginated structured ref-to-ref diff.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct HarnessCheckpointDiffQuery {
-    #[serde(default)]
-    from: Option<String>,
-    #[serde(default)]
-    to: Option<String>,
-    #[serde(default)]
-    page: Option<usize>,
-    #[serde(default)]
-    page_size: Option<usize>,
+async fn scoped_diff_oid(
+    node: &Node,
+    ctx: &crate::checkpoint_scope::Context,
+    r: &str,
+) -> Result<String, peerpact_proto::ProtoError> {
+    if r == "HEAD" {
+        return Ok(ctx.head.clone());
+    }
+    let id = if r.starts_with("refs/") {
+        ctx.ref_checkpoint(r)?
+    } else {
+        r.to_owned()
+    };
+    ctx.proof(node, &id).await.map(|proof| proof.oid)
 }
 
+/// `GET /v1/harness/checkpoints/diff` — verified scoped refs or checkout HEAD.
 async fn harness_checkpoint_diff_handler(
     State(state): State<ApiState>,
-    Query(query): Query<HarnessCheckpointDiffQuery>,
+    Query(query): Query<HarnessCheckpointQuery>,
 ) -> impl IntoResponse {
-    if let Err(err_resp) = crate::server::check_harness_workspace(&state.node, None) {
-        return err_resp;
-    }
-    let Some(root) = state.node.workspace_root() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::ConsentRequired,
-                "No workspace is bound; bind a workspace first",
-            )),
-        )
-            .into_response();
+    let (scope, ctx, _guard) = match scoped_checkpoint_operation(
+        &state.node,
+        query.project_id.as_deref(),
+        query.workspace.as_deref(),
+        &query.target(),
+        false,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(response) => return response,
     };
     let from = query.from.as_deref().unwrap_or("HEAD");
     let to = query.to.as_deref().unwrap_or("HEAD");
-    let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(50);
-    let device_fp = state.node.device_fp.as_str();
-    let capture = CheckpointCapture::new(Arc::new(state.node.store.clone()), device_fp, &root);
-    match capture.diff(from, to, page, page_size) {
-        Ok(diff) => (
-            StatusCode::OK,
-            Json(mcp::ok(json!({
-                "from_ref": diff.from_ref,
-                "to_ref": diff.to_ref,
-                "numstat": diff.numstat,
-                "hunks": diff.hunks,
-                "total_files": diff.total_files,
-                "total_bytes": diff.total_bytes,
-                "truncated": diff.truncated,
-                "page": diff.page,
-                "page_size": diff.page_size,
-                "has_more": diff.has_more,
-            }))),
-        )
-            .into_response(),
-        Err(err) => {
-            let status = match err.code {
-                peerpact_proto::ErrorCode::PathConflict => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(mcp::err(err.code, err.detail))).into_response()
-        }
+    let from_oid = match scoped_diff_oid(&state.node, &ctx, from).await {
+        Ok(x) => x,
+        Err(e) => return scoped_checkpoint_error(e),
+    };
+    let to_oid = match scoped_diff_oid(&state.node, &ctx, to).await {
+        Ok(x) => x,
+        Err(e) => return scoped_checkpoint_error(e),
+    };
+    let capture = CheckpointCapture::new(
+        Arc::new(state.node.store.clone()),
+        &state.node.device_fp,
+        &ctx.root,
+    );
+    match capture.diff(&from_oid,&to_oid,query.page.unwrap_or(1),query.page_size.unwrap_or(50)){
+        Ok(diff)=>(StatusCode::OK,Json(mcp::ok(json!({"project_id":scope.project_id,"from_ref":from,"to_ref":to,"from_oid":from_oid,"to_oid":to_oid,"numstat":diff.numstat,"hunks":diff.hunks,"total_files":diff.total_files,"total_bytes":diff.total_bytes,"truncated":diff.truncated,"page":diff.page,"page_size":diff.page_size,"has_more":diff.has_more})))).into_response(),
+        Err(e)=>scoped_checkpoint_error(e),
     }
 }
 
-/// `POST /v1/harness/checkpoints/restore` — materialize_temp isolated review worktree.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
+#[derive(Deserialize)]
 struct HarnessCheckpointRestoreBody {
-    #[serde(default)]
     project_id: Option<String>,
-    #[serde(default)]
     workspace: Option<String>,
-    #[serde(default)]
     checkpoint_id: String,
-    #[serde(default)]
     materialize_temp: Option<bool>,
+    #[serde(flatten)]
+    target: crate::checkpoint_scope::Target,
 }
 
+/// `POST /v1/harness/checkpoints/restore` — explicit isolated review materialization only.
 async fn harness_checkpoint_restore_handler(
     State(state): State<ApiState>,
     body: Bytes,
 ) -> impl IntoResponse {
     let req: HarnessCheckpointRestoreBody = match serde_json::from_slice(&body) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(mcp::err(
-                    peerpact_proto::ErrorCode::ConsentRequired,
-                    format!("invalid checkpoint restore payload: {err}"),
-                )),
-            )
-                .into_response();
-        }
+        Ok(x) => x,
+        Err(_) => return invalid_checkpoint_request(),
     };
-    if let Err(err_resp) =
-        crate::server::check_harness_workspace(&state.node, req.workspace.as_deref())
+    if req.materialize_temp != Some(true) {
+        return invalid_checkpoint_request();
+    }
+    let (scope, ctx, _guard) = match scoped_checkpoint_operation(
+        &state.node,
+        req.project_id.as_deref(),
+        req.workspace.as_deref(),
+        &req.target,
+        true,
+    )
+    .await
     {
-        return err_resp;
-    }
-    if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await {
-        return err_resp;
-    }
-    let Some(root) = state.node.workspace_root() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::ConsentRequired,
-                "No workspace is bound; bind a workspace first",
-            )),
-        )
-            .into_response();
+        Ok(x) => x,
+        Err(response) => return response,
     };
-    let device_fp = state.node.device_fp.as_str();
-    let capture = CheckpointCapture::new(Arc::new(state.node.store.clone()), device_fp, &root);
-    match capture
-        .restore(&req.checkpoint_id, req.materialize_temp)
-        .await
-    {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(mcp::ok(json!({
-                "project_id": req.project_id,
-                "worktree_path": result.worktree_path,
-                "commit_oid": result.commit_oid,
-            }))),
-        )
-            .into_response(),
-        Err(err) => {
-            let status = match err.code {
-                peerpact_proto::ErrorCode::PathConflict => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(mcp::err(err.code, err.detail))).into_response()
-        }
+    let oid = match ctx.proof(&state.node, &req.checkpoint_id).await {
+        Ok(x) => x.oid,
+        Err(e) => return scoped_checkpoint_error(e),
+    };
+    let capture = CheckpointCapture::new(
+        Arc::new(state.node.store.clone()),
+        &state.node.device_fp,
+        &ctx.root,
+    );
+    match capture.restore_verified(&req.checkpoint_id,Some(true),Some(&oid)).await{
+        Ok(result)=>(StatusCode::OK,Json(mcp::ok(json!({"project_id":scope.project_id,"worktree_path":result.worktree_path,"commit_oid":result.commit_oid})))).into_response(),
+        Err(e)=>scoped_checkpoint_error(e),
     }
 }
 
-/// Saga commit request body.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
+/// Saga preparation records local evidence; it never creates/pushes a branch.
+#[derive(Deserialize)]
 struct HarnessSagaCommitBody {
-    #[serde(default)]
     project_id: Option<String>,
-    #[serde(default)]
     workspace: Option<String>,
-    #[serde(default)]
     branch: Option<String>,
-    #[serde(default)]
     head: Option<String>,
-    #[serde(default)]
-    index_digest: Option<String>,
-    #[serde(default)]
-    diff_hash: Option<String>,
-    #[serde(default)]
-    lease_epoch: Option<u64>,
-    #[serde(default)]
     idempotency_key: Option<String>,
-    /// Commit SHA produced by the commit side effect.
-    #[serde(default)]
-    commit_sha: Option<String>,
-    /// Source ref being integrated.
-    #[serde(default)]
-    source_ref: Option<String>,
-    /// Hook digest recorded at commit time.
-    #[serde(default)]
-    hook_digest: Option<String>,
-    /// Request IDs associated with the side effects.
     #[serde(default)]
     request_ids: Vec<String>,
+    #[serde(flatten)]
+    target: crate::checkpoint_scope::Target,
 }
 
-/// Saga state machine (in-process, persisted lightly in local_device KV).
+/// Scoped local saga record. Historical unscoped KV records are never guessed.
+#[derive(Serialize, Deserialize)]
+struct ScopedSaga {
+    status: SagaStatus,
+}
+
+/// Saga state machine (local evidence only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SagaStatus {
     /// Saga identifier.
@@ -5127,13 +5157,13 @@ pub struct SagaStatus {
     pub state: String,
     /// Branch being prepared/committed.
     pub branch: Option<String>,
-    /// Head commit OID.
+    /// Head commit OID at preparation.
     pub head: Option<String>,
     /// Commit SHA produced by the commit side effect.
     pub commit_sha: Option<String>,
     /// Source ref being integrated.
     pub source_ref: Option<String>,
-    /// Whether push was confirmed.
+    /// Whether push was confirmed by a trusted provider.
     pub push_confirmed: bool,
     /// Remote ref pushed to.
     pub remote_ref: Option<String>,
@@ -5151,330 +5181,301 @@ pub struct SagaStatus {
     pub outcome: Option<String>,
 }
 
-/// `POST /v1/harness/saga/commit` — prepare the commit phase of the saga.
+async fn load_scoped_saga(
+    node: &Node,
+    key: &str,
+    id: &str,
+) -> Result<Option<ScopedSaga>, peerpact_proto::ProtoError> {
+    let raw = node.store.get_local(key).await.map_err(|e| {
+        peerpact_proto::ProtoError::new(peerpact_proto::ErrorCode::HashMismatch, e.to_string())
+    })?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let saga: ScopedSaga = serde_json::from_str(&raw).map_err(|_| {
+        peerpact_proto::ProtoError::new(
+            peerpact_proto::ErrorCode::HashMismatch,
+            "invalid scoped saga record",
+        )
+    })?;
+    if saga.status.saga_id != id {
+        return Err(peerpact_proto::ProtoError::new(
+            peerpact_proto::ErrorCode::HashMismatch,
+            "saga provenance mismatch",
+        ));
+    }
+    Ok(Some(saga))
+}
+async fn save_scoped_saga(node: &Node, key: &str, saga: &ScopedSaga) -> Result<(), Response> {
+    let value = serde_json::to_string(saga).map_err(|_| invalid_checkpoint_request())?;
+    node.store.set_local(key, &value).await.map_err(|e| {
+        scoped_checkpoint_error(peerpact_proto::ProtoError::new(
+            peerpact_proto::ErrorCode::HashMismatch,
+            e.to_string(),
+        ))
+    })
+}
+fn saga_base_matches(ctx: &crate::checkpoint_scope::Context, saga: &ScopedSaga) -> bool {
+    let Some(base) = saga.status.head.as_deref() else {
+        return false;
+    };
+    if saga.status.branch.as_deref() != Some(ctx.branch.as_str())
+        || !matches!(base.len(), 40 | 64)
+        || !base.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    crate::git_collab::run_git(&ctx.root, &["merge-base", "--is-ancestor", base, &ctx.head])
+        .is_ok_and(|o| o.status_ok)
+}
+
+fn saga_response(scope: &crate::tools::GitWorkspaceScope, saga: &ScopedSaga) -> Response {
+    (StatusCode::OK,Json(mcp::ok(json!({"project_id":scope.project_id,"saga_id":saga.status.saga_id,"state":saga.status.state,"branch":saga.status.branch,"head":saga.status.head,"commit_sha":saga.status.commit_sha,"push_confirmed":saga.status.push_confirmed,"pr_opened":saga.status.pr_opened,"outcome":saga.status.outcome})))).into_response()
+}
+fn saga_refused(detail: &str) -> Response {
+    scoped_checkpoint_error(peerpact_proto::ProtoError::new(
+        peerpact_proto::ErrorCode::ConsentRequired,
+        detail,
+    ))
+}
+
+/// Prepare a local saga only against the actual current scoped branch and HEAD.
 async fn harness_saga_commit_handler(
     State(state): State<ApiState>,
     body: Bytes,
 ) -> impl IntoResponse {
     let req: HarnessSagaCommitBody = match serde_json::from_slice(&body) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(mcp::err(
-                    peerpact_proto::ErrorCode::ConsentRequired,
-                    format!("invalid saga commit payload: {err}"),
-                )),
-            )
-                .into_response();
-        }
+        Ok(x) => x,
+        Err(_) => return invalid_checkpoint_request(),
     };
-    if let Err(err_resp) =
-        crate::server::check_harness_workspace(&state.node, req.workspace.as_deref())
-    {
-        return err_resp;
-    }
-    if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await {
-        return err_resp;
-    }
-    let saga_id = req.idempotency_key.clone().unwrap_or_else(|| {
-        let prefix = hex::encode(
-            &blake3::hash(req.branch.as_deref().unwrap_or("").as_bytes()).as_bytes()[..6],
-        );
-        format!("saga-{prefix}")
-    });
-    let status = SagaStatus {
-        saga_id: saga_id.clone(),
-        state: "Prepared".to_owned(),
-        branch: req.branch,
-        head: req.head,
-        commit_sha: req.commit_sha,
-        source_ref: req.source_ref,
-        push_confirmed: false,
-        remote_ref: None,
-        remote_sha: None,
-        pr_opened: false,
-        pr_identity: None,
-        request_ids: req.request_ids,
-        hook_digest: req.hook_digest,
-        outcome: None,
-    };
-    let key = format!("saga.status.{saga_id}");
-    let value = serde_json::to_string(&status).unwrap_or_default();
-    if let Err(err) = state.node.store.set_local(&key, &value).await {
-        let status_code = if err.is_busy() {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        return (
-            status_code,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::HashMismatch,
-                err.to_string(),
-            )),
-        )
-            .into_response();
-    }
-    (
-        StatusCode::OK,
-        Json(mcp::ok(json!({
-            "project_id": req.project_id,
-            "saga_id": saga_id,
-            "state": status.state,
-            "branch": status.branch,
-        }))),
+    let (scope, ctx, _guard) = match scoped_checkpoint_operation(
+        &state.node,
+        req.project_id.as_deref(),
+        req.workspace.as_deref(),
+        &req.target,
+        true,
     )
-        .into_response()
+    .await
+    {
+        Ok(x) => x,
+        Err(response) => return response,
+    };
+    if ctx.branch.is_empty()
+        || req.branch.as_deref() != Some(ctx.branch.as_str())
+        || req.head.as_deref() != Some(ctx.head.as_str())
+    {
+        return saga_refused("saga preparation requires the exact current branch and HEAD");
+    }
+    let id = match ctx.saga_new_id(req.idempotency_key.as_deref().unwrap_or("")) {
+        Ok(x) => x,
+        Err(e) => return scoped_checkpoint_error(e),
+    };
+    let key = match ctx.saga_key(&id) {
+        Ok(x) => x,
+        Err(e) => return scoped_checkpoint_error(e),
+    };
+    match load_scoped_saga(&state.node, &key, &id).await {
+        Ok(Some(saga)) => {
+            if saga.status.branch != req.branch || saga.status.head != req.head {
+                return saga_refused("saga idempotency key already bound to different evidence");
+            }
+            return saga_response(&scope, &saga);
+        }
+        Ok(None) => (),
+        Err(e) => return scoped_checkpoint_error(e),
+    }
+    let saga = ScopedSaga {
+        status: SagaStatus {
+            saga_id: id,
+            state: "Prepared".to_owned(),
+            branch: req.branch,
+            head: req.head,
+            commit_sha: None,
+            source_ref: None,
+            push_confirmed: false,
+            remote_ref: None,
+            remote_sha: None,
+            pr_opened: false,
+            pr_identity: None,
+            request_ids: req.request_ids,
+            hook_digest: None,
+            outcome: None,
+        },
+    };
+    if let Err(response) = save_scoped_saga(&state.node, &key, &saga).await {
+        return response;
+    }
+    saga_response(&scope, &saga)
 }
 
-/// `POST /v1/harness/saga/advance` — advance the saga state machine.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
+#[derive(Deserialize)]
 struct HarnessSagaAdvanceBody {
-    #[serde(default)]
     project_id: Option<String>,
-    #[serde(default)]
     workspace: Option<String>,
-    #[serde(default)]
     saga_id: String,
-    #[serde(default)]
-    to: Option<String>,
-    /// Commit SHA produced by the commit side effect.
-    #[serde(default)]
+    to: String,
     commit_sha: Option<String>,
-    /// Source ref being integrated.
-    #[serde(default)]
     source_ref: Option<String>,
-    /// Remote ref pushed to.
-    #[serde(default)]
-    remote_ref: Option<String>,
-    /// Remote commit SHA pushed.
-    #[serde(default)]
-    remote_sha: Option<String>,
-    /// PR identity when a PR was opened.
-    #[serde(default)]
-    pr_identity: Option<String>,
-    /// Request IDs associated with the side effects.
     #[serde(default)]
     request_ids: Vec<String>,
-    /// Hook digest recorded at commit time.
-    #[serde(default)]
     hook_digest: Option<String>,
+    #[serde(flatten)]
+    target: crate::checkpoint_scope::Target,
 }
 
+/// Advance only verified local evidence. Push/PR cannot be invented by callers.
 async fn harness_saga_advance_handler(
     State(state): State<ApiState>,
     body: Bytes,
 ) -> impl IntoResponse {
     let req: HarnessSagaAdvanceBody = match serde_json::from_slice(&body) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(mcp::err(
-                    peerpact_proto::ErrorCode::ConsentRequired,
-                    format!("invalid saga advance payload: {err}"),
-                )),
-            )
-                .into_response();
-        }
+        Ok(x) => x,
+        Err(_) => return invalid_checkpoint_request(),
     };
-    if let Err(err_resp) =
-        crate::server::check_harness_workspace(&state.node, req.workspace.as_deref())
+    let (scope, ctx, _guard) = match scoped_checkpoint_operation(
+        &state.node,
+        req.project_id.as_deref(),
+        req.workspace.as_deref(),
+        &req.target,
+        true,
+    )
+    .await
     {
-        return err_resp;
-    }
-    if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await {
-        return err_resp;
-    }
-    let key = format!("saga.status.{}", req.saga_id);
-    let mut status: SagaStatus = match state.node.store.get_local(&key).await {
-        Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or(SagaStatus {
-            saga_id: req.saga_id.clone(),
-            state: "Prepared".to_owned(),
-            branch: None,
-            head: None,
-            commit_sha: None,
-            source_ref: None,
-            push_confirmed: false,
-            remote_ref: None,
-            remote_sha: None,
-            pr_opened: false,
-            pr_identity: None,
-            request_ids: Vec::new(),
-            hook_digest: None,
-            outcome: None,
-        }),
-        _ => SagaStatus {
-            saga_id: req.saga_id.clone(),
-            state: "Prepared".to_owned(),
-            branch: None,
-            head: None,
-            commit_sha: None,
-            source_ref: None,
-            push_confirmed: false,
-            remote_ref: None,
-            remote_sha: None,
-            pr_opened: false,
-            pr_identity: None,
-            request_ids: Vec::new(),
-            hook_digest: None,
-            outcome: None,
-        },
+        Ok(x) => x,
+        Err(response) => return response,
     };
-    let target = req.to.as_deref().unwrap_or("");
-    let valid_next: &[(&str, &[&str])] = &[
-        (
-            "Prepared",
-            &["BranchPrepared", "Failed", "Compensating", "RolledBack"],
-        ),
-        (
-            "BranchPrepared",
-            &["CommitCreated", "Failed", "Compensating", "RolledBack"],
-        ),
-        (
-            "CommitCreated",
-            &["PushConfirmed", "Failed", "Compensating", "RolledBack"],
-        ),
-        (
-            "PushConfirmed",
-            &["PrOpened", "Failed", "Compensating", "RolledBack"],
-        ),
-        ("PrOpened", &["Failed", "Compensating", "RolledBack"]),
-        ("Failed", &[]),
-        ("Compensating", &["RolledBack"]),
-        ("RolledBack", &[]),
-        ("OutcomeUnknown", &[]),
-    ];
-    let current = status.state.as_str();
-    let next = match target {
+    let key = match ctx.saga_key(&req.saga_id) {
+        Ok(x) => x,
+        Err(e) => return scoped_checkpoint_error(e),
+    };
+    let mut saga = match load_scoped_saga(&state.node, &key, &req.saga_id).await {
+        Ok(Some(x)) => x,
+        Ok(None) => return saga_refused("scoped saga not found; prepare explicitly"),
+        Err(e) => return scoped_checkpoint_error(e),
+    };
+    let next = match req.to.as_str() {
         "branch" => "BranchPrepared",
         "commit" => "CommitCreated",
-        "push" => "PushConfirmed",
-        "pr" => "PrOpened",
         "fail" => "Failed",
         "compensate" => "Compensating",
         "rollback" => "RolledBack",
-        _ => current,
-    };
-    if next != current {
-        let allowed = valid_next
-            .iter()
-            .find(|(s, _)| *s == current)
-            .map(|(_, allowed)| *allowed)
-            .unwrap_or(&[]);
-        if !allowed.contains(&next) {
-            return (
-                StatusCode::CONFLICT,
-                Json(mcp::err(
-                    peerpact_proto::ErrorCode::PathConflict,
-                    format!("invalid saga transition from {current} to {next}"),
-                )),
+        "push" | "pr" => {
+            return saga_refused(
+                "trusted provider push/PR evidence is not supported by this local saga route",
             )
-                .into_response();
         }
+        _ => return invalid_checkpoint_request(),
+    };
+    if !saga_base_matches(&ctx, &saga) {
+        return saga_refused("saga branch or base lineage changed");
     }
-    status.state = next.to_owned();
-    if target == "push" {
-        status.push_confirmed = true;
-        status.remote_ref = req.remote_ref.clone();
-        status.remote_sha = req.remote_sha.clone();
+    let current = saga.status.state.as_str();
+    if current == next {
+        if next == "CommitCreated"
+            && (req.commit_sha != saga.status.commit_sha
+                || req.commit_sha.as_deref() != Some(ctx.head.as_str()))
+        {
+            return saga_refused("saga commit retry has different or stale evidence");
+        }
+        return saga_response(&scope, &saga);
     }
-    if target == "pr" {
-        status.pr_opened = true;
-        status.pr_identity = req.pr_identity.clone();
+    let valid = match current {
+        "Prepared" => matches!(
+            next,
+            "BranchPrepared" | "Failed" | "Compensating" | "RolledBack"
+        ),
+        "BranchPrepared" => matches!(
+            next,
+            "CommitCreated" | "Failed" | "Compensating" | "RolledBack"
+        ),
+        "CommitCreated" => matches!(next, "Failed" | "Compensating" | "RolledBack"),
+        "Compensating" => next == "RolledBack",
+        _ => false,
+    };
+    if !valid {
+        return saga_refused("invalid saga transition");
     }
-    if target == "commit" {
-        status.commit_sha = req.commit_sha.clone();
-        status.source_ref = req.source_ref.clone();
-        status.hook_digest = req.hook_digest.clone();
+    if next == "BranchPrepared" && saga.status.head.as_deref() != Some(ctx.head.as_str()) {
+        return saga_refused("checkout HEAD changed since saga preparation");
+    }
+    if next == "CommitCreated" {
+        let Some(base) = saga.status.head.as_deref() else {
+            return saga_refused("missing saga base HEAD");
+        };
+        if req.commit_sha.as_deref() != Some(ctx.head.as_str()) || base == ctx.head {
+            return saga_refused("commit evidence must be the new actual checkout HEAD");
+        }
+        let anc = crate::git_collab::run_git(
+            &ctx.root,
+            &["merge-base", "--is-ancestor", base, &ctx.head],
+        );
+        if !anc.is_ok_and(|o| o.status_ok) {
+            return saga_refused("commit does not descend from prepared base");
+        }
+        saga.status.commit_sha = Some(ctx.head);
+        saga.status.source_ref = req.source_ref;
+        saga.status.hook_digest = req.hook_digest;
+    }
+    saga.status.state = next.to_owned();
+    if matches!(next, "Failed" | "Compensating" | "RolledBack") {
+        saga.status.outcome =
+            Some("local_metadata_only_no_git_reset_or_external_action".to_owned());
     }
     if !req.request_ids.is_empty() {
-        status.request_ids = req.request_ids.clone();
+        saga.status.request_ids = req.request_ids;
     }
-    let value = serde_json::to_string(&status).unwrap_or_default();
-    if let Err(err) = state.node.store.set_local(&key, &value).await {
-        let status_code = if err.is_busy() {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        return (
-            status_code,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::HashMismatch,
-                err.to_string(),
-            )),
-        )
-            .into_response();
+    if let Err(response) = save_scoped_saga(&state.node, &key, &saga).await {
+        return response;
     }
-    (
-        StatusCode::OK,
-        Json(mcp::ok(json!({
-            "project_id": req.project_id,
-            "saga_id": req.saga_id,
-            "state": status.state,
-            "push_confirmed": status.push_confirmed,
-            "pr_opened": status.pr_opened,
-        }))),
-    )
-        .into_response()
+    saga_response(&scope, &saga)
 }
 
-/// `GET /v1/harness/saga/status` — current saga state.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
+#[derive(Deserialize)]
 struct HarnessSagaStatusQuery {
-    #[serde(default)]
     project_id: Option<String>,
-    #[serde(default)]
     workspace: Option<String>,
-    #[serde(default)]
     saga_id: String,
+    worktree_id: Option<String>,
+    lease_epoch: Option<u64>,
 }
-
 async fn harness_saga_status_handler(
     State(state): State<ApiState>,
     Query(query): Query<HarnessSagaStatusQuery>,
 ) -> impl IntoResponse {
-    if let Err(err_resp) =
-        crate::server::check_harness_workspace(&state.node, query.workspace.as_deref())
-    {
-        return err_resp;
-    }
-    let key = format!("saga.status.{}", query.saga_id);
-    let status: Option<SagaStatus> = match state.node.store.get_local(&key).await {
-        Ok(Some(raw)) => serde_json::from_str(&raw).ok(),
-        _ => None,
+    let target = crate::checkpoint_scope::Target {
+        worktree_id: query.worktree_id,
+        lease_epoch: query.lease_epoch,
+        ..Default::default()
     };
-    match status {
-        Some(s) => (
-            StatusCode::OK,
-            Json(mcp::ok(json!({
-                "saga_id": s.saga_id,
-                "state": s.state,
-                "branch": s.branch,
-                "head": s.head,
-                "push_confirmed": s.push_confirmed,
-                "pr_opened": s.pr_opened,
-                "outcome": s.outcome,
-            }))),
-        )
-            .into_response(),
-        None => (
+    let (scope, ctx, _guard) = match scoped_checkpoint_operation(
+        &state.node,
+        query.project_id.as_deref(),
+        query.workspace.as_deref(),
+        &target,
+        false,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(response) => return response,
+    };
+    let key = match ctx.saga_key(&query.saga_id) {
+        Ok(x) => x,
+        Err(e) => return scoped_checkpoint_error(e),
+    };
+    match load_scoped_saga(&state.node, &key, &query.saga_id).await {
+        Ok(Some(saga)) if saga_base_matches(&ctx, &saga) => saga_response(&scope, &saga),
+        Ok(Some(_)) => saga_refused("saga branch or base lineage changed"),
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(mcp::err(
                 peerpact_proto::ErrorCode::ConsentRequired,
-                "saga not found",
+                "scoped saga not found",
             )),
         )
             .into_response(),
+        Err(e) => scoped_checkpoint_error(e),
     }
-}
-
-fn project_id_from(opt: &Option<String>) -> &str {
-    opt.as_deref().unwrap_or("default")
 }
 
 async fn sessions_tree_handler(
