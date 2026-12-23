@@ -32,6 +32,9 @@ enum Action {
         /// Read the message from stdin, keeping its contents out of process arguments.
         #[arg(long)]
         stdin: bool,
+        /// Explicit opt-in direct wake target: @ plus full recipient signing key.
+        #[arg(long)]
+        wake_target: Option<String>,
         /// Reply to this local board sequence number.
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         ref_seq: Option<i64>,
@@ -76,6 +79,7 @@ impl Message {
                 to,
                 text,
                 stdin,
+                wake_target,
                 ref_seq,
             } => {
                 let text = if *stdin {
@@ -89,6 +93,9 @@ impl Message {
                 args["to"] = json!(to);
                 args["mentions"] = json!([format!("@{to}")]);
                 args["text"] = json!(text);
+                if let Some(target) = wake_target {
+                    args["wake_target"] = json!(target);
+                }
                 if let Some(seq) = ref_seq {
                     args["ref_seq"] = json!(seq);
                 }

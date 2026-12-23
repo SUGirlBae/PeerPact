@@ -253,6 +253,11 @@ pub const TOOLS: [ToolSpec; 51] = [
                 description: "Optional target peer fingerprint for project-scoped unicast",
             },
             ToolArgSpec {
+                name: "wake_target",
+                json_type: "string",
+                description: "Explicit @full 64-hex recipient signing key; requires matching unicast to. Review notice only, no execution authority",
+            },
+            ToolArgSpec {
                 name: "attachments",
                 json_type: "array",
                 description: "Optional content-addressed blob attachments (<=64 KiB total inline)",

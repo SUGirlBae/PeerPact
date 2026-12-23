@@ -518,6 +518,7 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         },
         PeerFrame::Boost {
@@ -639,6 +640,7 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         },
     )
@@ -670,6 +672,7 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         },
     )
@@ -1219,6 +1222,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )
@@ -1245,6 +1249,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         },
     )
@@ -1282,6 +1287,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                         ref_seq: None,
                         ref_msg_id: None,
                         thread_id: None,
+                        wake_target: None,
                         attachments: Vec::new(),
                     },
                 )
@@ -1307,6 +1313,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                     ref_seq: None,
                     ref_msg_id: None,
                     thread_id: None,
+                    wake_target: None,
                     attachments: Vec::new(),
                 },
             )
@@ -1337,6 +1344,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         },
     )
@@ -1838,6 +1846,7 @@ async fn p0_10_offline_50_messages_flush_without_duplicates() {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         },
     )

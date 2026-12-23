@@ -1,0 +1,707 @@
+//! Private local projection of authenticated committed direct-wake Board posts.
+//! This module never dispatches a model or interprets Board prose as authority.
+use peerpact_crypto::PublicIdentity;
+use peerpact_store::{NewMessage, StoreError};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{Row, Sqlite, Transaction};
+
+use crate::{bound_auth::BoundRecord, peer::frame::DirectWakeTarget, tools::Node};
+
+const DAY: i64 = 86_400_000;
+const SCOPE: &str = "board-read-only";
+const SOURCE: &str = "authenticated-committed-board-v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct FullKey {
+    signing_key: String,
+    static_key: String,
+}
+
+impl From<&PublicIdentity> for FullKey {
+    fn from(p: &PublicIdentity) -> Self {
+        Self {
+            signing_key: p.signing_key.clone(),
+            static_key: p.static_key.clone(),
+        }
+    }
+}
+
+fn valid_hex(s: &str, n: usize) -> bool {
+    s.len() == n
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+fn role_allowed(role: &str) -> bool {
+    matches!(role, "collaborator" | "owner")
+}
+fn valid_key(k: &FullKey) -> bool {
+    valid_hex(&k.signing_key, 64) && valid_hex(&k.static_key, 64)
+}
+fn nonce() -> String {
+    hex::encode(crate::manual_auth::generate_epoch_salt())
+}
+
+/// Only the actual frame-open boundary may construct authentication provenance.
+#[derive(Debug)]
+pub(crate) struct AuthenticatedBoard {
+    pub(crate) identity: PublicIdentity,
+    pub(crate) role: String,
+    pub(crate) project_id: String,
+    pub(crate) frame_digest: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Grant {
+    schema: u32,
+    enabled: bool,
+    grant_id: String,
+    project_id: String,
+    session_id: String,
+    local: FullKey,
+    senders: Vec<FullKey>,
+    scope: String,
+    expires_at_ms: i64,
+}
+
+impl Grant {
+    fn valid(&self, node: &Node, now: i64) -> bool {
+        self.schema == 1
+            && self.enabled
+            && valid_id(&self.grant_id)
+            && valid_id(&self.project_id)
+            && valid_id(&self.session_id)
+            && self.scope == SCOPE
+            && self.local == FullKey::from(&node.public_identity())
+            && valid_key(&self.local)
+            && self.expires_at_ms > now
+            && self.expires_at_ms <= now.saturating_add(DAY)
+            && !self.senders.is_empty()
+            && self.senders.len() <= 50
+            && self
+                .senders
+                .iter()
+                .all(|s| valid_key(s) && s.signing_key != self.local.signing_key)
+            && self.senders.iter().enumerate().all(|(i, s)| {
+                self.senders[..i]
+                    .iter()
+                    .all(|p| p.signing_key != s.signing_key)
+            })
+    }
+    fn allows(&self, sender: &PublicIdentity) -> bool {
+        self.senders.contains(&FullKey::from(sender))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct GrantScope {
+    grant_id: String,
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProjectionQuery {
+    grant_id: String,
+    session_id: String,
+    #[serde(default)]
+    after: i64,
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Claim {
+    grant_id: String,
+    session_id: String,
+    projection_seq: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Settlement {
+    grant_id: String,
+    session_id: String,
+    projection_seq: i64,
+    claim_nonce: String,
+    status: String,
+}
+
+pub(crate) fn enabled(node: &Node) -> bool {
+    node.direct_wake_enabled && !node.kill_switch.is_engaged()
+}
+
+type WakeResult<T> = Result<T, peerpact_proto::ErrorCode>;
+fn blocked() -> peerpact_proto::ErrorCode {
+    peerpact_proto::ErrorCode::ConsentRequired
+}
+fn db_error<T>(_error: T) -> peerpact_proto::ErrorCode {
+    peerpact_proto::ErrorCode::HashMismatch
+}
+
+/// Explicit owner-bound control request; not exposed as an MCP tool. A grant id
+/// is single-use, and replacing a grant revokes its history permanently.
+pub(crate) async fn install_grant(node: &Node, grant: Grant) -> WakeResult<()> {
+    let now = peerpact_store::now_ms();
+    if !enabled(node) || !grant.valid(node, now) {
+        return Err(blocked());
+    }
+    let _guard = node.auth_membership_lock.lock().await;
+    let mut tx = node.store.pool().begin().await.map_err(db_error)?;
+    sqlx::query(
+        "UPDATE direct_wake_grants SET revoked_at=? WHERE project_id=? AND revoked_at IS NULL",
+    )
+    .bind(now)
+    .bind(&grant.project_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    let raw = serde_json::to_string(&grant).map_err(db_error)?;
+    sqlx::query("INSERT INTO direct_wake_grants(grant_id,project_id,session_id,grant_json,expires_at) VALUES(?,?,?,?,?)")
+        .bind(&grant.grant_id).bind(&grant.project_id).bind(&grant.session_id).bind(raw).bind(grant.expires_at_ms)
+        .execute(&mut *tx).await.map_err(db_error)?;
+    if !enabled(node) {
+        return Err(blocked());
+    }
+    tx.commit().await.map_err(db_error)?;
+    node.direct_wake_notify.notify_waiters();
+    Ok(())
+}
+
+pub(crate) async fn revoke_grant(node: &Node, scope: GrantScope) -> WakeResult<()> {
+    if !valid_id(&scope.grant_id) || !valid_id(&scope.session_id) {
+        return Err(blocked());
+    }
+    let _guard = node.auth_membership_lock.lock().await;
+    let changed=sqlx::query("UPDATE direct_wake_grants SET revoked_at=? WHERE grant_id=? AND session_id=? AND revoked_at IS NULL")
+        .bind(peerpact_store::now_ms()).bind(scope.grant_id).bind(scope.session_id)
+        .execute(node.store.pool()).await.map_err(db_error)?.rows_affected();
+    node.direct_wake_notify.notify_waiters();
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(blocked())
+    }
+}
+
+async fn active_grant(
+    tx: &mut Transaction<'_, Sqlite>,
+    node: &Node,
+    project: &str,
+    now: i64,
+) -> Result<Option<Grant>, StoreError> {
+    let raw: Option<String>=sqlx::query_scalar("SELECT grant_json FROM direct_wake_grants WHERE project_id=? AND revoked_at IS NULL AND expires_at>?")
+        .bind(project).bind(now).fetch_optional(&mut **tx).await?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str::<Grant>(&s).ok())
+        .filter(|g| g.project_id == project && g.valid(node, now)))
+}
+
+/// Exact historical signed bound-v2 transcript and current pin/role; expiration
+/// was enforced at pairing. Reverify at the final millisecond of the original
+/// signed card lifetime solely to check historical signatures (not re-pair).
+async fn bound_pin(
+    tx: &mut Transaction<'_, Sqlite>,
+    node: &Node,
+    project: &str,
+    peer: &PublicIdentity,
+    role: &str,
+) -> Result<bool, StoreError> {
+    if !role_allowed(role) {
+        return Ok(false);
+    }
+    let fp = peer.fingerprint.to_hex();
+    let pubkey = match hex::decode(&peer.signing_key) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    };
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM peers WHERE project_id=? AND fingerprint=? AND pubkey=? AND trust_state='pinned' AND role=?")
+        .bind(project).bind(&fp).bind(pubkey).bind(role).fetch_one(&mut **tx).await?;
+    if count != 1 {
+        return Ok(false);
+    }
+    let marker: Option<String> = sqlx::query_scalar("SELECT v FROM local_device WHERE k=?")
+        .bind(format!("bound_pair.v2.{fp}"))
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(record) = marker.and_then(|s| serde_json::from_str::<BoundRecord>(&s).ok()) else {
+        return Ok(false);
+    };
+    let Some(exp) = record.reply.responder().expires_at_ms else {
+        return Ok(false);
+    };
+    let Some(at) = exp.checked_sub(1) else {
+        return Ok(false);
+    };
+    let Ok((a, b)) = record.reply.verify(at) else {
+        return Ok(false);
+    };
+    let own = node.public_identity();
+    Ok(record.local_role == role
+        && record.reply.opening().issuer().project_id == project
+        && record.reply.responder().project_id == project
+        && ((a == *peer && b == own) || (b == *peer && a == own)))
+}
+
+/// Outgoing explicit target argument accepts only exact full public signing key
+/// plus a paired unicast identity. Never inferred from text/mentions.
+pub(crate) fn target_for(
+    node: &Node,
+    project: &str,
+    to: Option<&str>,
+    raw: &str,
+) -> WakeResult<DirectWakeTarget> {
+    let key = raw
+        .strip_prefix('@')
+        .filter(|k| valid_hex(k, 64))
+        .ok_or_else(blocked)?;
+    let fp = to.ok_or_else(blocked)?;
+    let s = node
+        .live_peer_session_status(fp)
+        .filter(|s| !s.revoked && s.has_session && s.project_id == project)
+        .ok_or_else(blocked)?;
+    if s.identity.signing_key != key {
+        return Err(blocked());
+    }
+    Ok(DirectWakeTarget {
+        signing_key: s.identity.signing_key,
+        static_key: s.identity.static_key,
+        nonce: nonce(),
+    })
+}
+
+/// Commit the ordinary inbound Board row and an opt-in private projection in
+/// the *same* SQLite transaction. Legacy/unqualified posts use the original
+/// insertion path. Duplicate messages and duplicate signed nonces do not wake.
+pub(crate) async fn insert_board(
+    node: &Node,
+    message: &NewMessage<'_>,
+    target: Option<&DirectWakeTarget>,
+    authenticated: Option<&AuthenticatedBoard>,
+) -> Result<bool, StoreError> {
+    let (Some(target), Some(auth)) = (target, authenticated) else {
+        return node.store.insert_message_if_new(message).await;
+    };
+    if !enabled(node)
+        || !valid_hex(&target.nonce, 32)
+        || !valid_hex(&auth.frame_digest, 64)
+        || auth.project_id != message.project_id
+        || auth.identity.fingerprint.to_hex() != message.author_fp
+        || !valid_id(message.msg_id)
+        || target.signing_key != node.public_identity().signing_key
+        || target.static_key != node.public_identity().static_key
+        || !role_allowed(&auth.role)
+    {
+        return node.store.insert_message_if_new(message).await;
+    }
+    // Older v1-only test replicas remain unaffected. Production daemon opens
+    // with additive migrations before enabling this profile.
+    if node.store.additive_schema_version().await? < 5 {
+        return node.store.insert_message_if_new(message).await;
+    }
+    let now = peerpact_store::now_ms();
+    let mut tx = node.store.pool().begin().await?;
+    // First write acquires the SQLite writer lock before any grant/pin recheck.
+    let inserted=sqlx::query("INSERT INTO messages(msg_id,project_id,channel_id,seq,author_fp,kind,body_json,ref_seq,created_at,received_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(msg_id) DO NOTHING")
+        .bind(message.msg_id).bind(message.project_id).bind(message.channel_id).bind(message.seq).bind(message.author_fp)
+        .bind(message.kind).bind(message.body_json).bind(message.ref_seq).bind(message.created_at).bind(now)
+        .execute(&mut *tx).await?.rows_affected()==1;
+    let mut projected = false;
+    if inserted && enabled(node) {
+        if let Some(grant) = active_grant(&mut tx, node, message.project_id, now).await? {
+            if grant.allows(&auth.identity)
+                && bound_pin(
+                    &mut tx,
+                    node,
+                    message.project_id,
+                    &auth.identity,
+                    &auth.role,
+                )
+                .await?
+            {
+                // Retain every accepted unique projection until an explicit local
+                // operator resolves it. The consumer queue provides backpressure.
+                if enabled(node) {
+                    projected=sqlx::query("INSERT INTO direct_wake_projections(grant_id,project_id,msg_id,author_fp,author_signing_key,author_static_key,recipient_signing_key,recipient_static_key,role,nonce,frame_digest,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
+                        .bind(&grant.grant_id).bind(message.project_id).bind(message.msg_id).bind(message.author_fp)
+                        .bind(&auth.identity.signing_key).bind(&auth.identity.static_key).bind(&target.signing_key)
+                        .bind(&target.static_key).bind(&auth.role).bind(&target.nonce).bind(&auth.frame_digest).bind(now)
+                        .execute(&mut *tx).await?.rows_affected()==1;
+                }
+            }
+        }
+    }
+    tx.commit().await?;
+    if projected {
+        node.direct_wake_notify.notify_waiters();
+    }
+    Ok(inserted)
+}
+
+async fn read_projections(node: &Node, query: &ProjectionQuery) -> WakeResult<Vec<Value>> {
+    if !enabled(node)
+        || !valid_id(&query.grant_id)
+        || !valid_id(&query.session_id)
+        || query.after < 0
+    {
+        return Err(blocked());
+    }
+    let now = peerpact_store::now_ms();
+    let rows=sqlx::query("SELECT p.* FROM direct_wake_projections p JOIN direct_wake_grants g ON g.grant_id=p.grant_id WHERE p.grant_id=? AND g.session_id=? AND g.revoked_at IS NULL AND g.expires_at>? AND p.status='pending' AND p.projection_seq>? ORDER BY p.projection_seq LIMIT 64")
+        .bind(&query.grant_id).bind(&query.session_id).bind(now).bind(query.after)
+        .fetch_all(node.store.pool()).await.map_err(db_error)?;
+    rows.into_iter()
+        .map(|r| -> WakeResult<_> {
+            let seq: i64 = r.try_get("projection_seq").map_err(db_error)?;
+            let msg_id: String = r.try_get("msg_id").map_err(db_error)?;
+            let project: String = r.try_get("project_id").map_err(db_error)?;
+            let a: String = r.try_get("author_signing_key").map_err(db_error)?;
+            let a_static: String = r.try_get("author_static_key").map_err(db_error)?;
+            let b: String = r.try_get("recipient_signing_key").map_err(db_error)?;
+            let b_static: String = r.try_get("recipient_static_key").map_err(db_error)?;
+            let role: String = r.try_get("role").map_err(db_error)?;
+            let received_at: i64 = r.try_get("received_at").map_err(db_error)?;
+            let digest: String = r.try_get("frame_digest").map_err(db_error)?;
+            Ok(
+                json!({"schema":1,"source":SOURCE,"projectionSeq":seq,"messageId":msg_id,
+            "projectId":project,"kind":"board.post","author":{"signingKey":a,"staticKey":a_static},
+            "recipient":{"signingKey":b,"staticKey":b_static},"role":role,
+            "directTarget":format!("@{b}"),"receivedAtMs":received_at,"frameDigest":digest}),
+            )
+        })
+        .collect()
+}
+
+/// Durable cursor catch-up plus notification-backed bounded wait. No model
+/// polling, no raw Event stream. Grant revocation notifies waiters immediately.
+pub(crate) async fn next(node: &Node, query: ProjectionQuery) -> WakeResult<Vec<Value>> {
+    let notified = node.direct_wake_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let first = read_projections(node, &query).await?;
+    if !first.is_empty() || query.wait_ms == 0 {
+        return Ok(first);
+    }
+    let mut killed = node.kill_switch.subscribe();
+    if !enabled(node) {
+        return Err(blocked());
+    }
+    tokio::select! {
+        _ = tokio::time::timeout(std::time::Duration::from_millis(query.wait_ms.min(240_000)),&mut notified)=>{},
+        _ = killed.changed()=>{},
+    }
+    read_projections(node, &query).await
+}
+
+/// A single durable reservation is the final local authority check immediately
+/// before an already-owned read-only idle host lease calls a provider. A crash
+/// after reservation is uncertain; it must never automatically retry.
+pub(crate) async fn claim(node: &Node, request: Claim) -> WakeResult<String> {
+    if !enabled(node)
+        || !valid_id(&request.grant_id)
+        || !valid_id(&request.session_id)
+        || request.projection_seq <= 0
+    {
+        return Err(blocked());
+    }
+    let _guard = node.auth_membership_lock.lock().await;
+    let now = peerpact_store::now_ms();
+    let id = nonce();
+    let mut tx = node.store.pool().begin().await.map_err(db_error)?;
+    // Reserve only once, inside the writer transaction; rollback below if any
+    // current grant, full pin, role, or kill-switch check fails.
+    let changed=sqlx::query("UPDATE direct_wake_projections SET status='reserved',claim_nonce=? WHERE projection_seq=? AND grant_id=? AND status='pending' AND EXISTS(SELECT 1 FROM direct_wake_grants g WHERE g.grant_id=direct_wake_projections.grant_id AND g.session_id=? AND g.revoked_at IS NULL AND g.expires_at>?) AND NOT EXISTS(SELECT 1 FROM direct_wake_projections r JOIN direct_wake_grants rg ON rg.grant_id=r.grant_id WHERE r.status='reserved' AND rg.session_id=?)")
+        .bind(&id).bind(request.projection_seq).bind(&request.grant_id).bind(&request.session_id).bind(now).bind(&request.session_id)
+        .execute(&mut *tx).await.map_err(db_error)?.rows_affected();
+    if changed != 1 {
+        return Err(blocked());
+    }
+    let r=sqlx::query("SELECT project_id,author_fp,author_signing_key,author_static_key,role FROM direct_wake_projections WHERE projection_seq=?")
+        .bind(request.projection_seq).fetch_one(&mut *tx).await.map_err(db_error)?;
+    let project: String = r.try_get("project_id").map_err(db_error)?;
+    let fp: String = r.try_get("author_fp").map_err(db_error)?;
+    let signing: String = r.try_get("author_signing_key").map_err(db_error)?;
+    let static_key: String = r.try_get("author_static_key").map_err(db_error)?;
+    let role: String = r.try_get("role").map_err(db_error)?;
+    let live = node
+        .live_peer_session_status(&fp)
+        .filter(|s| {
+            !s.revoked
+                && s.has_session
+                && s.project_id == project
+                && s.identity.signing_key == signing
+                && s.identity.static_key == static_key
+        })
+        .ok_or_else(blocked)?;
+    let grant = active_grant(&mut tx, node, &project, now)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(blocked)?;
+    if grant.grant_id != request.grant_id
+        || grant.session_id != request.session_id
+        || !grant.allows(&live.identity)
+        || !bound_pin(&mut tx, node, &project, &live.identity, &role)
+            .await
+            .map_err(db_error)?
+        || !enabled(node)
+    {
+        return Err(blocked());
+    }
+    tx.commit().await.map_err(db_error)?;
+    Ok(id)
+}
+
+/// Record only local dispatch receipt. Accepted does not mean task completed.
+pub(crate) async fn settle(node: &Node, request: Settlement) -> WakeResult<()> {
+    if !valid_id(&request.grant_id)
+        || !valid_id(&request.session_id)
+        || !valid_hex(&request.claim_nonce, 32)
+        || !matches!(request.status.as_str(), "accepted" | "uncertain" | "denied")
+    {
+        return Err(blocked());
+    }
+    let changed=sqlx::query("UPDATE direct_wake_projections SET status=?,settled_at=? WHERE projection_seq=? AND grant_id=? AND claim_nonce=? AND status='reserved' AND EXISTS(SELECT 1 FROM direct_wake_grants g WHERE g.grant_id=direct_wake_projections.grant_id AND g.session_id=?)")
+        .bind(request.status).bind(peerpact_store::now_ms()).bind(request.projection_seq).bind(request.grant_id)
+        .bind(request.claim_nonce).bind(request.session_id).execute(node.store.pool()).await.map_err(db_error)?.rows_affected();
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(blocked())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        bound_auth::{import_bound_reply, open_bound_auth, reply_bound_auth, BoundAuthOptions},
+        InProcessRelaySink, Ports, SealedFrame,
+    };
+    use peerpact_crypto::Identity;
+    use peerpact_relay::Relay;
+    use peerpact_store::Store;
+    use std::sync::Arc;
+    const PROJECT: &str = "trusted-direct-wake-lab";
+
+    async fn make(dir: &std::path::Path, relay: &Relay, enable: bool) -> Node {
+        let mut node = Node::with_identity(
+            Store::open_with_additive_migrations(&dir.join("replica.db"))
+                .await
+                .unwrap(),
+            Ports::default(),
+            Identity::generate(),
+            None,
+            dir.join("blobs"),
+        )
+        .unwrap();
+        node.direct_wake_enabled = enable;
+        relay.register_in(PROJECT, &node.device_fp).unwrap();
+        node.set_sink(Arc::new(InProcessRelaySink::new(
+            relay.clone(),
+            node.device_fp.clone(),
+        )));
+        node
+    }
+    fn opts() -> BoundAuthOptions {
+        BoundAuthOptions {
+            project_id: PROJECT.into(),
+            display_name: "synthetic".into(),
+            peer_endpoint: None,
+            relay_url: None,
+            ttl_secs: 600,
+        }
+    }
+    fn query() -> ProjectionQuery {
+        ProjectionQuery {
+            grant_id: "g1".into(),
+            session_id: "owned-session".into(),
+            after: 0,
+            wait_ms: 0,
+        }
+    }
+    fn claim_req(seq: i64) -> Claim {
+        Claim {
+            grant_id: "g1".into(),
+            session_id: "owned-session".into(),
+            projection_seq: seq,
+        }
+    }
+    async fn deliver(relay: &Relay, a: &Node, b: &Node, explicit: bool, text: &str) -> SealedFrame {
+        let mut args = json!({"project_id":PROJECT,"to":b.device_fp,"text":text});
+        if explicit {
+            args["wake_target"] = json!(format!("@{}", b.public_identity().signing_key));
+        }
+        let res = a.call("peerpact_board_post", &args).await;
+        assert_eq!(res["ok"], true, "{res}");
+        let frames = relay.drain_in(PROJECT, &b.device_fp).unwrap();
+        assert_eq!(frames.len(), 1);
+        let frame = serde_json::from_slice::<SealedFrame>(&frames[0].ciphertext).unwrap();
+        let out = b.handle_inbound_frame(&frame).await.unwrap();
+        assert_eq!(out.event.unwrap().body, text);
+        relay
+            .ack_in(PROJECT, &b.device_fp, frames[0].delivery_seq)
+            .unwrap();
+        frame
+    }
+    #[tokio::test]
+    async fn actual_two_node_board_commits_one_projection_and_claim() {
+        let relay = Relay::new();
+        let ad = tempfile::tempdir().unwrap();
+        let bd = tempfile::tempdir().unwrap();
+        let a = make(ad.path(), &relay, false).await;
+        let b = make(bd.path(), &relay, true).await;
+        let opening = open_bound_auth(&a, opts()).await.unwrap();
+        let reply = reply_bound_auth(&b, &opening, opts(), "collaborator")
+            .await
+            .unwrap();
+        import_bound_reply(&a, &reply, PROJECT, "collaborator")
+            .await
+            .unwrap();
+        let grant = Grant {
+            schema: 1,
+            enabled: true,
+            grant_id: "g1".into(),
+            project_id: PROJECT.into(),
+            session_id: "owned-session".into(),
+            local: FullKey::from(&b.public_identity()),
+            senders: vec![FullKey::from(&a.public_identity())],
+            scope: SCOPE.into(),
+            expires_at_ms: peerpact_store::now_ms() + 60000,
+        };
+        install_grant(&b, grant.clone()).await.unwrap();
+        // Text containing exact full key, even a direct-looking mention, is not authority.
+        deliver(
+            &relay,
+            &a,
+            &b,
+            false,
+            &format!("@{} pasted prose", b.public_identity().signing_key),
+        )
+        .await;
+        assert!(next(&b, query()).await.unwrap().is_empty());
+        let bad=a.call("peerpact_board_post",&json!({"project_id":PROJECT,"text":"no broadcast wake","wake_target":format!("@{}",b.public_identity().signing_key)})).await;
+        assert_ne!(bad["ok"], true);
+        let frame = deliver(
+            &relay,
+            &a,
+            &b,
+            true,
+            "private untrusted prose never passed to adapter",
+        )
+        .await;
+        let actual = next(&b, query()).await.unwrap();
+        assert_eq!(actual.len(), 1);
+        let v = &actual[0];
+        assert_eq!(v["author"]["signingKey"], a.public_identity().signing_key);
+        assert_eq!(v["recipient"]["staticKey"], b.public_identity().static_key);
+        assert_eq!(v["source"], SOURCE);
+        assert!(!v.to_string().contains("private untrusted prose"));
+        let seq = v["projectionSeq"].as_i64().unwrap();
+        let board_count: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE msg_id=?")
+            .bind(v["messageId"].as_str().unwrap())
+            .fetch_one(b.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(board_count, 1);
+        // A transport replay cannot manufacture a second projection.
+        let _ = b.handle_inbound_frame(&frame).await;
+        assert_eq!(next(&b, query()).await.unwrap().len(), 1);
+        let reservation = claim(&b, claim_req(seq)).await.unwrap();
+        assert!(claim(&b, claim_req(seq)).await.is_err());
+        // Optional explicit end-to-end mock adapter check, no actual provider.
+        if std::env::var_os("PEERPACT_TRUSTED_WAKE_MOCK_TEST").is_some() {
+            use std::{
+                io::Write,
+                process::{Command, Stdio},
+            };
+            let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugin/scripts/trusted-wake-projection-mock.mjs");
+            let mut child = Command::new("node")
+                .arg(script)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = json!({"grant":grant,"candidate":v,"reserved":true});
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "trusted-board-mock:one-call"
+            );
+        }
+        deliver(&relay, &a, &b, true, "second waits while busy").await;
+        let second = next(&b, query()).await.unwrap()[0]["projectionSeq"]
+            .as_i64()
+            .unwrap();
+        assert!(claim(&b, claim_req(second)).await.is_err());
+        // Restart exactly the receiving node with its existing local identity and DB.
+        // Its prior accepted reservation must not be automatically replayed.
+        let sink = b.sink().unwrap();
+        let own = Identity::from_secret_bytes(
+            &b.identity().signing_secret_bytes(),
+            &b.identity().static_secret_bytes(),
+        )
+        .unwrap();
+        drop(b);
+        let mut b = Node::with_identity(
+            Store::open_with_additive_migrations(&bd.path().join("replica.db"))
+                .await
+                .unwrap(),
+            Ports::default(),
+            own,
+            None,
+            bd.path().join("blobs"),
+        )
+        .unwrap();
+        b.direct_wake_enabled = true;
+        b.restore_persisted_sessions().await.unwrap();
+        b.set_sink(sink);
+        assert_eq!(next(&b, query()).await.unwrap()[0]["projectionSeq"], second);
+        assert!(claim(&b, claim_req(seq)).await.is_err());
+        assert!(claim(&b, claim_req(second)).await.is_err());
+        settle(
+            &b,
+            Settlement {
+                grant_id: "g1".into(),
+                session_id: "owned-session".into(),
+                projection_seq: seq,
+                claim_nonce: reservation,
+                status: "accepted".into(),
+            },
+        )
+        .await
+        .unwrap();
+        b.kill_switch.engage();
+        assert!(claim(&b, claim_req(second)).await.is_err());
+        b.kill_switch.release();
+        revoke_grant(
+            &b,
+            GrantScope {
+                grant_id: "g1".into(),
+                session_id: "owned-session".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(claim(&b, claim_req(second)).await.is_err());
+        assert!(next(&b, query()).await.unwrap().is_empty());
+        assert!(install_grant(&b, grant).await.is_err());
+    }
+}

@@ -339,6 +339,7 @@ pub fn build_capsule_peer_frame(
         ref_seq: None,
         ref_msg_id: None,
         thread_id: None,
+        wake_target: None,
         attachments: vec![attachment],
     })
 }

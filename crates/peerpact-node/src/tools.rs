@@ -1046,6 +1046,8 @@ pub struct Node {
     pub rate_limiter: RateLimiter,
     /// Events waiting for the host.
     pub events: EventQueue,
+    pub(crate) direct_wake_enabled: bool,
+    pub(crate) direct_wake_notify: Arc<tokio::sync::Notify>,
     /// Bounded UI invalidation stream (separate from hook/peer event cursors).
     pub ui_events: UiEventStream,
     /// Content-addressed blobs.
@@ -1165,6 +1167,9 @@ impl Node {
             kill_switch: KillSwitch::new(),
             rate_limiter: RateLimiter::new(),
             events,
+            direct_wake_enabled: std::env::var("PEERPACT_DIRECT_WAKE_ENABLED").as_deref()
+                == Ok("1"),
+            direct_wake_notify: Arc::new(tokio::sync::Notify::new()),
             ui_events,
             blobs,
             ports,
@@ -4735,6 +4740,22 @@ impl Node {
             Err(err) => return mcp::err(err.code, err.detail),
         };
         let explicit_mentions = string_vec_arg(args, "mentions").unwrap_or_default();
+        let wake_target =
+            match value_arg(args, "wake_target") {
+                None => None,
+                Some(raw) => match raw
+                    .as_str()
+                    .ok_or(ErrorCode::ConsentRequired)
+                    .and_then(|key| {
+                        crate::direct_wake::target_for(self, &project_id, to.as_deref(), key)
+                    }) {
+                    Ok(target) => Some(target),
+                    Err(code) => return mcp::err(
+                        code,
+                        "wake_target requires exact @full signing key and project-scoped unicast",
+                    ),
+                },
+            };
         let ref_seq = i64_arg(args, "ref_seq");
         let ref_msg_id = match ref_seq {
             Some(parent) => match sqlx::query_scalar::<_, String>(
@@ -5126,6 +5147,7 @@ impl Node {
             ref_seq,
             ref_msg_id,
             thread_id: thread_id.clone(),
+            wake_target,
             attachments: frame_attachments,
         };
         if let Some(ref target_fp) = to {
@@ -12345,6 +12367,7 @@ impl Node {
         // before any await. `Session` is not `Clone`, so the opened result is what
         // leaves the critical section — never the guard.
         let mut open_revision: Option<u64> = None;
+        let mut opened_identity: Option<PublicIdentity> = None;
         let (
             opened,
             opened_prev_hello_id,
@@ -12691,6 +12714,7 @@ impl Node {
                         }
                         Err(other) => return Err(other),
                     };
+                    opened_identity = Some(peer_identity);
                     open_revision = Some(state.bump_session_revision(&sender));
                     Some(opened_tuple)
                 }
@@ -12824,12 +12848,24 @@ impl Node {
                     .admit(&sender, &session_project, peerpact_store::now_ms())
                     .map_err(|_| ErrorCode::RateLimited)?;
             }
+            let wake_auth =
+                opened_identity
+                    .clone()
+                    .map(|identity| crate::direct_wake::AuthenticatedBoard {
+                        identity,
+                        role: role_str.clone(),
+                        project_id: session_project.clone(),
+                        frame_digest: blake3::hash(frame.signature.as_bytes())
+                            .to_hex()
+                            .to_string(),
+                    });
             let outcome = match sync::apply_with_prev_hello_locked(
                 self,
                 &sender,
                 &opened.body,
                 opened_prev_hello_id,
                 enqueue_guard_opt.as_ref(),
+                wake_auth.as_ref(),
             )
             .await
             {
@@ -17584,6 +17620,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         for index in 1..=30 {
@@ -17652,6 +17689,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         for index in 1..=30 {
@@ -17736,6 +17774,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed = node_a
@@ -17815,6 +17854,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed = node_a
@@ -17879,6 +17919,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed = node_a
@@ -17946,6 +17987,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let lock_a = node_b.inbound_peer_lock(&fp_a);
@@ -18071,6 +18113,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let mut candidate_a = candidate_a;
@@ -18832,6 +18875,7 @@ mod tests {
                         ref_seq: None,
                         ref_msg_id: None,
                         thread_id: None,
+                        wake_target: None,
                         attachments: Vec::new(),
                     },
                 )
@@ -18899,6 +18943,7 @@ mod tests {
                     ref_seq: None,
                     ref_msg_id: None,
                     thread_id: None,
+                    wake_target: None,
                     attachments: Vec::new(),
                 },
             )
@@ -19014,6 +19059,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let hello = PeerFrame::Hello {
@@ -19111,6 +19157,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed_bad_proj =
@@ -19136,6 +19183,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             };
             let s = seal_frame(
@@ -19162,6 +19210,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let s31 = seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 33, 2000, &msg_31).unwrap();
@@ -19877,6 +19926,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )
@@ -19919,6 +19969,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )
@@ -19975,6 +20026,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )
@@ -21254,6 +21306,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed = sender

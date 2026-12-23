@@ -35,6 +35,7 @@ pub mod blob;
 pub mod bound_auth;
 pub mod checkpoint;
 pub mod control_ws;
+mod direct_wake;
 pub mod egress_guard;
 pub mod events;
 pub mod git_collab;

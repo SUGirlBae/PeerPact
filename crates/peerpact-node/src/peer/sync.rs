@@ -106,7 +106,7 @@ pub(crate) async fn apply_with_prev_hello(
     body: &PeerFrame,
     opened_via_prev_id: Option<u64>,
 ) -> Result<InboundOutcome, ErrorCode> {
-    apply_with_prev_hello_locked(node, author_fp, body, opened_via_prev_id, None).await
+    apply_with_prev_hello_locked(node, author_fp, body, opened_via_prev_id, None, None).await
 }
 
 async fn log_inbound_probe(node: &Node, level: OpsLogLevel, message: String) {
@@ -135,6 +135,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
     body: &PeerFrame,
     opened_via_prev_id: Option<u64>,
     enqueue_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
+    wake_auth: Option<&crate::direct_wake::AuthenticatedBoard>,
 ) -> Result<InboundOutcome, ErrorCode> {
     match body {
         PeerFrame::Probe {
@@ -204,6 +205,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
             ref_seq,
             ref_msg_id,
             thread_id,
+            wake_target,
             attachments,
         } => {
             apply_board(
@@ -221,6 +223,8 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 ref_msg_id.as_deref(),
                 thread_id.as_deref(),
                 attachments,
+                wake_target.as_ref(),
+                wake_auth,
             )
             .await
         }
@@ -402,6 +406,8 @@ async fn apply_board(
     ref_msg_id: Option<&str>,
     thread_id: Option<&str>,
     attachments: &[BoardAttachment],
+    wake_target: Option<&crate::peer::frame::DirectWakeTarget>,
+    wake_auth: Option<&crate::direct_wake::AuthenticatedBoard>,
 ) -> Result<InboundOutcome, ErrorCode> {
     if text.is_empty() {
         return Ok(InboundOutcome::ignored("empty board body"));
@@ -614,9 +620,9 @@ async fn apply_board(
     }
     let body_json = serde_json::Value::Object(body_obj).to_string();
 
-    let inserted = node
-        .store
-        .insert_message_if_new(&NewMessage {
+    let inserted = crate::direct_wake::insert_board(
+        node,
+        &NewMessage {
             msg_id,
             project_id,
             channel_id: &channel_id,
@@ -626,9 +632,12 @@ async fn apply_board(
             body_json: &body_json,
             ref_seq: resolved_ref_seq,
             created_at: peerpact_store::now_ms(),
-        })
-        .await
-        .map_err(store_code)?;
+        },
+        wake_target,
+        wake_auth,
+    )
+    .await
+    .map_err(store_code)?;
 
     if !inserted {
         return Ok(InboundOutcome::ignored("duplicate board message"));
@@ -3458,6 +3467,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: vec![empty.clone(); count],
             };
             let result = apply(&node, "worker", &frame).await;
@@ -3495,6 +3505,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: vec![BoardAttachment {
                     hash: "0".repeat(64),
                     size_bytes: 0,
@@ -3544,6 +3555,7 @@ mod tests {
                     ref_seq: None,
                     ref_msg_id: None,
                     thread_id: None,
+                    wake_target: None,
                     attachments: vec![BoardAttachment {
                         hash,
                         size_bytes: 1,
@@ -3652,6 +3664,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )
@@ -4603,6 +4616,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )

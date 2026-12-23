@@ -443,6 +443,11 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/events/pending", get(pending_handler))
         .route("/v1/events/next", get(next_handler))
         .route("/v1/events/ack", post(ack_handler))
+        .route("/v1/wake/grant", post(wake_grant_handler))
+        .route("/v1/wake/revoke", post(wake_revoke_handler))
+        .route("/v1/wake/next", get(wake_next_handler))
+        .route("/v1/wake/claim", post(wake_claim_handler))
+        .route("/v1/wake/settle", post(wake_settle_handler))
         .route("/v1/tools", get(tools_list_handler))
         .route("/v1/tools/:name", post(tool_call_handler))
         .route("/v1/deck", get(deck_handler))
@@ -995,6 +1000,74 @@ async fn metrics_handler(State(state): State<ApiState>) -> impl IntoResponse {
         [("content-type", "text/plain; version=0.0.4")],
         state.metrics.render(),
     )
+}
+
+// Private local control-only wake endpoints. Production must have a control
+// token, even if a test router was created without one. No MCP or UI route.
+fn wake_response<T: serde::Serialize>(
+    result: Result<T, peerpact_proto::ErrorCode>,
+) -> (StatusCode, Json<Value>) {
+    match result {
+        Ok(v) => (StatusCode::OK, Json(mcp::ok(json!(v)))),
+        Err(code) => (
+            StatusCode::FORBIDDEN,
+            Json(mcp::err(
+                code,
+                "direct wake unavailable, denied or already reserved",
+            )),
+        ),
+    }
+}
+async fn wake_grant_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<crate::direct_wake::Grant>,
+) -> impl IntoResponse {
+    if state.control_token.is_none() {
+        return wake_response(Err::<(), _>(peerpact_proto::ErrorCode::ConsentRequired));
+    }
+    wake_response(crate::direct_wake::install_grant(&state.node, body).await)
+}
+async fn wake_revoke_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<crate::direct_wake::GrantScope>,
+) -> impl IntoResponse {
+    if state.control_token.is_none() {
+        return wake_response(Err::<(), _>(peerpact_proto::ErrorCode::ConsentRequired));
+    }
+    wake_response(crate::direct_wake::revoke_grant(&state.node, body).await)
+}
+async fn wake_next_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<crate::direct_wake::ProjectionQuery>,
+) -> impl IntoResponse {
+    if state.control_token.is_none() {
+        return wake_response(Err::<Vec<Value>, _>(
+            peerpact_proto::ErrorCode::ConsentRequired,
+        ));
+    }
+    wake_response(crate::direct_wake::next(&state.node, query).await)
+}
+async fn wake_claim_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<crate::direct_wake::Claim>,
+) -> impl IntoResponse {
+    if state.control_token.is_none() {
+        return wake_response(Err::<Value, _>(peerpact_proto::ErrorCode::ConsentRequired));
+    }
+    wake_response(
+        crate::direct_wake::claim(&state.node, body)
+            .await
+            .map(|nonce| json!({"claimNonce":nonce})),
+    )
+}
+async fn wake_settle_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<crate::direct_wake::Settlement>,
+) -> impl IntoResponse {
+    if state.control_token.is_none() {
+        return wake_response(Err::<(), _>(peerpact_proto::ErrorCode::ConsentRequired));
+    }
+    wake_response(crate::direct_wake::settle(&state.node, body).await)
 }
 
 async fn arm_handler(State(state): State<ApiState>) -> impl IntoResponse {
