@@ -1065,6 +1065,8 @@ pub struct Node {
     /// The workspace root, behind a lock so `peerpact_workspace_bind` takes effect on
     /// the next tool call instead of on the next restart.
     workspace_root: Arc<RwLock<Option<PathBuf>>>,
+    /// A binding edit waits until any project-scoped Git operation finishes.
+    git_scope_gate: Arc<tokio::sync::RwLock<()>>,
     /// Serializes multi-command Git mutations for each canonical workspace.
     git_workspace_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
     /// Serializes inbound open/apply/outcome and direct peer-session mutations.
@@ -1089,6 +1091,12 @@ pub struct Node {
     tunnel: Arc<crate::tunnel::TunnelManager>,
     /// Cached version & changelog checker.
     version_checker: Arc<crate::version_check::VersionChecker>,
+}
+
+pub(crate) struct GitWorkspaceScope {
+    pub(crate) project_id: String,
+    pub(crate) root: PathBuf,
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
 impl Node {
@@ -1178,6 +1186,7 @@ impl Node {
             device_fp,
             identity,
             workspace_root: Arc::new(RwLock::new(workspace_root)),
+            git_scope_gate: Arc::new(tokio::sync::RwLock::new(())),
             git_workspace_locks: Arc::new(Mutex::new(HashMap::new())),
             inbound_peer_locks: Arc::new(Mutex::new(HashMap::new())),
             auth_membership_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2383,13 +2392,90 @@ impl Node {
             .and_then(|guard| guard.clone())
     }
 
+    /// Resolve a Git operation once against an explicit durable project binding.
+    /// A missing project is accepted only with a single binding (or the legacy
+    /// unbound default startup workspace). The guard prevents rebind mid-call.
+    pub(crate) async fn git_scope(
+        &self,
+        project: Option<&str>,
+    ) -> Result<GitWorkspaceScope, peerpact_proto::ProtoError> {
+        use peerpact_proto::ProtoError;
+        let guard = Arc::clone(&self.git_scope_gate).read_owned().await;
+        let requested = project.map(str::trim);
+        if requested == Some("") {
+            return Err(ProtoError::new(
+                ErrorCode::ConsentRequired,
+                "project_id must not be empty",
+            ));
+        }
+        let bindings: Vec<(String, String)> = sqlx::query_as(
+            "SELECT project_id, abs_root FROM workspace_bindings WHERE device_fp = ? AND is_default = 1 ORDER BY project_id",
+        ).bind(&self.device_fp).fetch_all(self.store.pool()).await.map_err(|e| ProtoError::new(ErrorCode::HashMismatch, format!("cannot read workspace binding: {e}")))?;
+        let (project_id, root) = if bindings.is_empty() && requested.is_none_or(|p| p == "default")
+        {
+            (
+                "default".to_owned(),
+                self.workspace_root().ok_or_else(|| {
+                    ProtoError::new(ErrorCode::NotPaired, "no workspace is bound")
+                })?,
+            )
+        } else {
+            let mut candidates = bindings
+                .iter()
+                .filter(|(p, _)| requested.is_none_or(|r| r == p));
+            let (p, r) = candidates.next().ok_or_else(|| {
+                ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "no local workspace binding for project; bind explicitly",
+                )
+            })?;
+            if candidates.next().is_some() {
+                return Err(ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "ambiguous workspace binding; specify exact project_id",
+                ));
+            }
+            (p.clone(), PathBuf::from(r))
+        };
+        let root = root.canonicalize().map_err(|_| {
+            ProtoError::new(ErrorCode::PathEscape, "bound workspace no longer resolves")
+        })?;
+        if !root.is_dir() {
+            return Err(ProtoError::new(
+                ErrorCode::PathEscape,
+                "bound workspace is not a directory",
+            ));
+        }
+        // A binding inside a larger Git checkout is not authority to mutate
+        // the parent repo. Bind the actual repository/worktree root instead.
+        let top = git_collab::run_git(&root, &["rev-parse", "--show-toplevel"])?;
+        if top.status_ok {
+            let resolved_top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim())
+                .canonicalize()
+                .ok();
+            if resolved_top.as_deref() != Some(root.as_path()) {
+                return Err(ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "Git workspace must bind the actual repository/worktree root",
+                ));
+            }
+        }
+        Ok(GitWorkspaceScope {
+            project_id,
+            root,
+            _guard: guard,
+        })
+    }
+
     /// Return the shared asynchronous mutex for a canonical workspace.
     ///
     /// MCP Git calls and HTTP harness operations must hold this lock across the
     /// complete mutation sequence, including any `spawn_blocking` work.
     #[must_use]
     pub fn git_workspace_lock(&self, root: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical = crate::worktree_lease::LeaseRegistry::common_dir(root)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
         #[cfg(windows)]
         let canonical = PathBuf::from(canonical.as_os_str().to_ascii_lowercase());
         let mut locks = match self.git_workspace_locks.lock() {
@@ -2434,7 +2520,7 @@ impl Node {
         }
     }
 
-    async fn harness_git_permission_mode(
+    pub(crate) async fn harness_git_permission_mode(
         &self,
         project_id: &str,
     ) -> Result<String, peerpact_proto::ProtoError> {
@@ -2483,10 +2569,17 @@ impl Node {
         project_id: Option<&str>,
         rel_paths: &[String],
     ) -> Result<(), peerpact_proto::ProtoError> {
-        let project_id = project_id
-            .map(str::trim)
-            .filter(|pid| !pid.is_empty())
-            .unwrap_or("default");
+        let root = self.workspace_root();
+        self.enforce_git_permissions_at(project_id.unwrap_or("default"), root.as_deref(), rel_paths)
+            .await
+    }
+
+    pub(crate) async fn enforce_git_permissions_at(
+        &self,
+        project_id: &str,
+        root: Option<&Path>,
+        rel_paths: &[String],
+    ) -> Result<(), peerpact_proto::ProtoError> {
         let mode = self.harness_git_permission_mode(project_id).await?;
 
         if mode == "read_only" {
@@ -2525,7 +2618,7 @@ impl Node {
         }
 
         for raw_path in rel_paths {
-            let canonical = self.canonical_lease_path(raw_path)?;
+            let canonical = Self::canonical_lease_path_at(root, raw_path)?;
             let lease = self
                 .store
                 .lease_get(project_id, &canonical)
@@ -2569,8 +2662,16 @@ impl Node {
     /// [`ErrorCode::SymlinkRefused`], or [`ErrorCode::ConsentRequired`] when
     /// `raw` violates workspace or protocol lease-key policy.
     pub fn canonical_lease_path(&self, raw: &str) -> Result<String, peerpact_proto::ProtoError> {
-        if let Some(root) = self.workspace_root() {
-            let target = validate_rel_path(&root, raw)?;
+        let root = self.workspace_root();
+        Self::canonical_lease_path_at(root.as_deref(), raw)
+    }
+
+    pub(crate) fn canonical_lease_path_at(
+        root: Option<&Path>,
+        raw: &str,
+    ) -> Result<String, peerpact_proto::ProtoError> {
+        if let Some(root) = root {
+            let target = validate_rel_path(root, raw)?;
             let rel_resolved = target.strip_prefix(&root).map_err(|_| {
                 peerpact_proto::ProtoError::new(
                     ErrorCode::PathEscape,
@@ -3076,8 +3177,8 @@ impl Node {
             "peerpact_goal_list" => self.goal_list_tool(args).await,
             "peerpact_workflow_run" => self.workflow_run_tool(args).await,
             "peerpact_workflow_status" => self.workflow_status_tool(args).await,
-            "peerpact_git_status" => self.git_status_tool().await,
-            "peerpact_git_diff" => self.git_diff_tool(args),
+            "peerpact_git_status" => self.git_status_tool(args).await,
+            "peerpact_git_diff" => self.git_diff_tool(args).await,
             "peerpact_git_branch" => self.git_branch_tool(args).await,
             "peerpact_git_commit" => self.git_commit_tool(args).await,
             "peerpact_git_sync" => self.git_sync_tool(args).await,
@@ -7279,6 +7380,7 @@ impl Node {
             return mcp::err(ErrorCode::ConsentRequired, "abs_root is required");
         }
         let project_id = str_arg(args, "project_id").unwrap_or("default").to_owned();
+        let _scope_guard = self.git_scope_gate.write().await;
         let path = PathBuf::from(&abs_root);
         if !path.is_dir() {
             return mcp::err(
@@ -7286,6 +7388,13 @@ impl Node {
                 format!("{abs_root} is not a directory"),
             );
         }
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(_) => return mcp::err(ErrorCode::PathEscape, "workspace cannot be canonicalized"),
+        };
+        let Some(abs_root) = path.to_str().map(str::to_owned) else {
+            return mcp::err(ErrorCode::PathEscape, "workspace path must be UTF-8");
+        };
         // `abs_root` is local-only and never leaves this machine (spec §7.2).
         let binding_id = format!("{}:{project_id}", self.device_fp);
         let now = peerpact_store::now_ms();
@@ -8069,13 +8178,43 @@ impl Node {
         }
     }
 
-    async fn git_status_tool(&self) -> Value {
-        let Some(root) = self.workspace_root() else {
-            return mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                "no workspace is bound to this node",
-                "call peerpact_workspace_bind first",
-            );
+    async fn git_task_worktree(
+        &self,
+        scope: &GitWorkspaceScope,
+        args: &Value,
+    ) -> Result<Option<(PathBuf, crate::team_scope::Claim)>, peerpact_proto::ProtoError> {
+        let id = str_arg(args, "task_claim_id");
+        let generation = i64_arg(args, "task_generation");
+        let token = str_arg(args, "task_capability");
+        if [id.is_some(), generation.is_some(), token.is_some()]
+            .iter()
+            .all(|v| !v)
+        {
+            return Ok(None);
+        }
+        match (id, generation.and_then(|g| u64::try_from(g).ok()), token) {
+            (Some(id), Some(generation), Some(token)) => {
+                crate::team_scope::worktree_for_claim(self, scope, id, generation, token)
+                    .await
+                    .map(Some)
+            }
+            _ => Err(peerpact_proto::ProtoError::new(
+                ErrorCode::ConsentRequired,
+                "exact task claim ID, generation and local capability required",
+            )),
+        }
+    }
+
+    async fn git_status_tool(&self, args: &Value) -> Value {
+        let scope = match self.git_scope(str_arg(args, "project_id")).await {
+            Ok(scope) => scope,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let _guard = self.git_workspace_lock(&scope.root).lock_owned().await;
+        let root = match self.git_task_worktree(&scope, args).await {
+            Ok(Some((root, _))) => root,
+            Ok(None) => scope.root.clone(),
+            Err(err) => return mcp::err(err.code, err.detail),
         };
         match git_collab::git_status(&root) {
             Ok(status) => mcp::ok(serde_json::to_value(status).unwrap_or(Value::Null)),
@@ -8083,13 +8222,16 @@ impl Node {
         }
     }
 
-    fn git_diff_tool(&self, args: &Value) -> Value {
-        let Some(root) = self.workspace_root() else {
-            return mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                "no workspace is bound to this node",
-                "call peerpact_workspace_bind first",
-            );
+    async fn git_diff_tool(&self, args: &Value) -> Value {
+        let scope = match self.git_scope(str_arg(args, "project_id")).await {
+            Ok(scope) => scope,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let _guard = self.git_workspace_lock(&scope.root).lock_owned().await;
+        let root = match self.git_task_worktree(&scope, args).await {
+            Ok(Some((root, _))) => root,
+            Ok(None) => scope.root.clone(),
+            Err(err) => return mcp::err(err.code, err.detail),
         };
         let max_bytes = match i64_arg(args, "max_bytes") {
             Some(v) if v <= 0 => {
@@ -8116,13 +8258,11 @@ impl Node {
     }
 
     async fn git_branch_tool(&self, args: &Value) -> Value {
-        let Some(root) = self.workspace_root() else {
-            return mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                "no workspace is bound to this node",
-                "call peerpact_workspace_bind first",
-            );
+        let scope = match self.git_scope(str_arg(args, "project_id")).await {
+            Ok(scope) => scope,
+            Err(err) => return mcp::err(err.code, err.detail),
         };
+        let root = scope.root.clone();
         let action_raw = str_arg(args, "action").unwrap_or_default();
         let action = match action_raw {
             "list" => GitBranchAction::List,
@@ -8146,9 +8286,12 @@ impl Node {
         };
         let workspace_guard = self.git_workspace_lock(&root).lock_owned().await;
         if action != GitBranchAction::List {
-            let project_id = self.active_project();
+            if let Err(err) = crate::team_scope::deny_generic_mutation(self, &root, None).await {
+                return mcp::err(err.code, err.detail);
+            }
+            let project_id = &scope.project_id;
             if let Err(err) = self
-                .enforce_git_mutation_permissions(Some(&project_id), &[])
+                .enforce_git_permissions_at(project_id, Some(&root), &[])
                 .await
             {
                 return mcp::err(err.code, err.detail);
@@ -8157,6 +8300,7 @@ impl Node {
         let git_root = root.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _workspace_guard = workspace_guard;
+            let _scope_guard = scope;
             git_collab::git_branch(&git_root, opts)
         })
         .await;
@@ -8185,19 +8329,45 @@ impl Node {
     }
 
     async fn git_commit_tool(&self, args: &Value) -> Value {
-        let Some(root) = self.workspace_root() else {
-            return mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                "no workspace is bound to this node",
-                "call peerpact_workspace_bind first",
-            );
+        let scope = match self.git_scope(str_arg(args, "project_id")).await {
+            Ok(scope) => scope,
+            Err(err) => return mcp::err(err.code, err.detail),
         };
+
         let paths = match strict_string_vec_arg(args, "paths") {
             Ok(paths) => paths.unwrap_or_default(),
             Err(err) => return mcp::err(err.code, err.detail),
         };
-        let workspace_guard = self.git_workspace_lock(&root).lock_owned().await;
-        let project_id = self.active_project();
+        let workspace_guard = self.git_workspace_lock(&scope.root).lock_owned().await;
+        let (root, claim) = match self.git_task_worktree(&scope, args).await {
+            Ok(Some((root, claim))) => (root, Some(claim)),
+            Ok(None) => {
+                if let Err(err) =
+                    crate::team_scope::deny_generic_mutation(self, &scope.root, None).await
+                {
+                    return mcp::err(err.code, err.detail);
+                }
+                (scope.root.clone(), None)
+            }
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        if let Some(claim) = claim.as_ref() {
+            if bool_arg(args, "allow_secret_consent").unwrap_or(false) {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "task capability cannot grant secret inclusion",
+                );
+            }
+            if let Err(err) = crate::team_scope::validate_commit_paths(
+                &root,
+                claim,
+                &paths,
+                str_arg(args, "expected_head_sha").unwrap_or(""),
+            ) {
+                return mcp::err(err.code, err.detail);
+            }
+        }
+        let project_id = &scope.project_id;
         let lease_paths = if paths.is_empty() {
             let status_root = root.clone();
             match tokio::task::spawn_blocking(move || git_collab::git_status(&status_root)).await {
@@ -8220,7 +8390,7 @@ impl Node {
             paths.clone()
         };
         if let Err(err) = self
-            .enforce_git_mutation_permissions(Some(&project_id), &lease_paths)
+            .enforce_git_permissions_at(project_id, Some(&root), &lease_paths)
             .await
         {
             return mcp::err(err.code, err.detail);
@@ -8233,8 +8403,24 @@ impl Node {
             allow_secret_consent: bool_arg(args, "allow_secret_consent").unwrap_or(false),
         };
         let git_root = root.clone();
+        if claim.is_some() {
+            // Narrow the gap between assignment/lease validation and Git execution.
+            if let Err(err) = self.git_task_worktree(&scope, args).await {
+                return mcp::err(err.code, err.detail);
+            }
+        }
+        let expected_head = str_arg(args, "expected_head_sha").unwrap_or("").to_owned();
         let result = tokio::task::spawn_blocking(move || {
             let _workspace_guard = workspace_guard;
+            let _scope_guard = scope;
+            if let Some(claim) = claim.as_ref() {
+                crate::team_scope::validate_commit_paths(
+                    &git_root,
+                    claim,
+                    &opts.paths,
+                    &expected_head,
+                )?;
+            }
             git_collab::git_commit(&git_root, opts)
         })
         .await;
@@ -8281,34 +8467,7 @@ impl Node {
                 return mcp::err(code, "kill switch is engaged");
             }
         }
-        let _workspace_guard = match self.workspace_root() {
-            Some(root) => Some(self.git_workspace_lock(&root).lock_owned().await),
-            None => None,
-        };
         let apply_patch = bool_arg(args, "apply_patch").unwrap_or(true);
-        if mode != GitSyncMode::Inbox {
-            let project_id = str_arg(args, "project_id")
-                .map(str::to_owned)
-                .unwrap_or_else(|| self.active_project());
-            if mode == GitSyncMode::Apply && apply_patch {
-                match self.harness_git_permission_mode(&project_id).await {
-                    Ok(mode) if mode == "strict_lease" => {
-                        return mcp::err(
-                            ErrorCode::ConsentRequired,
-                            "strict_lease_required: git_sync apply is disabled because affected patch paths cannot be proven",
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(err) => return mcp::err(err.code, err.detail),
-                }
-            }
-            if let Err(err) = self
-                .enforce_git_mutation_permissions(Some(&project_id), &[])
-                .await
-            {
-                return mcp::err(err.code, err.detail);
-            }
-        }
         let opts = GitSyncOpts {
             project_id: str_arg(args, "project_id").map(str::to_owned),
             mode,

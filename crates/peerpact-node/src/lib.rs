@@ -57,6 +57,7 @@ pub mod rate_limit;
 pub mod roster;
 pub mod route_sign;
 pub mod server;
+mod team_scope;
 pub mod tools;
 pub mod tunnel;
 pub mod version_check;

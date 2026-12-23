@@ -494,6 +494,10 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/mesh/status", get(mesh_status_handler))
         .route("/v1/mesh/settings", post(mesh_settings_handler))
         .route("/v1/harness/state", get(harness_state_handler))
+        .route(
+            "/v1/harness/task-ownership",
+            post(harness_task_ownership_handler),
+        )
         .route("/v1/harness/worktree", post(harness_worktree_handler))
         .route("/v1/harness/integrate", post(harness_integrate_handler))
         .route("/v1/harness/permissions", post(harness_permissions_handler))
@@ -3192,6 +3196,27 @@ fn normalize_path_cmp(raw: &std::path::Path) -> String {
     }
 }
 
+async fn scoped_harness_workspace(
+    node: &Node,
+    project_id: Option<&str>,
+    supplied: Option<&str>,
+) -> Result<crate::tools::GitWorkspaceScope, Response> {
+    let scope = node.git_scope(project_id).await.map_err(|err| {
+        let status = if supplied.is_some() {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::CONFLICT
+        };
+        (status, Json(mcp::err(err.code, err.detail))).into_response()
+    })?;
+    if let Some(raw) = supplied.map(str::trim).filter(|s| !s.is_empty()) {
+        if std::path::Path::new(raw).canonicalize().ok().as_deref() != Some(scope.root.as_path()) {
+            return Err((StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "forbidden", "message": "workspace does not match exact project binding"}))).into_response());
+        }
+    }
+    Ok(scope)
+}
+
 fn check_harness_workspace(node: &Node, supplied: Option<&str>) -> Result<(), Response> {
     let Some(raw) = supplied.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
@@ -3221,6 +3246,157 @@ fn check_harness_workspace(node: &Node, supplied: Option<&str>) -> Result<(), Re
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct TaskOwnershipBody {
+    project_id: String,
+    workspace: Option<String>,
+    action: String,
+    session: Option<crate::team_scope::TaskSession>,
+    token: Option<String>,
+    claim_id: Option<String>,
+    generation: Option<u64>,
+    previous_token: Option<String>,
+    ttl_seconds: Option<i64>,
+}
+
+async fn harness_task_ownership_handler(
+    State(state): State<ApiState>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req: TaskOwnershipBody = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    "invalid task ownership request",
+                )),
+            )
+                .into_response()
+        }
+    };
+    let scope = match scoped_harness_workspace(
+        &state.node,
+        Some(&req.project_id),
+        req.workspace.as_deref(),
+    )
+    .await
+    {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let _guard = state
+        .node
+        .git_workspace_lock(&scope.root)
+        .lock_owned()
+        .await;
+    if req.action == "list" {
+        return match crate::team_scope::list(&state.node, &scope).await {
+            Ok(claims) => (
+                StatusCode::OK,
+                Json(mcp::ok(
+                    json!({"project_id":scope.project_id,"claims":claims}),
+                )),
+            )
+                .into_response(),
+            Err(err) => {
+                (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response()
+            }
+        };
+    }
+    if matches!(req.action.as_str(), "claim" | "handoff") {
+        if let Err(response) = check_harness_mutation(&state.node, Some(&scope.project_id)).await {
+            return response;
+        }
+    }
+    let Some(token) = req.token.as_deref() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "local task capability required",
+            )),
+        )
+            .into_response();
+    };
+    let result = match req.action.as_str() {
+        "claim" | "handoff" => {
+            let Some(session) = req.session else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        "session metadata required",
+                    )),
+                )
+                    .into_response();
+            };
+            let previous = if req.action == "handoff" {
+                match (
+                    req.claim_id.as_deref(),
+                    req.generation,
+                    req.previous_token.as_deref(),
+                ) {
+                    (Some(id), Some(generation), Some(previous_token)) => {
+                        Some((id, generation, previous_token))
+                    }
+                    _ => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(mcp::err(
+                                peerpact_proto::ErrorCode::ConsentRequired,
+                                "exact prior claim generation and capability required",
+                            )),
+                        )
+                            .into_response()
+                    }
+                }
+            } else {
+                None
+            };
+            crate::team_scope::claim(
+                &state.node,
+                &scope,
+                session,
+                token,
+                req.ttl_seconds.unwrap_or(3600),
+                previous,
+            )
+            .await
+        }
+        "release" => match (req.claim_id.as_deref(), req.generation) {
+            (Some(id), Some(generation)) => {
+                crate::team_scope::release(&state.node, &scope, id, generation, token).await
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::ConsentRequired,
+                        "claim_id and generation required",
+                    )),
+                )
+                    .into_response()
+            }
+        },
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    "action must be list, claim, release, or handoff",
+                )),
+            )
+                .into_response()
+        }
+    };
+    match result {
+        Ok(claim) => (StatusCode::OK, Json(mcp::ok(json!({"claim":claim})))).into_response(),
+        Err(err) => (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct HarnessStateQuery {
     #[serde(default)]
@@ -3233,18 +3409,27 @@ async fn harness_state_handler(
     State(state): State<ApiState>,
     Query(query): Query<HarnessStateQuery>,
 ) -> impl IntoResponse {
-    if let Err(err_resp) = check_harness_workspace(&state.node, query.workspace.as_deref()) {
-        return err_resp;
-    }
-    let project_id = query
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let scope = match scoped_harness_workspace(
+        &state.node,
+        query.project_id.as_deref(),
+        query.workspace.as_deref(),
+    )
+    .await
+    {
+        Ok(scope) => Some(scope),
+        Err(response) if state.node.workspace_root().is_none() && query.workspace.is_none() => {
+            let _ = response;
+            None
+        }
+        Err(response) => return response,
+    };
+    let project_id = scope
+        .as_ref()
+        .map(|s| s.project_id.clone())
+        .or_else(|| query.project_id.clone());
     let (permission_mode, hooks_enabled) =
         read_harness_permissions(&state.node.store, project_id.as_deref()).await;
-    let bound_root = state.node.workspace_root();
+    let bound_root = scope.as_ref().map(|s| s.root.clone());
     let workspace_bound = bound_root.is_some();
     let (worktrees, worktree_states, leases, checkpoints) = match bound_root {
         Some(root) => {
@@ -3286,7 +3471,9 @@ async fn harness_state_handler(
             )
             .await
             {
-                Ok(r) => r.with_ui_events(Arc::new(state.node.ui_events.clone())),
+                Ok(r) => r
+                    .for_project(project_id.as_deref().unwrap_or("default"))
+                    .with_ui_events(Arc::new(state.node.ui_events.clone())),
                 Err(err) => {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -3311,13 +3498,23 @@ async fn harness_state_handler(
                         .into_response();
                 }
             };
+            let worktrees = worktrees
+                .into_iter()
+                .filter(|wt| {
+                    normalize_path_cmp(std::path::Path::new(&wt.abs_path))
+                        == normalize_path_cmp(&root)
+                        || lease_list.iter().any(|lease| lease.abs_path == wt.abs_path)
+                })
+                .collect::<Vec<_>>();
             let mut wt_states = Vec::new();
             for wt in &worktrees {
                 let dirty = tokio::task::spawn_blocking({
-                    let root = root.clone();
+                    let worktree_root = std::path::PathBuf::from(&wt.abs_path);
                     move || {
-                        let out =
-                            crate::git_collab::run_git(&root, &["status", "--porcelain=v1", "-z"]);
+                        let out = crate::git_collab::run_git(
+                            &worktree_root,
+                            &["status", "--porcelain=v1", "-z"],
+                        );
                         match out {
                             Ok(o) if o.status_ok => {
                                 let text = String::from_utf8_lossy(&o.stdout);
@@ -3405,6 +3602,17 @@ async fn harness_state_handler(
                     state: l.state.as_str().to_owned(),
                 })
                 .collect();
+            let scoped_threads: Vec<String> = match sqlx::query_scalar(
+                "SELECT thread_id FROM thread_projections WHERE owner_fp=? AND project_id=?",
+            )
+            .bind(&device_fp)
+            .bind(project_id.as_deref().unwrap_or("default"))
+            .fetch_all(state.node.store.pool())
+            .await
+            {
+                Ok(rows) => rows,
+                Err(_) => Vec::new(),
+            };
             let checkpoints_out: Vec<HarnessCheckpointSummary> = match state
                 .node
                 .store
@@ -3413,6 +3621,7 @@ async fn harness_state_handler(
             {
                 Ok(rows) => rows
                     .into_iter()
+                    .filter(|r| scoped_threads.contains(&r.thread_id))
                     .map(|r| HarnessCheckpointSummary {
                         checkpoint_id: r.checkpoint_id.clone(),
                         scope_id: r.turn_id.clone(),
@@ -3431,9 +3640,19 @@ async fn harness_state_handler(
         }
         None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
     };
+    let task_claims = match scope.as_ref() {
+        Some(scope) => match crate::team_scope::list(&state.node, scope).await {
+            Ok(claims) => claims,
+            Err(err) => {
+                return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response()
+            }
+        },
+        None => Vec::new(),
+    };
     (
         StatusCode::OK,
         Json(mcp::ok(json!({
+            "task_claims": task_claims,
             "project_id": project_id,
             "workspace_bound": workspace_bound,
             "worktrees": worktrees,
@@ -3580,19 +3799,17 @@ async fn harness_worktree_handler(State(state): State<ApiState>, body: Bytes) ->
                 .into_response();
         }
     };
-    if let Err(err_resp) = check_harness_workspace(&state.node, req.workspace.as_deref()) {
-        return err_resp;
-    }
-    let Some(root) = state.node.workspace_root() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::ConsentRequired,
-                "No workspace is bound; bind a workspace first",
-            )),
-        )
-            .into_response();
+    let scope = match scoped_harness_workspace(
+        &state.node,
+        req.project_id.as_deref(),
+        req.workspace.as_deref(),
+    )
+    .await
+    {
+        Ok(scope) => scope,
+        Err(response) => return response,
     };
+    let root = scope.root.clone();
     let rel_path = req
         .path
         .as_deref()
@@ -3609,34 +3826,42 @@ async fn harness_worktree_handler(State(state): State<ApiState>, body: Bytes) ->
         )
             .into_response();
     };
-    let branch = req.branch.clone();
-    let base = req.base.clone();
-    let rel_owned = rel_path.to_owned();
-    let workspace_lock = state.node.git_workspace_lock(&root);
-    let workspace_guard = workspace_lock.lock_owned().await;
-    if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await {
+    let branch = req.branch.as_deref().unwrap_or("peerpact/main");
+    let workspace_guard = state.node.git_workspace_lock(&root).lock_owned().await;
+    if let Err(err_resp) = check_harness_mutation(&state.node, Some(&scope.project_id)).await {
         return err_resp;
     }
-    let res = tokio::task::spawn_blocking(move || {
-        let _workspace_guard = workspace_guard;
-        crate::git_collab::git_harness_create_worktree(
-            &root,
-            &rel_owned,
-            branch.as_deref(),
-            base.as_deref(),
-        )
-    })
-    .await;
-    match res {
-        Ok(Ok(info)) => (
+    let registry = match LeaseRegistry::new(
+        Arc::new(state.node.store.clone()),
+        &state.node.device_fp,
+        &root,
+        DEFAULT_LEASE_TTL_SECONDS,
+    )
+    .await
+    {
+        Ok(reg) => reg
+            .for_project(&scope.project_id)
+            .with_ui_events(Arc::new(state.node.ui_events.clone())),
+        Err(err) => {
+            return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response()
+        }
+    };
+    let result = registry
+        .provision(&scope.project_id, branch, rel_path, req.base.as_deref())
+        .await;
+    drop(workspace_guard);
+    match result {
+        Ok(info) => (
             StatusCode::OK,
             Json(mcp::ok(json!({
-                "project_id": req.project_id,
-                "worktree": info,
+                "project_id": scope.project_id,
+                "worktree": {"path": rel_path, "abs_path": info.cwd, "branch": info.lease.branch, "head": info.lease.base_head, "worktree_id": info.lease.worktree_id, "lease_epoch": info.lease.lease_epoch},
+                "worktree_id": info.lease.worktree_id,
+                "lease_epoch": info.lease.lease_epoch,
             }))),
         )
             .into_response(),
-        Ok(Err(err)) => {
+        Err(err) => {
             let status = match err.code {
                 peerpact_proto::ErrorCode::PathEscape
                 | peerpact_proto::ErrorCode::PathConflict
@@ -3646,14 +3871,6 @@ async fn harness_worktree_handler(State(state): State<ApiState>, body: Bytes) ->
             };
             (status, Json(mcp::err(err.code, err.detail))).into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::HashMismatch,
-                err.to_string(),
-            )),
-        )
-            .into_response(),
     }
 }
 
@@ -3693,19 +3910,17 @@ async fn harness_integrate_handler(
                 .into_response();
         }
     };
-    if let Err(err_resp) = check_harness_workspace(&state.node, req.workspace.as_deref()) {
-        return err_resp;
-    }
-    let Some(root) = state.node.workspace_root() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::ConsentRequired,
-                "No workspace is bound; bind a workspace first",
-            )),
-        )
-            .into_response();
+    let scope = match scoped_harness_workspace(
+        &state.node,
+        req.project_id.as_deref(),
+        req.workspace.as_deref(),
+    )
+    .await
+    {
+        Ok(scope) => scope,
+        Err(response) => return response,
     };
+    let root = scope.root.clone();
     let rel_path = req
         .worktree_path
         .as_deref()
@@ -3722,23 +3937,52 @@ async fn harness_integrate_handler(
         )
             .into_response();
     };
-    let action = req
-        .action
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("review")
-        .to_owned();
-    let project_id = req.project_id.clone();
+    let action = req.action.as_deref().unwrap_or("review");
+    if action != "review" {
+        return (StatusCode::BAD_REQUEST, Json(mcp::err(peerpact_proto::ErrorCode::ConsentRequired, "legacy integration is read-only; use /v1/harness/integrate/action with complete review evidence"))).into_response();
+    }
+    let action = action.to_owned();
+    let project_id = Some(scope.project_id.clone());
     let rel_owned = rel_path.to_owned();
     let branch = req.branch.clone();
     let strategy = req.strategy.clone();
     let workspace_lock = state.node.git_workspace_lock(&root);
     let workspace_guard = workspace_lock.lock_owned().await;
-    if action == "integrate" {
-        if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await
-        {
-            return err_resp;
+    let abs_path = match crate::git_collab::validate_harness_worktree_path(&root, &rel_owned) {
+        Ok((_, path)) => path,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(err.code, err.detail)),
+            )
+                .into_response()
+        }
+    };
+    let registry = match LeaseRegistry::new(
+        Arc::new(state.node.store.clone()),
+        &state.node.device_fp,
+        &root,
+        DEFAULT_LEASE_TTL_SECONDS,
+    )
+    .await
+    {
+        Ok(reg) => reg.for_project(&scope.project_id),
+        Err(err) => {
+            return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response()
+        }
+    };
+    let id = LeaseRegistry::worktree_id_for(&abs_path.to_string_lossy());
+    match registry.get_lease(&id).await {
+        Ok(Some(_)) => (),
+        _ => {
+            return (
+                StatusCode::CONFLICT,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::LeaseHeld,
+                    "a scoped worktree lease is required for review",
+                )),
+            )
+                .into_response()
         }
     }
     let res = tokio::task::spawn_blocking(move || {
@@ -3917,36 +4161,28 @@ async fn harness_worktree_action_handler(
                 .into_response();
         }
     };
-    if let Err(err_resp) =
-        crate::server::check_harness_workspace(&state.node, req.workspace.as_deref())
+    let scope = match scoped_harness_workspace(
+        &state.node,
+        req.project_id.as_deref(),
+        req.workspace.as_deref(),
+    )
+    .await
     {
-        return err_resp;
-    }
-    if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await {
-        return err_resp;
-    }
-    let Some(root) = state.node.workspace_root() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::ConsentRequired,
-                "No workspace is bound; bind a workspace first",
-            )),
-        )
-            .into_response();
+        Ok(scope) => scope,
+        Err(response) => return response,
     };
+    let root = scope.root.clone();
+    let _workspace_guard = state.node.git_workspace_lock(&root).lock_owned().await;
     let action = req
         .action
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("create");
-    let project_id = req
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
+    let project_id = scope.project_id.as_str();
+    if let Err(response) = check_harness_mutation(&state.node, Some(project_id)).await {
+        return response;
+    }
     let device_fp = state.node.device_fp.as_str();
     let registry = match LeaseRegistry::new(
         Arc::new(state.node.store.clone()),
@@ -3956,7 +4192,9 @@ async fn harness_worktree_action_handler(
     )
     .await
     {
-        Ok(r) => r.with_ui_events(Arc::new(state.node.ui_events.clone())),
+        Ok(r) => r
+            .for_project(project_id)
+            .with_ui_events(Arc::new(state.node.ui_events.clone())),
         Err(err) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -4051,6 +4289,13 @@ async fn harness_worktree_action_handler(
                 )
                     .into_response();
             }
+            if let Err(err) =
+                crate::team_scope::deny_generic_mutation(&state.node, &root, Some(worktree_id))
+                    .await
+            {
+                return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail)))
+                    .into_response();
+            }
             let lease_epoch = req.lease_epoch.unwrap_or(0);
             let force = req.force.unwrap_or(false);
             match action {
@@ -4109,6 +4354,13 @@ async fn harness_worktree_action_handler(
                         "worktree_id is required",
                     )),
                 )
+                    .into_response();
+            }
+            if let Err(err) =
+                crate::team_scope::deny_generic_mutation(&state.node, &root, Some(worktree_id))
+                    .await
+            {
+                return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail)))
                     .into_response();
             }
             let lease_epoch = req.lease_epoch.unwrap_or(0);
@@ -4200,36 +4452,40 @@ async fn harness_integrate_action_handler(
                 .into_response();
         }
     };
-    if let Err(err_resp) =
-        crate::server::check_harness_workspace(&state.node, req.workspace.as_deref())
+    let scope = match scoped_harness_workspace(
+        &state.node,
+        req.project_id.as_deref(),
+        req.workspace.as_deref(),
+    )
+    .await
     {
-        return err_resp;
-    }
-    if let Err(err_resp) = check_harness_mutation(&state.node, req.project_id.as_deref()).await {
-        return err_resp;
-    }
-    let Some(root) = state.node.workspace_root() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::ConsentRequired,
-                "No workspace is bound; bind a workspace first",
-            )),
-        )
-            .into_response();
+        Ok(scope) => scope,
+        Err(response) => return response,
     };
+    let root = scope.root.clone();
+    let _workspace_guard = state.node.git_workspace_lock(&root).lock_owned().await;
     let action = req
         .action
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("review");
-    let project_id = req
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
+    let project_id = scope.project_id.as_str();
+    if action != "review" && action != "integrate" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "action must be review or integrate",
+            )),
+        )
+            .into_response();
+    }
+    if action == "integrate" {
+        if let Err(response) = check_harness_mutation(&state.node, Some(project_id)).await {
+            return response;
+        }
+    }
     let device_fp = state.node.device_fp.as_str();
     let rel_path = req
         .worktree_path
@@ -4256,11 +4512,66 @@ async fn harness_integrate_action_handler(
             )
                 .into_response();
         };
-        let _device_fp = device_fp;
+        let abs_wt = match crate::git_collab::validate_harness_worktree_path(&root, rel_path) {
+            Ok((_, path)) => path.to_string_lossy().into_owned(),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(mcp::err(err.code, err.detail)),
+                )
+                    .into_response()
+            }
+        };
+        let wt_id = LeaseRegistry::worktree_id_for(&abs_wt);
+        let registry = match LeaseRegistry::new(
+            Arc::new(state.node.store.clone()),
+            device_fp,
+            &root,
+            DEFAULT_LEASE_TTL_SECONDS,
+        )
+        .await
+        {
+            Ok(reg) => reg.for_project(project_id),
+            Err(err) => {
+                return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response()
+            }
+        };
+        let lease = match registry.get_lease(&wt_id).await {
+            Ok(Some(lease))
+                if lease.state.as_str() == "claimed"
+                    && lease.lease_expires_at > peerpact_store::now_ms() =>
+            {
+                lease
+            }
+            _ => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(mcp::err(
+                        peerpact_proto::ErrorCode::LeaseHeld,
+                        "an exact live project worktree lease is required for review",
+                    )),
+                )
+                    .into_response()
+            }
+        };
+        if req
+            .branch
+            .as_deref()
+            .is_some_and(|branch| branch != lease.branch)
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::PathConflict,
+                    "requested branch differs from the scoped lease",
+                )),
+            )
+                .into_response();
+        }
         let proposal = match git_harness_review_proposal(
             &root,
             rel_path,
-            req.branch.as_deref(),
+            Some(&lease.branch),
             device_fp,
             verifier_fp,
         ) {
@@ -4275,120 +4586,119 @@ async fn harness_integrate_action_handler(
                 return (status, Json(mcp::err(err.code, err.detail))).into_response();
             }
         };
-        let abs_wt = crate::git_collab::validate_harness_worktree_path(&root, rel_path)
-            .map(|(_, p)| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| {
-                root.join(&proposal.worktree_path)
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        let wt_id = LeaseRegistry::worktree_id_for(&abs_wt);
-        let lease_epoch = match LeaseRegistry::new(
-            Arc::new(state.node.store.clone()),
-            device_fp,
-            &root,
-            DEFAULT_LEASE_TTL_SECONDS,
-        )
-        .await
-        {
-            Ok(reg) => reg
-                .get_lease(&wt_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|l| l.lease_epoch),
-            Err(_) => None,
-        };
+        let lease_epoch = lease.lease_epoch;
         let mut value = serde_json::to_value(&proposal).unwrap_or_else(|_| json!({}));
         if let Some(obj) = value.as_object_mut() {
             obj.insert("project_id".to_owned(), json!(project_id));
-            obj.insert("base_ref".to_owned(), json!(proposal.base_ref));
-            obj.insert("base_head".to_owned(), json!(proposal.base_head));
+            obj.insert("base_ref".to_owned(), json!(lease.base_ref));
+            obj.insert("base_head".to_owned(), json!(lease.base_head));
             obj.insert("worktree_id".to_owned(), json!(wt_id));
             obj.insert("lease_epoch".to_owned(), json!(lease_epoch));
         }
-        _ = _device_fp;
         return (StatusCode::OK, Json(mcp::ok(value))).into_response();
     }
 
-    // `integrate`: validate preconditions right before git merge.
-    let mut lease_epoch: u64 = 0;
-    if let Some(worktree_id) = req.worktree_id.as_deref() {
-        let registry = match LeaseRegistry::new(
-            Arc::new(state.node.store.clone()),
-            device_fp,
-            &root,
-            DEFAULT_LEASE_TTL_SECONDS,
+    // An explicit local integration request must carry complete review evidence.
+    let (
+        Some(worktree_id),
+        Some(lease_epoch),
+        Some(head),
+        Some(diff),
+        Some(destination),
+        Some(review_id),
+    ) = (
+        req.worktree_id.as_deref(),
+        req.lease_epoch,
+        req.expected_head_sha.as_deref(),
+        req.expected_diff_sha256.as_deref(),
+        req.expected_destination_head.as_deref(),
+        req.review_id.as_deref(),
+    )
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "complete worktree lease and review evidence is required",
+            )),
         )
-        .await
+            .into_response();
+    };
+    if worktree_id.is_empty()
+        || lease_epoch == 0
+        || head.is_empty()
+        || diff.is_empty()
+        || destination.is_empty()
+        || review_id.is_empty()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "empty review evidence is forbidden",
+            )),
+        )
+            .into_response();
+    }
+    let registry = match LeaseRegistry::new(
+        Arc::new(state.node.store.clone()),
+        device_fp,
+        &root,
+        DEFAULT_LEASE_TTL_SECONDS,
+    )
+    .await
+    {
+        Ok(reg) => reg.for_project(project_id),
+        Err(err) => {
+            return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response()
+        }
+    };
+    let lease = match registry.get_lease(worktree_id).await {
+        Ok(Some(lease))
+            if lease.state.as_str() == "claimed"
+                && lease.lease_expires_at > peerpact_store::now_ms()
+                && lease.lease_epoch == lease_epoch =>
         {
-            Ok(r) => r.with_ui_events(Arc::new(state.node.ui_events.clone())),
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(mcp::err(
-                        peerpact_proto::ErrorCode::HashMismatch,
-                        err.to_string(),
-                    )),
-                )
-                    .into_response();
-            }
-        };
-        let lease = match registry.get_lease(worktree_id).await {
-            Ok(Some(l)) => l,
-            Ok(None) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(mcp::err(
-                        peerpact_proto::ErrorCode::LeaseHeld,
-                        "unknown worktree lease",
-                    )),
-                )
-                    .into_response();
-            }
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(mcp::err(
-                        peerpact_proto::ErrorCode::HashMismatch,
-                        err.to_string(),
-                    )),
-                )
-                    .into_response();
-            }
-        };
-        if lease.owner_fp != device_fp {
+            lease
+        }
+        _ => {
             return (
                 StatusCode::CONFLICT,
                 Json(mcp::err(
                     peerpact_proto::ErrorCode::LeaseHeld,
-                    "worktree is leased by another owner",
+                    "stale or unowned scoped worktree lease",
                 )),
             )
-                .into_response();
+                .into_response()
         }
-        if let Some(expected_epoch) = req.lease_epoch {
-            if lease.lease_epoch != expected_epoch {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(mcp::err(
-                        peerpact_proto::ErrorCode::LeaseHeld,
-                        "stale lease epoch; renew before integrating",
-                    )),
-                )
-                    .into_response();
-            }
+    };
+    let actual_path = match crate::git_collab::validate_harness_worktree_path(&root, rel_path) {
+        Ok((_, path)) => path,
+        Err(err) => {
+            return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response()
         }
-        lease_epoch = lease.lease_epoch;
+    };
+    if actual_path.to_str() != Some(lease.abs_path.as_str()) {
+        return (
+            StatusCode::CONFLICT,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::LeaseHeld,
+                "review and lease refer to different worktrees",
+            )),
+        )
+            .into_response();
     }
 
+    if let Err(err) = crate::team_scope::deny_generic_mutation(&state.node, &root, None).await {
+        return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response();
+    }
     let result = git_harness_integrate_validated(
         &root,
         rel_path,
-        req.expected_head_sha.as_deref().unwrap_or(""),
-        req.expected_diff_sha256.as_deref().unwrap_or(""),
-        req.expected_destination_head.as_deref().unwrap_or(""),
-        req.review_id.as_deref().unwrap_or(""),
+        head,
+        diff,
+        destination,
+        review_id,
         lease_epoch,
         &state.node.store,
         req.strategy.as_deref(),

@@ -2784,6 +2784,16 @@
           const card = el('div', 'card');
           card.appendChild(el('strong', '', worktree.branch || worktree.name || worktree.path || 'Worktree'));
           card.appendChild(el('div', 'card-meta mono', [worktree.path, worktree.status].filter(Boolean).join(' · ')));
+          const worktreeState = (state.worktree_states || []).find((entry) => entry.path === worktree.path);
+          const claims = Array.isArray(state.task_claims) ? state.task_claims : [];
+          for (const claim of claims.filter((entry) => entry.session?.worktree_id === worktreeState?.worktree_id)) {
+            const owned = el('div', 'card-meta');
+            owned.appendChild(el('span', 'badge ok', tr('Task owned', 'Đang giữ công việc')));
+            owned.appendChild(el('div', 'mono', [claim.session.task_id, claim.session.conversation_id, claim.session.team_run_id].filter(Boolean).join(' · ')));
+            owned.appendChild(el('div', 'meta-text', (claim.session.owned_paths || []).join(', ')));
+            owned.appendChild(el('div', 'meta-text', tr('Lease generation', 'Thế hệ quyền giữ việc') + ' ' + String(claim.generation) + ' · ' + new Date(claim.expires_at).toLocaleString()));
+            card.appendChild(owned);
+          }
           return card;
         }));
       }

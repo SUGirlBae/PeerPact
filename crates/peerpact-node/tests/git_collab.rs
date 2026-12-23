@@ -84,6 +84,15 @@ async fn make_node(relay: &Relay, workspace: Option<&Path>) -> (Arc<Node>, tempf
         )
         .expect("node"),
     );
+    if let Some(root) = workspace {
+        let bound = node
+            .call(
+                "peerpact_workspace_bind",
+                &json!({"project_id": PROJECT_ID, "abs_root": root}),
+            )
+            .await;
+        assert!(mcp::is_ok(&bound), "fixture workspace binding: {bound}");
+    }
     let fp = node.device_fp.clone();
     relay
         .register_in(PROJECT_ID, &fp)

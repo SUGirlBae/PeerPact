@@ -1186,6 +1186,11 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         ("GET", "/v1/harness/state", None),
         (
             "POST",
+            "/v1/harness/task-ownership",
+            Some(r#"{"project_id":"default","action":"list"}"#),
+        ),
+        (
+            "POST",
             "/v1/harness/permissions",
             Some(r#"{"project_id":"proj-h","mode":"read_only"}"#),
         ),
@@ -1400,7 +1405,15 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
     std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
     run_git(&["add", "README.md"]);
     run_git(&["commit", "-m", "init"]);
-    node.set_workspace_root(Some(repo_dir.clone()));
+    // Named projects must have a durable explicit binding; startup root alone
+    // is not authority for an arbitrary project.
+    let bound = node
+        .call(
+            "peerpact_workspace_bind",
+            &json!({"project_id":"proj-h","abs_root":repo_dir}),
+        )
+        .await;
+    assert!(mcp::is_ok(&bound), "{bound}");
 
     // Path traversal & mismatched workspace rejected.
     let (st, _) = http_req(
@@ -1524,7 +1537,7 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         let (st, denied) = http_req(
             app.clone(),
             "POST",
-            "/v1/harness/integrate",
+            "/v1/harness/integrate/action",
             Some(tok),
             Some(r#"{"action":"integrate","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
         )
@@ -1567,7 +1580,25 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         Some(r#"{"action":"integrate","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "integrate: {merged}");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "legacy unfenced integration must fail: {merged}"
+    );
+    assert!(!repo_dir.join("feature.txt").is_file());
+    let (st, review) = http_req(app.clone(), "POST", "/v1/harness/integrate/action", Some(tok), Some(r#"{"action":"review","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a","verifier_fp":"synthetic-independent-verifier"}"#)).await;
+    assert_eq!(st, StatusCode::OK, "review: {review}");
+    let review = &review["data"];
+    let integration = json!({"action":"integrate","project_id":"proj-h","worktree_path":".worktrees/feat-a","worktree_id":review["worktree_id"],"lease_epoch":review["lease_epoch"],"review_id":review["review_id"],"expected_head_sha":review["worktree_head"],"expected_diff_sha256":review["committed"]["diff_sha256"],"expected_destination_head":review["destination_head"]}).to_string();
+    let (st, merged) = http_req(
+        app.clone(),
+        "POST",
+        "/v1/harness/integrate/action",
+        Some(tok),
+        Some(&integration),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "explicit integrate: {merged}");
     assert_eq!(merged["data"]["integrated"], true);
     assert!(repo_dir.join("feature.txt").is_file());
 

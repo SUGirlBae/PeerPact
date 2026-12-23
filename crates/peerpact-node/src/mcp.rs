@@ -1054,7 +1054,12 @@ pub const TOOLS: [ToolSpec; 51] = [
         group: ToolGroup::Git,
         summary: "Local Git branch, ahead/behind, staged/unstaged/untracked paths",
         required: &[],
-        optional: &[],
+        optional: &[
+            ToolArgSpec { name: "task_claim_id", json_type: "string", description: "Exact local task claim ID" },
+            ToolArgSpec { name: "task_generation", json_type: "integer", description: "Exact task lease generation" },
+            ToolArgSpec { name: "task_capability", json_type: "string", description: "Host-supplied local task capability; never share via Board" },
+            ToolArgSpec { name: "project_id", json_type: "string", description: "Exact bound project, required when multiple workspaces are bound" },
+        ],
     },
     ToolSpec {
         name: "peerpact_git_diff",
@@ -1062,6 +1067,11 @@ pub const TOOLS: [ToolSpec; 51] = [
         summary: "Bounded local Git unified diff for working tree, staged, or refs",
         required: &[],
         optional: &[
+            ToolArgSpec { name: "task_claim_id", json_type: "string", description: "Exact local worktree task claim ID" },
+            ToolArgSpec { name: "task_generation", json_type: "integer", description: "Exact local task lease generation" },
+            ToolArgSpec { name: "task_capability", json_type: "string", description: "Host-supplied local task capability; never share via Board" },
+
+            ToolArgSpec { name: "project_id", json_type: "string", description: "Exact bound project, required when multiple workspaces are bound" },
             ToolArgSpec {
                 name: "staged",
                 json_type: "boolean",
@@ -1095,6 +1105,7 @@ pub const TOOLS: [ToolSpec; 51] = [
         summary: "List, create, switch, or delete local Git branches",
         required: &["action"],
         optional: &[
+            ToolArgSpec { name: "project_id", json_type: "string", description: "Exact bound project, required when multiple workspaces are bound" },
             ToolArgSpec {
                 name: "name",
                 json_type: "string",
@@ -1118,6 +1129,12 @@ pub const TOOLS: [ToolSpec; 51] = [
         summary: "Stage validated paths and create a local Git commit",
         required: &["message"],
         optional: &[
+            ToolArgSpec { name: "expected_head_sha", json_type: "string", description: "Required exact HEAD for a task-scoped commit" },
+            ToolArgSpec { name: "task_claim_id", json_type: "string", description: "Exact local worktree task claim ID" },
+            ToolArgSpec { name: "task_generation", json_type: "integer", description: "Exact local task lease generation" },
+            ToolArgSpec { name: "task_capability", json_type: "string", description: "Host-supplied local task capability; never share via Board" },
+
+            ToolArgSpec { name: "project_id", json_type: "string", description: "Exact bound project, required when multiple workspaces are bound" },
             ToolArgSpec {
                 name: "paths",
                 json_type: "array",
@@ -1479,7 +1496,7 @@ mod tests {
         assert_eq!(probe["properties"]["timeout_ms"]["maximum"], 60_000);
 
         let git_status = input_schema(find("peerpact_git_status").expect("git status tool"));
-        assert!(git_status["properties"].get("project_id").is_none());
+        assert_eq!(git_status["properties"]["project_id"]["type"], "string");
 
         let wf = find("peerpact_workflow_run").expect("peerpact_workflow_run");
         let schema = input_schema(wf);
