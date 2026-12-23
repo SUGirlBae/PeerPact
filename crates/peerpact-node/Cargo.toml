@@ -32,6 +32,7 @@ hex = { workspace = true }
 reqwest = { workspace = true }
 spake2 = { workspace = true }
 sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
 subtle = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }

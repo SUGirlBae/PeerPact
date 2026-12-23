@@ -227,3 +227,74 @@ Run local regression:
 ```sh
 node --test deploy/cloudflare-rendezvous/*.test.mjs deploy/cloudflare-relay/worker.test.mjs
 ```
+
+## Local node route signing (experimental CLI)
+
+A real initialized node can sign an operator's already-signed admission without
+exporting its private identity. Obtain the full public signing key from its
+existing public identity/card and derive the node ID using the policy module.
+The operator must first verify actual relay origin ownership and authorize
+that exact node and project, and construct/sign its canonical grant. Confirm
+the operator key and audience separately through the trusted local deployment
+setup, not from an unsolicited grant. Then, locally on that node:
+
+```sh
+peerpact-node --data-dir <existing-instance-dir> auth route-sign \
+  --grant <operator-signed-grant.json> --operator-key <trusted-operator-public-key> \
+  --audience <trusted-operator-audience> --project-id <existing-project> \
+  --origin <approved-https-relay-origin> --ttl-secs 600 --confirm
+```
+
+The command emits exactly the public `{"grant":...,"update":...}` pair for the
+operator's authenticated control endpoint. It reads the existing node identity,
+checks an existing project using a read-only DB connection, verifies all grant
+fields and exact scope, verifies the operator's Ed25519 signature, then signs
+only the fixed domain-separated canonical update. No raw signing endpoint,
+remote MCP tool, arbitrary-string oracle, private identity export, new
+identity/project, route mutation or network call. Treat operator public key as
+a local trust pin; do not automatically take it from peer content. The
+operator-only control token and signing secret remain outside the node.
+Duplicate signing of an otherwise valid grant is not activation: the durable
+registry rejects replay/sequence/nonce and expiry; the operator may consume
+the signed update exactly once. The node's advertised route is not changed
+automatically and remains the local operator's explicit action.
+
+For a two-node Board proof, initialize two **isolated** node directories and
+the intended test project, obtain both public identities, admit two distinct
+stable alias routes via the operator, locally sign both updates, register them
+through the control endpoint, configure each node with its own stable alias,
+then pair them using existing recipient-bound v2 Auth Cards. Send a unique
+harmless Board marker to the other node, verify actual recipient durable Board
+row and reply, signed relay drainage/ack, and that only one recipient entry
+exists after restart. Ensure no direct endpoint or other relay fallback can
+mask the Worker path. Keep the test bounded, since HTTP-only polling rapidly
+consumes Free quotas. This is a lab procedure, not default-on behavior.
+
+### Reproduce the local two-real-node Board test
+
+The optional local-only harness `actual-board-local.mjs` uses Node 24+,
+Miniflare 5.20261217.1 from the official Wrangler 4.177.0 package, the built
+Rust node and relay, and Python SQLite for isolated test-fixture project rows
+and independent read-only receipt evidence. Install the tooling into a separate
+local directory; use the existing reviewed lockfile for Rust. No account login,
+public Worker, VM, paid service or inference is needed.
+
+```sh
+cargo build --locked -p peerpact-node -p peerpact-relay --bins -j 2
+npm install --prefix <isolated-tool-directory> wrangler@4.177.0 --no-audit --no-fund
+PEERPACT_TEST_TOOLS=<isolated-tool-directory> \
+PEERPACT_TEST_BIN_DIR=<absolute-cargo-target-debug-directory> \
+node deploy/cloudflare-rendezvous/actual-board-local.mjs
+```
+
+The harness makes two ephemeral node directories and distinct signing
+identities, signs two operator admissions locally without exporting the node
+keys, runs actual workerd SQLite and an actual Rust relay, and routes each
+node via its own alias. The harness supplies a loopback-only HTTP bridge to
+workerd's simulated HTTPS event dispatcher; therefore it proves the
+application/registry path, **not real network TLS or WebSocket**. It omits
+direct peer endpoints and opts into bounded lab HTTP polling. It checks
+v2 pairing, both Board directions, exact matched message ID across actual
+SQLite stores, one recipient copy after restart, and real signed relay
+submit/drain/ack traffic. Temporary files/processes are removed at exit.
+Do not use this as a production long-running HTTP polling deployment.

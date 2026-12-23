@@ -392,6 +392,30 @@ enum GitCommand {
 /// Manual peer auth card subcommands.
 #[derive(Debug, Subcommand)]
 enum AuthCommand {
+    /// Locally sign an operator-admitted hosted route update (no network or route change).
+    RouteSign {
+        /// Path to signed operator admission JSON, or - for stdin.
+        #[arg(long = "grant")]
+        grant_path: PathBuf,
+        /// Trusted operator Ed25519 public signing key (from separate trusted setup).
+        #[arg(long)]
+        operator_key: String,
+        /// Exact operator audience.
+        #[arg(long)]
+        audience: String,
+        /// Existing local project ID.
+        #[arg(long)]
+        project_id: String,
+        /// Exact approved public HTTPS relay origin.
+        #[arg(long)]
+        origin: String,
+        /// Requested lease lifetime in seconds (1–900).
+        #[arg(long, default_value_t = 600)]
+        ttl_secs: u64,
+        /// Explicit local consent to sign this admitted update.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Export a signed manual peer auth card in `md`, `txt`, or `json`.
     Export {
         /// Output format (`md`, `txt`, or `json`).
@@ -560,6 +584,7 @@ impl AuthCommand {
             }
         };
         Ok(match self {
+            Self::RouteSign { .. } => return Err("route-sign is local-only".into()),
             Self::Export {
                 format,
                 out,
@@ -797,6 +822,30 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             return Ok(true);
         }
         Command::Status => Some(("peerpact_status", json!({}))),
+        Command::Auth { action: AuthCommand::RouteSign { grant_path, operator_key, audience, project_id, origin, ttl_secs, confirm } } => {
+            if !confirm { return Err("route-sign requires explicit --confirm".into()); }
+            // Never initialize an identity, run migrations, or create a project.
+            // The current process user controls the local state and explicit
+            // operator trust pin; there is no remote signing endpoint.
+            let content = if grant_path == Path::new("-") { stdin_text(8192)? } else {
+                let mut content = String::new();
+                std::fs::File::open(grant_path)?.take(8193).read_to_string(&mut content)?;
+                content
+            };
+            let existing = identity::load(&identity::identity_path(&data_dir)).map_err(|_| "existing local identity unavailable")?.0;
+            use sqlx::{Connection, sqlite::SqliteConnectOptions, SqliteConnection};
+            let options = SqliteConnectOptions::new().filename(data_dir.join("replica.db")).read_only(true).create_if_missing(false);
+            let mut db = SqliteConnection::connect_with(&options).await?;
+            let present:u64 = sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM projects WHERE project_id = ?").bind(project_id).fetch_one(&mut db).await?.try_into()?;
+            db.close().await?;
+            if present != 1 { return Err("route-sign requires an existing local project".into()); }
+            let now = u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis())?;
+            let update = peerpact_node::route_sign::sign_route(&existing,&content,peerpact_node::route_sign::RouteSignScope {
+                operator_key,audience,project:project_id,origin,ttl_secs:*ttl_secs,
+            },now)?;
+            emit_json(&update,true)?;
+            return Ok(true);
+        }
         Command::Auth { action } => Some(action.tool_args()?),
         Command::Message(message) => {
             let (tool, args, timeout) = message.request()?;
