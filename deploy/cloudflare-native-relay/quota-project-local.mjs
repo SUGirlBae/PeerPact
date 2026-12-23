@@ -18,7 +18,7 @@ const row=async(project)=>{
 const team=await Promise.all(Array.from({length:PROJECT_MINUTE/NODE_MINUTE+1},()=>row('alpha'))),other=await row('beta'),rows=[...team,other].map(x=>x.grant),root=import.meta.dirname;
 const dir=await mkdtemp(resolve(os.tmpdir(),'closed-beta-project-quota-'));
 const opts={cf:false,telemetry:{enabled:false},resourcePersistencePath:dir,workers:[{name:'project-quota-test',modulesRoot:root,modules:[
- {type:'ESModule',path:resolve(root,'worker.mjs')},{type:'ESModule',path:resolve(root,'closed-beta-policy.mjs')},{type:'ESModule',path:resolve(root,'generated/peerpact_relay_core.js')},{type:'CompiledWasm',path:resolve(root,'generated/peerpact_relay_core_bg.wasm')}
+ {type:'ESModule',path:resolve(root,'worker.mjs')},{type:'ESModule',path:resolve(root,'closed-beta-policy.mjs')},{type:'ESModule',path:resolve(root,'grant-lifecycle.mjs')},{type:'ESModule',path:resolve(root,'generated/peerpact_relay_core.js')},{type:'CompiledWasm',path:resolve(root,'generated/peerpact_relay_core_bg.wasm')}
 ],compatibilityDate:'2026-12-01',durableObjects:{PROJECTS:{className:'ProjectRelay',useSQLite:true}},bindings:{NATIVE_RELAY_CLOSED_BETA:'1',NATIVE_RELAY_ENABLE_WS:'1',NATIVE_RELAY_ROSTER:JSON.stringify(rows.slice(0,6)),NATIVE_RELAY_ROSTER_1:JSON.stringify(rows.slice(6))},outboundService:async()=>assert.fail('unexpected outbound')}]};
 let mf;
 try{

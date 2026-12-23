@@ -37,5 +37,21 @@ try{
  assert.equal(shards.length,17);assert.equal(shards.flatMap(([,v])=>JSON.parse(v)).length,50);
  assert.ok(shards.every(([,v])=>Buffer.byteLength(v)<5000));
  assert.ok(shards.some(([,v])=>v==='[]'),'unused shards explicitly emptied');
- console.log('PASS explicit offline grant issuance, secure file mode, no overwrite, bounded lifetime, duplicate rejection, 50 grant bulk roster and stale-shard clearing');
+ const lifeDir=resolve(dir,'life'),tomb=resolve(dir,'tomb'),lifeRoster=resolve(dir,'life-roster'),lifeKey=await key(),audience=h(32);
+ assert.throws(()=>run('issue-lifecycle',lifeDir,'p',lifeKey,'7','6','1','--confirm'),'renewal shorter than initial refused');
+ assert.throws(()=>run('issue-lifecycle',lifeDir,'p',lifeKey,'1','91','1','--confirm'),'hard horizon cap');
+ assert.throws(()=>run('issue-lifecycle',lifeDir,'p',lifeKey,'1','30','0','--confirm'),'zero epoch refused');
+ run('issue-lifecycle',lifeDir,'p',lifeKey,'1','90','3','--confirm');
+ const lifeGrant=JSON.parse(await readFile(resolve(lifeDir,'operator-grant.json'),'utf8'));
+ assert.equal(lifeGrant.membershipEpoch,3);assert.equal(lifeGrant.revoked,false);assert.ok(lifeGrant.renewableUntilMs>lifeGrant.expiresAtMs);
+ run('revoke-lifecycle',tomb,resolve(lifeDir,'operator-grant.json'),'--confirm');
+ const tombstone=JSON.parse(await readFile(resolve(tomb,'operator-grant.json'),'utf8'));
+ assert.deepEqual(tombstone,{...lifeGrant,revoked:true});
+ assert.throws(()=>run('assemble-lifecycle',lifeRoster,'invalid',resolve(tomb,'operator-grant.json'),'--confirm'),'audience required');
+ run('assemble-lifecycle',lifeRoster,audience,resolve(tomb,'operator-grant.json'),'--confirm');
+ const lifeConfig=JSON.parse(await readFile(resolve(lifeRoster,'operator-bindings.json'),'utf8'));
+ assert.equal(lifeConfig.NATIVE_RELAY_LIFECYCLE,'1');assert.equal(lifeConfig.NATIVE_RELAY_LIFECYCLE_AUDIENCE,audience);
+ assert.deepEqual(JSON.parse(lifeConfig.NATIVE_RELAY_ROSTER),[tombstone]);
+ assert.equal(Object.keys(lifeConfig).filter(k=>k.startsWith('NATIVE_RELAY_ROSTER')).length,17);
+ console.log('PASS explicit offline grant issuance, secure file mode, no overwrite, bounded lifetime, duplicate rejection, 50 grant bulk roster, stale-shard clearing and lifecycle epoch/horizon/tombstone/audience');
 }finally{await rm(dir,{recursive:true,force:true});}

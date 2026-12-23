@@ -309,5 +309,126 @@ day/minute and rollback planner validated. Aggregate project harness admitted
 300 local calls across ten distinct grants, refused an unused eleventh and
 preserved other project capacity and cap across actual restart. Operator
 issuer test assembled and cleared stale shards for 50 grants. Legacy
-HTTP/WSS security harnesses (96/14 local requests) remain green. Closed-beta
-mode itself has never been publicly deployed.
+HTTP/WSS security harnesses (96/14 local requests) remain green. The
+subsequent bounded public integrated closed-beta trial is documented below.
+
+### Integrated public closed-beta trial
+
+The published integrated source combined the closed-beta Worker and explicit
+HTTP CONNECT client proxy support without overlapping changes. Actual fresh
+native V2 Linux nodes on two independent hosts used **different** scoped
+one-day credentials. Both established public WSS; 25-second idle reports
+showed mode=wss, zero drain requests and zero failures. SQL recipient rows
+proved exactly one directed Board delivery each way, followed by an offline
+send and recipient restart with the third message recovered exactly once.
+Aggregate sender outbox was 2/2 ACKed and 1/1 ACKed with no pending rows; that
+is aggregate evidence, not a claim of per-Board wire-ID correlation.
+The test lasted 85.6 seconds, both daemons stopped and synthetic credential
+files removed, exact temporary Worker DELETE 200 and settings GET 404,
+isolated OAuth logout. An own-token public health request returned 200;
+the separate wrong-node-token public request timed out twice through the
+cloud proxy, so no public 401 is claimed. Actual local workerd negative
+token/scope tests are verified separately. No public Worker remains and
+actual platform billing metrics were not measured.
+
+## Experimental grant lifecycle (server slice only)
+
+Do **not** deploy this new version as a public default. It is an opt-in
+extension to closed beta, `NATIVE_RELAY_LIFECYCLE=1`, requiring an explicit
+stable 64-lowercase-hex relay audience identifier. The operator approves
+each full key/project once with a monotonically increasing positive epoch,
+short initial access expiry, and finite hard `renewableUntilMs` (max 90
+days). No external project creation/signup or Cloudflare account credential
+is provided to clients. The current client does not yet automate renewal;
+the following server protocol is a reviewed local slice for later native
+client implementation:
+
+```sh
+node deploy/cloudflare-native-relay/issue-closed-beta.mjs issue-lifecycle \
+  <new-private-grant-dir> <project> <full-public-signing-key> \
+  <initial-access-days-1-to-30> <hard-renewable-days-1-to-90> <operator-epoch> --confirm
+node deploy/cloudflare-native-relay/issue-closed-beta.mjs assemble-lifecycle \
+  <new-private-roster-dir> <stable-relay-audience-64hex> <approved-grants>... --confirm
+node deploy/cloudflare-native-relay/issue-closed-beta.mjs revoke-lifecycle \
+  <new-tombstone-dir> <exact-operator-grant-json> --confirm
+```
+
+Retain revocation tombstone metadata in subsequent complete operator
+rosters; do not merely omit a row and later re-add stale approval. The
+durable SQLite membership row binds audience, alias, project, full key,
+bootstrap digest/grant, epoch, horizon, revoke marker, access credential
+digest/expiry and monotonic rotation serial. Same epoch cannot change
+audience, horizon or initial grant; revocation is permanent within that
+epoch, even if stale nonrevoked config returns. Explicit higher operator
+epoch and a distinct new credential/grant are required for re-admission;
+reusing revoked bootstrap/current/prior digest is refused. Downgrading
+this Worker to static closed-beta mode on a DO with lifecycle membership
+returns 503; never roll back to an older binary lacking that guard against
+the same durable namespace. Current implementation
+imports operator-controlled roster changes as requests/active sockets
+observe updated config; deployment/version adoption and socket lease
+bound the timing of tombstone application. No instantaneous global
+revocation guarantee. One alias remains one operator-approved project.
+
+Authenticated, typed POST `/v1/relay/renew-challenge` issues a one-time
+120-second challenge bound to epoch/current serial, with duplicate request
+returning current unexpired challenge without extending it. The node
+generates a fresh random 64-hex credential locally, computes the existing
+domain-separated SHA256 digest, and must persist the next credential as
+pending **before** POST `/v1/relay/renew-rotate`. The signed canonical JSON
+arrays (ASCII audience/alias/project/peer, exact epoch/serial/ts integers)
+are:
+
+```
+["peerpact-native-renew-challenge-v1",audience,node_id,project_id,peer,epoch,serial,ts_ms]
+["peerpact-native-renew-rotate-v1",audience,node_id,project_id,peer,epoch,serial,ts_ms,nonce,next_digest]
+```
+
+Request object fields: audience, node_id, project_id, peer, epoch, serial,
+ts_ms, pubkey_hex, sig_hex; rotate also requires nonce and next_digest.
+Unknown fields and wrong signature/scope are refused by shared Rust WASM
+proof verification. Node sends only next digest, never raw next secret;
+current or pending bearer is sent in standard Authorization header over
+verified TLS. Rotation CAS succeeds only for active membership and exact
+current epoch/serial/challenge/digest; new access expiry is min(now+24h,
+hard renewal horizon), a 60-second minimum interval bounds additional
+rotation churn. Current digest plus one prior digest are stored (not raw
+credential); exact winning signed request fingerprint and retry deadline
+support idempotent lost-response recovery for up to 120 seconds. Prior
+credential cannot read Board, register, open sockets, create a challenge
+or authorize a different rotation; current/pending may repeat the exact
+winning proof only during grace. Concurrent rotations have one winner.
+Revoke/epoch/horizon wins over all retries. Successful rotation invalidates
+old WSS attachment and reauthentication uses new digest generation.
+Credential expired for normal data may still renew until operator-approved
+hard horizon, preventing an offline node from needing daily manual work.
+
+**Important limitations**: dynamic digest authority resides in project
+DO; this prototype edge checks known alias and bounded bearer syntax
+before DO authorization, not a signed short-lived edge capability. Hostile
+traffic to known aliases could spend DO/Worker invocations. Before any
+public lifecycle trial, add an independently verified signed edge access
+grant or approved pre-Worker access gate and monitor actual Free usage.
+Current node auto-renewal, atomic protected pending credential recovery
+across Windows/Linux/macOS, machine-specific operator UX and retention
+policy are not implemented. No public exposure or production default until
+those gates. Direct/P2P, self-host, legacy HTTP/WSS and static closed beta
+remain independently available; no silent fallback.
+
+Local tests:
+```sh
+cargo test --locked -p peerpact-relay-core --features wasm
+node deploy/cloudflare-native-relay/test-grant-lifecycle-clock.mjs
+node deploy/cloudflare-native-relay/test-closed-beta-issuer.mjs
+PEERPACT_TEST_TOOLS=<isolated-tool-dir> node deploy/cloudflare-native-relay/security-grant-lifecycle-local.mjs
+```
+
+Actual local workerd SQLite lifecycle adversarial test verifies signed
+scope, one-time challenge, concurrent rotate single winner, lost-response
+retry across restart with old or pending credential, stale token denial,
+renewed socket push/ACK, operator tombstone revocation, stale epoch
+refusal, and expired-access renewal within finite horizon; final actual 30-request
+run also tested refusal of lifecycle-to-static config downgrade. Synthetic plaintext
+credentials were absent from inspected persisted SQLite fixture files. Deterministic
+SQLite clock tests cover exact expiry boundaries, minimum rotation
+interval, in-project digest conflicts, clock rollback, and epoch/audience/horizon CAS.

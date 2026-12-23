@@ -1,11 +1,12 @@
 // Native project-scoped relay. SQLite state is ciphertext only; no origin
 // fetch, no arbitrary route registration, no hosted model/provider.
 import wasm from './generated/peerpact_relay_core_bg.wasm';
-import {initSync,inspect_wire,advances,next_sequence,ack_sequence,render_wire,public_fingerprint,inspect_ws_ack} from './generated/peerpact_relay_core.js';
+import {initSync,inspect_wire,advances,next_sequence,ack_sequence,render_wire,public_fingerprint,inspect_ws_ack,inspect_renewal} from './generated/peerpact_relay_core.js';
 import {MAX_GRANT_MS,NODE_MINUTE,NODE_DAY,PROJECT_MINUTE,PROJECT_DAY,quotaNext} from './closed-beta-policy.mjs';
+import {GrantLifecycle,lifecycle,validLifecycleRow} from './grant-lifecycle.mjs';
 initSync({module:wasm});
-const methods=new Map([['/health','GET'],['/v1/relay/register','POST'],['/v1/relay/submit','POST'],['/v1/relay/drain','GET'],['/v1/relay/ack','POST'],['/v1/relay/ws','GET']]);
-const pathRE=/^\/n\/([0-9a-f]{64})(\/(?:health|v1\/relay\/(?:register|submit|drain|ack|ws)))$/;
+const methods=new Map([['/health','GET'],['/v1/relay/register','POST'],['/v1/relay/submit','POST'],['/v1/relay/drain','GET'],['/v1/relay/ack','POST'],['/v1/relay/ws','GET'],['/v1/relay/renew-challenge','POST'],['/v1/relay/renew-rotate','POST']]);
+const pathRE=/^\/n\/([0-9a-f]{64})(\/(?:health|v1\/relay\/(?:register|submit|drain|ack|ws|renew-challenge|renew-rotate)))$/;
 const hex=v=>typeof v==='string'&&/^[0-9a-f]{64}$/.test(v);
 const token=v=>typeof v==='string'&&/^[A-Za-z0-9_.:-]{1,128}$/.test(v);
 const exact=(v,k)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===k.length&&k.every(x=>Object.hasOwn(v,x));
@@ -17,7 +18,7 @@ const decimal=v=>v.replace(/^0+(?=\d)/,'');
 const MAX_FRAMES=64,MAX_MAILBOX_BYTES=512*1024,MAX_PROJECT_BYTES=8*1024*1024;
 const WS_LEASE_MS=15*60*1000;
 const closedBeta=env=>env.NATIVE_RELAY_CLOSED_BETA==='1';
-const live=(env,row)=>!!row&&(!closedBeta(env)||row.expiresAtMs>Date.now());
+const live=(env,row)=>!!row&&(!closedBeta(env)||(lifecycle(env)?!row.revoked&&row.renewableUntilMs>Date.now():row.expiresAtMs>Date.now()));
 const generationFor=(env,row,legacy)=>closedBeta(env)?row?row.grantId+':'+row.credentialHash:null:legacy;
 const toHex=b=>Array.from(new Uint8Array(b),n=>n.toString(16).padStart(2,'0')).join('');
 async function credentialDigest(raw){
@@ -44,14 +45,17 @@ function wsArgs(url){
 async function roster(env){
   const shards=[env.NATIVE_RELAY_ROSTER,...Array.from({length:16},(_,i)=>env['NATIVE_RELAY_ROSTER_'+(i+1)])].filter(v=>v!==undefined);
   if(!shards.length||shards.some(x=>typeof x!=='string'||new TextEncoder().encode(x).length>5000))return null;
-  const beta=closedBeta(env),key=JSON.stringify([beta,shards]);if(cache?.key===key)return cache.rows;
+  const beta=closedBeta(env),renew=lifecycle(env),audience=env.NATIVE_RELAY_LIFECYCLE_AUDIENCE;
+  if(renew&&(!beta||!hex(audience)))return null;
+  const key=JSON.stringify([beta,renew,audience,shards]);if(cache?.key===key)return cache.rows;
   let all=[];try{for(const shard of shards){const value=JSON.parse(shard);if(!Array.isArray(value))return null;all.push(...value);}}catch{return null;}
   if(!all.length||all.length>50)return null;
   const rows=new Map(),scopeFp=new Set(),credentials=new Set(),grants=new Set(),projects=new Set();
   for(const v of all){
-    if(!exact(v,beta?['nodeId','nodeKey','project','credentialHash','grantId','expiresAtMs']:['nodeId','nodeKey','project'])||!hex(v.nodeId)||!hex(v.nodeKey)||!token(v.project)||rows.has(v.nodeId))return null;
+    if(!exact(v,renew?['nodeId','nodeKey','project','credentialHash','grantId','expiresAtMs','membershipEpoch','renewableUntilMs','revoked']:beta?['nodeId','nodeKey','project','credentialHash','grantId','expiresAtMs']:['nodeId','nodeKey','project'])||!hex(v.nodeId)||!hex(v.nodeKey)||!token(v.project)||rows.has(v.nodeId))return null;
     if(beta){
       if(!hex(v.credentialHash)||typeof v.grantId!=='string'||!/^[0-9a-f]{32}$/.test(v.grantId)||!Number.isSafeInteger(v.expiresAtMs)||v.expiresAtMs<=0||v.expiresAtMs>Date.now()+MAX_GRANT_MS||credentials.has(v.credentialHash)||grants.has(v.grantId))return null;
+      if(renew&&!validLifecycleRow(v,Date.now()))return null;
       credentials.add(v.credentialHash);grants.add(v.grantId);projects.add(v.project);
       // Closed beta is deliberately limited to two operator-approved projects.
       if(projects.size>2)return null;
@@ -59,7 +63,7 @@ async function roster(env){
     const expected=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('peerpact-node-route-v1:'+v.nodeKey))),n=>n.toString(16).padStart(2,'0')).join('');
     const fp=public_fingerprint(v.nodeKey),p=v.project+':'+fp;
     if(!fp||expected!==v.nodeId||scopeFp.has(p))return null;
-    scopeFp.add(p);rows.set(v.nodeId,{...v,fp});
+    scopeFp.add(p);rows.set(v.nodeId,{...v,fp,...(renew?{lifecycleAudience:audience}:{})});
   }
   if(beta){const dayBudget=Math.floor(PROJECT_DAY/projects.size);for(const row of rows.values())row.dayBudget=dayBudget;}
   cache={key,rows};return rows;
@@ -85,6 +89,12 @@ async function limitedBody(request,limit=256*1024){
 export class ProjectRelay {
   constructor(ctx,env){this.ctx=ctx;this.env=env;
     const sql=ctx.storage.sql;
+    if(lifecycle(env))this.grants=new GrantLifecycle(ctx.storage);
+    else if([...sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='membership'")].length){
+      // A static-beta configuration rollback must not re-enable bootstrap
+      // credentials after a lifecycle rotation or durable revocation.
+      this.lifecycleDowngraded=[...sql.exec('SELECT alias FROM membership LIMIT 1')].length>0;
+    }
     sql.exec('CREATE TABLE IF NOT EXISTS meta (slot INTEGER PRIMARY KEY CHECK(slot=1), project TEXT NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS mailbox (peer TEXT PRIMARY KEY, pubkey TEXT NOT NULL, sender_wm TEXT NOT NULL, next_seq TEXT NOT NULL, acked TEXT NOT NULL, queued INTEGER NOT NULL, bytes INTEGER NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS quota (subject TEXT PRIMARY KEY, minute INTEGER NOT NULL, minute_calls INTEGER NOT NULL, day INTEGER NOT NULL, day_calls INTEGER NOT NULL)');
@@ -94,6 +104,20 @@ export class ProjectRelay {
   one(q,...params){return [...this.ctx.storage.sql.exec(q,...params)][0]??null;}
   run(q,...params){this.ctx.storage.sql.exec(q,...params);}
   mailbox(peer){return this.one('SELECT * FROM mailbox WHERE peer=?',peer);}
+  admitted(row){
+    if(!live(this.env,row))return false;
+    return !this.grants||this.grants.active(row,this.grants.sync(row));
+  }
+  grantGeneration(row,legacy){
+    return this.grants?this.grants.generation(row,this.grants.get(row.nodeId)):generationFor(this.env,row,legacy);
+  }
+  async credential(request,row,mode='regular'){
+    if(!this.grants)return await bearer(request,this.env,row)?'':null;
+    const raw=request.headers.get('authorization')??'';
+    if(!/^Bearer [0-9a-f]{64}$/.test(raw))return null;
+    const digest=await credentialDigest(raw.slice(7));
+    return this.grants.authorized(row,digest,mode)?digest:null;
+  }
   reserve(row){
     if(!closedBeta(this.env))return true;
     if(!live(this.env,row))return false;
@@ -132,9 +156,10 @@ export class ProjectRelay {
   }
   attachment(ws,policy){
     let a;try{a=ws.deserializeAttachment();}catch{return null;}
-    if(!wsEnabled(this.env)||!a||!policy.rows||a.expires<=Date.now())return null;
+    if(this.lifecycleDowngraded||!wsEnabled(this.env)||!a||!policy.rows||a.expires<=Date.now())return null;
     const row=policy.rows.get(a.alias),m=this.mailbox(a.peer),session=this.one('SELECT signed_at FROM ws_session WHERE peer=?',a.peer);
-    if(!live(this.env,row)||!generationFor(this.env,row,policy.generation)||a.generation!==generationFor(this.env,row,policy.generation)||row.project!==a.project||row.fp!==a.peer||row.nodeKey!==a.key||!m||m.pubkey!==a.key||!session||session.signed_at!==a.signedAt)return null;
+    if(this.grants&&row)this.grants.sync(row);
+    if(!this.admitted(row)||!this.grantGeneration(row,policy.generation)||a.generation!==this.grantGeneration(row,policy.generation)||row.project!==a.project||row.fp!==a.peer||row.nodeKey!==a.key||!m||m.pubkey!==a.key||!session||session.signed_at!==a.signedAt)return null;
     return a;
   }
   async sweep(policy){
@@ -159,17 +184,18 @@ export class ProjectRelay {
       }
     }catch{closeSocket(ws,1011);}
   }
-  async openWs(request,row,url){
+  async openWs(request,row,url,digest){
     if(!wsEnabled(this.env))return deny(503,'HTTP-only relay; use signed drain');
     if(request.headers.get('upgrade')?.toLowerCase()!=='websocket')return deny(400,'upgrade required');
-    if(!await bearer(request,this.env,row))return deny(401,'relay bearer required');
+    if(this.grants?!this.grants.authorized(row,digest):!await bearer(request,this.env,row))return deny(401,'relay bearer required');
     const args=wsArgs(url);
     if(!args||args.project_id!==row.project||args.peer!==row.fp||args.pubkey!==row.nodeKey)return deny(403,'scope refused');
     const proof=JSON.parse(inspect_wire('ws','',row.project,row.fp,args.pubkey,args.ts,args.sig,String(Date.now())));
     if(!proof.ok)return deny(proof.status,proof.error);
     if(proof.key!==row.nodeKey)return deny(403,'peer not admitted');
-    const policy=await this.policy(),generation=generationFor(this.env,row,policy.generation);if(!policy.rows||!generation)return deny(503,'relay unavailable');
+    const policy=await this.policy(),generation=this.grantGeneration(row,policy.generation);if(!policy.rows||!generation)return deny(503,'relay unavailable');
     const status=this.ctx.storage.transactionSync(()=>{
+      if(this.grants&&!this.grants.authorized(row,digest))return 403;
       const m=this.mailbox(row.fp),meta=this.one('SELECT project FROM meta WHERE slot=1');
       if(!m||m.pubkey!==row.nodeKey||meta?.project!==row.project)return 403;
       const old=this.one('SELECT signed_at FROM ws_session WHERE peer=?',row.fp);
@@ -182,7 +208,7 @@ export class ProjectRelay {
     // a fresh signed handshake. Attachments survive isolate eviction.
     const [client,server]=Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server,[row.nodeId]);
-    server.serializeAttachment({alias:row.nodeId,project:row.project,peer:row.fp,key:row.nodeKey,generation,signedAt:pad(proof.timestamp),expires:Math.min(Date.now()+WS_LEASE_MS,closedBeta(this.env)?row.expiresAtMs:Infinity),pushed:'0'});
+    server.serializeAttachment({alias:row.nodeId,project:row.project,peer:row.fp,key:row.nodeKey,generation,signedAt:pad(proof.timestamp),expires:Math.min(Date.now()+WS_LEASE_MS,this.grants?this.grants.get(row.nodeId).expires:closedBeta(this.env)?row.expiresAtMs:Infinity),pushed:'0'});
     await this.sweep(policy);
     await this.ctx.storage.sync();
     this.push(server,policy);
@@ -208,15 +234,30 @@ export class ProjectRelay {
   webSocketError(ws){closeSocket(ws,1011);}
   async fetch(request){
     try{
+      if(this.lifecycleDowngraded)return deny(503,'lifecycle downgrade refused');
       const rows=await roster(this.env),alias=request.headers.get('x-peerpact-native-alias'),row=rows?.get(alias);
-      if(!live(this.env,row))return deny(closedBeta(this.env)?401:404,'not admitted');
+      if(this.grants&&row)this.grants.sync(row);
+      if(!this.admitted(row))return deny(closedBeta(this.env)?401:404,'not admitted');
       const project=row.project,url=new URL(request.url),path=url.pathname;
       if(methods.get(path)!==request.method)return deny(405,'method');
       if(path==='/health'&&!closedBeta(this.env))return json(200,{status:'ok',role:'relay'});
-      if(!await bearer(request,this.env,row))return deny(401,'relay bearer required');
+      const renewalAction=path==='/v1/relay/renew-challenge'?'challenge':path==='/v1/relay/renew-rotate'?'rotate':null;
+      if(renewalAction&&!this.grants)return deny(404,'not found');
+      const digest=await this.credential(request,row,renewalAction??'regular');
+      if(digest===null)return deny(401,'relay bearer required');
       if(!this.reserve(row))return deny(429,'relay quota');
+      if(renewalAction){
+        if(url.search)return deny(400,'invalid renewal query');
+        const body=await limitedBody(request,4096),audience=this.env.NATIVE_RELAY_LIFECYCLE_AUDIENCE;
+        const proof=JSON.parse(inspect_renewal(renewalAction,body,audience,row.nodeId,row.project,row.fp,row.nodeKey,String(Date.now())));
+        if(!proof.ok)return deny(proof.status,proof.error);
+        const result=renewalAction==='challenge'?this.grants.challenge(row,digest,proof):this.grants.rotate(row,digest,proof);
+        if(result.status!==200)return deny(result.status,'renewal refused');
+        if(renewalAction==='rotate'&&!result.retry){await this.ctx.storage.sync();await this.sweep(await this.policy());}
+        return json(200,{ok:true,audience,...result});
+      }
       if(path==='/health')return json(200,{status:'ok',role:'relay'});
-      if(path==='/v1/relay/ws')return await this.openWs(request,row,url);
+      if(path==='/v1/relay/ws')return await this.openWs(request,row,url,digest);
       let body='',peer='';
       const action=path.split('/').at(-1);
       if(request.method==='POST'){if(url.search)return deny(400,'query');body=await limitedBody(request);}
@@ -226,10 +267,11 @@ export class ProjectRelay {
       }
       const proof=JSON.parse(inspect_wire(action,body,project,peer,request.headers.get('x-peerpact-pubkey')??'',request.headers.get('x-peerpact-ts')??'',request.headers.get('x-peerpact-sig')??'',String(Date.now())));
       if(!proof.ok)return deny(proof.status,proof.error);
-      const allowed=(fp,key)=>[...rows.values()].some(v=>live(this.env,v)&&v.project===project&&v.fp===fp&&(key===undefined||v.nodeKey===key));
+      const allowed=(fp,key)=>[...rows.values()].some(v=>this.admitted(v)&&v.project===project&&v.fp===fp&&(key===undefined||v.nodeKey===key));
       if(closedBeta(this.env)&&(proof.peer!==row.fp||proof.key!==row.nodeKey))return deny(403,'sender grant mismatch');
       if(!allowed(proof.peer,proof.key)||action==='submit'&&!allowed(proof.to))return deny(403,'peer not admitted');
       const result=this.ctx.storage.transactionSync(()=>{
+        if(this.grants&&!this.grants.authorized(row,digest))return deny(401,'relay bearer required');
         const meta=this.one('SELECT project FROM meta WHERE slot=1');
         if(meta&&meta.project!==project)return deny(403,'scope conflict');
         if(!meta)this.run('INSERT INTO meta(slot,project) VALUES(1,?)',project);
@@ -265,7 +307,7 @@ export class ProjectRelay {
       if(wsEnabled(this.env)&&action==='submit'&&result.status===200){
         await this.ctx.storage.sync();
         const policy=await this.policy();
-        const target=[...policy.rows?.values()??[]].find(v=>live(this.env,v)&&v.project===project&&v.fp===proof.to);
+        const target=[...policy.rows?.values()??[]].find(v=>this.admitted(v)&&v.project===project&&v.fp===proof.to);
         if(target)for(const ws of this.ctx.getWebSockets(target.nodeId))this.push(ws,policy);
         await this.sweep(policy);
       }
@@ -279,7 +321,11 @@ export default {async fetch(request,env){
   const rows=await roster(env);if(!rows)return deny(503,'relay unavailable');
   const row=rows.get(m[1]),path=m[2];
   if(closedBeta(env)){
-    if(!live(env,row)||!await bearer(request,env,row))return deny(401,'relay authorization required');
+    if(lifecycle(env)){
+      // Versioned local prototype: dynamic credential digest is DO-owned.
+      // Edge checks known alias and bounded syntax, DO verifies capability.
+      if(!row||!/^Bearer [0-9a-f]{64}$/.test(request.headers.get('authorization')??''))return deny(401,'relay authorization required');
+    }else if(!live(env,row)||!await bearer(request,env,row))return deny(401,'relay authorization required');
   }else{
     if(!row)return deny(404,'not admitted');
     if(path!=='/health'&&!await bearer(request,env,row))return deny(401,'relay bearer required');

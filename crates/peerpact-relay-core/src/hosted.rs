@@ -262,3 +262,162 @@ pub fn public_fingerprint(public_key: &str) -> String {
     }
     fingerprint_from_pubkey(&key)
 }
+
+/// Hosted lifecycle proofs are deliberately separate from legacy relay wire.
+/// A node signs only a fixed typed, domain-separated challenge/rotation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Renewal {
+    audience: String,
+    node_id: String,
+    project_id: String,
+    peer: String,
+    epoch: u32,
+    serial: u32,
+    ts_ms: u64,
+    pubkey_hex: String,
+    sig_hex: String,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    next_digest: Option<String>,
+}
+fn lower_hex64(v: &str) -> bool {
+    v.len() == 64
+        && v.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn renewal_check(
+    action: &str,
+    body: &str,
+    audience: &str,
+    node_id: &str,
+    project: &str,
+    peer: &str,
+    key: &str,
+    now: u64,
+) -> Value {
+    if body.len() > 4096 || !lower_hex64(audience) || !lower_hex64(node_id) || !ident(project) {
+        return error(400, "invalid renewal scope");
+    }
+    let Ok(v) = serde_json::from_str::<Renewal>(body) else {
+        return error(400, "invalid renewal request");
+    };
+    if v.audience != audience
+        || v.node_id != node_id
+        || v.project_id != project
+        || v.peer != peer
+        || v.pubkey_hex != key
+        || v.epoch == 0
+    {
+        return error(403, "renewal scope refused");
+    }
+    let message = match action {
+        "challenge" if v.nonce.is_none() && v.next_digest.is_none() => json!([
+            "peerpact-native-renew-challenge-v1",
+            audience,
+            node_id,
+            project,
+            peer,
+            v.epoch,
+            v.serial,
+            v.ts_ms
+        ]),
+        "rotate" => {
+            let (Some(nonce), Some(digest)) = (&v.nonce, &v.next_digest) else {
+                return error(400, "missing rotation commitment");
+            };
+            if !lower_hex64(nonce) || !lower_hex64(digest) {
+                return error(400, "invalid rotation commitment");
+            }
+            json!([
+                "peerpact-native-renew-rotate-v1",
+                audience,
+                node_id,
+                project,
+                peer,
+                v.epoch,
+                v.serial,
+                v.ts_ms,
+                nonce,
+                digest
+            ])
+        }
+        _ => return error(400, "invalid renewal action"),
+    };
+    match verify_peer_signature(key, v.ts_ms, &v.sig_hex, peer, &message.to_string(), now) {
+        Ok(_) => {
+            json!({"ok":true,"epoch":v.epoch,"serial":v.serial,"nonce":v.nonce,"next_digest":v.next_digest,"request_id":ciphertext_hash(message.to_string().as_bytes())})
+        }
+        Err(e) => error(403, e),
+    }
+}
+#[wasm_bindgen]
+pub fn inspect_renewal(
+    action: &str,
+    body: &str,
+    audience: &str,
+    node_id: &str,
+    project: &str,
+    peer: &str,
+    key: &str,
+    now: &str,
+) -> String {
+    match now.parse::<u64>() {
+        Ok(now) => renewal_check(action, body, audience, node_id, project, peer, key, now),
+        Err(_) => error(400, "invalid clock"),
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    #[test]
+    fn renewal_commitment_is_full_scope_and_signed() {
+        let sk = SigningKey::from_bytes(&[8; 32]);
+        let key = hex::encode(sk.verifying_key().to_bytes());
+        let peer = fingerprint_from_pubkey(&sk.verifying_key().to_bytes());
+        let audience = "a".repeat(64);
+        let node = "b".repeat(64);
+        let nonce = "c".repeat(64);
+        let digest = "d".repeat(64);
+        let ts = 1_800_000_000_000_u64;
+        let m = json!([
+            "peerpact-native-renew-rotate-v1",
+            audience,
+            node,
+            "p",
+            peer,
+            1,
+            0,
+            ts,
+            nonce,
+            digest
+        ])
+        .to_string();
+        let mut body = json!({"audience":audience,"node_id":node,"project_id":"p","peer":peer,"epoch":1,"serial":0,"ts_ms":ts,"pubkey_hex":key,"sig_hex":hex::encode(sk.sign(m.as_bytes()).to_bytes()),"nonce":nonce,"next_digest":digest});
+        let inspect = |v: &Value| {
+            renewal_check(
+                "rotate",
+                &v.to_string(),
+                &audience,
+                &node,
+                "p",
+                &peer,
+                &key,
+                ts,
+            )
+        };
+        assert_eq!(inspect(&body)["ok"], true);
+        body["serial"] = json!(1);
+        assert_eq!(inspect(&body)["ok"], false);
+        body["serial"] = json!(0);
+        body["next_digest"] = json!("e".repeat(64));
+        assert_eq!(inspect(&body)["ok"], false);
+        body["next_digest"] = json!(digest);
+        body["extra"] = json!(true);
+        assert_eq!(inspect(&body)["ok"], false);
+    }
+}
