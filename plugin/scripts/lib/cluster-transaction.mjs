@@ -879,6 +879,7 @@ export async function executeClusterTransaction(options = {}) {
         allowDowngrade: options.allowDowngrade ?? priorState.allowDowngrade,
       });
       if (!transition.ok) throw coded(transition.code, `Release transition rejected: ${transition.code}`);
+      if (options.requireNewerRelease && transition.kind === 'same') throw coded('external_release_replay', 'External release is already installed');
     }
     journal = {
       schemaVersion: 1,

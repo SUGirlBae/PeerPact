@@ -2993,7 +2993,7 @@
     if ($('ver-checked-at')) {
       $('ver-checked-at').textContent = info.checked_at_ms ? new Date(Number(info.checked_at_ms)).toLocaleString() : 'just now';
     }
-    const sourceText = String(info.source || (info.offline ? 'offline' : 'local'));
+    const sourceText = info.update_scope === 'plugin' ? tr('External (plugin only)', 'Nguồn ngoài (chỉ plugin)') : String(info.source || (info.offline ? 'offline' : 'local'));
     if ($('ver-source')) $('ver-source').textContent = sourceText;
 
     const pill = $('ver-status-pill');

@@ -87,6 +87,28 @@ function parseEnvelope(sigText) {
   return { envelope, signature };
 }
 
+// Independent authority: explicitly pinned public key, canonical signed fields.
+export function verifyExternalCatalog(raw, { repo, publicKeyPem, manifestUrl } = {}) {
+  const keys = raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.keys(raw).sort() : [];
+  if (JSON.stringify(keys) !== JSON.stringify(['commit', 'expiresAtMs', 'manifestUrl', 'repo', 'schemaVersion', 'sha256sumsSha256', 'signature', 'tag'])
+    || raw.schemaVersion !== 1 || raw.manifestUrl !== manifestUrl || !Number.isSafeInteger(raw.expiresAtMs)
+    || raw.expiresAtMs <= Date.now() || raw.expiresAtMs > Date.now() + 30 * 86400000 || raw.repo !== repo || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo || '')
+    || typeof raw.tag !== 'string' || !/^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$/.test(raw.tag)
+    || !/^[a-f0-9]{40}$/.test(raw.commit) || !/^[a-f0-9]{64}$/.test(raw.sha256sumsSha256)
+    || typeof raw.signature !== 'string' || typeof publicKeyPem !== 'string' || !publicKeyPem.trim()) {
+    throw coded('invalid_external_catalog', 'Invalid external catalog schema or authority');
+  }
+  const signature = Buffer.from(raw.signature, 'base64');
+  if (signature.length !== 64 || signature.toString('base64') !== raw.signature) {
+    throw coded('invalid_external_catalog', 'External catalog signature is not canonical Ed25519');
+  }
+  const canonical = `peerpact-external-release-v1\nrepo=${raw.repo}\ntag=${raw.tag}\ncommit=${raw.commit}\nmanifestUrl=${raw.manifestUrl}\nexpiresAtMs=${raw.expiresAtMs}\nsha256sums=${raw.sha256sumsSha256}\n`;
+  if (!verify(null, Buffer.from(canonical, 'utf8'), releasePublicKey({publicKeyPem, env: {}}), signature)) {
+    throw coded('external_catalog_signature_invalid', 'External catalog signature is invalid');
+  }
+  return { ...raw, catalogDigest: digest(Buffer.from(canonical, 'utf8')) };
+}
+
 export function verifyReleaseTrust(options = {}) {
   const assetName = options.assetName;
   if (typeof assetName !== 'string' || !RELEASE_ASSET_NAME_PATTERN.test(assetName)) {

@@ -33,7 +33,10 @@ import {
 import {
   MAX_ARCHIVE_ENTRIES,
   applyRemotePluginUpdate,
+  checkExternalPluginRelease,
   resolveRemotePluginSource,
+  resolveDefaultInstallPaths,
+  resolveExternalPluginPaths,
 } from './updater.mjs';
 import { createNodeClient } from '../sidecars/peer_ui/lib/node_client.mjs';
 import { createPeerUiHandler } from '../sidecars/peer_ui/lib/handler.mjs';
@@ -1891,4 +1894,96 @@ test('resolveDefaultInstallPaths matches public installer layout and handler hon
     path.join(path.resolve(binDir), process.platform === 'win32' ? 'peerpact-node.exe' : 'peerpact-node'),
     path.join(path.resolve(binDir), process.platform === 'win32' ? 'peerpact-relay.exe' : 'peerpact-relay'),
   ]);
+});
+
+test('external authority verifies signed catalog and plugin without any GitHub requests, rejects replay, tamper and redirects', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-external-authority-'));
+  t.after(() => fs.rmSync(tmp,{recursive:true,force:true}));
+  const {pluginDir} = writeOldCluster(tmp);
+  const stateDir=path.join(tmp,'state');
+  const releaseStateFile=path.join(stateDir,'release-state.json');
+  const keyFile=path.join(tmp,'public.pem');
+  fs.writeFileSync(keyFile,PUBLIC_KEY_PEM);
+  saveReleaseState(releaseStateFile,{...loadReleaseState(releaseStateFile),channel:'stable',installedVersion:'1.0.0',installedTag:'v1.0.0',installedCommit:OTHER_COMMIT});
+  const tag='v1.2.3', repo='independent/PeerPact';
+  const asset=pluginTar();
+  const {sumsText,sigText}=signedAsset(asset,'peerpact-plugin.tar.gz',{repo,tag});
+  const sha256sumsSha256=sha256(Buffer.from(sumsText));
+  const manifestUrl='https://releases.example.test/stable/manifest.json',expiresAtMs=Date.now()+3600000;
+  const canonical=`peerpact-external-release-v1\nrepo=${repo}\ntag=${tag}\ncommit=${FULL_COMMIT}\nmanifestUrl=${manifestUrl}\nexpiresAtMs=${expiresAtMs}\nsha256sums=${sha256sumsSha256}\n`;
+  const catalog={schemaVersion:1,repo,tag,commit:FULL_COMMIT,manifestUrl,expiresAtMs,sha256sumsSha256,signature:sign(null,Buffer.from(canonical),privateKey).toString('base64')};
+  const env={HOME:path.join(tmp,'home'),USERPROFILE:path.join(tmp,'home'),PEERPACT_UPDATE_SOURCE:'external',
+    PEERPACT_EXTERNAL_UPDATE_MANIFEST_URL:'https://releases.example.test/stable/manifest.json',
+    PEERPACT_EXTERNAL_RELEASE_ID:repo,PEERPACT_EXTERNAL_RELEASE_PUBKEY_FILE:keyFile};
+  const defaultPaths=resolveDefaultInstallPaths(env);
+  const independentPaths=resolveExternalPluginPaths({env});
+  assert.notEqual(defaultPaths.releaseStateFile,independentPaths.releaseStateFile);
+  assert.notEqual(defaultPaths.stateDir,independentPaths.stateDir);
+  saveReleaseState(defaultPaths.releaseStateFile,{...loadReleaseState(defaultPaths.releaseStateFile),installedVersion:'1.0.0',installedTag:'v1.0.0',installedCommit:OTHER_COMMIT});
+  let activeCatalog=catalog, assetBody=asset, redirect=false;
+  const calls=[];
+  const fetchImpl=async (url,init)=>{
+    calls.push(url); assert.equal(init.redirect,'error'); assert.equal(new URL(url).origin,'https://releases.example.test');
+    if(url.endsWith('/manifest.json')) return {...response(200,activeCatalog),redirected:redirect,url};
+    if(url.endsWith('/SHA256SUMS')) return response(200,sumsText);
+    if(url.endsWith('/SHA256SUMS.sig')) return response(200,sigText);
+    if(url.endsWith('/peerpact-plugin.tar.gz')) return response(200,assetBody);
+    throw new Error('unexpected request');
+  };
+  const opts={env,stateDir,releaseStateFile,fetchImpl,targetDir:pluginDir,verifyHealth:()=>({ok:true})};
+  const baseline=await checkExternalPluginRelease({env,fetchImpl});
+  assert.equal(baseline.currentVersion,'1.0.0');
+  const report=await checkExternalPluginRelease(opts);
+  assert.equal(report.hasUpdate,true);
+  assert.equal(calls.length,2);
+  await assert.rejects(resolveRemotePluginSource(opts),expectCode('external_catalog_changed'));
+  assert.equal(calls.length,3);
+  activeCatalog={...catalog,commit:OTHER_COMMIT};
+  await assert.rejects(checkExternalPluginRelease(opts),expectCode('external_catalog_signature_invalid'));
+  activeCatalog={...catalog,expiresAtMs:Date.now()-1};
+  await assert.rejects(checkExternalPluginRelease(opts),expectCode('invalid_external_catalog'));
+  activeCatalog={...catalog,manifestUrl:'https://attacker.test/manifest.json'};
+  await assert.rejects(checkExternalPluginRelease(opts),expectCode('invalid_external_catalog'));
+  activeCatalog={...catalog,asset_url:'https://attacker.test/payload'};
+  await assert.rejects(checkExternalPluginRelease(opts),expectCode('invalid_external_catalog'));
+  activeCatalog=catalog;redirect=true;
+  await assert.rejects(checkExternalPluginRelease(opts),expectCode('external_fetch_failed'));redirect=false;
+  assetBody=Buffer.from('modified');
+  await assert.rejects(resolveRemotePluginSource({...opts,expectedCatalogDigest:report.catalog.catalogDigest}),expectCode('asset_sha256_mismatch'));
+  assetBody=asset;
+  const staged=await resolveRemotePluginSource({...opts,expectedCatalogDigest:report.catalog.catalogDigest});
+  assert.equal(staged.sourceKind,'external');assert.equal(staged.release.commit,FULL_COMMIT);staged.cleanup();
+  const previousFile = fs.readFileSync(path.join(pluginDir,'scripts','runtime.mjs'));
+  await assert.rejects(applyRemotePluginUpdate({...opts,expectedCatalogDigest:report.catalog.catalogDigest,verifyHealth:()=>({ok:false,message:'test failed health'})}));
+  assert.deepEqual(fs.readFileSync(path.join(pluginDir,'scripts','runtime.mjs')),previousFile);
+  assert.equal(loadReleaseState(releaseStateFile).installedVersion,'1.0.0');
+  const result=await applyRemotePluginUpdate({...opts,expectedCatalogDigest:report.catalog.catalogDigest});
+  assert.equal(result.status,'ready');
+  assert.equal(loadReleaseState(releaseStateFile).installedVersion,'1.2.3');
+  assert.equal(loadReleaseState(defaultPaths.releaseStateFile).installedVersion,'1.0.0');
+  assert.equal((await checkExternalPluginRelease(opts)).hasUpdate,false);
+  await assert.rejects(resolveRemotePluginSource({...opts,expectedCatalogDigest:report.catalog.catalogDigest}),expectCode('external_release_replay'));
+  const olderTag='v1.1.0';
+  const oldCanonical=canonical.replace(`tag=${tag}\n`,`tag=${olderTag}\n`);
+  activeCatalog={...catalog,tag:olderTag,signature:sign(null,Buffer.from(oldCanonical),privateKey).toString('base64')};
+  await assert.rejects(checkExternalPluginRelease(opts),expectCode('downgrade_blocked'));
+  assert.equal(calls.some(u=>u.includes('github')),false);
+});
+
+test('external sidecar Check is manual, Apply is guarded by the checked digest, no GitHub fallback', async()=>{
+  let checks=0, applies=0;
+  const env={PEERPACT_UPDATE_SOURCE:'external'};
+  const handler=createPeerUiHandler({env,nodeClient:{hasValidToken:()=>true,getVersion:()=>{throw new Error('GitHub lookup not allowed')}},
+    checkExternalPluginRelease:async()=>{checks++;return {catalog:{tag:'v1.2.3',catalogDigest:'signed-id'},currentVersion:'1.0.0',hasUpdate:true}},
+    applyRemotePluginUpdate:async opts=>{applies++;assert.equal(opts.expectedCatalogDigest,'signed-id');return {status:'ready',sourceKind:'external',version:'v1.2.3',update:{}}},
+  });
+  const get=await handler.dispatch({url:'/api/version'});
+  assert.equal(get.body.data.has_update,false);assert.equal(checks,0);
+  const refused=await handler.dispatch({method:'POST',url:'/api/actions/update-apply',body:'{}'});
+  assert.equal(refused.status,409);assert.equal(applies,0);
+  const check=await handler.dispatch({method:'POST',url:'/api/actions/version-check',body:'{}'});
+  assert.equal(check.body.data.has_update,true);assert.equal(checks,1);
+  const applied=await handler.dispatch({method:'POST',url:'/api/actions/update-apply',body:'{}'});
+  assert.equal(applied.status,200);assert.equal(applies,1);
+  assert.equal((await handler.dispatch({url:'/api/version'})).body.data.has_update,false);
 });
