@@ -447,6 +447,39 @@ enum AuthCommand {
         #[arg(long)]
         accept_pair: bool,
     },
+    /// Sign a bounded, recipient-specific discovery roster of already-pinned members.
+    RosterExport {
+        /// Exact shared project.
+        #[arg(long)]
+        project_id: String,
+        /// Already-pinned recipient fingerprint.
+        #[arg(long)]
+        recipient: String,
+        /// File with signed card array, or - for stdin.
+        #[arg(long = "in")]
+        in_path: PathBuf,
+    },
+    /// Cache a verified owner-sponsored roster without pinning any members.
+    RosterImport {
+        /// Exact shared project.
+        #[arg(long)]
+        project_id: String,
+        /// Explicit already-pinned owner sponsor fingerprint.
+        #[arg(long)]
+        sponsor: String,
+        /// Signed roster file or - for stdin.
+        #[arg(long = "in")]
+        in_path: PathBuf,
+    },
+    /// Revalidate and list untrusted discovery cards from a chosen owner sponsor.
+    RosterList {
+        /// Exact shared project.
+        #[arg(long)]
+        project_id: String,
+        /// Already-pinned owner sponsor fingerprint.
+        #[arg(long)]
+        sponsor: String,
+    },
 }
 
 fn stdin_text(max_bytes: u64) -> Result<String, Box<dyn std::error::Error>> {
@@ -492,6 +525,40 @@ impl AuthCommand {
                     "relay_url": relay_url, "include_pair_code": include_pair_code,
                     "ttl_secs": ttl_secs,
                 }),
+            ),
+
+            Self::RosterExport {
+                project_id,
+                recipient,
+                in_path,
+            } => {
+                let mut args = json!({"format":"json", "project_id": project_id, "roster_recipient":recipient});
+                if in_path == Path::new("-") {
+                    args["roster_cards_content"] = json!(stdin_text(128 * 1024)?);
+                } else {
+                    args["roster_cards_path"] = json!(path(in_path)?);
+                }
+                ("peerpact_auth_export", args)
+            }
+            Self::RosterImport {
+                project_id,
+                sponsor,
+                in_path,
+            } => {
+                let mut args = json!({"project_id": project_id, "roster_sponsor":sponsor});
+                if in_path == Path::new("-") {
+                    args["content"] = json!(stdin_text(128 * 1024)?);
+                } else {
+                    args["path"] = json!(path(in_path)?);
+                }
+                ("peerpact_auth_import", args)
+            }
+            Self::RosterList {
+                project_id,
+                sponsor,
+            } => (
+                "peerpact_auth_import",
+                json!({"project_id":project_id,"roster_sponsor":sponsor,"roster_list":true}),
             ),
             Self::Import {
                 in_path,

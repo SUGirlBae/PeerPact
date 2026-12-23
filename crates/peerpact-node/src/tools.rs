@@ -8062,6 +8062,39 @@ impl Node {
     }
 
     async fn auth_export_tool(&self, args: &Value) -> Value {
+        if let Some(recipient) = str_arg(args, "roster_recipient") {
+            let Some(project) = str_arg(args, "project_id") else {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "roster export requires project_id",
+                );
+            };
+            let raw = match (
+                str_arg(args, "roster_cards_content"),
+                str_arg(args, "roster_cards_path"),
+            ) {
+                (Some(content), None) => content.to_owned(),
+                (None, Some(path)) => match self.resolve_auth_path(path) {
+                    Ok(path) => match manual_auth::read_card_file(&path) {
+                        Ok(text) => text,
+                        Err(err) => {
+                            return mcp::err(err.code(), "cannot read bounded roster cards")
+                        }
+                    },
+                    Err(code) => return mcp::err(code, "invalid roster cards path"),
+                },
+                _ => {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        "provide roster_cards_content or roster_cards_path, not both",
+                    )
+                }
+            };
+            return match crate::roster::export_roster(self, project, recipient, &raw).await {
+                Ok(roster) => mcp::ok(serde_json::to_value(roster).unwrap_or(Value::Null)),
+                Err(code) => mcp::err(code, "roster export refused"),
+            };
+        }
         let format_raw = str_arg(args, "format").unwrap_or_default();
         let format = match AuthFormat::parse(format_raw) {
             Ok(fmt) => fmt,
@@ -8092,6 +8125,59 @@ impl Node {
     }
 
     async fn auth_import_tool(&self, args: &Value) -> Value {
+        let roster_list = bool_arg(args, "roster_list").unwrap_or(false);
+        if roster_list || str_arg(args, "roster_sponsor").is_some() {
+            let (Some(project), Some(sponsor)) =
+                (str_arg(args, "project_id"), str_arg(args, "roster_sponsor"))
+            else {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "roster discovery requires project_id and roster_sponsor",
+                );
+            };
+            if bool_arg(args, "accept_pair").unwrap_or(false)
+                || str_arg(args, "role").is_some()
+                || args.get("cards").is_some_and(|v| !v.is_null())
+            {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "roster discovery never accepts pin/role/pairing parameters",
+                );
+            }
+            let result = if roster_list {
+                if str_arg(args, "content").is_some() || str_arg(args, "path").is_some() {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        "roster listing does not accept content",
+                    );
+                }
+                crate::roster::list_roster(self, project, sponsor).await
+            } else {
+                let raw = match (str_arg(args, "content"), str_arg(args, "path")) {
+                    (Some(content), None) => content.to_owned(),
+                    (None, Some(path)) => match self.resolve_auth_path(path) {
+                        Ok(path) => match manual_auth::read_card_file(&path) {
+                            Ok(text) => text,
+                            Err(err) => {
+                                return mcp::err(err.code(), "cannot read bounded signed roster")
+                            }
+                        },
+                        Err(code) => return mcp::err(code, "invalid roster path"),
+                    },
+                    _ => {
+                        return mcp::err(
+                            ErrorCode::ConsentRequired,
+                            "provide roster content or path, not both",
+                        )
+                    }
+                };
+                crate::roster::import_roster(self, project, sponsor, &raw).await
+            };
+            return match result {
+                Ok(view) => mcp::ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+                Err(code) => mcp::err(code, "sponsored roster discovery refused"),
+            };
+        }
         let accept_pair = bool_arg(args, "accept_pair").unwrap_or(false);
         if accept_pair {
             if let Err(code) = self.kill_switch.guard() {

@@ -1182,9 +1182,25 @@ pub const TOOLS: [ToolSpec; 51] = [
     ToolSpec {
         name: "peerpact_auth_export",
         group: ToolGroup::Auth,
-        summary: "Export a signed manual peer auth card in md, txt, or json",
+        summary: "Export a signed manual peer auth card or recipient-bound discovery roster",
         required: &["format"],
         optional: &[
+            ToolArgSpec {
+                name: "roster_recipient",
+                json_type: "string",
+                description: "Already-pinned project peer to receive a signed discovery roster",
+            },
+            ToolArgSpec {
+                name: "roster_cards_content",
+                json_type: "string",
+                description: "Signed JSON card array of currently pinned members for roster export",
+            },
+            ToolArgSpec {
+                name: "roster_cards_path",
+                json_type: "string",
+                description: "Bounded file containing signed project membership cards for roster export",
+            },
+
             ToolArgSpec {
                 name: "project_id",
                 json_type: "string",
@@ -1230,9 +1246,20 @@ pub const TOOLS: [ToolSpec; 51] = [
     ToolSpec {
         name: "peerpact_auth_import",
         group: ToolGroup::Auth,
-        summary: "Verify and import one manual auth card or a bounded JSON array",
+        summary: "Verify/import auth cards, or discover from an explicit owner-sponsored roster without pinning",
         required: &[],
         optional: &[
+            ToolArgSpec {
+                name: "roster_sponsor",
+                json_type: "string",
+                description: "Explicit locally pinned project owner sponsor; roster import is discovery only",
+            },
+            ToolArgSpec {
+                name: "roster_list",
+                json_type: "boolean",
+                description: "Revalidate and list cached roster from the selected sponsor without granting trust",
+            },
+
             ToolArgSpec {
                 name: "content",
                 json_type: "string",

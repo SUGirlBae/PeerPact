@@ -1840,6 +1840,31 @@ async fn load_persisted_session_raw(node: &Node, peer_fp: &str) -> Option<Stored
     serde_json::from_str(&raw).ok()
 }
 
+/// Return only public membership metadata from the durable session record.
+pub(crate) async fn persisted_roster_membership(
+    node: &Node,
+    fp: &str,
+) -> Result<Option<(PublicIdentity, String, String)>, ErrorCode> {
+    let Some(raw) = node
+        .store
+        .get_local(&format!("session.{fp}"))
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?
+    else {
+        return Ok(None);
+    };
+    let stored: StoredPeerSession =
+        serde_json::from_str(&raw).map_err(|_| ErrorCode::HashMismatch)?;
+    if stored.revoked {
+        return Err(ErrorCode::PeerRevoked);
+    }
+    if stored.snapshot.is_none() {
+        return Err(ErrorCode::NotPaired);
+    }
+    let identity = stored.identity.ok_or(ErrorCode::NotPaired)?;
+    Ok(Some((identity, stored.role, stored.project_id)))
+}
+
 pub(crate) const MAX_EXPORT_SALTS: usize = 32;
 
 fn is_false(v: &bool) -> bool {
@@ -2796,7 +2821,7 @@ fn unescape_kv(value: &str) -> Result<String, AuthError> {
     Ok(out)
 }
 
-fn read_card_file(path: &Path) -> Result<String, AuthError> {
+pub(crate) fn read_card_file(path: &Path) -> Result<String, AuthError> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|err| AuthError::Io(format!("{}: {err}", path.display())))?;
     if meta.file_type().is_symlink() {
