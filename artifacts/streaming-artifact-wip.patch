@@ -1,0 +1,1270 @@
+diff --git a/crates/peerpact-node/src/artifact_transfer.rs b/crates/peerpact-node/src/artifact_transfer.rs
+new file mode 100644
+index 0000000..ff90ee6
+--- /dev/null
++++ b/crates/peerpact-node/src/artifact_transfer.rs
+@@ -0,0 +1,749 @@
++//! Opt-in, bounded artifact pull over the existing sealed Chunk transport.
++//! No inbound frame can select a local file or materialize a workspace path.
++use crate::{
++    egress_guard::{inspect_and_redact, EgressMode},
++    mcp,
++    peer::{frame::PeerFrame, sync::InboundOutcome},
++    tools::Node,
++};
++use peerpact_crypto::PublicIdentity;
++use peerpact_proto::ErrorCode;
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++use std::{
++    fs::{self, File, OpenOptions},
++    io::{Read, Seek, SeekFrom, Write},
++    path::{Path, PathBuf},
++};
++const CHUNK: usize = 64 * 1024;
++const MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
++const MAX_RECORDS: usize = 16;
++const MAX_ACTIVE: usize = 2;
++const LIFE_MS: i64 = 24 * 60 * 60 * 1000;
++type Result<T> = std::result::Result<T, ErrorCode>;
++fn io<T>(r: std::io::Result<T>) -> Result<T> {
++    r.map_err(|_| ErrorCode::HashMismatch)
++}
++fn valid_hex(s: &str, n: usize) -> bool {
++    s.len() == n
++        && s.bytes()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++fn now() -> i64 {
++    peerpact_store::now_ms()
++}
++/// Metadata for a locally offered immutable artifact.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Offer {
++    /// Unique transfer id.
++    pub id: String,
++    /// Whole artifact BLAKE3 digest.
++    pub hash: String,
++    /// Artifact byte length.
++    pub size: u64,
++    /// Relative display name, not a destination.
++    pub name: String,
++}
++impl Offer {
++    fn validate(&self) -> Result<()> {
++        if !valid_hex(&self.id, 32)
++            || !valid_hex(&self.hash, 64)
++            || self.size > MAX_FILE
++            || self.name.len() > 1024
++        {
++            return Err(ErrorCode::ConsentRequired);
++        }
++        let rel = peerpact_sync::normalize_rel_path(&self.name).map_err(|e| e.code)?;
++        if peerpact_sync::is_git_internal_path(&rel)
++            || peerpact_sync::is_secret_path(&rel, &Default::default())
++        {
++            return Err(ErrorCode::ConsentRequired);
++        }
++        Ok(())
++    }
++    fn total(&self) -> u32 {
++        self.size.div_ceil(CHUNK as u64).max(1) as u32
++    }
++    fn len(&self, index: u32) -> Result<usize> {
++        if index >= self.total() {
++            return Err(ErrorCode::HashMismatch);
++        }
++        Ok((self.size - index as u64 * CHUNK as u64).min(CHUNK as u64) as usize)
++    }
++}
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
++/// Consent-gated packet carried in the existing sealed Chunk envelope.
++pub enum Packet {
++    /// Metadata only; no bytes or local write authorization.
++    Offer {
++        /// Offered artifact.
++        offer: Offer,
++    },
++    /// Request one missing chunk.
++    Pull {
++        /// Transfer id.
++        id: String,
++        /// Chunk index.
++        index: u32,
++    },
++    /// Response to a pull.
++    Data {
++        /// Transfer id.
++        id: String,
++        /// Chunk index.
++        index: u32,
++        /// Chunk BLAKE3 digest.
++        hash: String,
++        /// Hex-encoded chunk.
++        bytes_hex: String,
++    },
++    /// Withdraw an incomplete transfer.
++    Cancel {
++        /// Transfer id.
++        id: String,
++    },
++    /// Receiver verified the assembled artifact.
++    Complete {
++        /// Transfer id.
++        id: String,
++    },
++}
++impl Packet {
++    pub(crate) fn id(&self) -> &str {
++        match self {
++            Self::Offer { offer } => &offer.id,
++            Self::Pull { id, .. }
++            | Self::Data { id, .. }
++            | Self::Cancel { id }
++            | Self::Complete { id } => id,
++        }
++    }
++}
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum State {
++    Offered,
++    Sending,
++    Receiving,
++    Complete,
++    Cancelled,
++}
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct Record {
++    offer: Offer,
++    project: String,
++    peer: PublicIdentity,
++    #[serde(default)]
++    incoming: bool,
++    state: State,
++    next: u32,
++    requested: Option<u32>,
++    #[serde(default)]
++    request_at: i64,
++    #[serde(default)]
++    retries: u8,
++    expires: i64,
++}
++impl Record {
++    fn matches(&self, project: &str, peer: &PublicIdentity) -> bool {
++        self.project == project && self.peer == *peer && self.expires >= now()
++    }
++}
++fn dir(node: &Node) -> Result<PathBuf> {
++    let root = node
++        .blobs
++        .root()
++        .parent()
++        .ok_or(ErrorCode::PathEscape)?
++        .join("artifact-transfer-v1");
++    io(fs::create_dir_all(&root))?;
++    Ok(root)
++}
++fn record_path(root: &Path, id: &str) -> Result<PathBuf> {
++    if !valid_hex(id, 32) {
++        return Err(ErrorCode::ConsentRequired);
++    }
++    Ok(root.join(format!("{id}.json")))
++}
++fn partial(root: &Path, id: &str) -> PathBuf {
++    root.join(format!("{id}.part"))
++}
++fn read(root: &Path, id: &str) -> Result<Record> {
++    let p = record_path(root, id)?;
++    let f = io(File::open(p))?;
++    if io(f.metadata())?.len() > 8192 {
++        return Err(ErrorCode::HashMismatch);
++    }
++    let r: Record = serde_json::from_reader(f).map_err(|_| ErrorCode::HashMismatch)?;
++    r.offer.validate()?;
++    if r.offer.id != id {
++        return Err(ErrorCode::HashMismatch);
++    }
++    Ok(r)
++}
++fn save(root: &Path, r: &Record) -> Result<()> {
++    let p = record_path(root, &r.offer.id)?;
++    let tmp = root.join(format!("{}.tmp", r.offer.id));
++    let mut f = io(File::create(&tmp))?;
++    serde_json::to_writer(&mut f, r).map_err(|_| ErrorCode::HashMismatch)?;
++    io(f.sync_all())?;
++    drop(f);
++    io(fs::rename(tmp, p))
++}
++fn records(root: &Path) -> Result<Vec<Record>> {
++    let mut out = Vec::new();
++    for e in io(fs::read_dir(root))? {
++        let p = io(e)?.path();
++        if p.extension().and_then(|v| v.to_str()) != Some("json") {
++            continue;
++        }
++        if out.len() >= MAX_RECORDS {
++            return Err(ErrorCode::RateLimited);
++        }
++        let id = p
++            .file_stem()
++            .and_then(|v| v.to_str())
++            .ok_or(ErrorCode::HashMismatch)?;
++        let mut r = read(root, id)?;
++        if r.expires < now()
++            && matches!(r.state, State::Offered | State::Receiving | State::Sending)
++        {
++            r.state = State::Cancelled;
++            r.requested = None;
++            save(root, &r)?;
++            let _ignored = fs::remove_file(partial(root, id));
++        }
++        out.push(r);
++    }
++    Ok(out)
++}
++fn capacity(root: &Path, active: bool) -> Result<()> {
++    let mut all = records(root)?;
++    // Terminal records may be removed only after expiry; until then duplicate offers cannot resurrect consent.
++    for r in all
++        .iter()
++        .filter(|r| r.expires < now() && matches!(r.state, State::Complete | State::Cancelled))
++    {
++        let _ignored = fs::remove_file(record_path(root, &r.offer.id)?);
++    }
++    all.retain(|r| !(r.expires < now() && matches!(r.state, State::Complete | State::Cancelled)));
++    if all.len() >= MAX_RECORDS
++        || (active
++            && all
++                .iter()
++                .filter(|r| matches!(r.state, State::Sending | State::Receiving))
++                .count()
++                >= MAX_ACTIVE)
++    {
++        return Err(ErrorCode::RateLimited);
++    }
++    Ok(())
++}
++fn path(root: &Path, rel: &str) -> Result<PathBuf> {
++    if rel.len() > 1024 {
++        return Err(ErrorCode::ConsentRequired);
++    }
++    let dst = peerpact_sync::validate_rel_path(&root, rel).map_err(|e| e.code)?;
++    let normalized = dst.strip_prefix(&root).map_err(|_| ErrorCode::PathEscape)?;
++    let config = peerpact_sync::load_config(&root).unwrap_or_default();
++    let canonical = normalized
++        .components()
++        .map(|v| v.as_os_str().to_string_lossy())
++        .collect::<Vec<_>>()
++        .join("/");
++    if canonical != rel
++        || peerpact_sync::is_git_internal_path(normalized)
++        || peerpact_sync::is_secret_path(normalized, &config)
++        || config.is_excluded(&canonical)
++    {
++        return Err(ErrorCode::ConsentRequired);
++    }
++    Ok(dst)
++}
++fn hash_file(p: &Path) -> Result<(String, u64)> {
++    let mut f = io(File::open(p))?;
++    let mut h = blake3::Hasher::new();
++    let mut buf = vec![0; CHUNK];
++    let mut size = 0u64;
++    loop {
++        let n = io(f.read(&mut buf))?;
++        if n == 0 {
++            break;
++        }
++        size += n as u64;
++        if size > MAX_FILE {
++            return Err(ErrorCode::RateLimited);
++        }
++        h.update(&buf[..n]);
++    }
++    Ok((h.finalize().to_hex().to_string(), size))
++}
++fn snapshot(src: &Path, dst: &Path) -> Result<(String, u64)> {
++    let meta = io(fs::symlink_metadata(src))?;
++    if !meta.is_file() || meta.len() > MAX_FILE {
++        return Err(ErrorCode::ConsentRequired);
++    }
++    let mut from = io(File::open(src))?;
++    let mut to = io(OpenOptions::new().write(true).create_new(true).open(dst))?;
++    let mut h = blake3::Hasher::new();
++    let mut total = 0u64;
++    let mut buf = vec![0; CHUNK];
++    let mut overlap = Vec::new();
++    loop {
++        let n = io(from.read(&mut buf))?;
++        if n == 0 {
++            break;
++        }
++        total += n as u64;
++        if total > MAX_FILE {
++            return Err(ErrorCode::RateLimited);
++        }
++        // Preserve overlap for credentials split across chunks; never log file text.
++        overlap.extend_from_slice(&buf[..n]);
++        inspect_and_redact(&String::from_utf8_lossy(&overlap), EgressMode::FailClosed)
++            .map_err(|_| ErrorCode::ConsentRequired)?;
++        let keep = overlap.len().min(CHUNK);
++        overlap = overlap[overlap.len() - keep..].to_vec();
++        h.update(&buf[..n]);
++        io(to.write_all(&buf[..n]))?;
++    }
++    io(to.sync_all())?;
++    if total != meta.len() {
++        return Err(ErrorCode::HashMismatch);
++    }
++    Ok((h.finalize().to_hex().to_string(), total))
++}
++fn pin(node: &Node, project: &str, fp: &str) -> Result<PublicIdentity> {
++    let (id, role, scope) = node.pinned_peer_identity(fp)?;
++    if scope != project || !matches!(role.as_str(), "owner" | "collaborator") {
++        return Err(ErrorCode::ConsentRequired);
++    }
++    Ok(id)
++}
++fn frame(project: &str, packet: Packet) -> PeerFrame {
++    PeerFrame::Artifact {
++        project_id: project.into(),
++        packet,
++    }
++}
++fn status(r: &Record) -> Value {
++    json!({"id":r.offer.id,"hash":r.offer.hash,"size_bytes":r.offer.size,"name":r.offer.name,"state":r.state,"received_chunks":r.next,"total_chunks":r.offer.total(),"requested":r.requested})
++}
++fn finish(node: &Node, root: &Path, r: &mut Record) -> Result<()> {
++    let p = partial(root, &r.offer.id);
++    if hash_file(&p)? != (r.offer.hash.clone(), r.offer.size) {
++        r.state = State::Cancelled;
++        save(root, r)?;
++        let _ignored = fs::remove_file(&p);
++        return Err(ErrorCode::HashMismatch);
++    }
++    let blob = node.blobs.path_for(&r.offer.hash);
++    if !blob.exists() {
++        match fs::hard_link(&p, &blob) {
++            Ok(()) => {}
++            Err(_) if blob.exists() => {}
++            Err(_) => return Err(ErrorCode::HashMismatch),
++        }
++    }
++    if hash_file(&blob)? != (r.offer.hash.clone(), r.offer.size) {
++        return Err(ErrorCode::HashMismatch);
++    }
++    r.state = State::Complete;
++    r.requested = None;
++    save(root, r)?;
++    let _ignored = fs::remove_file(p);
++    Ok(())
++}
++fn materialize(node: &Node, root: &Path, r: &Record, dest: &str) -> Result<()> {
++    let dst = path(root, dest)?;
++    let parent = dst.parent().ok_or(ErrorCode::PathEscape)?;
++    if !parent.is_dir() || dst.exists() {
++        return Err(ErrorCode::ConsentRequired);
++    }
++    let src = node.blobs.path_for(&r.offer.hash);
++    let tmp = parent.join(format!(".pp-artifact-{}.tmp", r.offer.id));
++    let mut f = io(OpenOptions::new().write(true).create_new(true).open(&tmp))?;
++    let result = (|| {
++        let mut input = io(File::open(&src))?;
++        let mut h = blake3::Hasher::new();
++        let mut size = 0u64;
++        let mut buf = vec![0; CHUNK];
++        loop {
++            let n = io(input.read(&mut buf))?;
++            if n == 0 {
++                break;
++            }
++            size += n as u64;
++            if size > r.offer.size {
++                return Err(ErrorCode::HashMismatch);
++            }
++            h.update(&buf[..n]);
++            io(f.write_all(&buf[..n]))?;
++        }
++        if size != r.offer.size || h.finalize().to_hex().as_str() != r.offer.hash {
++            return Err(ErrorCode::HashMismatch);
++        }
++        io(f.sync_all())?;
++        drop(f);
++        if path(root, dest)? != dst {
++            return Err(ErrorCode::PathEscape);
++        }
++        io(fs::hard_link(&tmp, &dst))
++    })();
++    let _ignored = fs::remove_file(tmp);
++    result
++}
++pub(crate) async fn tool(node: &Node, args: &Value) -> Value {
++    match tool_inner(node, args).await {
++        Ok(v) => mcp::ok(v),
++        Err(e) => mcp::err(e, "artifact operation refused or failed"),
++    }
++}
++async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
++    node.kill_switch.guard()?;
++    let action = args
++        .get("action")
++        .and_then(Value::as_str)
++        .ok_or(ErrorCode::ConsentRequired)?;
++    let project = args
++        .get("project_id")
++        .and_then(Value::as_str)
++        .ok_or(ErrorCode::ConsentRequired)?;
++    let scope = if matches!(action, "offer" | "materialize") {
++        Some(node.git_scope(Some(project)).await.map_err(|e| e.code)?)
++    } else {
++        None
++    };
++    let root = dir(node)?;
++    // State changes are synchronous and bounded; never hold this lock while network I/O runs.
++    let (r, outbound) = {
++        let _guard = node
++            .artifact_lock
++            .lock()
++            .map_err(|_| ErrorCode::RateLimited)?;
++        if action == "list" {
++            return Ok(
++                json!({"transfers":records(&root)?.iter().filter(|r|r.project==project).map(status).collect::<Vec<_>>() }),
++            );
++        }
++        if action == "offer" {
++            capacity(&root, true)?;
++            let fp = args
++                .get("peer_fp")
++                .and_then(Value::as_str)
++                .ok_or(ErrorCode::ConsentRequired)?;
++            let peer = pin(node, project, fp)?;
++            let rel = args
++                .get("rel_path")
++                .and_then(Value::as_str)
++                .ok_or(ErrorCode::ConsentRequired)?;
++            let src = path(&scope.as_ref().ok_or(ErrorCode::ConsentRequired)?.root, rel)?;
++            let id = hex::encode(crate::manual_auth::generate_epoch_salt());
++            let p = partial(&root, &id);
++            let (hash, size) = match snapshot(&src, &p) {
++                Ok(v) => v,
++                Err(e) => {
++                    let _ignored = fs::remove_file(p);
++                    return Err(e);
++                }
++            };
++            let offer = Offer {
++                id,
++                hash,
++                size,
++                name: rel.into(),
++            };
++            offer.validate()?;
++            let r = Record {
++                offer: offer.clone(),
++                project: project.into(),
++                peer,
++                incoming: false,
++                state: State::Sending,
++                next: 0,
++                requested: None,
++                request_at: 0,
++                retries: 0,
++                expires: now() + LIFE_MS,
++            };
++            if let Err(e) = save(&root, &r) {
++                let _ignored = fs::remove_file(p);
++                return Err(e);
++            }
++            (r, Some(Packet::Offer { offer }))
++        } else {
++            let id = args
++                .get("id")
++                .and_then(Value::as_str)
++                .ok_or(ErrorCode::ConsentRequired)?;
++            let mut r = read(&root, id)?;
++            if r.project != project {
++                return Err(ErrorCode::ConsentRequired);
++            }
++            if action == "status" {
++                return Ok(status(&r));
++            }
++            let peer = pin(node, project, &r.peer.fingerprint.to_hex())?;
++            if !r.matches(project, &peer) {
++                return Err(ErrorCode::ConsentRequired);
++            }
++            let packet = match action {
++                "accept" if r.state == State::Offered => {
++                    if records(&root)?
++                        .iter()
++                        .filter(|x| matches!(x.state, State::Sending | State::Receiving))
++                        .count()
++                        >= MAX_ACTIVE
++                    {
++                        return Err(ErrorCode::RateLimited);
++                    }
++                    let p = partial(&root, id);
++                    io(OpenOptions::new().write(true).create_new(true).open(p))?;
++                    r.state = State::Receiving;
++                    save(&root, &r)?;
++                    None
++                }
++                "pull" if r.state == State::Receiving => {
++                    if r.next == r.offer.total() {
++                        finish(node, &root, &mut r)?;
++                        Some(Packet::Complete { id: id.into() })
++                    } else {
++                        if r.requested.is_some()
++                            && (now().saturating_sub(r.request_at) < 15_000 || r.retries >= 5)
++                        {
++                            return Err(ErrorCode::RateLimited);
++                        }
++                        r.requested = Some(r.next);
++                        r.request_at = now();
++                        r.retries += 1;
++                        save(&root, &r)?;
++                        Some(Packet::Pull {
++                            id: id.into(),
++                            index: r.next,
++                        })
++                    }
++                }
++                "cancel"
++                    if matches!(r.state, State::Offered | State::Sending | State::Receiving) =>
++                {
++                    r.state = State::Cancelled;
++                    r.requested = None;
++                    save(&root, &r)?;
++                    let _ignored = fs::remove_file(partial(&root, id));
++                    Some(Packet::Cancel { id: id.into() })
++                }
++                "materialize" if r.incoming && r.state == State::Complete => {
++                    let dest = args
++                        .get("rel_path")
++                        .and_then(Value::as_str)
++                        .ok_or(ErrorCode::ConsentRequired)?;
++                    materialize(
++                        node,
++                        &scope.as_ref().ok_or(ErrorCode::ConsentRequired)?.root,
++                        &r,
++                        dest,
++                    )?;
++                    None
++                }
++                "finish_ack" if r.incoming && r.state == State::Complete => {
++                    Some(Packet::Complete { id: id.into() })
++                }
++                "reoffer" if r.state == State::Sending => Some(Packet::Offer {
++                    offer: r.offer.clone(),
++                }),
++                _ => return Err(ErrorCode::ConsentRequired),
++            };
++            (r, packet)
++        }
++    };
++    if let Some(packet) = outbound {
++        if !node
++            .enqueue_graph_frame_to(project, &r.peer, &frame(project, packet))
++            .await?
++        {
++            return Err(ErrorCode::NotPaired);
++        }
++        let _ignored = node.flush_outbox().await;
++    }
++    Ok(status(&r))
++}
++pub(crate) async fn inbound(
++    node: &Node,
++    project: &str,
++    packet: &Packet,
++    auth: Option<&crate::direct_wake::AuthenticatedBoard>,
++    enqueue_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
++) -> Result<InboundOutcome> {
++    node.kill_switch.guard()?;
++    let auth = auth.ok_or(ErrorCode::ConsentRequired)?;
++    let peer = pin(node, project, &auth.identity.fingerprint.to_hex())?;
++    if auth.project_id != project
++        || auth.identity != peer
++        || !matches!(auth.role.as_str(), "owner" | "collaborator")
++    {
++        return Err(ErrorCode::ConsentRequired);
++    }
++    let root = dir(node)?;
++    let id = packet.id();
++    record_path(&root, id)?;
++    let out = {
++        let _guard = node
++            .artifact_lock
++            .lock()
++            .map_err(|_| ErrorCode::RateLimited)?;
++        match packet {
++            Packet::Offer { offer } => {
++                offer.validate()?;
++                if record_path(&root, id)?.exists() {
++                    let r = read(&root, id)?;
++                    if r.offer != *offer || !r.matches(project, &peer) {
++                        return Err(ErrorCode::ConsentRequired);
++                    }
++                    None
++                } else {
++                    capacity(&root, false)?;
++                    save(
++                        &root,
++                        &Record {
++                            offer: offer.clone(),
++                            project: project.into(),
++                            peer: peer.clone(),
++                            incoming: true,
++                            state: State::Offered,
++                            next: 0,
++                            requested: None,
++                            request_at: 0,
++                            retries: 0,
++                            expires: now() + LIFE_MS,
++                        },
++                    )?;
++                    None
++                }
++            }
++            Packet::Pull { index, .. } => {
++                let r = read(&root, id)?;
++                if !r.matches(project, &peer) || r.state != State::Sending {
++                    return Err(ErrorCode::ConsentRequired);
++                }
++                let n = r.offer.len(*index)?;
++                let mut f = io(File::open(partial(&root, id)))?;
++                io(f.seek(SeekFrom::Start(*index as u64 * CHUNK as u64)))?;
++                let mut data = vec![0; n];
++                io(f.read_exact(&mut data))?;
++                Some(Packet::Data {
++                    id: id.into(),
++                    index: *index,
++                    hash: peerpact_proto::chunk_hash(&data),
++                    bytes_hex: hex::encode(data),
++                })
++            }
++            Packet::Data {
++                index,
++                hash,
++                bytes_hex,
++                ..
++            } => {
++                let mut r = read(&root, id)?;
++                if !r.matches(project, &peer) {
++                    return Err(ErrorCode::ConsentRequired);
++                }
++                if r.incoming && r.state == State::Complete {
++                    if bytes_hex.len() != r.offer.len(*index)? * 2 {
++                        return Err(ErrorCode::HashMismatch);
++                    }
++                    let mut f = io(File::open(node.blobs.path_for(&r.offer.hash)))?;
++                    io(f.seek(SeekFrom::Start(*index as u64 * CHUNK as u64)))?;
++                    let mut data = vec![0; r.offer.len(*index)?];
++                    io(f.read_exact(&mut data))?;
++                    if hex::encode(&data) != *bytes_hex
++                        || peerpact_proto::chunk_hash(&data) != *hash
++                    {
++                        return Err(ErrorCode::HashMismatch);
++                    }
++                    return Ok(InboundOutcome::ignored("artifact already complete"));
++                }
++                if !r.incoming || r.state != State::Receiving {
++                    return Err(ErrorCode::ConsentRequired);
++                }
++                if *index < r.next {
++                    if bytes_hex.len() != r.offer.len(*index)? * 2 {
++                        return Err(ErrorCode::HashMismatch);
++                    }
++                    let mut f = io(File::open(partial(&root, id)))?;
++                    io(f.seek(SeekFrom::Start(*index as u64 * CHUNK as u64)))?;
++                    let mut data = vec![0; r.offer.len(*index)?];
++                    io(f.read_exact(&mut data))?;
++                    if hex::encode(&data) != *bytes_hex
++                        || peerpact_proto::chunk_hash(&data) != *hash
++                    {
++                        return Err(ErrorCode::HashMismatch);
++                    }
++                    return Ok(InboundOutcome::ignored("artifact chunk already committed"));
++                }
++                if r.requested != Some(*index)
++                    || *index != r.next
++                    || bytes_hex.len() != r.offer.len(*index)? * 2
++                {
++                    return Err(ErrorCode::HashMismatch);
++                }
++                let data = hex::decode(bytes_hex).map_err(|_| ErrorCode::HashMismatch)?;
++                if peerpact_proto::chunk_hash(&data) != *hash {
++                    return Err(ErrorCode::HashMismatch);
++                }
++                let mut f = io(OpenOptions::new().write(true).open(partial(&root, id)))?;
++                let offset = *index as u64 * CHUNK as u64;
++                io(f.seek(SeekFrom::Start(offset)))?;
++                io(f.write_all(&data))?;
++                io(f.set_len(offset + data.len() as u64))?;
++                io(f.sync_all())?;
++                drop(f);
++                r.next += 1;
++                r.requested = None;
++                r.retries = 0;
++                save(&root, &r)?;
++                if r.next == r.offer.total() {
++                    finish(node, &root, &mut r)?;
++                    Some(Packet::Complete { id: id.into() })
++                } else {
++                    None
++                }
++            }
++            Packet::Complete { .. } => {
++                let mut r = read(&root, id)?;
++                if !r.matches(project, &peer) {
++                    return Err(ErrorCode::ConsentRequired);
++                }
++                if !r.incoming && r.state == State::Sending {
++                    r.state = State::Complete;
++                    save(&root, &r)?;
++                    let _cleanup = fs::remove_file(partial(&root, id));
++                }
++                None
++            }
++            Packet::Cancel { .. } => {
++                let mut r = read(&root, id)?;
++                if !r.matches(project, &peer) {
++                    return Err(ErrorCode::ConsentRequired);
++                }
++                if matches!(r.state, State::Sending | State::Receiving | State::Offered) {
++                    r.state = State::Cancelled;
++                    r.requested = None;
++                    save(&root, &r)?;
++                    let _ignored = fs::remove_file(partial(&root, id));
++                }
++                None
++            }
++        }
++    };
++    if let Some(p) = out {
++        let body = frame(project, p);
++        let fp = peer.fingerprint.to_hex();
++        if let Some(g) = enqueue_guard {
++            node.enqueue_frame_to_locked(g, project, &fp, &body).await?;
++        } else {
++            node.enqueue_frame_to(project, &fp, &body).await?;
++        }
++    }
++    Ok(InboundOutcome::ignored("artifact state updated"))
++}
+diff --git a/crates/peerpact-node/src/lib.rs b/crates/peerpact-node/src/lib.rs
+index b77ab1b..0cafd84 100644
+--- a/crates/peerpact-node/src/lib.rs
++++ b/crates/peerpact-node/src/lib.rs
+@@ -3,7 +3,7 @@
+ //! The binary in `main.rs` is a thin shell around this crate so that everything
+ //! the node does is reachable from a test without spawning a process:
+ //!
+-//! * [`mcp`] — the declared tool surface, exactly 51 `peerpact_*` tools.
++//! * [`mcp`] — the declared tool surface, 52 `peerpact_*` tools.
+ //! * [`tools`] — their behaviour, over a [`peerpact_store::Store`].
+ //! * [`workflow`] — autonomous `teamwork` / `swarm` / `boost` goal coordination.
+ //! * [`git_collab`] — safe local Git operations and patch synchronization.
+@@ -33,6 +33,7 @@
+ 
+ pub(crate) mod adaptive_probe;
+ pub mod blob;
++pub mod artifact_transfer;
+ pub mod bound_auth;
+ pub mod checkpoint;
+ mod checkpoint_scope;
+diff --git a/crates/peerpact-node/src/mcp.rs b/crates/peerpact-node/src/mcp.rs
+index a27ac05..4d62338 100644
+--- a/crates/peerpact-node/src/mcp.rs
++++ b/crates/peerpact-node/src/mcp.rs
+@@ -1,4 +1,4 @@
+-//! The 51 `peerpact_*` tools (spec §9.6 + M5 §3.2).
++//! The 52 `peerpact_*` tools (spec §9.6 + M5 §3.2).
+ //!
+ //! The list is the contract: the tool names, their order and their grouping are
+ //! fixed by the spec, and `tests/mcp_contract.rs` asserts all three. Each spec is
+@@ -90,8 +90,8 @@ pub struct ToolSpec {
+ }
+ 
+ /// The complete tool surface, in spec §9.6 + M5 §3.2 order:
+-/// 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2 = 51.
+-pub const TOOLS: [ToolSpec; 51] = [
++/// 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2 = 51 legacy, plus one additive artifact tool.
++pub const TOOLS: [ToolSpec; 52] = [
+     // Lifecycle and pairing (6).
+     ToolSpec {
+         name: "peerpact_status",
+@@ -705,7 +705,7 @@ pub const TOOLS: [ToolSpec; 51] = [
+             },
+         ],
+     },
+-    // Files and blobs (4).
++    // Files and blobs (4 legacy).
+     ToolSpec {
+         name: "peerpact_file_send",
+         group: ToolGroup::File,
+@@ -1328,6 +1328,17 @@ pub const TOOLS: [ToolSpec; 51] = [
+             },
+         ],
+     },
++    ToolSpec {
++        name: "peerpact_artifact_transfer",
++        group: ToolGroup::File,
++        summary: "Explicit scoped artifact offer, accept, pull, status, list, cancel, materialize or reoffer",
++        required: &["action", "project_id"],
++        optional: &[
++          ToolArgSpec { name: "peer_fp", json_type: "string", description: "Recipient fingerprint for offer" },
++          ToolArgSpec { name: "id", json_type: "string", description: "Transfer ID" },
++          ToolArgSpec { name: "rel_path", json_type: "string", description: "Explicit local workspace path" },
++        ],
++    },
+ ];
+ 
+ /// Find a tool by wire name.
+@@ -1463,7 +1474,7 @@ mod tests {
+ 
+     #[test]
+     fn there_are_fifty_one_tools() {
+-        assert_eq!(TOOLS.len(), 51);
++        assert_eq!(TOOLS.len(), 52);
+     }
+ 
+     #[test]
+@@ -1481,7 +1492,7 @@ mod tests {
+         assert_eq!(count(ToolGroup::Wait), 2);
+         assert_eq!(count(ToolGroup::Task), 6);
+         assert_eq!(count(ToolGroup::Boost), 3);
+-        assert_eq!(count(ToolGroup::File), 4);
++        assert_eq!(count(ToolGroup::File), 5);
+         assert_eq!(count(ToolGroup::Workspace), 7);
+         assert_eq!(count(ToolGroup::Env), 2);
+         assert_eq!(count(ToolGroup::Ops), 5);
+diff --git a/crates/peerpact-node/src/peer/frame.rs b/crates/peerpact-node/src/peer/frame.rs
+index 29fd9e0..963d556 100644
+--- a/crates/peerpact-node/src/peer/frame.rs
++++ b/crates/peerpact-node/src/peer/frame.rs
+@@ -208,6 +208,13 @@ pub enum PeerFrame {
+         #[serde(default)]
+         bytes_hex: String,
+     },
++    /// A consent-gated artifact transfer packet.
++    Artifact {
++        /// Project scope.
++        project_id: String,
++        /// Artifact offer, pull, data or cancellation.
++        packet: crate::artifact_transfer::Packet,
++    },
+     /// A node-only reachability check that does not wake an agent.
+     Probe {
+         /// Project bound to the authenticated peer session.
+@@ -349,7 +356,7 @@ impl PeerFrame {
+             Self::Telemetry { .. } | Self::MemberTags { .. } | Self::NodeProfile { .. } => {
+                 FrameKind::Telemetry
+             }
+-            Self::Blob { .. } | Self::GitSync { .. } => FrameKind::Chunk,
++            Self::Blob { .. } | Self::Artifact { .. } | Self::GitSync { .. } => FrameKind::Chunk,
+             Self::Probe { .. } | Self::ProbeAck { .. } => FrameKind::Heartbeat,
+             Self::Hello { .. } => FrameKind::Hello,
+         }
+@@ -364,6 +371,7 @@ impl PeerFrame {
+             | Self::Boost { project_id, .. }
+             | Self::Telemetry { project_id, .. }
+             | Self::Blob { project_id, .. }
++            | Self::Artifact { project_id, .. }
+             | Self::Probe { project_id, .. }
+             | Self::ProbeAck { project_id, .. }
+             | Self::Hello { project_id, .. }
+diff --git a/crates/peerpact-node/src/peer/sync.rs b/crates/peerpact-node/src/peer/sync.rs
+index 4c4b71c..b4cdf7e 100644
+--- a/crates/peerpact-node/src/peer/sync.rs
++++ b/crates/peerpact-node/src/peer/sync.rs
+@@ -302,6 +302,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
+                 apply_telemetry(node, author_fp, project_id, kind, severity, detail_json).await
+             }
+         }
++        PeerFrame::Artifact { project_id, packet } => crate::artifact_transfer::inbound(node, project_id, packet, wake_auth, enqueue_guard).await,
+         PeerFrame::Blob {
+             project_id,
+             hash,
+diff --git a/crates/peerpact-node/src/tools.rs b/crates/peerpact-node/src/tools.rs
+index 466bf41..4e0f895 100644
+--- a/crates/peerpact-node/src/tools.rs
++++ b/crates/peerpact-node/src/tools.rs
+@@ -1059,6 +1059,7 @@ pub struct Node {
+     pub ui_events: UiEventStream,
+     /// Content-addressed blobs.
+     pub blobs: BlobStore,
++    pub(crate) artifact_lock: Arc<Mutex<()>>,
+     /// Bind addresses.
+     pub ports: Ports,
+     /// This node's fingerprint.
+@@ -1191,6 +1192,7 @@ impl Node {
+             graph_pending_lock: Arc::new(tokio::sync::Mutex::new(())),
+             ui_events,
+             blobs,
++            artifact_lock: Arc::new(Mutex::new(())),
+             ports,
+             device_fp,
+             identity,
+@@ -3193,6 +3195,7 @@ impl Node {
+             "peerpact_boost_request" => self.boost_request(args).await,
+             "peerpact_boost_round" => self.boost_round(args).await,
+             "peerpact_boost_conclude" => self.boost_conclude(args).await,
++            "peerpact_artifact_transfer" => crate::artifact_transfer::tool(self, args).await,
+             "peerpact_file_send" => self.file_send(args).await,
+             "peerpact_file_fetch" => self.file_fetch(args),
+             "peerpact_blob_list" => self.blob_list(),
+@@ -17430,6 +17433,7 @@ fn frame_flow_meta(
+             format!("telemetry ({kind}:{severity})"),
+             Vec::new(),
+         ),
++        PeerFrame::Artifact { packet, .. } => ("artifact", None, Some(packet.id().to_owned()), "artifact transfer".to_owned(), Vec::new()),
+         PeerFrame::Blob {
+             hash, size_bytes, ..
+         } => (
+diff --git a/crates/peerpact-node/tests/mcp_contract.rs b/crates/peerpact-node/tests/mcp_contract.rs
+index bf8b6bb..7ac9603 100644
+--- a/crates/peerpact-node/tests/mcp_contract.rs
++++ b/crates/peerpact-node/tests/mcp_contract.rs
+@@ -1,6 +1,6 @@
+ //! MCP contract test (spec §9.6, §11.1, M5 §3.2).
+ //!
+-//! Asserts the surface an Antigravity client will actually see: 51 tools, all
++//! Asserts the surface an Antigravity client will actually see: 52 tools, all
+ //! prefixed, the exact spec names in the exact grouping, HTTP REST dispatch,
+ //! `mcp-stdio` JSON-RPC round-trip, and — the part that matters most — that a
+ //! failed call always carries one of the twelve codes and never an invented one.
+@@ -66,8 +66,8 @@ const SPEC_PREFIX_39: [&str; 39] = [
+     "peerpact_kill_switch",
+ ];
+ 
+-/// The exact 51 names of spec §9.6 + M5 §3.2, in spec order.
+-const SPEC_NAMES: [&str; 51] = [
++/// The 52 names of spec §9.6 + M5 §3.2, in spec order.
++const SPEC_NAMES: [&str; 52] = [
+     "peerpact_status",
+     "peerpact_pair_create",
+     "peerpact_pair_join",
+@@ -119,6 +119,7 @@ const SPEC_NAMES: [&str; 51] = [
+     "peerpact_git_sync",
+     "peerpact_auth_export",
+     "peerpact_auth_import",
++    "peerpact_artifact_transfer",
+ ];
+ 
+ async fn state() -> (ApiState, tempfile::TempDir) {
+@@ -218,7 +219,7 @@ fn run_mcp_stdio(requests: &[Value]) -> Vec<String> {
+ 
+ #[test]
+ fn all_51_tools_listed_with_39_prefix_preserved() {
+-    assert_eq!(TOOLS.len(), 51);
++    assert_eq!(TOOLS.len(), 52);
+     let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
+     assert_eq!(&names[..39], &SPEC_PREFIX_39);
+     assert_eq!(names, SPEC_NAMES.to_vec());
+@@ -245,7 +246,7 @@ fn group_counts_match_the_spec_table() {
+     assert_eq!(count(ToolGroup::Wait), 2);
+     assert_eq!(count(ToolGroup::Task), 6);
+     assert_eq!(count(ToolGroup::Boost), 3);
+-    assert_eq!(count(ToolGroup::File), 4);
++    assert_eq!(count(ToolGroup::File), 5);
+     assert_eq!(count(ToolGroup::Workspace), 7);
+     assert_eq!(count(ToolGroup::Env), 2);
+     assert_eq!(count(ToolGroup::Ops), 5);
+@@ -266,7 +267,7 @@ async fn tools_list_over_json_rpc_has_all_51() {
+     )
+     .await;
+     let tools = response["result"]["tools"].as_array().expect("tools array");
+-    assert_eq!(tools.len(), 51);
++    assert_eq!(tools.len(), 52);
+     for (index, tool) in tools.iter().enumerate() {
+         assert_eq!(tool["name"].as_str(), Some(SPEC_NAMES[index]));
+     }
+@@ -910,7 +911,7 @@ async fn http_tools_and_events_ack_endpoints_work() {
+     let list_bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
+     let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
+     let tools = list_json["tools"].as_array().unwrap();
+-    assert_eq!(tools.len(), 51);
++    assert_eq!(tools.len(), 52);
+     // Look the tool up by name, never by index: an insertion anywhere in TOOLS
+     // must not silently retarget this assertion.
+     let workflow_run = tools
+diff --git a/crates/peerpact-node/tests/two_node_e2e.rs b/crates/peerpact-node/tests/two_node_e2e.rs
+index 2267ce4..2bf2326 100644
+--- a/crates/peerpact-node/tests/two_node_e2e.rs
++++ b/crates/peerpact-node/tests/two_node_e2e.rs
+@@ -382,3 +382,131 @@ async fn revoked_peer_frames_are_rejected_with_peer_revoked() {
+         "revoked frame must not wake host"
+     );
+ }
++
++/// Actual sealed file packets between two independent stores; interruption at
++/// exactly three of five chunks, then restore the receiving node's identity,
++/// pairing session and transfer cursor without restarting the transfer.
++#[tokio::test]
++async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
++    let relay = Relay::new();
++    async fn setup(relay: &Relay, base: &std::path::Path) -> Arc<Node> {
++        let (id, _) = peerpact_node::identity::load_or_create(&base.join("identity.key")).unwrap();
++        let store = Store::open(&base.join("replica.db")).await.unwrap();
++        let ws = base.join("workspace");
++        std::fs::create_dir_all(&ws).unwrap();
++        let n = Arc::new(
++            Node::with_identity(
++                store,
++                Ports::default(),
++                id,
++                Some(ws.clone()),
++                base.join("blobs"),
++            )
++            .unwrap(),
++        );
++        relay.register_in(PROJECT_ID, &n.device_fp).unwrap();
++        n.set_sink(Arc::new(InProcessRelaySink::new(
++            relay.clone(),
++            n.device_fp.clone(),
++        )));
++        let bind = n
++            .call(
++                "peerpact_workspace_bind",
++                &json!({"abs_root":ws,"project_id":PROJECT_ID}),
++            )
++            .await;
++        assert!(mcp::is_ok(&bind), "{bind}");
++        n
++    }
++    async fn call(node: &Node, args: Value) -> Value {
++        let mut args = args;
++        args["project_id"] = json!(PROJECT_ID);
++        let x = node.call("peerpact_artifact_transfer", &args).await;
++        assert!(mcp::is_ok(&x), "artifact {args}: {x}");
++        x["data"].clone()
++    }
++    async fn deliver(relay: &Relay, node: &Node) -> usize {
++        let frames = drain_and_ack(relay, PROJECT_ID, &node.device_fp);
++        for f in &frames {
++            let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
++            node.handle_inbound_frame(&sealed).await.unwrap();
++        }
++        let _flushed = node.flush_outbox().await;
++        frames.len()
++    }
++    let ad = tempfile::tempdir().unwrap();
++    let bd = tempfile::tempdir().unwrap();
++    let a = setup(&relay, ad.path()).await;
++    let mut b = setup(&relay, bd.path()).await;
++    pair_nodes(&a, &b, &relay, PROJECT_ID).await;
++    let bytes = (0..5 * 65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
++    std::fs::write(ad.path().join("workspace/report.bin"), &bytes).unwrap();
++    let offered = call(
++        &a,
++        json!({"action":"offer","rel_path":"report.bin","peer_fp":b.device_fp}),
++    )
++    .await;
++    let id = offered["id"].as_str().unwrap().to_owned();
++    assert_eq!(deliver(&relay, &b).await, 1);
++    assert_eq!(
++        call(&b, json!({"action":"status","id":id})).await["state"],
++        "offered"
++    );
++    assert!(!bd.path().join("workspace/report.bin").exists());
++    let denied = b
++        .call(
++            "peerpact_artifact_transfer",
++            &json!({"action":"pull","id":id,"project_id":PROJECT_ID}),
++        )
++        .await;
++    assert!(!mcp::is_ok(&denied));
++    call(&b, json!({"action":"accept","id":id})).await;
++    for i in 0..3 {
++        call(&b, json!({"action":"pull","id":id})).await;
++        assert_eq!(deliver(&relay, &a).await, 1);
++        assert_eq!(deliver(&relay, &b).await, 1);
++        assert_eq!(
++            call(&b, json!({"action":"status","id":id})).await["received_chunks"],
++            i + 1
++        );
++    }
++    let fp = b.device_fp.clone();
++    drop(b);
++    b = setup(&relay, bd.path()).await;
++    assert_eq!(b.device_fp, fp);
++    assert_eq!(b.restore_persisted_sessions().await.unwrap(), 1);
++    assert_eq!(
++        call(&b, json!({"action":"status","id":id})).await["received_chunks"],
++        3
++    );
++    for i in 3..5 {
++        call(&b, json!({"action":"pull","id":id})).await;
++        assert_eq!(deliver(&relay, &a).await, 1);
++        assert_eq!(deliver(&relay, &b).await, 1);
++        assert_eq!(
++            call(&b, json!({"action":"status","id":id})).await["received_chunks"],
++            i + 1
++        );
++    }
++    assert_eq!(
++        call(&b, json!({"action":"status","id":id})).await["state"],
++        "complete"
++    );
++    assert_eq!(deliver(&relay, &a).await, 1);
++    assert_eq!(
++        call(&a, json!({"action":"status","id":id})).await["state"],
++        "complete"
++    );
++    assert!(!bd.path().join("workspace/report.bin").exists());
++    let traversal=b.call("peerpact_artifact_transfer",&json!({"action":"materialize","id":id,"project_id":PROJECT_ID,"rel_path":"../escape.bin"})).await;
++    assert!(!mcp::is_ok(&traversal));
++    call(
++        &b,
++        json!({"action":"materialize","id":id,"rel_path":"report.bin"}),
++    )
++    .await;
++    let received = std::fs::read(bd.path().join("workspace/report.bin")).unwrap();
++    assert_eq!(blake3::hash(&received), blake3::hash(&bytes));
++    let overwrite=b.call("peerpact_artifact_transfer",&json!({"action":"materialize","id":id,"project_id":PROJECT_ID,"rel_path":"report.bin"})).await;
++    assert!(!mcp::is_ok(&overwrite));
++}
+diff --git a/plugin/adapters/deepseek/tools-openai.json b/plugin/adapters/deepseek/tools-openai.json
+index 9dc23b7..9b9e9f5 100644
+--- a/plugin/adapters/deepseek/tools-openai.json
++++ b/plugin/adapters/deepseek/tools-openai.json
+@@ -942,5 +942,44 @@
+         "additionalProperties": true
+       }
+     }
++  },
++  {
++    "type": "function",
++    "function": {
++      "name": "peerpact_artifact_transfer",
++      "description": "Explicit scoped artifact offer, accept, pull, status, list, cancel, materialize or reoffer",
++      "parameters": {
++        "type": "object",
++        "properties": {
++          "action": {
++            "type": "string"
++          },
++          "project_id": {
++            "type": "string"
++          },
++          "peer_fp": {
++            "type": "string",
++            "description": "Recipient fingerprint for offer"
++          },
++          "id": {
++            "type": "string",
++            "description": "Transfer ID"
++          },
++          "rel_path": {
++            "type": "string",
++            "description": "Explicit local workspace path"
++          },
++          "args": {
++            "type": "object",
++            "description": "tool-specific extra arguments"
++          }
++        },
++        "required": [
++          "action",
++          "project_id"
++        ],
++        "additionalProperties": true
++      }
++    }
+   }
+ ]
+diff --git a/plugin/scripts/adapters.test.mjs b/plugin/scripts/adapters.test.mjs
+index 19f6bf6..6f0b8fa 100644
+--- a/plugin/scripts/adapters.test.mjs
++++ b/plugin/scripts/adapters.test.mjs
+@@ -98,6 +98,7 @@ const EXPECTED_51_TOOLS = [
+   'peerpact_git_sync',
+   'peerpact_auth_export',
+   'peerpact_auth_import',
++  'peerpact_artifact_transfer',
+ ];
+ 
+ function startMockServer(handler) {
+@@ -231,7 +232,7 @@ test('registry_and_all_concrete_adapter_configs_are_structurally_valid', () => {
+ test('tools_openai_json_contains_all_51_tools_with_valid_openai_schemas', () => {
+   const tools = loadOpenAiTools();
+   assert.ok(Array.isArray(tools));
+-  assert.equal(tools.length, 51);
++  assert.equal(tools.length, 52);
+ 
+   const names = tools.map((item) => item?.function?.name);
+   assert.deepEqual(names, EXPECTED_51_TOOLS);
+@@ -271,9 +272,9 @@ test('tools_openai_json_descriptions_match_mcp_rs_tool_summaries_for_all_51_tool
+   const summaries = new Map();
+   const re = /name:\s*"(peerpact_[a-z0-9_]+)",\s*group:[^\n]*\n\s*summary:\s*"((?:[^"\\]|\\.)*)"/g;
+   for (const m of src.matchAll(re)) summaries.set(m[1], JSON.parse(`"${m[2]}"`));
+-  assert.equal(summaries.size, 51, 'parsed one ToolSpec summary per tool');
++  assert.equal(summaries.size, 52, 'parsed one ToolSpec summary per tool');
+   const tools = loadOpenAiTools();
+-  assert.equal(tools.length, 51);
++  assert.equal(tools.length, 52);
+   for (const item of tools) {
+     assert.equal(item.function.description, summaries.get(item.function.name), `description drift: ${item.function.name}`);
+   }
+@@ -904,7 +905,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
+ 
+   try {
+     const listed = await fetchNodeTools(server.url, { env: { PEERPACT_CONTROL_TOKEN: '' } });
+-    assert.equal(listed.tools.length, 51);
++    assert.equal(listed.tools.length, 52);
+ 
+     const callRes = await dispatchOpenAiToolCall(
+       { function: { name: 'peerpact_status', arguments: JSON.stringify({ verbose: true }) } },
+@@ -916,7 +917,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
+ 
+     const req = framedRequest('review diff');
+     const chatPayload = buildDeepSeekChatPayload(req);
+-    assert.equal(chatPayload.tools.length, 51);
++    assert.equal(chatPayload.tools.length, 52);
+     assert.throws(() => buildDeepSeekChatPayload('unwrapped prompt'), /unwrapped-prompt/);
+ 
+     await assert.rejects(
+diff --git a/tests_e2e/tier1_plugin_ui_install.test.mjs b/tests_e2e/tier1_plugin_ui_install.test.mjs
+index 4221d87..8fc30a3 100644
+--- a/tests_e2e/tier1_plugin_ui_install.test.mjs
++++ b/tests_e2e/tier1_plugin_ui_install.test.mjs
+@@ -186,7 +186,7 @@ test('tier1_area3_stdio_bridge_round_trips_against_authenticated_node', async ()
+ 
+     assert.equal(res.responses[1].id, 2);
+     const listedTools = res.responses[1].result?.tools || [];
+-    assert.equal(listedTools.length, 51);
++    assert.equal(listedTools.length, 52);
+     assert.deepEqual(listedTools.map((t) => t.name), [...CANONICAL_51_TOOLS]);
+ 
+     assert.equal(res.responses[2].id, 3);
+@@ -577,13 +577,13 @@ test('tier1_area4_tools_openai_json_51_tool_parity_and_m1_args_match_live_node',
+     const liveToolsRes = await node.httpJson('GET', '/v1/tools');
+     assert.equal(liveToolsRes.status, 200, liveToolsRes.text);
+     const liveTools = liveToolsRes.json?.tools || [];
+-    assert.equal(liveTools.length, 51);
++    assert.equal(liveTools.length, 52);
+     assert.deepEqual(liveTools.map((t) => t.name), [...CANONICAL_51_TOOLS]);
+ 
+     const openAiTools = JSON.parse(
+       readFileSync(path.join(PLUGIN_ROOT, 'adapters', 'deepseek', 'tools-openai.json'), 'utf8'),
+     );
+-    assert.equal(openAiTools.length, 51);
++    assert.equal(openAiTools.length, 52);
+     assert.deepEqual(openAiTools.map((t) => t.function?.name), [...CANONICAL_51_TOOLS]);
+ 
+     // Check M1 optional args on peerpact_peer_list and peerpact_status in BOTH live node & tools-openai.json.
+diff --git a/tests_e2e/tier4_workflows.test.mjs b/tests_e2e/tier4_workflows.test.mjs
+index e02d1fe..6e4bb96 100644
+--- a/tests_e2e/tier4_workflows.test.mjs
++++ b/tests_e2e/tier4_workflows.test.mjs
+@@ -341,7 +341,7 @@ async function installationJourney(mode) {
+     assert.deepEqual(await hook(host, target, 'SessionStart', { conversationId, invocationNum: 0 }), {});
+     const descriptors = jsonFile(path.join(target, 'adapters', 'deepseek', 'tools-openai.json'));
+     const names = descriptors.map((entry) => entry.function?.name);
+-    assert.equal(names.length, 51);
++    assert.equal(names.length, 52);
+     assert.deepEqual([...names].sort(), [...CANONICAL_51_TOOLS].sort());
+     const bridge = await installedBridge(host, target, [
+       { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
