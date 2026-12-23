@@ -40,7 +40,7 @@ use crate::events::{Event, EventQueue, UiEvent, UiEventStream};
 use crate::git_collab::{
     self, GitBranchAction, GitBranchOpts, GitCommitOpts, GitDiffOpts, GitSyncMode, GitSyncOpts,
 };
-use crate::graph::{FlowEvent, FLOW_RING_CAPACITY};
+use crate::graph::{DeliveryEvidence, FlowEvent, FLOW_RING_CAPACITY};
 use crate::killswitch::KillSwitch;
 use crate::manual_auth::{self, AuthExportOptions, AuthFormat, AuthImportOptions};
 use crate::mcp::{self, TOOLS};
@@ -362,6 +362,20 @@ pub(crate) struct RelayTelemetryEntry {
     pub drain_requests: u64,
     /// Number of consecutive failures.
     pub failures: u64,
+}
+
+/// Local aggregate relay delivery outcomes, counting attempts rather than
+/// unique messages. The key is the configured subscription project, not the
+/// unauthenticated relay-supplied envelope identifiers.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+struct RelayInboundEvidence {
+    project_id: String,
+    recipient_board_persisted: u64,
+    recipient_other_applied: u64,
+    accepted_without_write: u64,
+    permanent_rejected: u64,
+    transient_deferred: u64,
+    resolution_unknown: u64,
 }
 
 /// Prune old telemetry entries, keeping at most one per `(project_id, route, peer_fp)`.
@@ -979,6 +993,8 @@ pub struct Node {
     telemetry_count: Arc<AtomicU64>,
     /// Live per-relay telemetry surfaced via `connection_report`.
     relay_telemetry: Arc<Mutex<Vec<RelayTelemetryEntry>>>,
+    /// Local receive outcomes, bounded by project and reset on node restart.
+    relay_inbound_evidence: Arc<Mutex<Vec<RelayInboundEvidence>>>,
     /// Monotonic counter disambiguating same-millisecond task and boost IDs.
     local_id_seq: Arc<AtomicU64>,
     /// External tunnel publishing manager (`cloudflared` + Tailscale).
@@ -1078,6 +1094,7 @@ impl Node {
             last_doctor: Arc::new(Mutex::new(None)),
             telemetry_count: Arc::new(AtomicU64::new(0)),
             relay_telemetry: Arc::new(Mutex::new(Vec::new())),
+            relay_inbound_evidence: Arc::new(Mutex::new(Vec::new())),
             local_id_seq: Arc::new(AtomicU64::new(0)),
             tunnel,
             version_checker: Arc::new(crate::version_check::VersionChecker::new()),
@@ -1885,6 +1902,39 @@ impl Node {
         }
     }
 
+    /// Count one local relay delivery attempt without treating queue resolution
+    /// or permanent rejection as evidence of recipient persistence.
+    pub(crate) fn record_relay_inbound_evidence(
+        &self,
+        project_id: &str,
+        evidence: DeliveryEvidence,
+    ) {
+        if let Ok(mut entries) = self.relay_inbound_evidence.lock() {
+            let pos = entries
+                .iter()
+                .position(|entry| entry.project_id == project_id);
+            let mut entry =
+                pos.map(|index| entries.remove(index))
+                    .unwrap_or_else(|| RelayInboundEvidence {
+                        project_id: project_id.to_owned(),
+                        ..Default::default()
+                    });
+            let counter = match evidence {
+                DeliveryEvidence::RecipientPersistedLocal => &mut entry.recipient_board_persisted,
+                DeliveryEvidence::RecipientAppliedLocal => &mut entry.recipient_other_applied,
+                DeliveryEvidence::RecipientAcceptedNoWrite => &mut entry.accepted_without_write,
+                DeliveryEvidence::RecipientRejectedLocal => &mut entry.permanent_rejected,
+                DeliveryEvidence::DeferredLocal => &mut entry.transient_deferred,
+                _ => &mut entry.resolution_unknown,
+            };
+            *counter = counter.saturating_add(1);
+            entries.push(entry);
+            if entries.len() > 256 {
+                entries.remove(0);
+            }
+        }
+    }
+
     /// Remove a stopped relay subscription's telemetry entry.
     pub(crate) fn remove_relay_telemetry(
         &self,
@@ -2112,9 +2162,33 @@ impl Node {
                     .collect()
             })
             .unwrap_or_default();
+        let relay_inbound_evidence: Vec<_> = self
+            .relay_inbound_evidence
+            .lock()
+            .ok()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| project_filter.is_none_or(|pid| e.project_id == pid))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let recent_delivery_evidence: Vec<_> = self
+            .recent_flow_events(project_filter)
+            .into_iter()
+            .rev()
+            .filter(|ev| ev.delivery_evidence.is_some())
+            .take(64)
+            .collect();
         serde_json::json!({
             "project_id": project_filter,
             "transport_state": transport_name(state),
+            "relay_inbound_evidence": relay_inbound_evidence,
+            "recent_delivery_evidence": recent_delivery_evidence,
+            "delivery_evidence_scope": "node_local_observations_not_end_to_end_receipts",
+            "online_semantics": "established_session_transport_status_not_message_delivery",
+            "relay_inbound_evidence_scope": "node_local_attempts_since_start_not_unique_messages",
             "transport_kind": kind.map(TransportKind::as_str),
             "peers_online": peers_online,
             "outbox_pending": pending,
@@ -2565,6 +2639,40 @@ impl Node {
         transport_path: &str,
         tags: Vec<String>,
     ) {
+        let delivery_evidence = match kind {
+            "frame_queued" => Some(DeliveryEvidence::LocalQueued),
+            "frame_deferred" => Some(DeliveryEvidence::DeferredLocal),
+            "frame_denied" => Some(DeliveryEvidence::RecipientRejectedLocal),
+            _ => None,
+        };
+        self.record_flow_event_with_evidence(
+            project_id,
+            kind,
+            from_fp,
+            to_fp,
+            channel,
+            summary,
+            ref_id,
+            transport_path,
+            tags,
+            delivery_evidence,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_flow_event_with_evidence(
+        &self,
+        project_id: &str,
+        kind: &str,
+        from_fp: &str,
+        to_fp: Option<&str>,
+        channel: Option<&str>,
+        summary: &str,
+        ref_id: Option<&str>,
+        transport_path: &str,
+        tags: Vec<String>,
+        delivery_evidence: Option<DeliveryEvidence>,
+    ) {
         let seq_u64 = self.peer.flow_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let seq = i64::try_from(seq_u64).unwrap_or(i64::MAX);
         let ts_ms = peerpact_store::now_ms();
@@ -2578,6 +2686,7 @@ impl Node {
             to_fp: to_fp.map(str::to_owned),
             channel: channel.map(str::to_owned),
             summary: summary.to_owned(),
+            delivery_evidence,
             ref_id: ref_id.map(str::to_owned),
             transport_path: transport_path.to_owned(),
             tags,
@@ -4916,7 +5025,26 @@ impl Node {
             tracing::debug!(code = code.as_str(), "board frame stayed in the outbox");
         }
 
+        // A positive tool result establishes local persistence only.
+        // Remote observation must not be inferred from queue acceptance.
+        let recent: Vec<_> = self
+            .recent_flow_events(Some(&project_id))
+            .into_iter()
+            .rev()
+            .filter(|ev| {
+                ev.from_fp.eq_ignore_ascii_case(&self.device_fp)
+                    && ev.ref_id.as_deref() == Some(msg_id.as_str())
+                    && ev.channel.as_deref() == Some(channel.as_str())
+                    && (ev.summary.starts_with("board ") || ev.summary.starts_with("board:"))
+                    && ev.delivery_evidence.is_some()
+            })
+            .take(64)
+            .collect();
         let mut resp = serde_json::Map::new();
+        resp.insert("local_persisted".to_owned(), json!(true));
+        resp.insert("remote_delivery_verified".to_owned(), json!(false));
+        resp.insert("remote_delivery_status".to_owned(), json!("unknown"));
+        resp.insert("recent_delivery_evidence".to_owned(), json!(recent));
         resp.insert("msg_id".to_owned(), json!(msg_id));
         resp.insert("seq".to_owned(), json!(seq_i64));
         resp.insert("channel".to_owned(), json!(channel));
@@ -12135,16 +12263,25 @@ impl Node {
                         "failed to record denied frame audit"
                     );
                 }
-                self.record_flow_event(
+                let evidence = if matches!(
+                    code,
+                    ErrorCode::RateLimited | ErrorCode::Killed | ErrorCode::LeaseHeld
+                ) {
+                    DeliveryEvidence::DeferredLocal
+                } else {
+                    DeliveryEvidence::RecipientRejectedLocal
+                };
+                self.record_flow_event_with_evidence(
                     &session_project,
                     "frame_denied",
                     &sender,
                     Some(&self.device_fp),
                     ch_opt.as_deref(),
-                    &format!("{kind_label} denied ({})", code.as_str()),
+                    &format!("{kind_label}: {} ({})", evidence.label(), code.as_str()),
                     ref_opt.as_deref(),
                     self.peer_transport_path(&session_project, &sender),
                     Vec::new(),
+                    Some(evidence),
                 );
                 return Err(code);
             }
@@ -12203,19 +12340,47 @@ impl Node {
                         "stale hello v2 reply triggered fresh rekey",
                     ));
                 }
-                Err(code) => return Err(code),
+                Err(code) => {
+                    let evidence = if matches!(
+                        code,
+                        ErrorCode::RateLimited | ErrorCode::Killed | ErrorCode::LeaseHeld
+                    ) {
+                        DeliveryEvidence::DeferredLocal
+                    } else {
+                        DeliveryEvidence::RecipientRejectedLocal
+                    };
+                    self.record_flow_event_with_evidence(
+                        &session_project,
+                        if evidence == DeliveryEvidence::DeferredLocal {
+                            "frame_deferred"
+                        } else {
+                            "frame_denied"
+                        },
+                        &sender,
+                        Some(&self.device_fp),
+                        ch_opt.as_deref(),
+                        &format!("{summary_base}: {} ({})", evidence.label(), code.as_str()),
+                        ref_opt.as_deref(),
+                        self.peer_transport_path(&session_project, &sender),
+                        Vec::new(),
+                        Some(evidence),
+                    );
+                    return Err(code);
+                }
             };
             if !matches!(opened.body, PeerFrame::MemberTags { .. }) {
-                self.record_flow_event(
+                let evidence = DeliveryEvidence::inbound(&outcome);
+                self.record_flow_event_with_evidence(
                     &session_project,
                     "frame_received",
                     &sender,
                     Some(&self.device_fp),
                     ch_opt.as_deref(),
-                    &format!("{summary_base} received"),
+                    &format!("{summary_base}: {}", evidence.label()),
                     ref_opt.as_deref(),
                     self.peer_transport_path(&session_project, &sender),
                     tags,
+                    Some(evidence),
                 );
             }
             Ok(outcome)
@@ -14312,16 +14477,21 @@ impl Node {
                                     ref_id: None,
                                     is_hello_init,
                                 });
-                            self.record_flow_event(
+                            let evidence = receipt.delivery_evidence();
+                            self.record_flow_event_with_evidence(
                                 &project_id,
                                 "frame_sent",
                                 &self.device_fp,
                                 Some(&to),
                                 meta.channel.as_deref(),
-                                &format!("{} delivered", meta.kind),
+                                &format!("{}: {}", meta.kind, evidence.label()),
                                 meta.ref_id.as_deref(),
-                                self.peer_transport_path(&project_id, &to),
+                                match receipt {
+                                    crate::peer::server::SubmitReceipt::RelayQueued => "relay_ws_http",
+                                    crate::peer::server::SubmitReceipt::PeerAcked => self.peer_transport_path(&project_id, &to),
+                                },
                                 Vec::new(),
+                                Some(evidence),
                             );
                             sent = sent.saturating_add(1);
                             PostSubmitFollowup::Done
@@ -20488,6 +20658,108 @@ mod tests {
         // Valid fp but not paired -> PeerRevoked.
         let res = node.update_peer_route(peer_fp, None, None).await;
         assert_eq!(res.unwrap_err(), ErrorCode::PeerRevoked);
+    }
+
+    #[tokio::test]
+    async fn board_delivery_evidence_distinguishes_relay_acceptance_from_recipient_persistence() {
+        let (sender, receiver, _dir, _dir2) = paired_probe_nodes().await;
+        let relay = peerpact_relay::Relay::new();
+        relay.register_in("p", &sender.device_fp).unwrap();
+        relay.register_in("p", &receiver.device_fp).unwrap();
+        sender.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
+            relay.clone(),
+            sender.device_fp.clone(),
+        )));
+        let result = sender
+            .call(
+                "peerpact_board_post",
+                &json!({
+                    "project_id": "p", "channel": "general", "text": "delivery-marker",
+                }),
+            )
+            .await;
+        assert!(mcp::is_ok(&result));
+        let data = &result["data"];
+        assert_eq!(data["local_persisted"], true);
+        assert_eq!(data["remote_delivery_verified"], false);
+        let msg_id = data["msg_id"].as_str().unwrap();
+        let recent = data["recent_delivery_evidence"].as_array().unwrap();
+        assert!(recent
+            .iter()
+            .any(|ev| ev["ref_id"] == msg_id && ev["delivery_evidence"] == "relay_accepted"));
+        assert!(!recent
+            .iter()
+            .any(|ev| ev["delivery_evidence"] == "recipient_persisted_local"));
+        assert!(!serde_json::to_string(recent)
+            .unwrap()
+            .contains("delivery-marker"));
+        let pending = relay.drain_in("p", &receiver.device_fp).unwrap();
+        let board: Vec<_> = pending
+            .into_iter()
+            .filter_map(|frame| {
+                let sealed: SealedFrame = serde_json::from_slice(&frame.ciphertext).ok()?;
+                (sealed.header.kind == peerpact_proto::FrameKind::Board).then_some(sealed)
+            })
+            .collect();
+        assert_eq!(board.len(), 1);
+        let before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE msg_id = ? AND project_id = ?")
+                .bind(msg_id)
+                .bind("p")
+                .fetch_one(receiver.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(before, 0);
+        let outcome = receiver.handle_inbound_frame(&board[0]).await.unwrap();
+        assert_eq!(outcome.written, 1);
+        let after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE msg_id = ? AND project_id = ?")
+                .bind(msg_id)
+                .bind("p")
+                .fetch_one(receiver.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(after, 1);
+        assert!(receiver
+            .recent_flow_events(Some("p"))
+            .iter()
+            .any(|event| event.ref_id.as_deref() == Some(msg_id)
+                && event.delivery_evidence == Some(DeliveryEvidence::RecipientPersistedLocal)));
+        assert!(!sender.recent_flow_events(Some("p")).iter().any(
+            |event| event.delivery_evidence == Some(DeliveryEvidence::RecipientPersistedLocal)
+        ));
+        // Fresh sealed transport attempt carrying the same Board message id
+        // is a duplicate/no-op, not a second persistence observation.
+        let duplicate = PeerFrame::Board {
+            project_id: "p".to_owned(),
+            channel: "general".to_owned(),
+            msg_id: msg_id.to_owned(),
+            text: "delivery-marker".to_owned(),
+            seq: Some(1),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            ref_msg_id: None,
+            thread_id: None,
+            attachments: Vec::new(),
+        };
+        let sealed = sender
+            .seal_for("p", &receiver.device_fp, &duplicate)
+            .unwrap()
+            .unwrap();
+        let outcome = receiver.handle_inbound_frame(&sealed).await.unwrap();
+        assert_eq!(outcome.written, 0);
+        assert_eq!(
+            receiver
+                .recent_flow_events(Some("p"))
+                .iter()
+                .rev()
+                .find(|event| event.ref_id.as_deref() == Some(msg_id))
+                .unwrap()
+                .delivery_evidence,
+            Some(DeliveryEvidence::RecipientAcceptedNoWrite)
+        );
     }
 
     #[tokio::test]

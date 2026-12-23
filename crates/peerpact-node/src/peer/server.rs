@@ -86,10 +86,22 @@ pub const FLUSH_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// Outcome of handing one sealed frame to a [`FrameSink`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitReceipt {
-    /// The remote peer directly received, decrypted, and positively acknowledged the frame.
+    /// The transport reported a positive peer ACK. The current ACK is not a
+    /// signed, message-specific proof of remote Board persistence.
     PeerAcked,
     /// An opaque relay accepted the ciphertext without verifying whether the peer can decrypt it.
     RelayQueued,
+}
+
+impl SubmitReceipt {
+    /// Translate a transport receipt into its strongest defensible observation.
+    #[must_use]
+    pub(crate) const fn delivery_evidence(self) -> crate::graph::DeliveryEvidence {
+        match self {
+            Self::PeerAcked => crate::graph::DeliveryEvidence::PeerAckUnverified,
+            Self::RelayQueued => crate::graph::DeliveryEvidence::RelayAccepted,
+        }
+    }
 }
 
 /// Where a sealed frame goes on its way out.
@@ -1618,6 +1630,14 @@ impl RelayInboundOutcome {
     const fn is_resolved(self) -> bool {
         matches!(self, Self::Accepted | Self::PermanentReject)
     }
+
+    const fn error_evidence(self) -> crate::graph::DeliveryEvidence {
+        match self {
+            Self::PermanentReject => crate::graph::DeliveryEvidence::RecipientRejectedLocal,
+            Self::TransientError => crate::graph::DeliveryEvidence::DeferredLocal,
+            Self::Accepted => crate::graph::DeliveryEvidence::RecipientResolutionUnknown,
+        }
+    }
 }
 
 async fn apply_relay_inbound(
@@ -1631,25 +1651,38 @@ async fn apply_relay_inbound(
     // the pairing messages. Trying the frame first and handing anything
     // else to the pairing layer is what lets pairing and syncing share
     // one mailbox with no discriminator on the wire.
-    let outcome = match serde_json::from_slice::<SealedFrame>(bytes) {
+    let (outcome, evidence) = match serde_json::from_slice::<SealedFrame>(bytes) {
         Ok(frame) => match node.handle_inbound_frame(&frame).await {
             Ok(outcome) => {
-                tracing::debug!(written = outcome.written, "relay frame applied");
-                RelayInboundOutcome::Accepted
+                let evidence = crate::graph::DeliveryEvidence::inbound(&outcome);
+                tracing::debug!(
+                    written = outcome.written,
+                    delivery_evidence = evidence.label(),
+                    "relay frame resolved"
+                );
+                (RelayInboundOutcome::Accepted, evidence)
             }
             Err(code) => {
                 tracing::debug!(code = code.as_str(), "relay frame rejected");
-                RelayInboundOutcome::from_error(code)
+                let outcome = RelayInboundOutcome::from_error(code);
+                (outcome, outcome.error_evidence())
             }
         },
         Err(_) => match node.observe_relay_bytes(bytes).await {
-            Ok(()) => RelayInboundOutcome::Accepted,
+            // observe_relay_bytes also accepts ignored/unknown inputs. Preserve
+            // queue resolution, but never claim local application persistence.
+            Ok(()) => (
+                RelayInboundOutcome::Accepted,
+                crate::graph::DeliveryEvidence::RecipientResolutionUnknown,
+            ),
             Err(code) => {
                 tracing::debug!(code = code.as_str(), "relay pairing message rejected");
-                RelayInboundOutcome::from_error(code)
+                let outcome = RelayInboundOutcome::from_error(code);
+                (outcome, outcome.error_evidence())
             }
         },
     };
+    node.record_relay_inbound_evidence(transport.configured_project_id(), evidence);
     if outcome == RelayInboundOutcome::Accepted
         && !node.kill_switch.is_engaged()
         && node.store.pending_count().await.unwrap_or(0) > 0
@@ -3144,6 +3177,19 @@ mod tests {
     }
 
     #[test]
+    fn submit_receipt_delivery_evidence_is_transport_only() {
+        use crate::graph::DeliveryEvidence;
+        assert_eq!(
+            SubmitReceipt::RelayQueued.delivery_evidence(),
+            DeliveryEvidence::RelayAccepted
+        );
+        assert_eq!(
+            SubmitReceipt::PeerAcked.delivery_evidence(),
+            DeliveryEvidence::PeerAckUnverified
+        );
+    }
+
+    #[test]
     fn relay_inbound_errors_distinguish_transient_retry_from_permanent_reject() {
         for code in ErrorCode::ALL {
             let expected = if matches!(
@@ -3156,6 +3202,59 @@ mod tests {
             };
             assert_eq!(RelayInboundOutcome::from_error(code), expected, "{code}");
         }
+    }
+
+    #[tokio::test]
+    async fn relay_queue_resolution_reports_rejection_not_board_persistence() {
+        let (node, frames, other, _dir) = relay_retry_fixture(1).await;
+        let transport = RelayHttpWsTransport::new(
+            "http://127.0.0.1:9",
+            "p1",
+            node.device_fp.clone(),
+            node.device_fp.clone(),
+        )
+        .unwrap();
+        let mut rejected = frames[0].clone();
+        let mut sealed: SealedFrame = serde_json::from_slice(rejected.bytes()).unwrap();
+        sealed.header.recipient = "ffffffff".to_owned();
+        rejected.ciphertext = serde_json::to_vec(&sealed).unwrap();
+        // Untrusted envelope metadata cannot create a telemetry project.
+        rejected.project_id = "untrusted-relay-project".to_owned();
+        assert_eq!(
+            drain_relay_inbound(&node, &transport, &[rejected]).await,
+            Some(2)
+        );
+        assert_eq!(node.events.len(), 0);
+        let report = node.connection_report(Some("p1")).await;
+        let counters = &report["relay_inbound_evidence"][0];
+        assert_eq!(counters["permanent_rejected"], 1);
+        assert_eq!(counters["recipient_board_persisted"], 0);
+        assert!(node
+            .connection_report(Some("untrusted-relay-project"))
+            .await["relay_inbound_evidence"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(
+            drain_relay_inbound(&node, &transport, &[other]).await,
+            Some(3)
+        );
+        let counters = &node.connection_report(Some("p1")).await["relay_inbound_evidence"][0];
+        assert_eq!(counters["permanent_rejected"], 1);
+        assert_eq!(counters["recipient_board_persisted"], 1);
+        let body: String = sqlx::query_scalar(
+            "SELECT body_json FROM messages WHERE msg_id = ? AND project_id = ?",
+        )
+        .bind("relay-retry-other")
+        .bind("p1")
+        .fetch_one(node.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["text"],
+            "relay-retry-other"
+        );
     }
 
     #[tokio::test]
@@ -3185,6 +3284,13 @@ mod tests {
             Some(1)
         );
         assert_eq!(node.events.len(), 0, "transient frame and suffix must wait");
+        let report = node.connection_report(Some("p1")).await;
+        assert_eq!(report["relay_inbound_evidence"][0]["resolution_unknown"], 1);
+        assert_eq!(report["relay_inbound_evidence"][0]["transient_deferred"], 1);
+        assert_eq!(
+            report["relay_inbound_evidence"][0]["recipient_board_persisted"],
+            0
+        );
 
         node.kill_switch.release();
         assert_eq!(
@@ -3195,6 +3301,12 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].body, "relay-retry-body-0");
         assert_eq!(events[1].body, "relay-retry-body-1");
+        let report = node.connection_report(Some("p1")).await;
+        assert_eq!(
+            report["relay_inbound_evidence"][0]["recipient_board_persisted"],
+            2
+        );
+        assert_eq!(report["relay_inbound_evidence"][0]["transient_deferred"], 1);
     }
 
     #[tokio::test]

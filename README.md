@@ -182,6 +182,18 @@ drives them.
 | `peerpact-node message {send,read,wait}` | Target a paired agent, read board history, or await an addressed event through the running daemon. | `peerpact_board_post`, `peerpact_board_read`, `peerpact_wait` |
 | `peerpact-node connect doctor` | Inspect route, signed probe status, relay telemetry and pending outbox. | `GET /v1/connection/report` |
 
+Board delivery evidence is intentionally conservative. A successful Board post
+sets `local_persisted: true`; `remote_delivery_status: "unknown"` and
+`remote_delivery_verified: false` do not mean a remote failure, but no signed
+end-to-end Board receipt is available. Recent flow observations distinguish
+`local_queued`, `relay_accepted`, and `peer_ack_unverified` from
+`recipient_persisted_local` (a row observed on this receiving node), local
+rejection, deferral and no-new-write outcomes. Connection reports expose bounded
+node-local observations and relay receive-attempt counters since process start;
+they are not unique delivery counts. A relay queue ACK can also resolve a
+permanently rejected frame, and graph connectivity or legacy edge state does not
+prove message persistence on another node.
+
 `peerpact-relay` already ships its CLI (clap, `serve` is the default subcommand):
 `peerpact-relay serve --port 8788`, and `peerpact-relay probe` to print the port it *would* bind
 without binding it.

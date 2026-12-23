@@ -351,6 +351,13 @@ impl std::fmt::Debug for RelayHttpWsTransport {
 }
 
 impl RelayHttpWsTransport {
+    /// Project configured for this relay subscription, independent of metadata
+    /// supplied by the relay in a received frame.
+    #[must_use]
+    pub fn configured_project_id(&self) -> &str {
+        &self.project_id
+    }
+
     /// Build a transport for `local_fp` talking to `remote_fp` through `base_url`.
     ///
     /// # Errors

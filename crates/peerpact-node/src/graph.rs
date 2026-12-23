@@ -30,6 +30,69 @@ pub const DEFAULT_FLOW_LIMIT: usize = 200;
 /// Maximum number of chronological flow items returned for one graph snapshot.
 pub const MAX_FLOW_LIMIT: usize = 500;
 
+/// What this node actually observed about a delivery. These are observations
+/// from the local node, not end-to-end signed receipts or exactly-once claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryEvidence {
+    /// A local Board row exists; no evidence of remote receipt.
+    LocalPersisted,
+    /// An outbound sealed frame was durably queued locally.
+    LocalQueued,
+    /// A relay accepted the sealed bytes; recipient persistence is not known.
+    RelayAccepted,
+    /// A transport reported a positive peer ACK without a signed Board receipt.
+    PeerAckUnverified,
+    /// This receiving node just persisted an inbound Board row.
+    RecipientPersistedLocal,
+    /// This receiving node applied a non-Board frame with a DB write.
+    RecipientAppliedLocal,
+    /// An inbound frame was handled without a new write (e.g. duplicate or no-op).
+    RecipientAcceptedNoWrite,
+    /// Local recipient rejected the frame; no receipt of the Board content.
+    RecipientRejectedLocal,
+    /// This local attempt must wait; delivery is not established.
+    DeferredLocal,
+    /// A resolved relay payload has no known Board/application outcome.
+    RecipientResolutionUnknown,
+}
+
+impl DeliveryEvidence {
+    /// Classify an inbound application outcome; only an actual Board write
+    /// accompanied by the Board event is evidence of local recipient persistence.
+    #[must_use]
+    pub(crate) fn inbound(outcome: &crate::peer::sync::InboundOutcome) -> Self {
+        if outcome.written == 0 {
+            Self::RecipientAcceptedNoWrite
+        } else if outcome
+            .event
+            .as_ref()
+            .is_some_and(|event| event.kind == "board.post")
+        {
+            Self::RecipientPersistedLocal
+        } else {
+            Self::RecipientAppliedLocal
+        }
+    }
+
+    /// Human-readable structural label; never includes frame payload data.
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::LocalPersisted => "persisted locally; remote receipt unverified",
+            Self::LocalQueued => "queued locally",
+            Self::RelayAccepted => "accepted by relay; recipient persistence unverified",
+            Self::PeerAckUnverified => "transport ACK; signed Board receipt unverified",
+            Self::RecipientPersistedLocal => "persisted on this recipient",
+            Self::RecipientAppliedLocal => "applied on this recipient",
+            Self::RecipientAcceptedNoWrite => "accepted without a new local write",
+            Self::RecipientRejectedLocal => "rejected on this recipient",
+            Self::DeferredLocal => "deferred locally",
+            Self::RecipientResolutionUnknown => "resolved without known application outcome",
+        }
+    }
+}
+
 /// Privacy-preserving structural flow event recorded in the node's bounded ring buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowEvent {
@@ -54,6 +117,9 @@ pub struct FlowEvent {
     pub channel: Option<String>,
     /// Structural metadata summary (never message plaintext, secrets, tokens, or IPs).
     pub summary: String,
+    /// Local delivery evidence, if available; absence means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<DeliveryEvidence>,
     /// Optional reference entity identifier (`msg_id`, `task_id`, `boost_id`, `bundle_hash`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_id: Option<String>,
@@ -284,6 +350,9 @@ pub struct GraphFlowItem {
     pub channel: Option<String>,
     /// Concise structural summary.
     pub summary: String,
+    /// Local delivery evidence, if available; absence means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<DeliveryEvidence>,
     /// Optional reference entity identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_id: Option<String>,
@@ -2178,7 +2247,17 @@ pub async fn load_deck_and_graph(
             to_model: to_fp.as_deref().and_then(&resolve_model),
             to_fp,
             channel: Some(msg.channel.clone()),
-            summary: format!("#{} seq {} ({flow_kind})", msg.channel, seq_val),
+            summary: format!(
+                "#{} seq {} ({flow_kind}; local record)",
+                msg.channel, seq_val
+            ),
+            delivery_evidence: Some(
+                if msg.kind == "board" && !msg.author_fp.eq_ignore_ascii_case(&node.device_fp) {
+                    DeliveryEvidence::RecipientPersistedLocal
+                } else {
+                    DeliveryEvidence::LocalPersisted
+                },
+            ),
             ref_id: Some(msg.msg_id.clone()),
             transport_path: None,
             tags: msg.meta.tags.clone(),
@@ -2209,6 +2288,7 @@ pub async fn load_deck_and_graph(
             to_fp,
             channel: Some("tasks".to_owned()),
             summary: format!("task {} ({})", t.title, t.state),
+            delivery_evidence: None,
             ref_id: Some(t.task_id.clone()),
             transport_path: None,
             tags: Vec::new(),
@@ -2243,6 +2323,7 @@ pub async fn load_deck_and_graph(
                 "boost {} ({}, {}/{})",
                 b.boost_id, b.state, b.rounds_used, b.max_rounds
             ),
+            delivery_evidence: None,
             ref_id: Some(b.boost_id.clone()),
             transport_path: None,
             tags: Vec::new(),
@@ -2267,6 +2348,7 @@ pub async fn load_deck_and_graph(
             to_model: local_ai_model.clone(),
             channel: Some("git".to_owned()),
             summary: format!("git sync {}@{}", g.repo_name, g.branch),
+            delivery_evidence: None,
             ref_id: Some(g.bundle_hash.clone()),
             transport_path: None,
             tags: Vec::new(),
@@ -2311,6 +2393,7 @@ pub async fn load_deck_and_graph(
             to_fp,
             channel: ev.channel,
             summary: ev.summary,
+            delivery_evidence: ev.delivery_evidence,
             ref_id: ev.ref_id,
             transport_path: Some(ev.transport_path),
             tags: ev.tags,
@@ -2406,6 +2489,7 @@ pub async fn load_deck_and_graph(
                 to_model: resolve_model(&to_fp),
                 channel: Some("peers".to_owned()),
                 summary: format!("{} ({} tags)", entry.action, tags.len()),
+                delivery_evidence: None,
                 ref_id: Some(target_fp),
                 transport_path: None,
                 tags,
