@@ -106,7 +106,7 @@ pub(crate) async fn apply_with_prev_hello(
     body: &PeerFrame,
     opened_via_prev_id: Option<u64>,
 ) -> Result<InboundOutcome, ErrorCode> {
-    apply_with_prev_hello_locked(node, author_fp, body, opened_via_prev_id, None).await
+    apply_with_prev_hello_locked(node, author_fp, body, opened_via_prev_id, None, None).await
 }
 
 async fn log_inbound_probe(node: &Node, level: OpsLogLevel, message: String) {
@@ -135,6 +135,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
     body: &PeerFrame,
     opened_via_prev_id: Option<u64>,
     enqueue_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
+    wake_auth: Option<&crate::direct_wake::AuthenticatedBoard>,
 ) -> Result<InboundOutcome, ErrorCode> {
     match body {
         PeerFrame::Probe {
@@ -219,6 +220,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
             ref_seq,
             ref_msg_id,
             thread_id,
+            wake_target,
             attachments,
         } => {
             apply_board(
@@ -236,6 +238,8 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 ref_msg_id.as_deref(),
                 thread_id.as_deref(),
                 attachments,
+                wake_target.as_ref(),
+                wake_auth,
             )
             .await
         }
@@ -288,7 +292,16 @@ pub(crate) async fn apply_with_prev_hello_locked(
             kind,
             severity,
             detail_json,
-        } => apply_telemetry(node, author_fp, project_id, kind, severity, detail_json).await,
+        } => {
+            if kind == crate::graph_observation::KIND {
+                crate::graph_observation::apply(node, project_id, severity, detail_json, wake_auth)
+                    .await
+            } else if kind == crate::graph_observation::PENDING {
+                Err(ErrorCode::ConsentRequired)
+            } else {
+                apply_telemetry(node, author_fp, project_id, kind, severity, detail_json).await
+            }
+        }
         PeerFrame::Blob {
             project_id,
             hash,
@@ -417,6 +430,8 @@ async fn apply_board(
     ref_msg_id: Option<&str>,
     thread_id: Option<&str>,
     attachments: &[BoardAttachment],
+    wake_target: Option<&crate::peer::frame::DirectWakeTarget>,
+    wake_auth: Option<&crate::direct_wake::AuthenticatedBoard>,
 ) -> Result<InboundOutcome, ErrorCode> {
     if text.is_empty() {
         return Ok(InboundOutcome::ignored("empty board body"));
@@ -425,6 +440,59 @@ async fn apply_board(
     if markers.iter().any(|m| m.kind.trim().is_empty()) {
         return Err(ErrorCode::ConsentRequired);
     }
+
+    let channel_id = format!("{project_id}:{channel}");
+    // A known id is authoritative. An absent parent (e.g. another unicast)
+    // must not resolve to an unrelated local message with the same sequence.
+    let resolved_ref_seq = if let Some(parent) = ref_msg_id {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM messages WHERE msg_id = ? AND project_id = ?
+             AND channel_id = ? AND kind = 'board' AND seq IS NOT NULL",
+        )
+        .bind(parent)
+        .bind(project_id)
+        .bind(&channel_id)
+        .fetch_optional(node.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?
+    } else {
+        resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await
+    };
+    let incoming_thread_id = thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let resolved_thread_id =
+        if (ref_seq.is_some() || ref_msg_id.is_some()) && resolved_ref_seq.is_none() {
+            None
+        } else if let Some(r) = resolved_ref_seq {
+            node.resolve_thread_id_for_ref_seq(project_id, &channel_id, r)
+                .await
+                .or_else(|| incoming_thread_id.map(str::to_owned))
+        } else {
+            incoming_thread_id.map(str::to_owned)
+        };
+
+    let managed = crate::conversation::reserved_thread(incoming_thread_id)
+        || crate::conversation::reserved_thread(resolved_thread_id.as_deref());
+    let conversation_guard = if managed {
+        if incoming_thread_id != resolved_thread_id.as_deref() {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        let id = incoming_thread_id.ok_or(ErrorCode::ConsentRequired)?;
+        Some(crate::conversation::authorize_board_peer(node, project_id, id, author_fp).await?)
+    } else {
+        None
+    };
+
+    // An authenticated participant cannot turn a private managed conversation
+    // into third-party graph metadata with a caller-controlled marker. Strip
+    // it before persistence and any receipt staging, including inherited replies.
+    let filtered_markers = managed.then(|| {
+        markers
+            .iter()
+            .filter(|m| m.kind != crate::graph_observation::MARKER)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let markers = filtered_markers.as_deref().unwrap_or(markers);
 
     // Two-phase attachment verification: validate every hash, size cap, and
     // relative path before mutating the blob store or SQLite.
@@ -553,7 +621,6 @@ async fn apply_board(
     node.ensure_project_and_channel(project_id, channel)
         .await
         .map_err(store_code)?;
-    let channel_id = format!("{project_id}:{channel}");
 
     let mut resolved_mentions = node
         .extract_and_resolve_mentions(project_id, text, mentions)
@@ -562,34 +629,6 @@ async fn apply_board(
     if is_handoff {
         resolved_mentions.retain(|m| !m.eq_ignore_ascii_case("@all"));
     }
-    // A known id is authoritative. An absent parent (e.g. another unicast)
-    // must not resolve to an unrelated local message with the same sequence.
-    let resolved_ref_seq = if let Some(parent) = ref_msg_id {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT seq FROM messages WHERE msg_id = ? AND project_id = ?
-             AND channel_id = ? AND kind = 'board' AND seq IS NOT NULL",
-        )
-        .bind(parent)
-        .bind(project_id)
-        .bind(&channel_id)
-        .fetch_optional(node.store.pool())
-        .await
-        .map_err(|_| ErrorCode::HashMismatch)?
-    } else {
-        resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await
-    };
-    let incoming_thread_id = thread_id.map(str::trim).filter(|s| !s.is_empty());
-    let resolved_thread_id =
-        if (ref_seq.is_some() || ref_msg_id.is_some()) && resolved_ref_seq.is_none() {
-            None
-        } else if let Some(r) = resolved_ref_seq {
-            node.resolve_thread_id_for_ref_seq(project_id, &channel_id, r)
-                .await
-                .or_else(|| incoming_thread_id.map(str::to_owned))
-        } else {
-            incoming_thread_id.map(str::to_owned)
-        };
-
     // The remote author assigned its own sequence number. Record the local one too
     // so `messages_since` orders a mixed-author channel with no gaps: the local
     // sequencer owns this replica's numbering, and the author's number is kept in
@@ -629,9 +668,9 @@ async fn apply_board(
     }
     let body_json = serde_json::Value::Object(body_obj).to_string();
 
-    let inserted = node
-        .store
-        .insert_message_if_new(&NewMessage {
+    let inserted = crate::direct_wake::insert_board(
+        node,
+        &NewMessage {
             msg_id,
             project_id,
             channel_id: &channel_id,
@@ -641,10 +680,14 @@ async fn apply_board(
             body_json: &body_json,
             ref_seq: resolved_ref_seq,
             created_at: peerpact_store::now_ms(),
-        })
-        .await
-        .map_err(store_code)?;
+        },
+        wake_target,
+        wake_auth,
+    )
+    .await
+    .map_err(store_code)?;
 
+    drop(conversation_guard);
     if !inserted {
         return Ok(InboundOutcome::ignored("duplicate board message"));
     }
@@ -3474,6 +3517,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: vec![empty.clone(); count],
             };
             let result = apply(&node, "worker", &frame).await;
@@ -3511,6 +3555,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: vec![BoardAttachment {
                     hash: "0".repeat(64),
                     size_bytes: 0,
@@ -3560,6 +3605,7 @@ mod tests {
                     ref_seq: None,
                     ref_msg_id: None,
                     thread_id: None,
+                    wake_target: None,
                     attachments: vec![BoardAttachment {
                         hash,
                         size_bytes: 1,
@@ -3668,6 +3714,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )
@@ -4619,6 +4666,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )

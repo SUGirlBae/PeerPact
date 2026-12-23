@@ -603,6 +603,7 @@ async fn state_endpoint_shape_is_additive() {
         ref_seq: None,
         ref_msg_id: None,
         thread_id: None,
+        wake_target: None,
         attachments: vec![],
     };
     let _v: Value = json!({ "ok": true });

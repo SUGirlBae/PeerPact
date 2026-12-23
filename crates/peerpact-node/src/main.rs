@@ -64,6 +64,13 @@ struct Cli {
     json: bool,
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ProjectModeValue {
+    P2pOnly,
+    ServerOnly,
+    Hybrid,
+}
+
 /// What to do.
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -80,6 +87,23 @@ enum Command {
         /// A display alias, stored in `local_device` for `peerpact_status`.
         #[arg(long)]
         name: Option<String>,
+    },
+    /// Inspect or explicitly configure the local project transport mode while the daemon is stopped.
+    ProjectMode {
+        #[arg(long)]
+        project_id: String,
+        /// Omit to show current mode; otherwise require --confirm.
+        #[arg(long, value_enum)]
+        mode: Option<ProjectModeValue>,
+        /// Exact local relay base for server-only and hybrid.
+        #[arg(long)]
+        server_base: Option<String>,
+        /// Previous revision; omit only when selecting for the first time.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        /// Confirm local mode change. Stop the previous daemon first.
+        #[arg(long)]
+        confirm: bool,
     },
     /// Print the node's status as JSON and exit.
     Status,
@@ -115,6 +139,12 @@ enum Command {
     },
     /// Send to one agent, wait for an event or read the durable board on the running daemon.
     Message(cli_message::Message),
+    /// Apply an explicit local shared conversation action from bounded JSON stdin.
+    Conversation {
+        /// Confirm the local action; no automatic provider execution.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Peer tunnel management via the running loopback daemon.
     Tunnel {
         /// What to do.
@@ -821,6 +851,39 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             .await?;
             return Ok(true);
         }
+        Command::ProjectMode { project_id, mode, server_base, expected_revision, confirm } => {
+            if !data_dir.join("replica.db").is_file() { return Err("project-mode requires an existing local replica".into()); }
+            let _lock = lock_local_replica(&data_dir, true)?;
+            // Older binaries did not take the new lifecycle lock. Refuse if
+            // the configured local control port is live; the operator must
+            // stop all old node processes (including custom ports) first.
+            let control_probe = tokio::time::timeout(Duration::from_millis(500),
+                tokio::net::TcpStream::connect(std::net::SocketAddr::from(([127,0,0,1], ports.mcp)))).await;
+            if !matches!(control_probe, Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused) {
+                return Err("configured local control port is active or could not be confirmed stopped; stop the previous daemon first".into());
+            }
+            let store = Store::open_with_additive_migrations(&data_dir.join("replica.db")).await?;
+            use peerpact_node::project_transport_policy::{DeploymentMode, load, replace_after_local_confirmation};
+            if let Some(mode) = mode {
+                if !confirm { return Err("project-mode change requires --confirm and stopped daemon".into()); }
+                let deployment = match (mode, server_base.as_ref()) {
+                    (ProjectModeValue::P2pOnly, None) => DeploymentMode::P2pOnly,
+                    (ProjectModeValue::ServerOnly, Some(base)) => DeploymentMode::ServerOnly { server_base: base.clone() },
+                    (ProjectModeValue::Hybrid, Some(base)) => DeploymentMode::Hybrid { server_base: base.clone() },
+                    _ => return Err("provide the exact --server-base only for server-only or hybrid".into()),
+                };
+                let policy = replace_after_local_confirmation(&store, project_id, *expected_revision, deployment).await?;
+                emit_json(&serde_json::to_value(policy)?, json_output)?;
+            } else {
+                if server_base.is_some() || expected_revision.is_some() || *confirm { return Err("show mode takes only --project-id".into()); }
+                let value = match load(&store, project_id).await? {
+                    Some(policy) => serde_json::to_value(policy)?,
+                    None => json!({"project_id": project_id, "mode":"legacy_auto_route"}),
+                };
+                emit_json(&value, json_output)?;
+            }
+            return Ok(true);
+        }
         Command::Status => Some(("peerpact_status", json!({}))),
         Command::Auth { action: AuthCommand::RouteSign { grant_path, operator_key, audience, project_id, origin, ttl_secs, confirm } } => {
             if !confirm { return Err("route-sign requires explicit --confirm".into()); }
@@ -859,6 +922,25 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             )
             .await?
             .ok_or("message requires a running peerpact-node serve")?;
+            return print_control_result(&result, json_output);
+        }
+        Command::Conversation { confirm } => {
+            if !confirm {
+                return Err("conversation requires explicit --confirm and JSON on stdin".into());
+            }
+            let raw = stdin_text(16 * 1024)?;
+            let args: Value =
+                serde_json::from_str(&raw).map_err(|_| "invalid conversation JSON")?;
+            let result = daemon_http(
+                ports.mcp,
+                resolve_control_token(&data_dir).as_deref(),
+                "/v1/conversations",
+                Some(&args),
+                None,
+                CONTROL_TIMEOUT,
+            )
+            .await?
+            .ok_or("conversation requires a running peerpact-node serve")?;
             return print_control_result(&result, json_output);
         }
         Command::Peers { project_id } => {
@@ -927,6 +1009,10 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         }
     }
     std::fs::create_dir_all(&data_dir)?;
+    // All actual local node/store processes in the new binary share this
+    // lifetime lock; proxy CLI and connected MCP return before opening it.
+    // A policy change is an offline operation, never a live un-fenced switch.
+    let _replica_mode_lock = lock_local_replica(&data_dir, false)?;
 
     let store = Store::open_with_additive_migrations(&data_dir.join("replica.db")).await?;
     // The identity is loaded from disk, not regenerated: a node that minted a fresh
@@ -995,6 +1081,7 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             run_init(&node, name.as_deref(), json_output).await?;
             Ok(true)
         }
+        Command::ProjectMode { .. } => Err("project-mode handled before opening node".into()),
         Command::Status => run_offline_status(&node, json_output).await,
         Command::Auth { .. }
         | Command::Pair { .. }
@@ -1003,9 +1090,10 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             let (tool, args) = fallback.ok_or("missing offline tool")?;
             run_tool(&node, tool, &args, json_output).await
         }
-        Command::Tunnel { .. } | Command::Connect { .. } | Command::Message(_) => {
-            Err("running daemon required".into())
-        }
+        Command::Tunnel { .. }
+        | Command::Connect { .. }
+        | Command::Message(_)
+        | Command::Conversation { .. } => Err("running daemon required".into()),
         Command::Goal { action } => match action {
             GoalCommand::Create {
                 title,
@@ -1189,6 +1277,34 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
+// Preserve concurrent legacy local readers/processes; they hold a shared
+// lifecycle fence. An explicit mode mutation requires exclusive ownership.
+#[cfg(unix)]
+fn lock_local_replica(data_dir: &Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::{OpenOptionsExt, MetadataExt};
+    let path = data_dir.join("peerpact.replica-mode.lock");
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || meta.nlink() != 1) {
+        return Err(std::io::Error::other("unsafe replica-mode lock path"));
+    }
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&path)?;
+    let opened = file.metadata()?;
+    let current = std::fs::symlink_metadata(&path)?;
+    if !current.is_file() || current.nlink()!=1 || (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+        return Err(std::io::Error::other("replica-mode lock changed while opening"));
+    }
+    let result = if exclusive { fs4::FileExt::try_lock(&file) } else { fs4::FileExt::try_lock_shared(&file) };
+    result.map_err(|_| std::io::Error::other("local PeerPact replica is in use; stop all local node processes before changing a mode"))?;
+    Ok(Some(file))
+}
+
+#[cfg(not(unix))]
+fn lock_local_replica(_data_dir: &Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
+    if exclusive {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "explicit project-mode configuration requires a validated local lifecycle lock"));
+    }
+    Ok(None)
+}
+
 fn resolve_requested_tunnel_ingress_port(
     cli_flag: Option<u16>,
 ) -> Result<Option<u16>, Box<dyn std::error::Error>> {
@@ -1262,10 +1378,15 @@ async fn serve(
     peerpact_node::tunnel::validate_publish_port(resolved_ingress_port, ports)?;
     shared.set_tunnel_ingress_port(resolved_ingress_port)?;
 
+    let explicit_projects = peerpact_node::project_transport_policy::explicit_project_keys(&shared.store).await?;
+    let existing_projects: Vec<String> = sqlx::query_scalar("SELECT project_id FROM projects")
+        .fetch_all(shared.store.pool()).await?;
+    let all_projects_explicit = !existing_projects.is_empty() &&
+        existing_projects.iter().all(|project| explicit_projects.contains(project));
     let ingress_relay = peerpact_relay::Relay::with_auth(peerpact_relay::RelayAuthConfig {
         require_peer_auth: true,
         bearer_token: peerpact_node::peer::server::tunnel_ingress_token(),
-    });
+    }).with_disabled_projects(explicit_projects);
     let ingress_mailboxes = ingress_relay.clone();
     let mut tunnel_ingress = tokio::spawn(async move {
         axum::serve(
@@ -1339,6 +1460,12 @@ async fn serve(
 
     let watchdog_node = Arc::clone(&shared);
     let tunnel_watchdog = tokio::spawn(async move {
+        if all_projects_explicit {
+            // No explicit mode uses the embedded relay. Preserve config for a
+            // future legacy project; stop only the old runtime provider.
+            tunnel.disable_runtime_only().await;
+            return;
+        }
         let mut killed = watchdog_node.kill_switch.subscribe();
         let mut interval = tokio::time::interval(Duration::from_millis(
             peerpact_node::tunnel::TUNNEL_WATCHDOG_INTERVAL_MS,
@@ -1461,7 +1588,7 @@ async fn local_mcp_state(node: Node) -> ApiState {
         tracing::warn!(code = code.as_str(), "mcp-stdio failed to restore cursor");
     }
     if node.sink().is_none() {
-        node.set_sink(direct_sink);
+        node.set_sink(Arc::new(peerpact_node::peer::server::StandalonePolicySink::new(direct_sink, node.store.clone())));
     }
     ApiState::new(Arc::new(node))
 }
@@ -2100,6 +2227,49 @@ mod tests {
     fn the_cli_definition_is_internally_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_mode_cli_and_lifetime_replica_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = lock_local_replica(temp.path(), false).unwrap();
+        let b = lock_local_replica(temp.path(), false).unwrap();
+        assert!(lock_local_replica(temp.path(), true).is_err());
+        drop(a);
+        drop(b);
+        let exclusive = lock_local_replica(temp.path(), true).unwrap();
+        assert!(lock_local_replica(temp.path(), false).is_err());
+        drop(exclusive);
+        assert!(lock_local_replica(temp.path(), false).is_ok());
+        let parsed = Cli::try_parse_from(["peerpact-node","project-mode","--project-id","p1","--mode","server-only","--server-base","http://127.0.0.1:18789","--expected-revision","1","--confirm"]).unwrap();
+        assert!(matches!(parsed.command, Some(Command::ProjectMode {
+            mode: Some(ProjectModeValue::ServerOnly), expected_revision: Some(1), confirm:true, ..
+        })));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_mode_cli_persists_only_after_stopped_confirmed_cas() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let store = Store::open_with_additive_migrations(&dir.join("replica.db")).await.unwrap();
+        store.upsert_project("p1","p1",None).await.unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let cmd = || Cli::try_parse_from([
+            "peerpact-node", "--data-dir", dir.to_str().unwrap(), "--mcp-port",
+            &port.to_string(), "project-mode", "--project-id", "p1", "--mode", "p2p-only", "--confirm"
+        ]).unwrap();
+        let active = lock_local_replica(dir,false).unwrap();
+        assert!(run_cli(cmd()).await.is_err());
+        drop(active);
+        assert!(run_cli(cmd()).await.unwrap());
+        assert!(run_cli(cmd()).await.is_err(), "first-revision CAS cannot silently overwrite");
+        let policy = peerpact_node::project_transport_policy::load(&store,"p1").await.unwrap().unwrap();
+        assert_eq!(policy.revision(),1);
+        assert_eq!(policy.deployment(),&peerpact_node::project_transport_policy::DeploymentMode::P2pOnly);
     }
 
     #[test]

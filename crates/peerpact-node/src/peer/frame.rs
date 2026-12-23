@@ -64,6 +64,18 @@ pub struct BoardMarker {
     pub task_id: Option<String>,
 }
 
+/// Explicit signed, recipient-bound request for a local review wake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectWakeTarget {
+    /// Exact recipient Ed25519 public key, lowercase hex.
+    pub signing_key: String,
+    /// Exact recipient X25519 public key, lowercase hex.
+    pub static_key: String,
+    /// Sender-generated unique per-request nonce, lowercase hex.
+    pub nonce: String,
+}
+
 /// Content-addressed blob attachment carried on a board post.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardAttachment {
@@ -121,6 +133,9 @@ pub enum PeerFrame {
         /// Root thread identifier.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_id: Option<String>,
+        /// Explicit direct wake request. Ordinary text and resolved mentions never qualify.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_target: Option<DirectWakeTarget>,
         /// Optional content-addressed blob attachments (`<= 64 KiB` total inline).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<BoardAttachment>,
@@ -702,6 +717,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         }
     }

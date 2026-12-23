@@ -629,6 +629,7 @@
         const pollStartedAt = Date.now();
         try {
           const query = new URLSearchParams({ since: String(cursorSeq), timeout: String(longPollTimeoutSec) });
+          if (projectionEpoch > 0) query.set('projection_epoch', String(projectionEpoch));
           if (project()) query.set('project_id', project());
           const reply = await apiGet(`/api/events/next?${query}`, { signal: requestAbort.signal });
           if (abortController === requestAbort) abortController = null;
@@ -886,6 +887,7 @@
     probeRows: [],
     ephemeralProbeRows: new Map(),
     sessionRevision: 0,
+    sessionCursor: null,
     opsRevision: 0,
     harnessRevision: 0,
     permissionDirty: false,
@@ -2423,35 +2425,32 @@
     ++uiState.sessionRevision;
     uiState.sessions = [];
     uiState.sessionScope = '';
+    uiState.sessionCursor = null;
+    if ($('sessions-more-btn')) $('sessions-more-btn').disabled = true;
+    for (const key of ['conversation-submit','conversation-send','conversation-read']) if ($(key)) $(key).disabled = true;
     $('session-selected-id').value = '';
+    for (const key of ['conversation-local-session','conversation-input','conversation-output','conversation-id','conversation-peer','conversation-message','conversation-ref']) if ($(key)) $(key).value = '';
+    if ($('conversation-copy')) $('conversation-copy').disabled = true;
+    if ($('conversation-status')) $('conversation-status').textContent = '';
+    $('conversation-history')?.replaceChildren();
     $('session-fork-result').textContent = '';
     $('count-sessions').textContent = '0';
     $('sessions-tree').replaceChildren();
   }
 
   function inSessionScope(item, scope) {
-    if (!item?.id || (item.project_id && item.project_id !== scope.project_id)) return false;
-    if (!scope.workspace || !item.workspace) return true;
+    if (!item?.id || item.project_id !== scope.project_id || item.source !== 'durable_projection') return false;
+    if (!item.workspace) return true;
     const normalize = (path) => String(path).replace(/\\/g, '/').replace(/\/+$/, '');
     const root = normalize(scope.workspace);
     const path = normalize(item.workspace);
     return Boolean(root && !path.split('/').includes('..') && (path === root || path.startsWith(`${root}/`)));
   }
 
-  function sessionsFromCapsule(capsule) {
-    if (!capsule || capsule.format !== 'peerpact-mesh-session-v1' || typeof capsule.payload_json !== 'string') return [];
-    try {
-      const payload = JSON.parse(capsule.payload_json);
-      return payload && typeof payload === 'object' && Array.isArray(payload.sessions) ? payload.sessions : [];
-    } catch {
-      return [];
-    }
-  }
-
   function renderSessionTree(raw) {
     const data = raw && typeof raw === 'object' ? raw : {};
     const rowsById = new Map();
-    for (const item of [...(Array.isArray(data.sessions) ? data.sessions : []), ...sessionsFromCapsule(data.capsule ?? data.session_capsule)]) {
+    for (const item of Array.isArray(data.sessions) ? data.sessions : []) {
       if (!item || typeof item !== 'object') continue;
       const id = String(item.id ?? item.session_id ?? '').trim();
       if (id) rowsById.set(id, { ...item, id });
@@ -2500,6 +2499,8 @@
       select.setAttribute('aria-pressed', String(selectedId.value === id));
       select.addEventListener('click', () => {
         selectedId.value = id;
+        if ($('conversation-id')) $('conversation-id').value = item.shared_conversation?.conversation_id || '';
+        $('conversation-history')?.replaceChildren();
         $('session-fork-result').textContent = '';
         for (const button of host.querySelectorAll('.session-select-btn')) button.setAttribute('aria-pressed', String(button === select));
       });
@@ -2507,7 +2508,10 @@
       head.appendChild(el('span', 'badge callsign-badge', displayCallsign(item)));
       card.appendChild(head);
       const parent = String(item.parentId || item.parent_id || '');
-      card.appendChild(el('div', 'card-meta mono', [id, item.kind, item.source || item.engine, included.has(parent) ? `parent:${parent}` : 'root'].filter(Boolean).join(' · ')));
+      card.appendChild(el('div', 'card-meta mono', [id, item.kind, item.shared_conversation?.conversation_id, item.source || item.engine, included.has(parent) ? `parent:${parent}` : 'root'].filter(Boolean).join(' · ')));
+      if (Array.isArray(item.shared_conversation?.participants)) {
+        card.appendChild(el('div','card-meta mono', item.shared_conversation.participants.map(p => [p.fingerprint,p.provider,p.local?'local':'peer'].filter(Boolean).join(':')).join(' · ')));
+      }
       if (item.summary) card.appendChild(el('div', 'card-body', item.summary));
       for (const child of children.get(id) || []) { const childNode = renderNode(child, depth + 1); if (childNode) card.appendChild(childNode); }
       return card;
@@ -2685,13 +2689,39 @@
       const reply = await apiGet(`/api/sessions/tree?${query}`);
       if (revision !== uiState.sessionRevision || query !== new URLSearchParams(projectScope()).toString()) return;
       const data = unwrapDeck(reply.body);
-      if (!reply.ok || (!Array.isArray(data?.sessions) && !data?.capsule && !data?.session_capsule) || (data.project_id && data.project_id !== scope.project_id)) throw new Error();
+      if (!reply.ok || !Array.isArray(data?.sessions) || data.project_id !== scope.project_id || data.scope !== 'local_durable_catalog') throw new Error();
       uiState.sessionScope = query;
+      uiState.sessionCursor = data.next_cursor ?? null;
+      for (const key of ['conversation-submit','conversation-send','conversation-read']) if ($(key)) $(key).disabled = !(data.shared_conversation_supported === true && data.workspace_bound === true && hasCapability('conversation_v1'));
+      if ($('sessions-more-btn')) $('sessions-more-btn').disabled = !uiState.sessionCursor;
       renderSessionTree(data);
     } catch {
       if (revision !== uiState.sessionRevision) return;
       clearSessions();
       renderEmpty($('sessions-tree'), tr('Project sessions unavailable.', 'Không thể tải phiên của dự án.'));
+    }
+  }
+
+  async function loadMoreSessions() {
+    const scope = projectScope();
+    const scopeQuery = new URLSearchParams(scope).toString();
+    const cursor = uiState.sessionCursor;
+    if (!cursor || uiState.sessionScope !== scopeQuery) return;
+    const revision = ++uiState.sessionRevision;
+    const query = new URLSearchParams({ ...scope, before_updated_at: String(cursor.before_updated_at), before_thread_id: String(cursor.before_thread_id) });
+    const button = $('sessions-more-btn');
+    if (button) button.disabled = true;
+    try {
+      const reply = await apiGet(`/api/sessions/tree?${query}`);
+      if (revision !== uiState.sessionRevision || scopeQuery !== new URLSearchParams(projectScope()).toString()) return;
+      const data = unwrapDeck(reply.body);
+      if (!reply.ok || !Array.isArray(data?.sessions) || data.project_id !== scope.project_id || data.scope !== 'local_durable_catalog') throw new Error();
+      uiState.sessionCursor = data.next_cursor ?? null;
+      renderSessionTree({ sessions: [...uiState.sessions, ...data.sessions] });
+    } catch {
+      if (revision === uiState.sessionRevision) showToast('Conversation page unavailable; retry refresh.');
+    } finally {
+      if (revision === uiState.sessionRevision && button) button.disabled = !uiState.sessionCursor;
     }
   }
 
@@ -2806,6 +2836,16 @@
           const card = el('div', 'card');
           card.appendChild(el('strong', '', worktree.branch || worktree.name || worktree.path || 'Worktree'));
           card.appendChild(el('div', 'card-meta mono', [worktree.path, worktree.status].filter(Boolean).join(' · ')));
+          const worktreeState = (state.worktree_states || []).find((entry) => entry.path === worktree.path);
+          const claims = Array.isArray(state.task_claims) ? state.task_claims : [];
+          for (const claim of claims.filter((entry) => entry.session?.worktree_id === worktreeState?.worktree_id)) {
+            const owned = el('div', 'card-meta');
+            owned.appendChild(el('span', 'badge ok', tr('Task owned', 'Đang giữ công việc')));
+            owned.appendChild(el('div', 'mono', [claim.session.task_id, claim.session.conversation_id, claim.session.team_run_id].filter(Boolean).join(' · ')));
+            owned.appendChild(el('div', 'meta-text', (claim.session.owned_paths || []).join(', ')));
+            owned.appendChild(el('div', 'meta-text', tr('Lease generation', 'Thế hệ quyền giữ việc') + ' ' + String(claim.generation) + ' · ' + new Date(claim.expires_at).toLocaleString()));
+            card.appendChild(owned);
+          }
           return card;
         }));
       }
@@ -3262,42 +3302,92 @@
     event.preventDefault();
     void runAction($('handoff-v2-receive-btn'), receiveHandoffV2);
   });
-  onAction('sessions-sync-btn', async () => {
-    const scope = projectScope();
-    if (!scope.project_id) { showToast(tr('Choose a project before syncing sessions', 'Chọn dự án trước khi đồng bộ phiên')); return; }
-    if (!uiState.sessions.length) await refreshSessions();
-    if (scope.project_id !== currentProjectId()) return;
-    const sessions = uiState.sessions.filter((item) => inSessionScope(item, scope)).map((item) => {
-      const { messages: _messages, ...shareable } = item;
-      return { ...shareable, id: String(item.id || item.session_id) };
+  $('conversation-pool-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void runAction($('conversation-submit'), async () => {
+      const scope = projectScope();
+      if (!scope.project_id || uiState.sessionScope !== new URLSearchParams(scope).toString() || !hasCapability('conversation_v1')) return;
+      const action = $('conversation-action').value;
+      const payload = { action, project_id: scope.project_id };
+      const output = $('conversation-output');
+      output.value = '';
+      $('conversation-copy').disabled = true;
+      try {
+        if (action === 'create' || action === 'join') {
+          payload.provider = $('conversation-provider').value.trim();
+          payload.title = $('conversation-title').value.trim();
+          payload.local_session_id = $('conversation-local-session').value;
+          $('conversation-local-session').value = '';
+          if (action === 'join') payload.invitation = JSON.parse($('conversation-input').value);
+        } else if (action === 'invite') {
+          payload.conversation_id = $('conversation-id').value.trim();
+          payload.recipient_fp = $('conversation-peer').value.trim();
+        } else if (action === 'import') {
+          payload.card = JSON.parse($('conversation-input').value);
+        } else return;
+      } catch {
+        $('conversation-status').textContent = 'Invalid signed JSON.';
+        return;
+      }
+      const result = await apiPost('/api/sessions/conversation', payload);
+      if (scope.project_id !== currentProjectId()) return;
+      if (!result.ok) { $('conversation-status').textContent = 'Conversation action refused.'; return; }
+      const data = unwrapDeck(result.body) || {};
+      if (typeof data.conversation_id === 'string') $('conversation-id').value = data.conversation_id;
+      const card = data.invitation ?? data.participant_card;
+      if (card) { output.value = JSON.stringify(card, null, 2); $('conversation-copy').disabled = false; }
+      $('conversation-status').textContent = 'Stored or signed locally. Share the signed output explicitly; no remote action was run.';
+      await refreshSessions();
     });
-    if (!sessions.length) {
-      showToast(tr('No local project sessions are available to sync.', 'Không có phiên cục bộ nào để đồng bộ.'));
-      return;
-    }
-    const treePayload = {
-      type: 'session-tree-sync',
-      version: 1,
-      scope: scope.workspace || scope.project_id,
-      createdAt: new Date().toISOString(),
-      sessions,
-    };
-    const reply = await apiPost('/api/sessions/sync', {
-      ...scope,
-      sessions,
-      capsule: { format: 'peerpact-mesh-session-v1', payload_json: JSON.stringify(treePayload) },
-    });
-    if (scope.project_id !== currentProjectId()) return;
-    if (!reply.ok) { showToast(`Session sync failed: ${formatErrorReply(reply)}`); return; }
-    const data = unwrapDeck(reply.body) || {};
-    renderSessionTree({
-      project_id: scope.project_id,
-      sessions: Array.isArray(data.sessions) ? data.sessions : sessions,
-      capsule: data.capsule ?? data.session_capsule,
-    });
-    showToast(tr(`Synced ${sessions.length} project session${sessions.length === 1 ? '' : 's'}`, `Đã đồng bộ ${sessions.length} phiên của dự án`));
-    await refreshSessions();
   });
+  onAction('conversation-copy', () => copyTextWithFallback($('conversation-output').value, 'Signed conversation JSON', true));
+  $('conversation-board-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void runAction($('conversation-send'), async () => {
+      const scope = projectScope();
+      if (!scope.project_id || uiState.sessionScope !== new URLSearchParams(scope).toString() || !hasCapability('conversation_v1')) return;
+      const thread_id = $('conversation-id').value.trim();
+      const to = $('conversation-peer').value.trim();
+      const text = $('conversation-message').value.trim();
+      if (!/^conv-v1-[a-f0-9]{32}$/.test(thread_id) || !/^[a-f0-9]{8}$/.test(to) || !text) {
+        $('conversation-status').textContent = 'Enter a shared conversation ID, participant fingerprint and message.';
+        return;
+      }
+      const refText = $('conversation-ref').value.trim();
+      const ref = refText ? Number(refText) : null;
+      if (refText && (!Number.isSafeInteger(ref) || ref < 1)) { $('conversation-status').textContent = 'Invalid local reply sequence.'; return; }
+      const result=await apiPost('/api/actions/board-post',{project_id:scope.project_id,channel:'general',thread_id,to,text,...(ref ? {ref_seq:ref} : {})});
+      if (scope.project_id !== currentProjectId()) return;
+      if (!result.ok) { $('conversation-status').textContent = 'Conversation post refused.'; return; }
+      $('conversation-message').value='';
+      $('conversation-ref').value='';
+      $('conversation-status').textContent='Conversation message recorded; delivery may be queued.';
+      await refreshDeck();
+    });
+  });
+  onAction('conversation-read', async () => {
+    const scope=projectScope();
+    const id=$('conversation-id').value.trim();
+    if (!scope.project_id || !/^conv-v1-[a-f0-9]{32}$/.test(id) || !hasCapability('conversation_v1')) return;
+    const query=new URLSearchParams({project_id:scope.project_id,conversation_id:id,limit:'100'});
+    const result=await apiGet(`/api/sessions/conversation-board?${query}`);
+    if (scope.project_id!==currentProjectId() || id!==$('conversation-id').value.trim()) return;
+    const host=$('conversation-history');
+    host.replaceChildren();
+    const data=unwrapDeck(result.body);
+    if (!result.ok || !Array.isArray(data?.messages)) { host.textContent='Conversation history unavailable.';return; }
+    for (const msg of data.messages) {
+      const card=el('article','card');
+      card.appendChild(el('div','card-meta mono', `#${msg.seq} · ${msg.author_fp}${msg.ref_seq ? ' · reply #'+msg.ref_seq : ''}`));
+      let text=msg.text;
+      if (typeof text !== 'string') { try { text=JSON.parse(msg.body_json ?? msg.body ?? '{}').text; } catch { text=''; } }
+      card.appendChild(el('div','card-body',typeof text==='string' ? text : ''));
+      host.appendChild(card);
+    }
+    if (!data.messages.length) host.textContent='No messages received for this conversation.';
+  });
+  onAction('sessions-sync-btn', async () => { await refreshSessions(); });
+  onAction('sessions-more-btn', loadMoreSessions);
   onAction('session-fork-btn', async () => {
     if (!hasCapability('remote_fork')) {
       showToast(tr('Remote fork is unsupported by this node.', 'Nút này không hỗ trợ tách phiên từ xa.'));

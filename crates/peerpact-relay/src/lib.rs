@@ -36,12 +36,14 @@
 
 #![deny(missing_docs)]
 
+mod archive;
+pub use archive::ArchivePolicy;
 pub mod watermark;
 
 #[cfg(unix)]
 mod durable;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -119,6 +121,12 @@ pub enum RelayError {
     /// A durable relay has reached its configured snapshot capacity.
     #[error("durable relay storage is full")]
     StorageFull,
+    /// Opaque archive admission is missing a pinned sender or recipient.
+    #[error("archive project requires registered sender and recipient")]
+    ArchiveAdmissionDenied,
+    /// The embedded relay does not serve this explicitly configured project.
+    #[error("project disabled on this relay")]
+    ProjectDenied,
     /// Durable state could not be committed safely.
     #[error("durable relay storage unavailable")]
     StorageUnavailable,
@@ -327,6 +335,7 @@ struct RelayInner {
     mailboxes: HashMap<(String, String), Mailbox>,
     delivered_watermarks: HashMap<(String, String), u64>,
     pinned_pubkeys: HashMap<(String, String), [u8; 32]>,
+    archive: Option<archive::ArchiveJournal>,
     log: Vec<LogRecord>,
 }
 
@@ -345,6 +354,7 @@ impl RelayInner {
 pub struct Relay {
     inner: Arc<Mutex<RelayInner>>,
     auth: RelayAuthConfig,
+    disabled_projects: Arc<HashSet<String>>,
     #[cfg(unix)]
     durable: Option<Arc<durable::DurableStore>>,
     /// Publishes `(project_id, recipient)` of a mailbox that just received a frame,
@@ -375,10 +385,27 @@ impl Relay {
         Self {
             inner: Arc::new(Mutex::new(RelayInner::default())),
             auth: config,
+            disabled_projects: Arc::new(HashSet::new()),
             #[cfg(unix)]
             durable: None,
             notify: broadcast::channel(256).0,
         }
+    }
+
+    /// Restrict a freshly constructed embedded relay for local projects with
+    /// explicit deployment choices. This immutable startup filter is not
+    /// remote administration or a change to the standalone server profile.
+    #[must_use]
+    pub fn with_disabled_projects(mut self, projects: HashSet<String>) -> Self {
+        self.disabled_projects = Arc::new(projects);
+        self
+    }
+
+    fn check_project(&self, project: &str) -> Result<(), RelayError> {
+        if self.disabled_projects.contains(project) {
+            return Err(RelayError::ProjectDenied);
+        }
+        Ok(())
     }
 
     /// Open an explicitly configured private directory for durable relay state.
@@ -393,6 +420,36 @@ impl Relay {
         config: RelayAuthConfig,
         directory: &std::path::Path,
     ) -> std::io::Result<Self> {
+        Self::open_persistence(config, directory, None)
+    }
+
+    /// Explicit experimental project transport archive on the same durable
+    /// transaction as mailbox submit. This retains ciphertext after ACK; it
+    /// cannot restore application state or decrypt pairwise frames. A locally
+    /// approved policy and separately obtained participant consent are required.
+    ///
+    /// # Errors
+    /// Unsafe or corrupt state, absent signed/bearer transport admission,
+    /// unsupported platform, locked state, or changed archive policy.
+    pub fn with_persistence_and_opaque_archive(
+        config: RelayAuthConfig,
+        directory: &std::path::Path,
+        archive_policy: ArchivePolicy,
+    ) -> std::io::Result<Self> {
+        Self::open_persistence(config, directory, Some(archive_policy))
+    }
+
+    fn open_persistence(
+        config: RelayAuthConfig,
+        directory: &std::path::Path,
+        archive_policy: Option<ArchivePolicy>,
+    ) -> std::io::Result<Self> {
+        if archive_policy.is_some() && config.bearer_token.as_deref().is_none_or(|token| token.trim().is_empty()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "opaque archive requires transport bearer admission",
+            ));
+        }
         if !config.require_peer_auth {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -401,7 +458,26 @@ impl Relay {
         }
         #[cfg(unix)]
         {
-            let (store, state) = durable::DurableStore::open(directory)?;
+            let (store, mut state) = durable::DurableStore::open(directory)?;
+            // An archive policy, once persisted, cannot silently disappear,
+            // broaden/change project retention, or discard data on restart.
+            match (&state.archive, archive_policy) {
+                (None, None) => {}
+                (None, Some(policy)) => {
+                    state.archive = Some(archive::ArchiveJournal::new(policy, now_ms())?);
+                    store.save(&state).map_err(std::io::Error::other)?;
+                }
+                (Some(journal), Some(policy)) if journal.policy == policy => {
+                    if let Some(pruned) = journal.plan_prune(now_ms()).map_err(std::io::Error::other)? {
+                        state.archive = Some(pruned);
+                        store.save(&state).map_err(std::io::Error::other)?;
+                    }
+                }
+                _ => return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "persisted opaque archive policy differs; refusing implicit reset",
+                )),
+            }
             let mut relay = Self::with_auth(config);
             relay.inner = Arc::new(Mutex::new(state));
             relay.durable = Some(Arc::new(store));
@@ -410,11 +486,37 @@ impl Relay {
         #[cfg(not(unix))]
         {
             let _directory = directory;
+            let _archive_policy = archive_policy;
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "durable relay state is not supported on this platform",
             ))
         }
+    }
+
+    /// Expire due records for the explicitly authorized transport archive.
+    /// Called by the private server's bounded local maintenance timer. The
+    /// normal relay without archive never mutates state here.
+    ///
+    /// # Errors
+    /// Invalid clock or durable commit not established; no later success is
+    /// implied. Unchanged archive incurs no write.
+    pub fn prune_expired_opaque_archive(&self) -> Result<(), RelayError> {
+        self.prune_archive_at(now_ms())
+    }
+
+    fn prune_archive_at(&self, now: u64) -> Result<(), RelayError> {
+        let mut inner = self.inner.lock().map_err(|_| RelayError::StorageUnavailable)?;
+        self.check_storage()?;
+        let Some(archive) = &inner.archive else {
+            return Ok(());
+        };
+        let Some(next) = archive.plan_prune(now)? else {
+            return Ok(());
+        };
+        let previous = self.before_mutation(&inner);
+        inner.archive = Some(next);
+        self.commit_mutation(&mut inner, previous)
     }
 
     fn check_storage(&self) -> Result<(), RelayError> {
@@ -469,6 +571,7 @@ impl Relay {
     /// Returns [`RelayError::BadIdentifier`] when `project_id` or `peer` is empty
     /// or contains a path separator or control character.
     pub fn register_in(&self, project_id: &str, peer: &str) -> Result<(), RelayError> {
+        self.check_project(project_id)?;
         validate_ident(project_id)?;
         validate_ident(peer)?;
         let Ok(mut inner) = self.inner.lock() else {
@@ -515,6 +618,7 @@ impl Relay {
         watermark: u64,
         ciphertext: &[u8],
     ) -> Result<Forwarded, RelayError> {
+        self.check_project(project_id)?;
         validate_ident(project_id)?;
         validate_ident(from)?;
         validate_ident(to)?;
@@ -579,13 +683,6 @@ impl Relay {
         }
 
         let delivery_seq = peerpact_relay_core::next_delivery_sequence(mailbox.next_delivery_seq).ok_or(RelayError::StorageFull)?;
-        let previous = self.before_mutation(&inner);
-        let mailbox = inner
-            .mailboxes
-            .get_mut(&mailbox_key)
-            .ok_or(RelayError::StorageUnavailable)?;
-        mailbox.next_delivery_seq = delivery_seq;
-
         let forwarded = Forwarded::new(
             project_id.to_owned(),
             from.to_owned(),
@@ -594,8 +691,38 @@ impl Relay {
             ciphertext.to_vec(),
         )
         .with_delivery_seq(delivery_seq);
+
+        // Archive only the separately opted project, and only when both
+        // mailbox identities have registered full pinned signing keys. The
+        // HTTP handler still verifies the sender's signed request. Neither
+        // relay bearer alone nor a peer's arbitrary project claim opts in.
+        // Calculate the entire mutation before advancing any counters; if
+        // retention capacity or the clock refuses, nothing has been written.
+        let archive_update = if let Some(journal) = inner.archive.as_ref()
+            .filter(|journal| journal.policy.project_id() == project_id)
+        {
+            if !inner.pinned_pubkeys.contains_key(&sender_key)
+                || !inner.pinned_pubkeys.contains_key(&mailbox_key)
+            {
+                return Err(RelayError::ArchiveAdmissionDenied);
+            }
+            Some(journal.plan_append(&forwarded, to, now_ms())?)
+        } else {
+            None
+        };
+        let previous = self.before_mutation(&inner);
+        let mailbox = inner
+            .mailboxes
+            .get_mut(&mailbox_key)
+            .ok_or(RelayError::StorageUnavailable)?;
+        mailbox.next_delivery_seq = delivery_seq;
         mailbox.frames.push(forwarded.clone());
         inner.watermarks.insert(sender_key, watermark);
+        if let Some(archive) = archive_update {
+            inner.archive = Some(archive);
+        }
+        // A single durable snapshot commit covers mailbox, sender watermark,
+        // delivery sequence and archive; ACK later only prunes the mailbox.
         self.commit_mutation(&mut inner, previous)?;
         inner.log(LogRecord {
             event: "accept".to_owned(),
@@ -622,6 +749,7 @@ impl Relay {
     /// Returns [`RelayError::BadIdentifier`] for malformed identifiers and
     /// [`RelayError::UnknownMailbox`] when `(project_id, peer)` has not registered.
     pub fn drain_in(&self, project_id: &str, peer: &str) -> Result<Vec<Forwarded>, RelayError> {
+        self.check_project(project_id)?;
         validate_ident(project_id)?;
         validate_ident(peer)?;
         let Ok(inner) = self.inner.lock() else {
@@ -658,6 +786,7 @@ impl Relay {
     /// Returns [`RelayError::BadIdentifier`] for malformed identifiers and
     /// [`RelayError::UnknownMailbox`] when `(project_id, peer)` has not registered.
     pub fn ack_in(&self, project_id: &str, peer: &str, watermark: u64) -> Result<u64, RelayError> {
+        self.check_project(project_id)?;
         validate_ident(project_id)?;
         validate_ident(peer)?;
         let Ok(mut inner) = self.inner.lock() else {
@@ -767,6 +896,31 @@ impl Relay {
     }
 }
 
+/// Export one opaque transport archive from its **stopped** durable server
+/// with a locally authorized private scope/destination grant file. This does
+/// not activate a relay, create a project backup key, expose an HTTP admin
+/// endpoint, or repair/replay a recipient session.
+///
+/// # Errors
+/// Live lock, platform, scope/time/privacy/destination validation, storage or
+/// export failure. It never overwrites an existing output.
+pub fn export_local_opaque_transport_archive(
+    state_dir: &std::path::Path,
+    project: &str,
+    grant_file: &std::path::Path,
+    output: &std::path::Path,
+) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        archive::local_export::export(state_dir, project, grant_file, output, now_ms())
+    }
+    #[cfg(not(unix))]
+    {
+        let _unused = (state_dir, project, grant_file, output);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "durable archive unsupported on this platform"))
+    }
+}
+
 /// Build the relay's HTTP router, including the WebSocket push surface.
 pub fn relay_router(relay: Relay) -> Router {
     let protected = Router::new()
@@ -841,6 +995,7 @@ fn relay_refusal(err: &RelayError) -> Refusal {
         RelayError::BadIdentifier(_) => StatusCode::BAD_REQUEST,
         RelayError::UnknownMailbox(_) => StatusCode::NOT_FOUND,
         RelayError::MailboxFull(_) | RelayError::StorageFull => StatusCode::TOO_MANY_REQUESTS,
+        RelayError::ArchiveAdmissionDenied | RelayError::ProjectDenied => StatusCode::FORBIDDEN,
         RelayError::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         RelayError::FutureAck => StatusCode::BAD_REQUEST,
     };
@@ -1004,6 +1159,7 @@ async fn register_handler(
     State(relay): State<Relay>,
     Json(request): Json<RegisterRequest>,
 ) -> impl IntoResponse {
+    if let Err(err) = relay.check_project(&request.project_id) { return relay_refusal(&err); }
     if relay.auth.require_peer_auth {
         let Some(pubkey_hex) = request
             .pubkey_hex
@@ -1291,6 +1447,7 @@ async fn ws_handler(
     Query(query): Query<WsQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    if let Err(err) = relay.check_project(&query.project_id) { return relay_refusal(&err).into_response(); }
     if relay.auth.require_peer_auth {
         let pubkey_hex = headers
             .get("x-peerpact-pubkey")
@@ -1485,6 +1642,19 @@ mod hex_bytes {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn embedded_relay_refuses_explicit_project_and_keeps_legacy() {
+        let relay = Relay::new().with_disabled_projects(HashSet::from(["explicit-project".to_owned()]));
+        assert!(matches!(relay.register_in("explicit-project","alice"),Err(RelayError::ProjectDenied)));
+        assert!(matches!(relay.submit("explicit-project","alice","bob",1,b"sealed"),Err(RelayError::ProjectDenied)));
+        assert!(matches!(relay.drain_in("explicit-project","bob"),Err(RelayError::ProjectDenied)));
+        assert!(matches!(relay.ack_in("explicit-project","bob",1),Err(RelayError::ProjectDenied)));
+        assert!(relay.register_in("legacy-project","alice").is_ok());
+        assert!(relay.register_in("legacy-project","bob").is_ok());
+        assert!(relay.submit("legacy-project","alice","bob",1,b"sealed").is_ok());
+        assert_eq!(relay.drain_in("legacy-project","bob").unwrap().len(),1);
+    }
+
     use super::*;
 
     fn relay_with_two_peers() -> Relay {

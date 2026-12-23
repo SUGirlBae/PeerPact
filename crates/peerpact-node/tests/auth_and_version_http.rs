@@ -1186,6 +1186,11 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         ("GET", "/v1/harness/state", None),
         (
             "POST",
+            "/v1/harness/task-ownership",
+            Some(r#"{"project_id":"default","action":"list"}"#),
+        ),
+        (
+            "POST",
             "/v1/harness/permissions",
             Some(r#"{"project_id":"proj-h","mode":"read_only"}"#),
         ),
@@ -1201,6 +1206,9 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         ),
         ("GET", "/v1/sessions/tree", None),
         ("POST", "/v1/sessions/sync", Some(sync_body)),
+        ("POST", "/v1/conversations", Some(r#"{"action":"create","project_id":"proj-h","provider":"codex","local_session_id":"fixture","title":"fixture"}"#)),
+        ("POST", "/v1/sessions/conversation", Some(r#"{"action":"create","project_id":"proj-h","provider":"codex","local_session_id":"fixture","title":"fixture"}"#)),
+        ("GET", "/v1/sessions/conversation-board?project_id=proj-h&conversation_id=conv-v1-00000000000000000000000000000000", None),
         (
             "POST",
             "/v1/sessions/fork",
@@ -1327,6 +1335,8 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
             "plugin_update": false,
             "open_in_browser": false,
             "clipboard_backend": false,
+            "bound_auth_v2": true,
+            "conversation_v1": true,
         })
     );
     assert_eq!(
@@ -1400,7 +1410,15 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
     std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
     run_git(&["add", "README.md"]);
     run_git(&["commit", "-m", "init"]);
-    node.set_workspace_root(Some(repo_dir.clone()));
+    // Named projects must have a durable explicit binding; startup root alone
+    // is not authority for an arbitrary project.
+    let bound = node
+        .call(
+            "peerpact_workspace_bind",
+            &json!({"project_id":"proj-h","abs_root":repo_dir}),
+        )
+        .await;
+    assert!(mcp::is_ok(&bound), "{bound}");
 
     // Path traversal & mismatched workspace rejected.
     let (st, _) = http_req(
@@ -1408,7 +1426,7 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         "POST",
         "/v1/harness/worktree",
         Some(tok),
-        Some(&json!({ "workspace": dir.path().to_str().unwrap(), "path": ".worktrees/a", "branch": "feat/a" }).to_string()),
+        Some(&json!({ "project_id":"proj-h", "workspace": dir.path().to_str().unwrap(), "path": ".worktrees/a", "branch": "feat/a" }).to_string()),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -1418,7 +1436,7 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         "POST",
         "/v1/harness/worktree",
         Some(tok),
-        Some(r#"{"path":"../escape","branch":"feat/a"}"#),
+        Some(r#"{"project_id":"proj-h","path":"../escape","branch":"feat/a"}"#),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -1524,7 +1542,7 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         let (st, denied) = http_req(
             app.clone(),
             "POST",
-            "/v1/harness/integrate",
+            "/v1/harness/integrate/action",
             Some(tok),
             Some(r#"{"action":"integrate","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
         )
@@ -1567,47 +1585,47 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
         Some(r#"{"action":"integrate","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a"}"#),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "integrate: {merged}");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "legacy unfenced integration must fail: {merged}"
+    );
+    assert!(!repo_dir.join("feature.txt").is_file());
+    let (st, review) = http_req(app.clone(), "POST", "/v1/harness/integrate/action", Some(tok), Some(r#"{"action":"review","project_id":"proj-h","worktree_path":".worktrees/feat-a","branch":"feat/a","verifier_fp":"synthetic-independent-verifier"}"#)).await;
+    assert_eq!(st, StatusCode::OK, "review: {review}");
+    let review = &review["data"];
+    let integration = json!({"action":"integrate","project_id":"proj-h","worktree_path":".worktrees/feat-a","worktree_id":review["worktree_id"],"lease_epoch":review["lease_epoch"],"review_id":review["review_id"],"expected_head_sha":review["worktree_head"],"expected_diff_sha256":review["committed"]["diff_sha256"],"expected_destination_head":review["destination_head"]}).to_string();
+    let (st, merged) = http_req(
+        app.clone(),
+        "POST",
+        "/v1/harness/integrate/action",
+        Some(tok),
+        Some(&integration),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "explicit integrate: {merged}");
     assert_eq!(merged["data"]["integrated"], true);
     assert!(repo_dir.join("feature.txt").is_file());
 
-    // Sessions routes.
-    // Empty sync is rejected before either sessions or capsule state is written.
-    let (st, empty_sync) = http_req(
-        app.clone(),
-        "POST",
-        "/v1/sessions/sync",
-        Some(tok),
-        Some(r#"{"project_id":"proj-h"}"#),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert_eq!(empty_sync["ok"], false);
+    // Legacy raw session import is disabled without changing stored data.
+    for body in [
+        r#"{"project_id":"proj-h"}"#,
+        r#"{"project_id":"proj-h","sessions":[{"id":"s1","title":"Plan"}]}"#,
+    ] {
+        let (st, reply) = http_req(
+            app.clone(),
+            "POST",
+            "/v1/sessions/sync",
+            Some(tok),
+            Some(body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::GONE);
+        assert_eq!(reply["error"], "raw_session_sync_disabled");
+    }
     for key in ["sessions.tree.proj-h", "sessions.capsule.proj-h"] {
         assert_eq!(node.store.get_local(key).await.unwrap(), None, "{key}");
     }
-
-    let (st, sess_sync) = http_req(
-        app.clone(),
-        "POST",
-        "/v1/sessions/sync",
-        Some(tok),
-        Some(r#"{"project_id":"proj-h","sessions":[{"id":"s1","title":"Plan"}]}"#),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(sess_sync["data"]["synced"], true);
-
-    let (st, sess_tree) = http_req(
-        app.clone(),
-        "GET",
-        "/v1/sessions/tree?project_id=proj-h",
-        Some(tok),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(sess_tree["data"]["sessions"][0]["id"], "s1");
 
     let (st, sess_fork) = http_req(
         app,
@@ -1620,6 +1638,159 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
     assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(sess_fork["ok"], false);
     assert_eq!(sess_fork["error"], "remote_fork_unsupported");
+}
+
+#[tokio::test]
+async fn conversation_catalog_is_project_owner_scoped_and_legacy_sync_disabled() {
+    use peerpact_store::event_store::{
+        DataClassification, EventDurability, EventProvenance, NewLocalDomainEvent,
+    };
+    let (node, dir) = make_node("CatalogNode", 0).await;
+    node.store.apply_additive_migrations().await.unwrap();
+    for p in ["catalog-a", "catalog-b"] {
+        let result = node
+            .call(
+                "peerpact_workspace_bind",
+                &json!({"project_id":p,"abs_root":dir.path().to_string_lossy()}),
+            )
+            .await;
+        assert_eq!(result["ok"], true, "{result}");
+    }
+    let other = Identity::generate().fingerprint().to_hex();
+    for (owner, project, thread, title) in [
+        (
+            node.device_fp.as_str(),
+            "catalog-a",
+            "app-local-a",
+            "Same native ID A",
+        ),
+        (
+            node.device_fp.as_str(),
+            "catalog-a",
+            "app-local-b",
+            "Same native ID B",
+        ),
+        (
+            node.device_fp.as_str(),
+            "catalog-b",
+            "app-other-project",
+            "other project",
+        ),
+        (other.as_str(), "catalog-a", "app-local-a", "other owner"),
+    ] {
+        let ev = NewLocalDomainEvent {
+            event_id: String::new(),
+            schema_version: 1,
+            event_type: "thread.opened".into(),
+            occurred_at: peerpact_store::now_ms(),
+            origin_device_fp: owner.into(),
+            actor_fp: owner.into(),
+            team_session_id: String::new(),
+            stream_kind: "thread".into(),
+            stream_id: format!("{owner}:{thread}"),
+            expected_stream_version: 0,
+            causation_id: String::new(),
+            correlation_id: String::new(),
+            idempotency_key: format!("{owner}-{thread}"),
+            policy_epoch: 0,
+            lifecycle_generation: 0,
+            data_classification: DataClassification::PublicLocal,
+            provenance: EventProvenance::SyntheticFixture,
+            durability: EventDurability::Durable,
+            payload: json!({"thread_id":thread,"project_id":project,"title":title}),
+            metadata: json!({}),
+            raw_hash: None,
+        };
+        node.store.append_event_and_project(&ev).await.unwrap();
+    }
+    node.store
+        .set_local(
+            "sessions.tree.catalog-a",
+            r#"[{"id":"old-secret","title":"legacy data"}]"#,
+        )
+        .await
+        .unwrap();
+    let tok = "catalog-test-token";
+    let app = control_router(ApiState::with_control_token(
+        Arc::clone(&node),
+        Some(tok.into()),
+    ));
+    let (status, page1) = http_req(
+        app.clone(),
+        "GET",
+        "/v1/sessions/tree?project_id=catalog-a&limit=1",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page1}");
+    assert_eq!(page1["data"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["data"]["scope"], "local_durable_catalog");
+    let cursor = &page1["data"]["next_cursor"];
+    let uri = format!(
+        "/v1/sessions/tree?project_id=catalog-a&limit=1&before_updated_at={}&before_thread_id={}",
+        cursor["before_updated_at"].as_i64().unwrap(),
+        cursor["before_thread_id"].as_str().unwrap()
+    );
+    let (status, page2) = http_req(app.clone(), "GET", &uri, Some(tok), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page2["data"]["sessions"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        page1["data"]["sessions"][0]["id"],
+        page2["data"]["sessions"][0]["id"]
+    );
+    assert!(page2["data"]["next_cursor"].is_null());
+    let combined = format!("{page1}{page2}");
+    for absent in [
+        "other owner",
+        "other project",
+        "old-secret",
+        "messages",
+        "native_ref",
+    ] {
+        assert!(!combined.contains(absent), "{absent}");
+    }
+    let (status, other_project) = http_req(
+        app.clone(),
+        "GET",
+        "/v1/sessions/tree?project_id=catalog-b",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        other_project["data"]["sessions"][0]["title"],
+        "other project"
+    );
+    let (status, _) = http_req(app.clone(), "GET", "/v1/sessions/tree", Some(tok), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = http_req(
+        app.clone(),
+        "GET",
+        "/v1/sessions/tree?project_id=catalog-a&workspace=/not-the-bound-workspace",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = http_req(
+        app,
+        "POST",
+        "/v1/sessions/sync",
+        Some(tok),
+        Some(r#"{"project_id":"catalog-a","sessions":[{"id":"replacement"}]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(
+        node.store
+            .get_local("sessions.tree.catalog-a")
+            .await
+            .unwrap()
+            .unwrap(),
+        r#"[{"id":"old-secret","title":"legacy data"}]"#
+    );
 }
 
 #[tokio::test]
@@ -1931,4 +2102,322 @@ async fn explicit_bound_auth_rest_routes_and_capability() {
     .await;
     assert_eq!(status, StatusCode::OK, "{deck}");
     assert_eq!(deck["data"]["capabilities"]["bound_auth_v2"], true);
+}
+
+#[tokio::test]
+async fn signed_shared_conversation_two_nodes_durable_isolated_board() {
+    use peerpact_node::bound_auth::{
+        import_bound_reply, open_bound_auth, reply_bound_auth, BoundAuthOptions,
+    };
+    use peerpact_node::{FrameSink, InProcessRelaySink, SealedFrame};
+    let project = "conversation-lab";
+    let (a, adir) = make_node("Catalog A", 0).await;
+    let (b, bdir) = make_node("Catalog B", 0).await;
+    let (observer, odir) = make_node("Catalog observer", 0).await;
+    let (metadata, mdir) = make_node("Graph observer", 0).await;
+    for (node, dir) in [(&a, &adir), (&b, &bdir), (&observer, &odir), (&metadata, &mdir)] {
+        node.store.apply_additive_migrations().await.unwrap();
+        for p in [project, "another-project"] {
+            assert_eq!(
+                node.call(
+                    "peerpact_workspace_bind",
+                    &json!({"project_id":p,"abs_root":dir.path().to_string_lossy()})
+                )
+                .await["ok"],
+                true
+            );
+        }
+    }
+    let opts = || BoundAuthOptions {
+        project_id: project.into(),
+        display_name: "conversation fixture".into(),
+        peer_endpoint: None,
+        relay_url: None,
+        ttl_secs: 600,
+    };
+    let opening = open_bound_auth(&b, opts()).await.unwrap();
+    let reply = reply_bound_auth(&a, &opening, opts(), "collaborator")
+        .await
+        .unwrap();
+    import_bound_reply(&b, &reply, project, "collaborator")
+        .await
+        .unwrap();
+    let opening = open_bound_auth(&observer, opts()).await.unwrap();
+    let reply = reply_bound_auth(&a, &opening, opts(), "observer")
+        .await
+        .unwrap();
+    import_bound_reply(&observer, &reply, project, "collaborator")
+        .await
+        .unwrap();
+    // The independent graph observer is a project collaborator but not an
+    // invited conversation participant. Both endpoints approve its project
+    // graph metadata visibility; the managed conversation remains private.
+    for n in [&a, &b] {
+        let opening = open_bound_auth(&metadata, opts()).await.unwrap();
+        let reply = reply_bound_auth(n, &opening, opts(), "collaborator").await.unwrap();
+        import_bound_reply(&metadata, &reply, project, "collaborator").await.unwrap();
+    }
+    let relay = Relay::new();
+    for n in [&a, &b, &observer, &metadata] {
+        relay.register_in(project, &n.device_fp).unwrap();
+        let sink: Arc<dyn FrameSink> =
+            Arc::new(InProcessRelaySink::new(relay.clone(), n.device_fp.clone()));
+        n.set_sink(sink);
+    }
+    let token = "conversation-fixture-control";
+    let ar = control_router(ApiState::with_control_token(
+        Arc::clone(&a),
+        Some(token.into()),
+    ));
+    let br = control_router(ApiState::with_control_token(
+        Arc::clone(&b),
+        Some(token.into()),
+    ));
+    for app in [ar.clone(), br.clone()] {
+        let policy = json!({"project_id":project,"share_board_edges":true,
+            "share_with":[metadata.public_identity()],"accept_from":[]});
+        assert_eq!(http_req(app, "POST", "/v1/graph/observation-policy", Some(token),
+            Some(&policy.to_string())).await.0, StatusCode::OK);
+    }
+    async fn post(app: Router, token: &str, body: Value) -> (StatusCode, Value) {
+        http_req(
+            app,
+            "POST",
+            "/v1/conversations",
+            Some(token),
+            Some(&body.to_string()),
+        )
+        .await
+    }
+    let create = json!({"action":"create","project_id":project,"provider":"codex","local_session_id":"raw-native-ABC","title":"First conversation"});
+    let (st, ca) = post(ar.clone(), token, create.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{ca}");
+    let conv = ca["data"]["conversation_id"].as_str().unwrap();
+    assert!(!ca.to_string().contains("raw-native-ABC"));
+    let (st, repeated) = post(ar.clone(), token, create.clone()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ca["data"], repeated["data"]);
+    let (st,other_project)=post(ar.clone(),token,json!({"action":"create","project_id":"another-project","provider":"codex","local_session_id":"raw-native-ABC","title":"Other project"})).await;
+    assert_eq!(st, StatusCode::OK, "{other_project}");
+    assert_ne!(other_project["data"]["conversation_id"], conv);
+    let (st,denied)=post(ar.clone(),token,json!({"action":"invite","project_id":project,"conversation_id":conv,"recipient_fp":observer.device_fp})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    let (st,invite)=post(ar.clone(),token,json!({"action":"invite","project_id":project,"conversation_id":conv,"recipient_fp":b.device_fp})).await;
+    assert_eq!(st, StatusCode::OK, "{invite}");
+    let join = json!({"action":"join","project_id":project,"provider":"antigravity","local_session_id":"raw-native-CEF","title":"B local", "invitation":invite["data"]["invitation"]});
+    let mut forged = join.clone();
+    forged["invitation"]["body"]["conversation_id"] =
+        json!("conv-v1-00000000000000000000000000000000");
+    assert_eq!(
+        post(br.clone(), token, forged).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let mut wrong = join.clone();
+    wrong["project_id"] = json!("another-project");
+    assert_eq!(
+        post(br.clone(), token, wrong).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (st, cb) = post(br.clone(), token, join.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{cb}");
+    assert_eq!(cb["data"]["conversation_id"], conv);
+    assert_ne!(cb["data"]["thread_id"], ca["data"]["thread_id"]);
+    assert!(!cb.to_string().contains("raw-native-CEF"));
+    assert_eq!(
+        post(br.clone(), token, join.clone()).await.1["data"],
+        cb["data"]
+    );
+    // Sender A must explicitly import the recipient's self-signed card before sending.
+    let denied=a.call("peerpact_board_post",&json!({"project_id":project,"to":b.device_fp,"thread_id":conv,"text":"not yet authorized"})).await;
+    assert_eq!(denied["ok"], false, "{denied}");
+    let import =
+        json!({"action":"import","project_id":project,"card":cb["data"]["participant_card"]});
+    let mut forged = import.clone();
+    forged["card"]["body"]["provider"] = json!("forged");
+    assert_eq!(
+        post(ar.clone(), token, forged).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(ar.clone(), token, import.clone()).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(post(ar.clone(), token, import).await.0, StatusCode::OK);
+    assert_eq!(
+        a.call(
+            "peerpact_board_post",
+            &json!({"project_id":project,"thread_id":conv,"text":"no broadcast"})
+        )
+        .await["ok"],
+        false
+    );
+    assert_eq!(a.call("peerpact_board_post",&json!({"project_id":project,"to":b.device_fp,"thread_id":conv,"text":"wrong wake scope","wake_target":format!("@{}",b.public_identity().signing_key)})).await["ok"],false);
+    let send=a.call("peerpact_board_post",&json!({"project_id":project,"to":b.device_fp,"thread_id":conv,"text":"shared conversation first","observe_graph":true,"markers":["graph.observe.alpha.v1"]})).await;
+    assert_eq!(send["ok"], true, "{send}");
+    let frames = relay.drain_in(project, &b.device_fp).unwrap();
+    assert_eq!(frames.len(), 1);
+    let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).unwrap();
+    let outcome = b.handle_inbound_frame(&sealed).await.unwrap();
+    let received = outcome.event.unwrap();
+    assert_eq!(received.thread_id.as_deref(), Some(conv));
+    assert_eq!(received.body, "shared conversation first");
+    let stored: String = sqlx::query_scalar("SELECT body_json FROM messages WHERE msg_id=?")
+        .bind(send["data"]["msg_id"].as_str().unwrap())
+        .fetch_one(b.store.pool()).await.unwrap();
+    assert!(!stored.contains("graph.observe.alpha.v1"));
+    b.flush_outbox().await;
+    assert!(relay.drain_in(project, &metadata.device_fp).unwrap().is_empty());
+    relay
+        .ack_in(project, &b.device_fp, frames[0].delivery_seq)
+        .unwrap();
+    let reply=b.call("peerpact_board_post",&json!({"project_id":project,"to":a.device_fp,"thread_id":conv,"ref_seq":received.seq,"text":"shared conversation reply"})).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let frames = relay.drain_in(project, &a.device_fp).unwrap();
+    assert_eq!(frames.len(), 1);
+    let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).unwrap();
+    let received = a
+        .handle_inbound_frame(&sealed)
+        .await
+        .unwrap()
+        .event
+        .unwrap();
+    assert_eq!(received.thread_id.as_deref(), Some(conv));
+    assert_eq!(received.body, "shared conversation reply");
+    relay
+        .ack_in(project, &a.device_fp, frames[0].delivery_seq)
+        .unwrap();
+    let (st,c2)=post(ar.clone(),token,json!({"action":"create","project_id":project,"provider":"codex","local_session_id":"raw-native-second","title":"Second independent conversation"})).await;
+    assert_eq!(st, StatusCode::OK, "{c2}");
+    let c2id = c2["data"]["conversation_id"].as_str().unwrap();
+    assert_ne!(c2id, conv);
+    let (_,i2)=post(ar.clone(),token,json!({"action":"invite","project_id":project,"conversation_id":c2id,"recipient_fp":b.device_fp})).await;
+    let j2 = json!({"action":"join","project_id":project,"provider":"antigravity","local_session_id":"raw-native-CEF","title":"Conflict","invitation":i2["data"]["invitation"]});
+    assert_eq!(post(br.clone(), token, j2).await.0, StatusCode::FORBIDDEN);
+    let j2 = json!({"action":"join","project_id":project,"provider":"codex","local_session_id":"raw-native-ABC","title":"B same native ID as A","invitation":i2["data"]["invitation"]});
+    let (st, b2) = post(br.clone(), token, j2).await;
+    assert_eq!(st, StatusCode::OK, "{b2}");
+    assert_ne!(
+        b2["data"]["participant_card"]["body"]["opaque_handle"],
+        ca["data"]["participant_card"]["body"]["opaque_handle"]
+    );
+    assert_eq!(b2["data"]["conversation_id"], c2id);
+    let (st, cat) = http_req(
+        br.clone(),
+        "GET",
+        &format!("/v1/sessions/tree?project_id={project}"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cat}");
+    assert_eq!(cat["data"]["sessions"].as_array().unwrap().len(), 2);
+    assert!(cat.to_string().contains(conv) && cat.to_string().contains(c2id));
+    assert!(!cat.to_string().contains("raw-native"));
+    let uri =
+        format!("/v1/sessions/conversation-board?project_id={project}&conversation_id={conv}");
+    let (status, history) = http_req(br.clone(), "GET", &uri, Some(token), None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["data"]["messages"].as_array().unwrap().len(), 2);
+    assert!(
+        history.to_string().contains("shared conversation first")
+            && history.to_string().contains("shared conversation reply")
+    );
+    let uri =
+        format!("/v1/sessions/conversation-board?project_id={project}&conversation_id={c2id}");
+    let (status, empty) = http_req(br.clone(), "GET", &uri, Some(token), None).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["data"]["messages"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        http_req(
+            br.clone(),
+            "GET",
+            &format!(
+                "/v1/sessions/conversation-board?project_id=another-project&conversation_id={conv}"
+            ),
+            Some(token),
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    // A valid pinned participant can seal a raw marker bypassing its local
+    // composer. The receiver still stores the Board without that graph marker
+    // and must not emit a third-party receipt.
+    let marked = peerpact_node::peer::frame::PeerFrame::Board {
+        project_id: project.into(), channel: "general".into(),
+        msg_id: "managed-marker-injection".into(), text: "private fixture".into(),
+        seq: Some(998), mentions: vec![], tags: vec![],
+        markers: vec![peerpact_node::peer::frame::BoardMarker {
+            kind: "graph.observe.alpha.v1".into(), goal_id: None, task_id: None,
+        }],
+        ref_seq: None, ref_msg_id: None, thread_id: Some(conv.into()),
+        wake_target: None, attachments: vec![],
+    };
+    let sealed = a.seal_for(project, &b.device_fp, &marked).unwrap().unwrap();
+    assert!(b.handle_inbound_frame(&sealed).await.unwrap().event.is_some());
+    let stored: String = sqlx::query_scalar("SELECT body_json FROM messages WHERE msg_id=?")
+        .bind("managed-marker-injection").fetch_one(b.store.pool()).await.unwrap();
+    assert!(!stored.contains("graph.observe.alpha.v1"));
+    b.flush_outbox().await;
+    assert!(relay.drain_in(project, &metadata.device_fp).unwrap().is_empty());
+    // A pinned legacy/malicious sender cannot bypass the receiver-side membership check.
+    let unknown = peerpact_node::peer::frame::PeerFrame::Board {
+        project_id: project.into(),
+        channel: "general".into(),
+        msg_id: "unknown-conversation-frame".into(),
+        text: "not joined".into(),
+        seq: Some(999),
+        mentions: vec![],
+        tags: vec![],
+        markers: vec![],
+        ref_seq: None,
+        ref_msg_id: None,
+        thread_id: Some("conv-v1-00000000000000000000000000000000".into()),
+        wake_target: None,
+        attachments: vec![],
+    };
+    let sealed = a
+        .seal_for(project, &b.device_fp, &unknown)
+        .unwrap()
+        .unwrap();
+    assert!(b.handle_inbound_frame(&sealed).await.is_err());
+    let denied_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE msg_id=?")
+        .bind("unknown-conversation-frame")
+        .fetch_one(b.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(denied_rows, 0);
+    // Reopen database with identical identity; durable projection/mapping
+    // cannot rely on in-memory provider or transport session state.
+    let id = Identity::from_secret_bytes(
+        &b.identity().signing_secret_bytes(),
+        &b.identity().static_secret_bytes(),
+    )
+    .unwrap();
+    drop(br);
+    drop(b);
+    let reopened = Arc::new(
+        Node::with_identity(
+            Store::open_with_additive_migrations(&bdir.path().join("replica.db"))
+                .await
+                .unwrap(),
+            Ports::default(),
+            id,
+            None,
+            bdir.path().join("blobs"),
+        )
+        .unwrap(),
+    );
+    let router = control_router(ApiState::with_control_token(reopened, Some(token.into())));
+    let (st, cat_after) = http_req(
+        router,
+        "GET",
+        &format!("/v1/sessions/tree?project_id={project}"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cat_after}");
+    assert_eq!(cat_after["data"]["sessions"], cat["data"]["sessions"]);
 }

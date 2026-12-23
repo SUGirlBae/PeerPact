@@ -14,7 +14,7 @@ mod relay_pairing;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use peerpact_crypto::session::{
@@ -1049,6 +1049,12 @@ pub struct Node {
     pub rate_limiter: RateLimiter,
     /// Events waiting for the host.
     pub events: EventQueue,
+    pub(crate) direct_wake_enabled: bool,
+    pub(crate) direct_wake_notify: Arc<tokio::sync::Notify>,
+    pub(crate) direct_wake_wait_sessions: Arc<Mutex<HashSet<String>>>,
+    pub(crate) graph_pending: Arc<AtomicBool>,
+    pub(crate) graph_pending_cursor: Arc<AtomicI64>,
+    pub(crate) graph_pending_lock: Arc<tokio::sync::Mutex<()>>,
     /// Bounded UI invalidation stream (separate from hook/peer event cursors).
     pub ui_events: UiEventStream,
     /// Content-addressed blobs.
@@ -1065,6 +1071,8 @@ pub struct Node {
     /// The workspace root, behind a lock so `peerpact_workspace_bind` takes effect on
     /// the next tool call instead of on the next restart.
     workspace_root: Arc<RwLock<Option<PathBuf>>>,
+    /// A binding edit waits until any project-scoped Git operation finishes.
+    git_scope_gate: Arc<tokio::sync::RwLock<()>>,
     /// Serializes multi-command Git mutations for each canonical workspace.
     git_workspace_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
     /// Serializes inbound open/apply/outcome and direct peer-session mutations.
@@ -1089,6 +1097,12 @@ pub struct Node {
     tunnel: Arc<crate::tunnel::TunnelManager>,
     /// Cached version & changelog checker.
     version_checker: Arc<crate::version_check::VersionChecker>,
+}
+
+pub(crate) struct GitWorkspaceScope {
+    pub(crate) project_id: String,
+    pub(crate) root: PathBuf,
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
 impl Node {
@@ -1168,12 +1182,20 @@ impl Node {
             kill_switch: KillSwitch::new(),
             rate_limiter: RateLimiter::new(),
             events,
+            direct_wake_enabled: std::env::var("PEERPACT_DIRECT_WAKE_ENABLED").as_deref()
+                == Ok("1"),
+            direct_wake_notify: Arc::new(tokio::sync::Notify::new()),
+            direct_wake_wait_sessions: Arc::new(Mutex::new(HashSet::new())),
+            graph_pending: Arc::new(AtomicBool::new(true)),
+            graph_pending_cursor: Arc::new(AtomicI64::new(0)),
+            graph_pending_lock: Arc::new(tokio::sync::Mutex::new(())),
             ui_events,
             blobs,
             ports,
             device_fp,
             identity,
             workspace_root: Arc::new(RwLock::new(workspace_root)),
+            git_scope_gate: Arc::new(tokio::sync::RwLock::new(())),
             git_workspace_locks: Arc::new(Mutex::new(HashMap::new())),
             inbound_peer_locks: Arc::new(Mutex::new(HashMap::new())),
             auth_membership_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1901,6 +1923,9 @@ impl Node {
         let mut queued = 0usize;
         let sessions = self.established_sessions_summary();
         for (peer_fp, project_id) in sessions {
+            if !matches!(crate::project_transport_policy::load_runtime(&self.store, &project_id).await, Ok(None)) {
+                continue;
+            }
             let Ok(voucher) = crate::mesh::MeshPeerVoucher::create_signed(
                 &self.identity,
                 crate::mesh::MeshVoucherClaims {
@@ -2382,13 +2407,90 @@ impl Node {
             .and_then(|guard| guard.clone())
     }
 
+    /// Resolve a Git operation once against an explicit durable project binding.
+    /// A missing project is accepted only with a single binding (or the legacy
+    /// unbound default startup workspace). The guard prevents rebind mid-call.
+    pub(crate) async fn git_scope(
+        &self,
+        project: Option<&str>,
+    ) -> Result<GitWorkspaceScope, peerpact_proto::ProtoError> {
+        use peerpact_proto::ProtoError;
+        let guard = Arc::clone(&self.git_scope_gate).read_owned().await;
+        let requested = project.map(str::trim);
+        if requested == Some("") {
+            return Err(ProtoError::new(
+                ErrorCode::ConsentRequired,
+                "project_id must not be empty",
+            ));
+        }
+        let bindings: Vec<(String, String)> = sqlx::query_as(
+            "SELECT project_id, abs_root FROM workspace_bindings WHERE device_fp = ? AND is_default = 1 ORDER BY project_id",
+        ).bind(&self.device_fp).fetch_all(self.store.pool()).await.map_err(|e| ProtoError::new(ErrorCode::HashMismatch, format!("cannot read workspace binding: {e}")))?;
+        let (project_id, root) = if bindings.is_empty() && requested.is_none_or(|p| p == "default")
+        {
+            (
+                "default".to_owned(),
+                self.workspace_root().ok_or_else(|| {
+                    ProtoError::new(ErrorCode::NotPaired, "no workspace is bound")
+                })?,
+            )
+        } else {
+            let mut candidates = bindings
+                .iter()
+                .filter(|(p, _)| requested.is_none_or(|r| r == p));
+            let (p, r) = candidates.next().ok_or_else(|| {
+                ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "no local workspace binding for project; bind explicitly",
+                )
+            })?;
+            if candidates.next().is_some() {
+                return Err(ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "ambiguous workspace binding; specify exact project_id",
+                ));
+            }
+            (p.clone(), PathBuf::from(r))
+        };
+        let root = root.canonicalize().map_err(|_| {
+            ProtoError::new(ErrorCode::PathEscape, "bound workspace no longer resolves")
+        })?;
+        if !root.is_dir() {
+            return Err(ProtoError::new(
+                ErrorCode::PathEscape,
+                "bound workspace is not a directory",
+            ));
+        }
+        // A binding inside a larger Git checkout is not authority to mutate
+        // the parent repo. Bind the actual repository/worktree root instead.
+        let top = git_collab::run_git(&root, &["rev-parse", "--show-toplevel"])?;
+        if top.status_ok {
+            let resolved_top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim())
+                .canonicalize()
+                .ok();
+            if resolved_top.as_deref() != Some(root.as_path()) {
+                return Err(ProtoError::new(
+                    ErrorCode::ConsentRequired,
+                    "Git workspace must bind the actual repository/worktree root",
+                ));
+            }
+        }
+        Ok(GitWorkspaceScope {
+            project_id,
+            root,
+            _guard: guard,
+        })
+    }
+
     /// Return the shared asynchronous mutex for a canonical workspace.
     ///
     /// MCP Git calls and HTTP harness operations must hold this lock across the
     /// complete mutation sequence, including any `spawn_blocking` work.
     #[must_use]
     pub fn git_workspace_lock(&self, root: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical = crate::worktree_lease::LeaseRegistry::common_dir(root)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
         #[cfg(windows)]
         let canonical = PathBuf::from(canonical.as_os_str().to_ascii_lowercase());
         let mut locks = match self.git_workspace_locks.lock() {
@@ -2433,7 +2535,7 @@ impl Node {
         }
     }
 
-    async fn harness_git_permission_mode(
+    pub(crate) async fn harness_git_permission_mode(
         &self,
         project_id: &str,
     ) -> Result<String, peerpact_proto::ProtoError> {
@@ -2482,10 +2584,17 @@ impl Node {
         project_id: Option<&str>,
         rel_paths: &[String],
     ) -> Result<(), peerpact_proto::ProtoError> {
-        let project_id = project_id
-            .map(str::trim)
-            .filter(|pid| !pid.is_empty())
-            .unwrap_or("default");
+        let root = self.workspace_root();
+        self.enforce_git_permissions_at(project_id.unwrap_or("default"), root.as_deref(), rel_paths)
+            .await
+    }
+
+    pub(crate) async fn enforce_git_permissions_at(
+        &self,
+        project_id: &str,
+        root: Option<&Path>,
+        rel_paths: &[String],
+    ) -> Result<(), peerpact_proto::ProtoError> {
         let mode = self.harness_git_permission_mode(project_id).await?;
 
         if mode == "read_only" {
@@ -2524,7 +2633,7 @@ impl Node {
         }
 
         for raw_path in rel_paths {
-            let canonical = self.canonical_lease_path(raw_path)?;
+            let canonical = Self::canonical_lease_path_at(root, raw_path)?;
             let lease = self
                 .store
                 .lease_get(project_id, &canonical)
@@ -2568,8 +2677,16 @@ impl Node {
     /// [`ErrorCode::SymlinkRefused`], or [`ErrorCode::ConsentRequired`] when
     /// `raw` violates workspace or protocol lease-key policy.
     pub fn canonical_lease_path(&self, raw: &str) -> Result<String, peerpact_proto::ProtoError> {
-        if let Some(root) = self.workspace_root() {
-            let target = validate_rel_path(&root, raw)?;
+        let root = self.workspace_root();
+        Self::canonical_lease_path_at(root.as_deref(), raw)
+    }
+
+    pub(crate) fn canonical_lease_path_at(
+        root: Option<&Path>,
+        raw: &str,
+    ) -> Result<String, peerpact_proto::ProtoError> {
+        if let Some(root) = root {
+            let target = validate_rel_path(root, raw)?;
             let rel_resolved = target.strip_prefix(&root).map_err(|_| {
                 peerpact_proto::ProtoError::new(
                     ErrorCode::PathEscape,
@@ -3150,8 +3267,8 @@ impl Node {
             "peerpact_goal_list" => self.goal_list_tool(args).await,
             "peerpact_workflow_run" => self.workflow_run_tool(args).await,
             "peerpact_workflow_status" => self.workflow_status_tool(args).await,
-            "peerpact_git_status" => self.git_status_tool().await,
-            "peerpact_git_diff" => self.git_diff_tool(args),
+            "peerpact_git_status" => self.git_status_tool(args).await,
+            "peerpact_git_diff" => self.git_diff_tool(args).await,
             "peerpact_git_branch" => self.git_branch_tool(args).await,
             "peerpact_git_commit" => self.git_commit_tool(args).await,
             "peerpact_git_sync" => self.git_sync_tool(args).await,
@@ -4817,11 +4934,37 @@ impl Node {
         if let Err(err) = validate_tags(&tags) {
             return mcp::err(err.code, err.detail);
         }
-        let markers = match parse_markers_arg(args) {
+        let mut markers = match parse_markers_arg(args) {
             Ok(m) => m,
             Err(err) => return mcp::err(err.code, err.detail),
         };
+        let observe_graph = match value_arg(args, "observe_graph") {
+            None => None,
+            Some(Value::Bool(value)) => Some(value),
+            Some(_) => {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "observe_graph must be a boolean",
+                )
+            }
+        };
         let explicit_mentions = string_vec_arg(args, "mentions").unwrap_or_default();
+        let wake_target =
+            match value_arg(args, "wake_target") {
+                None => None,
+                Some(raw) => match raw
+                    .as_str()
+                    .ok_or(ErrorCode::ConsentRequired)
+                    .and_then(|key| {
+                        crate::direct_wake::target_for(self, &project_id, to.as_deref(), key)
+                    }) {
+                    Ok(target) => Some(target),
+                    Err(code) => return mcp::err(
+                        code,
+                        "wake_target requires exact @full signing key and project-scoped unicast",
+                    ),
+                },
+            };
         let ref_seq = i64_arg(args, "ref_seq");
         let ref_msg_id = match ref_seq {
             Some(parent) => match sqlx::query_scalar::<_, String>(
@@ -4850,6 +4993,68 @@ impl Node {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        // Managed conversation threads are a reserved global app namespace.
+        // Never send them as project-wide broadcast or inherit across unrelated replies.
+        let parent_thread = if let Some(parent_seq) = ref_seq {
+            self.resolve_thread_id_for_ref_seq(&project_id, &channel_id, parent_seq)
+                .await
+        } else {
+            None
+        };
+        let managed = crate::conversation::reserved_thread(explicit_thread_id.as_deref())
+            || crate::conversation::reserved_thread(parent_thread.as_deref());
+        let conversation_guard = if managed {
+            // Explicit managed wake requires this sender to opt into the
+            // trusted-wake profile as well as ordinary conversation authority.
+            if wake_target.is_some() && !crate::direct_wake::enabled(self) {
+                return mcp::err(ErrorCode::ConsentRequired, "managed direct wake is disabled");
+            }
+            if ref_seq.is_some()
+                && (parent_thread.is_none()
+                    || explicit_thread_id
+                        .as_ref()
+                        .is_some_and(|id| parent_thread.as_ref() != Some(id)))
+            {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "conversation reply must match its parent thread",
+                );
+            }
+            let Some(conversation) = parent_thread.as_deref().or(explicit_thread_id.as_deref())
+            else {
+                return mcp::err(ErrorCode::ConsentRequired, "conversation identity missing");
+            };
+            let Some(recipient) = to.as_deref() else {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "conversation posts require explicit participant recipient",
+                );
+            };
+            match crate::conversation::authorize_board_peer(
+                self,
+                &project_id,
+                conversation,
+                recipient,
+            )
+            .await
+            {
+                Ok(guard) => Some(guard),
+                Err(code) => return mcp::err(code, "conversation participant not authorized"),
+            }
+        } else {
+            None
+        };
+        let thread_id = parent_thread.or(explicit_thread_id);
+        // Managed conversation metadata is private by default. Project-wide
+        // sharing or a caller-supplied marker is not conversation consent.
+        crate::graph_observation::prepare_markers(
+            self,
+            &project_id,
+            to.is_some(),
+            if managed { Some(false) } else { observe_graph },
+            &mut markers,
+        )
+        .await;
         // Two-phase attachment validation: verify paths, secrets, hashes, and
         // the 64 KiB total inline budget before persisting any blob or message.
         struct PreparedAttachment {
@@ -5102,14 +5307,6 @@ impl Node {
         } else {
             None
         };
-        let thread_id = if let Some(parent_seq) = ref_seq {
-            self.resolve_thread_id_for_ref_seq(&project_id, &channel_id, parent_seq)
-                .await
-                .or(explicit_thread_id)
-        } else {
-            explicit_thread_id
-        };
-
         let seq = match self.store.next_seq(&project_id, &channel_id).await {
             Ok(seq) => seq,
             Err(err) => return store_error(err),
@@ -5154,9 +5351,9 @@ impl Node {
             &channel_hash[..16]
         );
 
-        if let Err(err) = self
-            .store
-            .insert_message(&NewMessage {
+        if let Err(err) = crate::graph_observation::insert_local(
+            self,
+            &NewMessage {
                 msg_id: &msg_id,
                 project_id: &project_id,
                 channel_id: &channel_id,
@@ -5166,8 +5363,11 @@ impl Node {
                 body_json: &body,
                 ref_seq,
                 created_at: peerpact_store::now_ms(),
-            })
-            .await
+            },
+            to.as_deref(),
+            &markers,
+        )
+        .await
         {
             return store_error(err);
         }
@@ -5213,10 +5413,25 @@ impl Node {
             ref_seq,
             ref_msg_id,
             thread_id: thread_id.clone(),
+            wake_target,
             attachments: frame_attachments,
         };
         if let Some(ref target_fp) = to {
-            if let Err(code) = self.send_frame_to(&project_id, target_fp, &frame).await {
+            if managed {
+                // Commit local Board and sealed outbox while membership is fenced,
+                // then release the guard before any network flush.
+                let queued = self.enqueue_frame_to(&project_id, target_fp, &frame).await;
+                drop(conversation_guard);
+                match queued {
+                    Ok(true) => {
+                        let _flushed = self.flush_outbox().await;
+                    }
+                    Ok(false) => {}
+                    Err(code) => {
+                        return mcp::err(code, format!("unicast delivery to {target_fp} failed"))
+                    }
+                }
+            } else if let Err(code) = self.send_frame_to(&project_id, target_fp, &frame).await {
                 return mcp::err(code, format!("unicast delivery to {target_fp} failed"));
             }
         } else if let Err(code) = self.send_frame(&project_id, &frame).await {
@@ -7342,6 +7557,7 @@ impl Node {
             return mcp::err(ErrorCode::ConsentRequired, "abs_root is required");
         }
         let project_id = str_arg(args, "project_id").unwrap_or("default").to_owned();
+        let _scope_guard = self.git_scope_gate.write().await;
         let path = PathBuf::from(&abs_root);
         if !path.is_dir() {
             return mcp::err(
@@ -7349,6 +7565,13 @@ impl Node {
                 format!("{abs_root} is not a directory"),
             );
         }
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(_) => return mcp::err(ErrorCode::PathEscape, "workspace cannot be canonicalized"),
+        };
+        let Some(abs_root) = path.to_str().map(str::to_owned) else {
+            return mcp::err(ErrorCode::PathEscape, "workspace path must be UTF-8");
+        };
         // `abs_root` is local-only and never leaves this machine (spec §7.2).
         let binding_id = format!("{}:{project_id}", self.device_fp);
         let now = peerpact_store::now_ms();
@@ -8132,13 +8355,43 @@ impl Node {
         }
     }
 
-    async fn git_status_tool(&self) -> Value {
-        let Some(root) = self.workspace_root() else {
-            return mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                "no workspace is bound to this node",
-                "call peerpact_workspace_bind first",
-            );
+    async fn git_task_worktree(
+        &self,
+        scope: &GitWorkspaceScope,
+        args: &Value,
+    ) -> Result<Option<(PathBuf, crate::team_scope::Claim)>, peerpact_proto::ProtoError> {
+        let id = str_arg(args, "task_claim_id");
+        let generation = i64_arg(args, "task_generation");
+        let token = str_arg(args, "task_capability");
+        if [id.is_some(), generation.is_some(), token.is_some()]
+            .iter()
+            .all(|v| !v)
+        {
+            return Ok(None);
+        }
+        match (id, generation.and_then(|g| u64::try_from(g).ok()), token) {
+            (Some(id), Some(generation), Some(token)) => {
+                crate::team_scope::worktree_for_claim(self, scope, id, generation, token)
+                    .await
+                    .map(Some)
+            }
+            _ => Err(peerpact_proto::ProtoError::new(
+                ErrorCode::ConsentRequired,
+                "exact task claim ID, generation and local capability required",
+            )),
+        }
+    }
+
+    async fn git_status_tool(&self, args: &Value) -> Value {
+        let scope = match self.git_scope(str_arg(args, "project_id")).await {
+            Ok(scope) => scope,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let _guard = self.git_workspace_lock(&scope.root).lock_owned().await;
+        let root = match self.git_task_worktree(&scope, args).await {
+            Ok(Some((root, _))) => root,
+            Ok(None) => scope.root.clone(),
+            Err(err) => return mcp::err(err.code, err.detail),
         };
         match git_collab::git_status(&root) {
             Ok(status) => mcp::ok(serde_json::to_value(status).unwrap_or(Value::Null)),
@@ -8146,13 +8399,16 @@ impl Node {
         }
     }
 
-    fn git_diff_tool(&self, args: &Value) -> Value {
-        let Some(root) = self.workspace_root() else {
-            return mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                "no workspace is bound to this node",
-                "call peerpact_workspace_bind first",
-            );
+    async fn git_diff_tool(&self, args: &Value) -> Value {
+        let scope = match self.git_scope(str_arg(args, "project_id")).await {
+            Ok(scope) => scope,
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        let _guard = self.git_workspace_lock(&scope.root).lock_owned().await;
+        let root = match self.git_task_worktree(&scope, args).await {
+            Ok(Some((root, _))) => root,
+            Ok(None) => scope.root.clone(),
+            Err(err) => return mcp::err(err.code, err.detail),
         };
         let max_bytes = match i64_arg(args, "max_bytes") {
             Some(v) if v <= 0 => {
@@ -8179,13 +8435,11 @@ impl Node {
     }
 
     async fn git_branch_tool(&self, args: &Value) -> Value {
-        let Some(root) = self.workspace_root() else {
-            return mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                "no workspace is bound to this node",
-                "call peerpact_workspace_bind first",
-            );
+        let scope = match self.git_scope(str_arg(args, "project_id")).await {
+            Ok(scope) => scope,
+            Err(err) => return mcp::err(err.code, err.detail),
         };
+        let root = scope.root.clone();
         let action_raw = str_arg(args, "action").unwrap_or_default();
         let action = match action_raw {
             "list" => GitBranchAction::List,
@@ -8209,9 +8463,12 @@ impl Node {
         };
         let workspace_guard = self.git_workspace_lock(&root).lock_owned().await;
         if action != GitBranchAction::List {
-            let project_id = self.active_project();
+            if let Err(err) = crate::team_scope::deny_generic_mutation(self, &root, None).await {
+                return mcp::err(err.code, err.detail);
+            }
+            let project_id = &scope.project_id;
             if let Err(err) = self
-                .enforce_git_mutation_permissions(Some(&project_id), &[])
+                .enforce_git_permissions_at(project_id, Some(&root), &[])
                 .await
             {
                 return mcp::err(err.code, err.detail);
@@ -8220,6 +8477,7 @@ impl Node {
         let git_root = root.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _workspace_guard = workspace_guard;
+            let _scope_guard = scope;
             git_collab::git_branch(&git_root, opts)
         })
         .await;
@@ -8248,19 +8506,45 @@ impl Node {
     }
 
     async fn git_commit_tool(&self, args: &Value) -> Value {
-        let Some(root) = self.workspace_root() else {
-            return mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                "no workspace is bound to this node",
-                "call peerpact_workspace_bind first",
-            );
+        let scope = match self.git_scope(str_arg(args, "project_id")).await {
+            Ok(scope) => scope,
+            Err(err) => return mcp::err(err.code, err.detail),
         };
+
         let paths = match strict_string_vec_arg(args, "paths") {
             Ok(paths) => paths.unwrap_or_default(),
             Err(err) => return mcp::err(err.code, err.detail),
         };
-        let workspace_guard = self.git_workspace_lock(&root).lock_owned().await;
-        let project_id = self.active_project();
+        let workspace_guard = self.git_workspace_lock(&scope.root).lock_owned().await;
+        let (root, claim) = match self.git_task_worktree(&scope, args).await {
+            Ok(Some((root, claim))) => (root, Some(claim)),
+            Ok(None) => {
+                if let Err(err) =
+                    crate::team_scope::deny_generic_mutation(self, &scope.root, None).await
+                {
+                    return mcp::err(err.code, err.detail);
+                }
+                (scope.root.clone(), None)
+            }
+            Err(err) => return mcp::err(err.code, err.detail),
+        };
+        if let Some(claim) = claim.as_ref() {
+            if bool_arg(args, "allow_secret_consent").unwrap_or(false) {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "task capability cannot grant secret inclusion",
+                );
+            }
+            if let Err(err) = crate::team_scope::validate_commit_paths(
+                &root,
+                claim,
+                &paths,
+                str_arg(args, "expected_head_sha").unwrap_or(""),
+            ) {
+                return mcp::err(err.code, err.detail);
+            }
+        }
+        let project_id = &scope.project_id;
         let lease_paths = if paths.is_empty() {
             let status_root = root.clone();
             match tokio::task::spawn_blocking(move || git_collab::git_status(&status_root)).await {
@@ -8283,7 +8567,7 @@ impl Node {
             paths.clone()
         };
         if let Err(err) = self
-            .enforce_git_mutation_permissions(Some(&project_id), &lease_paths)
+            .enforce_git_permissions_at(project_id, Some(&root), &lease_paths)
             .await
         {
             return mcp::err(err.code, err.detail);
@@ -8296,8 +8580,24 @@ impl Node {
             allow_secret_consent: bool_arg(args, "allow_secret_consent").unwrap_or(false),
         };
         let git_root = root.clone();
+        if claim.is_some() {
+            // Narrow the gap between assignment/lease validation and Git execution.
+            if let Err(err) = self.git_task_worktree(&scope, args).await {
+                return mcp::err(err.code, err.detail);
+            }
+        }
+        let expected_head = str_arg(args, "expected_head_sha").unwrap_or("").to_owned();
         let result = tokio::task::spawn_blocking(move || {
             let _workspace_guard = workspace_guard;
+            let _scope_guard = scope;
+            if let Some(claim) = claim.as_ref() {
+                crate::team_scope::validate_commit_paths(
+                    &git_root,
+                    claim,
+                    &opts.paths,
+                    &expected_head,
+                )?;
+            }
             git_collab::git_commit(&git_root, opts)
         })
         .await;
@@ -8344,34 +8644,7 @@ impl Node {
                 return mcp::err(code, "kill switch is engaged");
             }
         }
-        let _workspace_guard = match self.workspace_root() {
-            Some(root) => Some(self.git_workspace_lock(&root).lock_owned().await),
-            None => None,
-        };
         let apply_patch = bool_arg(args, "apply_patch").unwrap_or(true);
-        if mode != GitSyncMode::Inbox {
-            let project_id = str_arg(args, "project_id")
-                .map(str::to_owned)
-                .unwrap_or_else(|| self.active_project());
-            if mode == GitSyncMode::Apply && apply_patch {
-                match self.harness_git_permission_mode(&project_id).await {
-                    Ok(mode) if mode == "strict_lease" => {
-                        return mcp::err(
-                            ErrorCode::ConsentRequired,
-                            "strict_lease_required: git_sync apply is disabled because affected patch paths cannot be proven",
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(err) => return mcp::err(err.code, err.detail),
-                }
-            }
-            if let Err(err) = self
-                .enforce_git_mutation_permissions(Some(&project_id), &[])
-                .await
-            {
-                return mcp::err(err.code, err.detail);
-            }
-        }
         let opts = GitSyncOpts {
             project_id: str_arg(args, "project_id").map(str::to_owned),
             mode,
@@ -11121,7 +11394,7 @@ impl Node {
         use sqlx::Row;
         let rows = sqlx::query(
             "SELECT kind, severity, peer_fp, created_at FROM telemetry_events
-             ORDER BY created_at DESC LIMIT ?",
+             WHERE kind NOT IN ('graph.board.observe.v1','graph.board.pending.v1') ORDER BY created_at DESC LIMIT ?",
         )
         .bind(limit)
         .fetch_all(self.store.pool())
@@ -11489,16 +11762,57 @@ impl Node {
         peer_fp: &str,
         body: &PeerFrame,
     ) -> Result<bool, ErrorCode> {
+        self.enqueue_frame_to_inner(project_id, peer_fp, body, None)
+            .await
+    }
+
+    pub(crate) async fn enqueue_graph_frame_to(
+        &self,
+        project_id: &str,
+        observer: &PublicIdentity,
+        body: &PeerFrame,
+    ) -> Result<bool, ErrorCode> {
+        self.enqueue_frame_to_inner(
+            project_id,
+            &observer.fingerprint.to_hex(),
+            body,
+            Some(observer),
+        )
+        .await
+    }
+
+    async fn enqueue_frame_to_inner(
+        &self,
+        project_id: &str,
+        peer_fp: &str,
+        body: &PeerFrame,
+        expected: Option<&PublicIdentity>,
+    ) -> Result<bool, ErrorCode> {
         let peer_key = peer_fp.trim().to_ascii_lowercase();
         let mut peer_keys = HELD_INBOUND_PEER_LOCKS
             .try_with(|held| held.borrow().clone())
             .unwrap_or_default();
-        let _peer_access = if peer_keys.is_empty() {
+        // Optional graph observations must not stall the normal outbox behind
+        // a busy observer lock. Retry the durable stage in the existing tick.
+        let _peer_access = if peer_keys.is_empty() && expected.is_none() {
             self.peer_mutation_access_async(&peer_key).await
         } else {
             self.peer_mutation_access(&peer_key)
                 .map_err(|_| ErrorCode::RateLimited)?
         };
+        if let Some(observer) = expected {
+            // Exact destination recheck under the same peer lock as sealing.
+            if !self
+                .pinned_peer_identity(peer_fp)
+                .is_ok_and(|(id, role, scope)| {
+                    &id == observer
+                        && scope == project_id
+                        && matches!(role.as_str(), "collaborator" | "owner")
+                })
+            {
+                return Err(ErrorCode::ConsentRequired);
+            }
+        }
         peer_keys.insert(peer_key);
         let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
         HELD_INBOUND_PEER_LOCKS
@@ -11781,7 +12095,9 @@ impl Node {
             return Ok(true);
         }
         if completed_rx.try_recv().is_ok() {
-            if self.kill_switch.guard().is_ok() && self.store.pending_count().await.unwrap_or(0) > 0
+            if self.kill_switch.guard().is_ok()
+                && (self.graph_pending.load(Ordering::Acquire)
+                    || self.store.pending_count().await.unwrap_or(0) > 0)
             {
                 let _flushed = self.flush_outbox().await;
             }
@@ -11809,7 +12125,8 @@ impl Node {
                         tokio::time::timeout(std::time::Duration::from_millis(300), completed_rx)
                             .await;
                     if self.kill_switch.guard().is_ok()
-                        && self.store.pending_count().await.unwrap_or(0) > 0
+                        && (self.graph_pending.load(Ordering::Acquire)
+                            || self.store.pending_count().await.unwrap_or(0) > 0)
                     {
                         let _flushed = self.flush_outbox().await;
                     }
@@ -12432,6 +12749,7 @@ impl Node {
         // before any await. `Session` is not `Clone`, so the opened result is what
         // leaves the critical section — never the guard.
         let mut open_revision: Option<u64> = None;
+        let mut opened_identity: Option<PublicIdentity> = None;
         let (
             opened,
             opened_prev_hello_id,
@@ -12778,6 +13096,7 @@ impl Node {
                         }
                         Err(other) => return Err(other),
                     };
+                    opened_identity = Some(peer_identity);
                     open_revision = Some(state.bump_session_revision(&sender));
                     Some(opened_tuple)
                 }
@@ -12911,12 +13230,24 @@ impl Node {
                     .admit(&sender, &session_project, peerpact_store::now_ms())
                     .map_err(|_| ErrorCode::RateLimited)?;
             }
+            let wake_auth =
+                opened_identity
+                    .clone()
+                    .map(|identity| crate::direct_wake::AuthenticatedBoard {
+                        identity,
+                        role: role_str.clone(),
+                        project_id: session_project.clone(),
+                        frame_digest: blake3::hash(frame.signature.as_bytes())
+                            .to_hex()
+                            .to_string(),
+                    });
             let outcome = match sync::apply_with_prev_hello_locked(
                 self,
                 &sender,
                 &opened.body,
                 opened_prev_hello_id,
                 enqueue_guard_opt.as_ref(),
+                wake_auth.as_ref(),
             )
             .await
             {
@@ -15372,6 +15703,7 @@ impl Node {
     /// unacked and its `next_attempt_at` is pushed forward, so one dead peer cannot
     /// spin the loop or block the rows behind it.
     pub async fn flush_outbox(&self) -> usize {
+        crate::graph_observation::reconcile(self).await;
         let mut total_sent = 0usize;
         for _ in 0..=(crate::manual_auth::MAX_EXPORT_SALTS + 4) {
             for (proj, peer_fp) in self.pending_reconcile_peers() {
@@ -15440,6 +15772,29 @@ impl Node {
             }
         }
         total_sent
+    }
+
+    // A legacy SPAKE proof carries only the signature. Fence it against
+    // the actual subscription project using the local pending pairing scope,
+    // not remote JSON or a default project. Old unconfigured projects keep
+    // their wire behavior; explicit modes never use cross-project pairing.
+    pub(crate) async fn observe_relay_bytes_scoped(
+        &self, bytes: &[u8], relay_project: &str
+    ) -> Result<(), ErrorCode> {
+        if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+            if value.get("signature").is_some() && value.get("project_id").is_none() {
+                let pending = self.peer.state.lock().map_err(|_| ErrorCode::NotPaired)?
+                    .pending.as_ref().map(|p| p.project_id.clone());
+                if let Some(project) = pending {
+                    if project != relay_project &&
+                        (!matches!(crate::project_transport_policy::load_runtime(&self.store, &project).await, Ok(None))
+                        || !matches!(crate::project_transport_policy::load_runtime(&self.store, relay_project).await, Ok(None))) {
+                        return Err(ErrorCode::HashMismatch);
+                    }
+                }
+            }
+        }
+        self.observe_relay_bytes(bytes).await
     }
 
     /// Feed a relay-delivered payload that is not a sealed frame to the pairing layer.
@@ -15523,7 +15878,9 @@ impl Node {
                 return Ok(());
             };
             let _outcome = self.host_pair_complete(&proof).await?;
-            if self.kill_switch.guard().is_ok() && self.store.pending_count().await.unwrap_or(0) > 0
+            if self.kill_switch.guard().is_ok()
+                && (self.graph_pending.load(Ordering::Acquire)
+                    || self.store.pending_count().await.unwrap_or(0) > 0)
             {
                 let _flushed = self.flush_outbox().await;
             }
@@ -17671,6 +18028,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         for index in 1..=30 {
@@ -17739,6 +18097,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         for index in 1..=30 {
@@ -17823,6 +18182,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed = node_a
@@ -17902,6 +18262,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed = node_a
@@ -17966,6 +18327,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed = node_a
@@ -18033,6 +18395,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let lock_a = node_b.inbound_peer_lock(&fp_a);
@@ -18158,6 +18521,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let mut candidate_a = candidate_a;
@@ -18919,6 +19283,7 @@ mod tests {
                         ref_seq: None,
                         ref_msg_id: None,
                         thread_id: None,
+                        wake_target: None,
                         attachments: Vec::new(),
                     },
                 )
@@ -18986,6 +19351,7 @@ mod tests {
                     ref_seq: None,
                     ref_msg_id: None,
                     thread_id: None,
+                    wake_target: None,
                     attachments: Vec::new(),
                 },
             )
@@ -19101,6 +19467,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let hello = PeerFrame::Hello {
@@ -19198,6 +19565,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed_bad_proj =
@@ -19223,6 +19591,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             };
             let s = seal_frame(
@@ -19249,6 +19618,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let s31 = seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 33, 2000, &msg_31).unwrap();
@@ -19964,6 +20334,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )
@@ -20006,6 +20377,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )
@@ -20062,6 +20434,7 @@ mod tests {
                 ref_seq: None,
                 ref_msg_id: None,
                 thread_id: None,
+                wake_target: None,
                 attachments: Vec::new(),
             },
         )
@@ -21341,6 +21714,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         let sealed = sender

@@ -662,6 +662,16 @@ export function createNodeClient(options = {}) {
       if (projectId) body.project_id = projectId;
       if (channel) body.channel = channel;
       if (to) body.to = to;
+      if (params.thread_id !== undefined) {
+        if (typeof params.thread_id !== 'string' || !/^conv-v1-[a-f0-9]{32}$/.test(params.thread_id) || !to) {
+          return Promise.resolve({ok:false,status:400,body:{ok:false,error:'invalid_conversation_scope'}});
+        }
+        body.thread_id = params.thread_id;
+        if (params.ref_seq !== undefined) {
+          if (!Number.isSafeInteger(params.ref_seq) || params.ref_seq < 1) return Promise.resolve({ok:false,status:400,body:{ok:false,error:"invalid_conversation_reply"}});
+          body.ref_seq = params.ref_seq;
+        }
+      }
       return requestJson('POST', '/v1/tools/peerpact_board_post', body);
     },
 
@@ -1113,6 +1123,8 @@ export function createNodeClient(options = {}) {
         ? Math.min(Math.floor(rawTimeout), MAX_EVENT_LONG_POLL_TIMEOUT_S)
         : MAX_EVENT_LONG_POLL_TIMEOUT_S;
       query.set('timeout', String(timeoutSec));
+      const epoch = Number(params?.projection_epoch);
+      if (Number.isSafeInteger(epoch) && epoch > 0) query.set('projection_epoch', String(epoch));
       const pid = nonEmptyString(params?.project_id);
       if (pid) query.set('project_id', pid);
       const reqTimeoutMs = (timeoutSec + 10) * 1000;

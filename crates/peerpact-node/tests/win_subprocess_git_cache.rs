@@ -498,6 +498,13 @@ async fn inbound_sync_apply_invalidates_git_cache() {
         state.path().join("blobs"),
     )
     .expect("node");
+    let bound = node
+        .call(
+            "peerpact_workspace_bind",
+            &serde_json::json!({"project_id":"cache-project","abs_root":root}),
+        )
+        .await;
+    assert!(peerpact_node::mcp::is_ok(&bound), "{bound}");
 
     fs::write(root.join("tracked.txt"), "patched\n").expect("modify tracked file");
     let patch = raw_git(&root, &["diff", "--no-ext-diff", "--", "tracked.txt"]) + "\n";
@@ -713,6 +720,13 @@ async fn inbound_apply_error_invalidates_cache() {
         state.path().join("blobs"),
     )
     .expect("node");
+    let bound = node
+        .call(
+            "peerpact_workspace_bind",
+            &serde_json::json!({"project_id":"cache-project","abs_root":root}),
+        )
+        .await;
+    assert!(peerpact_node::mcp::is_ok(&bound), "{bound}");
     invalidate_git_read_cache(None);
 
     // Prime cache

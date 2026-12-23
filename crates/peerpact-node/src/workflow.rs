@@ -1254,6 +1254,7 @@ pub(crate) async fn workflow_run_with_options(
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         };
         if let Err(code) = node.send_frame(&project_id, &board_frame).await {

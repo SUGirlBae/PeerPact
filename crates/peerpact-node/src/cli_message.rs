@@ -15,6 +15,9 @@ pub(crate) struct Message {
     /// Bare board channel name.
     #[arg(long, global = true, default_value = "general")]
     channel: String,
+    /// Optional shared conversation ID (conv-v1-...).
+    #[arg(long, global = true)]
+    conversation_id: Option<String>,
     #[command(subcommand)]
     action: Action,
 }
@@ -32,6 +35,9 @@ enum Action {
         /// Read the message from stdin, keeping its contents out of process arguments.
         #[arg(long)]
         stdin: bool,
+        /// Explicit opt-in direct wake target: @ plus full recipient signing key.
+        #[arg(long)]
+        wake_target: Option<String>,
         /// Reply to this local board sequence number.
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         ref_seq: Option<i64>,
@@ -71,11 +77,22 @@ impl Message {
             return Err("invalid channel".into());
         }
         args["channel"] = json!(self.channel);
+        if let Some(id) = &self.conversation_id {
+            if !id.strip_prefix("conv-v1-").is_some_and(|h| {
+                h.len() == 32
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }) {
+                return Err("invalid conversation id".into());
+            }
+            args["thread_id"] = json!(id);
+        }
         Ok(match &self.action {
             Action::Send {
                 to,
                 text,
                 stdin,
+                wake_target,
                 ref_seq,
             } => {
                 let text = if *stdin {
@@ -89,6 +106,9 @@ impl Message {
                 args["to"] = json!(to);
                 args["mentions"] = json!([format!("@{to}")]);
                 args["text"] = json!(text);
+                if let Some(target) = wake_target {
+                    args["wake_target"] = json!(target);
+                }
                 if let Some(seq) = ref_seq {
                     args["ref_seq"] = json!(seq);
                 }

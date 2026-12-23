@@ -102,7 +102,7 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
             ok: true,
             data: {
               device_fp: state.boundIdentity?.fingerprint || 'aa11bb22',
-              ...(state.boundIdentity ? {capabilities:{bound_auth_v2:true}} : {}),
+              ...((state.boundIdentity || state.conversationV1) ? {capabilities:{bound_auth_v2:Boolean(state.boundIdentity),conversation_v1:Boolean(state.conversationV1)}} : {}),
               killed: state.killed,
               transport_state: 'online',
               project_id: 'proj-1',
@@ -1185,6 +1185,23 @@ test('comms graph distinguishes an offline link, an intended send and an observe
   assert.equal(byKind['received-reply'].caption, 'received reply');
 });
 
+test('third-party graph reports show metadata-only directed edges with truthful receipt status', () => {
+  const source = readFileSync(join(SIDECAR_DIR, 'hive.js'), 'utf8');
+  const ctx = vm.createContext({});
+  vm.runInContext(source, ctx, { filename: 'hive.js' });
+  const { edgeEvidence, aggregateEdges } = ctx.__PEER_HIVE__;
+  const sender = aggregateEdges([{ from: 'A', to: 'B', kind: 'unicast', state: 'sender_reported' }])[0];
+  const recipient = aggregateEdges([{ from: 'A', to: 'B', kind: 'unicast', state: 'recipient_reported' }])[0];
+  assert.equal(edgeEvidence(sender, 'C').directional, true);
+  assert.equal(edgeEvidence(sender, 'C').caption, 'metadata · delivery unconfirmed');
+  assert.equal(edgeEvidence(recipient, 'C').caption, 'metadata · recipient reported persisted');
+  const combined = aggregateEdges([
+    { from: 'A', to: 'B', kind: 'unicast', state: 'sender_reported' },
+    { from: 'A', to: 'B', kind: 'unicast', state: 'recipient_reported' },
+  ])[0];
+  assert.equal(edgeEvidence(combined, 'C').caption, 'metadata · 1/2 recipient reports');
+});
+
 test('overview_selects_newest_workflow_by_timestamp_not_unspecified_deck_order', () => {
   const logic = uiLogic();
   const workflow = (id, created_at, headline, progress_done) => ({ workflow_id: id, created_at, overview: { headline, phase: { label: headline, index: 2, total: 4 }, progress_done, progress_total: 5 } });
@@ -1860,72 +1877,34 @@ test('browser_launch_never_leaks_raw_ticket_tokens_in_error_diagnostics', async 
   assert.equal(JSON.stringify(reply).includes(secretTicket), false);
 });
 
-test('sessions_tree_merges_local_and_p2p_sessions_deduplicated_by_session_id_and_fork_forwards_501', async () => {
-  const proxyCalls = [];
-  let nodeTreeResponse = {
-    status: 200,
-    body: {
-      ok: true,
-      data: {
-        project_id: 'proj-1',
-        sessions: [
-          { session_id: 'sess-shared', title: 'P2P Capsule Title', source: 'p2p', workspace: '/repo', messages: [{ text: 'remote-secret' }] },
-          { session_id: 'sess-remote', title: 'Remote Peer Session', source: 'capsule', workspace: '/repo' },
-        ],
-      },
-    },
-  };
+test('sessions catalog proxies durable project metadata with no filesystem scan or fallback', async () => {
+  const calls = [];
+  let scans = 0;
+  let reply = { status: 200, body: { ok: true, data: { project_id: 'proj-1', scope: 'local_durable_catalog', sessions: [
+    { id: 'scoped-1', project_id: 'proj-1', owner_fp: '01234567', source: 'durable_projection', title: 'Thread' },
+  ] } } };
   const handler = createPeerUiHandler({
     nodeClient: {
       hasValidToken: () => true,
       proxy: async (method, route, payload) => {
-        proxyCalls.push({ method, route, payload });
-        if (route.startsWith('/api/sessions/fork')) {
-          return { status: 501, body: { ok: false, error: 'remote_fork_unsupported', message: 'Remote agent spawn unsupported' } };
-        }
-        return nodeTreeResponse;
+        calls.push({ method, route, payload });
+        if (route.startsWith('/api/sessions/fork')) return { status: 501, body: { ok: false, error: 'remote_fork_unsupported' } };
+        return reply;
       },
     },
-    indexSessions: async () => ({
-      sessions: [
-        { id: 'sess-shared', title: 'Local Shared', source: 'antigravity', workspace: '/repo', messages: [{ text: 'secret' }] },
-        { id: 'sess-local', title: 'Local Only', source: 'codex', workspace: '/repo' },
-        { id: 'sess-other-ws', title: 'Other Repo', source: 'claude', workspace: '/other' },
-      ],
-    }),
-    sessionCacheTtlMs: 0,
+    indexSessions: async () => { scans += 1; throw new Error('must not scan provider data'); },
   });
-
-  const merged200 = await handler.dispatch({ url: '/api/sessions/tree?project_id=proj-1&workspace=%2Frepo' });
-  assert.equal(merged200.status, 200);
-  assert.equal(proxyCalls[0].route, '/api/sessions/tree?project_id=proj-1&workspace=%2Frepo');
-  assert.deepEqual(merged200.body.data.sessions.map((s) => s.session_id).sort(), ['sess-local', 'sess-remote', 'sess-shared']);
-  const shared = merged200.body.data.sessions.find((session) => session.session_id === 'sess-shared');
-  assert.equal(shared.title, 'P2P Capsule Title');
-  assert.equal(shared.source, 'p2p');
-  assert.equal(shared.message_count, 1);
-  assert.equal(shared.messages, undefined);
-  assert.equal(merged200.body.data.sessions.some((session) => session.session_id === 'sess-other-ws'), false);
-  assert.doesNotMatch(JSON.stringify(merged200.body), /remote-secret|secret/);
-
-  nodeTreeResponse = { status: 404, body: { ok: false, error: 'not_found' } };
-  const merged404 = await handler.dispatch({ url: '/api/sessions/tree?project_id=proj-1&workspace=%2Frepo' });
-  assert.equal(merged404.status, 200);
-  assert.deepEqual(merged404.body.data.sessions.map((s) => s.session_id).sort(), ['sess-local', 'sess-shared']);
-  assert.equal(merged404.body.data.sessions.find((session) => session.session_id === 'sess-shared').title, 'Local Shared');
-  assert.doesNotMatch(JSON.stringify(merged404.body), /secret/);
-
-  nodeTreeResponse = { status: 401, body: { ok: false, error: 'unauthorized' } };
-  const unauth = await handler.dispatch({ url: '/api/sessions/tree?project_id=proj-1&workspace=%2Frepo' });
-  assert.equal(unauth.status, 401);
-
-  const fork = await handler.dispatch({
-    method: 'POST',
-    url: '/api/sessions/fork',
-    body: { project_id: 'proj-1', session_id: 'sess-local', engine: 'codex' },
-  });
+  const result = await handler.dispatch({ url: '/api/sessions/tree?project_id=proj-1&workspace=%2Frepo' });
+  assert.equal(result.status, 200);
+  assert.equal(calls[0].route, '/api/sessions/tree?project_id=proj-1&workspace=%2Frepo');
+  assert.deepEqual(result.body.data.sessions.map((v) => v.id), ['scoped-1']);
+  for (const status of [404, 401, 403]) {
+    reply = { status, body: { ok: false, error: 'denied' } };
+    assert.equal((await handler.dispatch({ url: '/api/sessions/tree?project_id=proj-1' })).status, status);
+  }
+  assert.equal(scans, 0);
+  const fork = await handler.dispatch({ method: 'POST', url: '/api/sessions/fork', body: { project_id: 'proj-1', session_id: 'scoped-1' } });
   assert.equal(fork.status, 501);
-  assert.equal(fork.body.error, 'remote_fork_unsupported');
 });
 
 test('harness permissions and state always proxy the daemon without in-memory fallback', async () => {
@@ -2011,70 +1990,105 @@ test('frontend capability gates hide unsupported controls and send zero requests
   }
 });
 
-test('session sync sends nonempty scoped sessions and renders the returned capsule safely', async () => {
+test('conversation controls require explicit local action, copy public card and target a specific participant', async () => {
   const mock = await startMockNode();
-  const syncCalls = [];
-  let returnedCapsule = null;
+  mock.state.conversationV1 = true;
+  const conversation_id = 'conv-v1-' + '1'.repeat(32);
+  const actions = [];
+  const reads = [];
   const client = {
     ...createNodeClient({ port: mock.port, token: SECRET_TOKEN }),
     proxy: async (method, route, payload) => {
-      if (method === 'POST' && route === '/api/sessions/sync') {
-        syncCalls.push(payload);
-        returnedCapsule = { format: 'peerpact-mesh-session-v1', payload_json: JSON.stringify({ type: 'session-tree-sync', version: 1, scope: '/repo', sessions: [{ id: 'returned-capsule', title: 'Returned Capsule <img src=x>', workspace: '/repo', project_id: 'proj-1' }] }) };
-        return { status: 200, body: { ok: true, data: { project_id: 'proj-1', synced: true, capsule: returnedCapsule } } };
+      if (method === 'GET' && route.startsWith('/api/sessions/tree')) return { status: 200, body: { ok: true, data: {
+        project_id: 'proj-1', scope: 'local_durable_catalog', workspace_bound: true, shared_conversation_supported: true, sessions: [],
+      } } };
+      if (method === 'GET' && route.startsWith('/api/sessions/conversation-board')) {
+        reads.push(route);
+        return {status:200,body:{ok:true,data:{messages:[{seq:9,author_fp:'cc11dd22',body:JSON.stringify({type:'board',text:'History <img src=x>'}),ref_seq:null}]}}};
       }
-      if (method === 'GET' && route.startsWith('/api/sessions/tree')) return { status: 200, body: { ok: true, data: { project_id: 'proj-1', sessions: [], ...(returnedCapsule ? { capsule: returnedCapsule } : {}) } } };
+      if (method === 'POST' && route === '/api/sessions/conversation') {
+        actions.push(payload);
+        return { status: 200, body: { ok: true, data: { conversation_id, participant_card: { fixture_signed_public: true } } } };
+      }
+      return { status:404,body:{ok:false,error:'not_found'} };
+    },
+  };
+  const server = await startPeerUiServer(createPeerUiHandler({nodeClient:client}));
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    await frontend.click('#tabbtn-sessions');
+    const doc=frontend.document;
+    await frontend.waitForUi(() => !doc.getElementById('conversation-submit').disabled);
+    assert.equal(actions.length,0);
+    frontend.setValue('#conversation-provider','codex');
+    frontend.setValue('#conversation-local-session','native-local-ID');
+    frontend.setValue('#conversation-title','Local title');
+    await frontend.submit('#conversation-pool-form');
+    await frontend.waitForUi(() => doc.getElementById('conversation-output').value.includes('fixture_signed_public'));
+    assert.equal(actions.length,1);
+    assert.equal(actions[0].local_session_id,'native-local-ID');
+    assert.equal(doc.getElementById('conversation-local-session').value,'');
+    assert.doesNotMatch(doc.getElementById('conversation-output').value,/native-local-ID/);
+    assert.equal(mock.state.boardPosts.length,0);
+    await frontend.click('#conversation-read');
+    await frontend.waitForUi(() => doc.getElementById('conversation-history').textContent.includes('History'));
+    assert.match(reads[0], /conversation_id=conv-v1-/);
+    assert.equal(doc.querySelectorAll('#conversation-history img, #conversation-history script').length,0);
+    frontend.setValue('#conversation-ref','9');
+    frontend.setValue('#conversation-peer','cc11dd22');
+    frontend.setValue('#conversation-message','Conversation scoped message');
+    await frontend.submit('#conversation-board-form');
+    await frontend.waitForUi(() => mock.state.boardPosts.length === 1);
+    const sent=mock.state.mutations.find(m=>m.tool==='peerpact_board_post').body;
+    assert.equal(sent.thread_id, conversation_id);
+    assert.equal(sent.to,'cc11dd22');
+    assert.equal(sent.ref_seq,9);
+    assert.equal(sent.project_id,'proj-1');
+    assert.deepEqual(frontend.getErrors(),[]);
+  } finally { frontend?.dispose(); await server.close(); await mock.close(); }
+});
+
+test('conversation catalog refresh and pagination never post raw sessions, render only durable scoped data', async () => {
+  const mock = await startMockNode();
+  let syncCalls = 0;
+  let scans = 0;
+  const row = (id, title, project = 'proj-1', source = 'durable_projection') => ({
+    id, project_id: project, source, owner_fp: '01234567', title,
+  });
+  const client = {
+    ...createNodeClient({ port: mock.port, token: SECRET_TOKEN }),
+    proxy: async (method, route) => {
+      if (method === 'POST' && route === '/api/sessions/sync') { syncCalls += 1; return { status: 410, body: { ok: false } }; }
+      if (method === 'GET' && route.startsWith('/api/sessions/tree')) {
+        const more = route.includes('before_updated_at');
+        return { status: 200, body: { ok: true, data: {
+          project_id: 'proj-1', scope: 'local_durable_catalog',
+          sessions: more ? [row('b', 'Second <img src=x>')] : [row('a', 'First'), row('wrong', 'Other project', 'proj-2'), row('raw', 'Legacy private', 'proj-1', 'legacy')],
+          next_cursor: more ? null : { before_updated_at: 1, before_thread_id: 'a' },
+        } } };
+      }
       return { status: 404, body: { ok: false, error: 'not_found' } };
     },
   };
-  const handler = createPeerUiHandler({ nodeClient: client, indexSessions: async () => ({ sessions: [{ id: 'local-capsule', title: 'Local Capsule', workspace: '/repo', project_id: 'proj-1' }] }), sessionCacheTtlMs: 0 });
+  const handler = createPeerUiHandler({ nodeClient: client, indexSessions: async () => { scans += 1; return { sessions: [] }; } });
   const server = await startPeerUiServer(handler);
   let frontend;
   try {
     frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
     const doc = frontend.document;
     await frontend.click('#tabbtn-sessions');
-    await frontend.waitForUi(() => doc.getElementById('sessions-tree').textContent.includes('Local Capsule'));
-    await frontend.click('#sessions-sync-btn');
-    await frontend.waitForUi(() => doc.getElementById('sessions-tree').textContent.includes('Returned Capsule'));
-    assert.equal(syncCalls.length, 1);
-    assert.equal(syncCalls[0].project_id, 'proj-1');
-    assert.equal(syncCalls[0].workspace, '/repo');
-    assert.equal(syncCalls[0].sessions.length, 1);
-    assert.equal(syncCalls[0].sessions[0].id, 'local-capsule');
-    assert.equal(syncCalls[0].capsule.format, 'peerpact-mesh-session-v1');
-    const capsulePayload = JSON.parse(syncCalls[0].capsule.payload_json);
-    assert.equal(capsulePayload.type, 'session-tree-sync');
-    assert.equal(capsulePayload.sessions[0].id, 'local-capsule');
-    assert.match(doc.getElementById('sessions-tree').textContent, /Returned Capsule <img src=x>/);
+    await frontend.waitForUi(() => doc.getElementById('sessions-tree').textContent.includes('First'));
+    assert.doesNotMatch(doc.getElementById('sessions-tree').textContent, /Other project|Legacy private/);
+    await frontend.click('#sessions-more-btn');
+    await frontend.waitForUi(() => doc.getElementById('sessions-tree').textContent.includes('Second'));
+    assert.match(doc.getElementById('sessions-tree').textContent, /First/);
+    assert.match(doc.getElementById('sessions-tree').textContent, /Second <img src=x>/);
     assert.equal(doc.querySelectorAll('#sessions-tree img, #sessions-tree script').length, 0);
-    assert.deepEqual(frontend.getErrors(), []);
-  } finally {
-    frontend?.dispose();
-    await server.close();
-    await mock.close();
-  }
-});
-
-test('session sync with no local sessions informs the user and makes no empty request', async () => {
-  const mock = await startMockNode();
-  let syncCalls = 0;
-  const client = {
-    ...createNodeClient({ port: mock.port, token: SECRET_TOKEN }),
-    proxy: async (method, route) => {
-      if (method === 'POST' && route === '/api/sessions/sync') syncCalls += 1;
-      if (method === 'GET' && route.startsWith('/api/sessions/tree')) return { status: 200, body: { ok: true, data: { project_id: 'proj-1', sessions: [] } } };
-      return { status: 404, body: { ok: false, error: 'not_found' } };
-    },
-  };
-  const server = await startPeerUiServer(createPeerUiHandler({ nodeClient: client, indexSessions: async () => ({ sessions: [] }), sessionCacheTtlMs: 0 }));
-  let frontend;
-  try {
-    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
-    await frontend.click('#tabbtn-sessions');
     await frontend.click('#sessions-sync-btn');
-    await frontend.waitForUi(() => /No local project sessions/.test(frontend.document.getElementById('toast').textContent));
+    await frontend.waitForUi(() => !doc.getElementById('sessions-tree').textContent.includes('Second'));
     assert.equal(syncCalls, 0);
+    assert.equal(scans, 0);
     assert.deepEqual(frontend.getErrors(), []);
   } finally {
     frontend?.dispose();

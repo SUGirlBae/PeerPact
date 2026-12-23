@@ -190,7 +190,7 @@ fn validate_members(
 // Check full-key persisted session metadata AND durable project membership. A short
 // fingerprint alone cannot establish authorization; fail closed on ambiguity,
 // stale state, pending pins, and revocation. The caller holds membership_lock.
-async fn pinned_member(
+pub(crate) async fn pinned_member(
     node: &Node,
     project: &str,
     fp: &str,

@@ -56,6 +56,7 @@ fn board_frame(msg_id: &str, channel: &str, text: &str) -> PeerFrame {
         ref_seq: None,
         ref_msg_id: None,
         thread_id: None,
+        wake_target: None,
         attachments: Vec::new(),
     }
 }
@@ -469,6 +470,7 @@ async fn r3_inbound_board_and_goal_only_queue_events_and_replies_stay_scoped() {
         ref_seq: Some(1),
         ref_msg_id: None,
         thread_id: None,
+        wake_target: None,
         attachments: Vec::new(),
     };
     let reply_outcome = sync::apply(node, PEER, &reply)
@@ -493,6 +495,7 @@ async fn r3_inbound_board_and_goal_only_queue_events_and_replies_stay_scoped() {
         ref_seq: Some(1),
         ref_msg_id: None,
         thread_id: Some(root_seq.to_string()),
+        wake_target: None,
         attachments: Vec::new(),
     };
     match sync::apply(node, PEER, &cross_channel).await {

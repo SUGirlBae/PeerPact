@@ -632,7 +632,7 @@ pub enum GitSyncMode {
 /// Options for [`git_sync`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitSyncOpts {
-    /// Project id (defaults to `node.active_project()`).
+    /// Exact project id (omission selects a sole binding or legacy default).
     #[serde(default)]
     pub project_id: Option<String>,
     /// Operation mode (`push`, `inbox`, or `apply`).
@@ -1656,7 +1656,9 @@ pub fn git_commit(root: &Path, opts: GitCommitOpts) -> Result<GitCommitResult, P
             let clean = rel.trim_start_matches("./").to_owned();
             clean_paths.push(clean);
         }
-        let mut args: Vec<&str> = Vec::with_capacity(2 + clean_paths.len());
+        let mut args: Vec<&str> = Vec::with_capacity(3 + clean_paths.len());
+        // The caller authorized literal paths, not Git wildcard/pathspec expansion.
+        args.push("--literal-pathspecs");
         args.push("add");
         args.push("--");
         for p in &clean_paths {
@@ -1803,32 +1805,66 @@ fn list_nul_paths(root: &Path, args: &[&str]) -> Result<Vec<String>, ProtoError>
 /// [`ErrorCode::NotPaired`] when no workspace is bound, or protocol errors for
 /// invalid branch/revision names, secret exclusions, or hash mismatches.
 pub async fn git_sync(node: &Node, opts: GitSyncOpts) -> Result<GitSyncResult, ProtoError> {
-    let project_id = opts
-        .project_id
-        .clone()
-        .unwrap_or_else(|| node.active_project());
-
+    if opts.mode == GitSyncMode::Push {
+        node.kill_switch
+            .guard()
+            .map_err(|code| ProtoError::new(code, "kill switch is engaged"))?;
+    }
+    let scope = match node.git_scope(opts.project_id.as_deref()).await {
+        Ok(scope) => scope,
+        Err(err)
+            if opts.mode == GitSyncMode::Inbox
+                && opts.project_id.is_none()
+                && err.code == ErrorCode::NotPaired =>
+        {
+            // Read-only compatibility: an unbound default inbox is empty.
+            return Ok(GitSyncResult {
+                mode: GitSyncMode::Inbox,
+                project_id: "default".to_owned(),
+                branch: None,
+                head_commit: None,
+                base_commit: None,
+                bundle_hash: None,
+                patch_bytes: 0,
+                inline_patch: false,
+                frames_queued: 0,
+                staged_patches: Vec::new(),
+                applied: None,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let _workspace_guard = node.git_workspace_lock(&scope.root).lock_owned().await;
+    if opts.mode != GitSyncMode::Inbox {
+        crate::team_scope::deny_generic_mutation(node, &scope.root, None).await?;
+        if opts.mode == GitSyncMode::Apply
+            && opts.apply_patch
+            && node.harness_git_permission_mode(&scope.project_id).await? == "strict_lease"
+        {
+            return Err(ProtoError::new(ErrorCode::ConsentRequired, "strict_lease_required: git_sync apply is disabled because affected patch paths cannot be proven"));
+        }
+        node.enforce_git_permissions_at(&scope.project_id, Some(&scope.root), &[])
+            .await?;
+    }
     match opts.mode {
-        GitSyncMode::Push => git_sync_push(node, &project_id, &opts).await,
-        GitSyncMode::Inbox => git_sync_inbox(node, &project_id).await,
-        GitSyncMode::Apply => git_sync_apply_stored(node, &project_id, &opts).await,
+        GitSyncMode::Push => git_sync_push(node, &scope.project_id, &scope.root, &opts).await,
+        GitSyncMode::Inbox => git_sync_inbox(&scope.project_id, &scope.root),
+        GitSyncMode::Apply => {
+            git_sync_apply_stored(node, &scope.project_id, &scope.root, &opts).await
+        }
     }
 }
 
 async fn git_sync_push(
     node: &Node,
     project_id: &str,
+    root: &Path,
     opts: &GitSyncOpts,
 ) -> Result<GitSyncResult, ProtoError> {
     if let Err(code) = node.kill_switch.guard() {
         return Err(ProtoError::new(code, "kill switch is engaged"));
     }
-    let Some(root) = node.workspace_root() else {
-        return Err(ProtoError::new(
-            ErrorCode::NotPaired,
-            "no workspace is bound to this node",
-        ));
-    };
+    let root = root.to_path_buf();
     struct PreparedGitSyncPush {
         branch: String,
         head_commit: String,
@@ -2098,9 +2134,9 @@ fn summarize_commits(root: &Path, base_commit: Option<&str>, head_commit: &str) 
     }
 }
 
-async fn git_sync_inbox(node: &Node, project_id: &str) -> Result<GitSyncResult, ProtoError> {
+fn git_sync_inbox(project_id: &str, root: &Path) -> Result<GitSyncResult, ProtoError> {
     let mut staged_patches = Vec::new();
-    if let Some(root) = node.workspace_root() {
+    {
         let inbox_dir = root.join(GIT_INBOX_DIR);
         if inbox_dir.is_dir() {
             if let Ok(entries) = std::fs::read_dir(&inbox_dir) {
@@ -2134,6 +2170,7 @@ async fn git_sync_inbox(node: &Node, project_id: &str) -> Result<GitSyncResult, 
 async fn git_sync_apply_stored(
     node: &Node,
     project_id: &str,
+    root: &Path,
     opts: &GitSyncOpts,
 ) -> Result<GitSyncResult, ProtoError> {
     let bundle_hash = opts.bundle_hash.as_deref().ok_or_else(|| {
@@ -2190,7 +2227,8 @@ async fn git_sync_apply_stored(
         inline_patch: None,
     };
 
-    let apply_res = apply_inbound_git_sync(node, author_fp, &frame, opts.apply_patch).await?;
+    let apply_res =
+        apply_inbound_git_sync_at(node, root, author_fp, &frame, opts.apply_patch).await?;
     let patch_bytes = node.blobs.get(bundle_hash).map(|b| b.len()).unwrap_or(0);
 
     Ok(GitSyncResult {
@@ -2228,6 +2266,21 @@ pub async fn apply_inbound_git_sync(
     frame: &InboundGitSync,
     apply_to_branch: bool,
 ) -> Result<GitSyncApplyResult, ProtoError> {
+    let scope = node.git_scope(Some(&frame.project_id)).await?;
+    let _workspace_guard = node.git_workspace_lock(&scope.root).lock_owned().await;
+    if apply_to_branch {
+        crate::team_scope::deny_generic_mutation(node, &scope.root, None).await?;
+    }
+    apply_inbound_git_sync_at(node, &scope.root, sender_fp, frame, apply_to_branch).await
+}
+
+async fn apply_inbound_git_sync_at(
+    node: &Node,
+    root: &Path,
+    sender_fp: &str,
+    frame: &InboundGitSync,
+    apply_to_branch: bool,
+) -> Result<GitSyncApplyResult, ProtoError> {
     let patch_bytes = match frame.inline_patch.as_deref() {
         Some(inline) => {
             let bytes = inline.as_bytes();
@@ -2255,12 +2308,7 @@ pub async fn apply_inbound_git_sync(
         )
     })?;
 
-    let Some(root) = node.workspace_root() else {
-        return Err(ProtoError::new(
-            ErrorCode::NotPaired,
-            "no workspace is bound to this node",
-        ));
-    };
+    let root = root.to_path_buf();
 
     enum InboundSyncBlocking {
         Early(GitSyncApplyResult),
@@ -4253,11 +4301,13 @@ pub async fn git_harness_integrate_validated(
             })
         }
     };
-    let current_diff = if !diff_out.status_ok {
-        String::new()
-    } else {
-        String::from_utf8_lossy(&diff_out.stdout).to_string()
-    };
+    if !diff_out.status_ok {
+        return Err(IntegrateError {
+            code: ErrorCode::PathConflict,
+            conflict: json!({"error": "cannot verify committed diff", "zero_mutation": true}),
+        });
+    }
+    let current_diff = String::from_utf8_lossy(&diff_out.stdout).to_string();
     let current_diff_sha256 = hex::encode(blake3::hash(current_diff.as_bytes()).as_bytes());
 
     let mut conflict = serde_json::Map::new();
@@ -4307,12 +4357,21 @@ pub async fn git_harness_integrate_validated(
         }
     };
     let dest_dirty = if dest_status.status_ok {
-        porcelain_v1_dirty(&dest_status.stdout, Some(&norm_rel)).unwrap_or(false)
+        porcelain_v1_dirty(&dest_status.stdout, Some(&norm_rel)).unwrap_or(true)
     } else {
         true
     };
     if dest_dirty {
         conflict.insert("destination_dirty".to_owned(), json!(true));
+        stale = true;
+    }
+
+    let source_dirty = match run_git(&abs_path, &["status", "--porcelain=v1", "-uall", "-z"]) {
+        Ok(status) if status.status_ok => porcelain_v1_dirty(&status.stdout, None).unwrap_or(true),
+        _ => true,
+    };
+    if source_dirty {
+        conflict.insert("worktree_dirty".to_owned(), json!(true));
         stale = true;
     }
 

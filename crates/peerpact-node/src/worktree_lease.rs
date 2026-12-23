@@ -138,6 +138,8 @@ pub struct LeaseRegistry {
     root: PathBuf,
     /// Canonical Git common directory.
     common_dir: String,
+    /// Exact project when opened from a project-bound operation.
+    project_id: Option<String>,
     /// Per-`(common_dir, branch)` async mutexes.
     locks: Arc<Mutex<LeaseLockMap>>,
     /// Lease time-to-live in seconds.
@@ -160,16 +162,71 @@ impl LeaseRegistry {
         root: &Path,
         lease_ttl_seconds: i64,
     ) -> Result<Self, ProtoError> {
-        let common_dir = Self::common_dir(root)?;
+        let root = root
+            .canonicalize()
+            .map_err(|_| ProtoError::new(ErrorCode::PathEscape, "workspace no longer resolves"))?;
+        let common_dir = Self::common_dir(&root)?;
         Ok(Self {
             store: Arc::clone(&store),
             owner_fp: device_fp.to_owned(),
-            root: root.to_path_buf(),
+            root,
             common_dir,
+            project_id: None,
             locks: Arc::new(Mutex::new(HashMap::new())),
             lease_ttl_seconds,
             ui_events: None,
         })
+    }
+
+    /// Restrict this registry to the exact project selected by the caller.
+    pub fn for_project(mut self, project_id: &str) -> Self {
+        self.project_id = Some(project_id.to_owned());
+        self
+    }
+
+    fn matches_scope(&self, lease: &WorktreeLease) -> bool {
+        let path = Path::new(&lease.abs_path);
+        if lease.owner_fp != self.owner_fp
+            || self
+                .project_id
+                .as_ref()
+                .is_some_and(|p| p != &lease.project_id)
+            || path == self.root
+            || !path.starts_with(&self.root)
+        {
+            return false;
+        }
+        // Old rows used a root-relative common dir (e.g. `.git`). Only
+        // resolve it under the already bound canonical root, never cwd.
+        let common = Path::new(&lease.common_dir);
+        let common = if common.is_absolute() {
+            common.to_path_buf()
+        } else {
+            self.root.join(common)
+        };
+        common
+            .canonicalize()
+            .ok()
+            .is_some_and(|p| p.to_str() == Some(self.common_dir.as_str()))
+    }
+
+    fn check_live(&self, lease: &WorktreeLease) -> Result<(), ProtoError> {
+        if lease.state != LeaseState::Claimed || lease.lease_expires_at <= Self::now_ms() {
+            return Err(ProtoError::new(
+                ErrorCode::LeaseHeld,
+                "worktree lease is not live; reconcile first",
+            ));
+        }
+        let path = Path::new(&lease.abs_path);
+        if path.canonicalize().ok().as_deref() != Some(path)
+            || Self::common_dir(path)? != self.common_dir
+        {
+            return Err(ProtoError::new(
+                ErrorCode::LeaseHeld,
+                "worktree moved or belongs to a different repository",
+            ));
+        }
+        Ok(())
     }
 
     /// Attach a UI event stream so a `worktree.claimed` invalidation is
@@ -180,7 +237,7 @@ impl LeaseRegistry {
     }
 
     /// Resolve the Git common directory for `root`.
-    fn common_dir(root: &Path) -> Result<String, ProtoError> {
+    pub(crate) fn common_dir(root: &Path) -> Result<String, ProtoError> {
         let out = run_git(root, &["rev-parse", "--git-common-dir"])?;
         if !out.status_ok {
             return Err(ProtoError::new(
@@ -199,7 +256,21 @@ impl LeaseRegistry {
                 format!("empty common directory for {}", root.display()),
             ));
         }
-        Ok(raw)
+        let path = Path::new(&raw);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        path.canonicalize()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .ok_or_else(|| {
+                ProtoError::new(
+                    ErrorCode::PathEscape,
+                    "cannot canonicalize Git common directory",
+                )
+            })
     }
 
     /// Get-or-create the per-`(common_dir, branch)` async mutex.
@@ -411,6 +482,12 @@ impl LeaseRegistry {
         path: &str,
         base_ref: Option<&str>,
     ) -> Result<ProvisionResult, ProtoError> {
+        if self.project_id.as_deref().is_some_and(|p| p != project_id) {
+            return Err(ProtoError::new(
+                ErrorCode::ConsentRequired,
+                "worktree project does not match scoped registry",
+            ));
+        }
         let clean_branch = branch.trim();
         if clean_branch.is_empty() {
             return Err(ProtoError::new(
@@ -526,7 +603,10 @@ impl LeaseRegistry {
     ///
     /// Returns [`ProtoError`] when the store cannot be read.
     pub async fn get_lease(&self, worktree_id: &str) -> Result<Option<WorktreeLease>, ProtoError> {
-        self.load_lease_kv(worktree_id).await
+        Ok(self
+            .load_lease_kv(worktree_id)
+            .await?
+            .filter(|lease| self.matches_scope(lease)))
     }
 
     /// List all known leases for the owner from the `worktree_projections` rows
@@ -543,7 +623,7 @@ impl LeaseRegistry {
             .map_err(|err| ProtoError::new(ErrorCode::HashMismatch, err.to_string()))?;
         let mut out = Vec::new();
         for proj in projections {
-            if let Some(lease) = self.load_lease_kv(&proj.worktree_id).await? {
+            if let Some(lease) = self.get_lease(&proj.worktree_id).await? {
                 out.push(lease);
             }
         }
@@ -564,10 +644,9 @@ impl LeaseRegistry {
         worktree_id: &str,
         lease_epoch: u64,
     ) -> Result<WorktreeLease, ProtoError> {
-        let mut lease = self
-            .load_lease_kv(worktree_id)
-            .await?
-            .ok_or_else(|| ProtoError::new(ErrorCode::LeaseHeld, "unknown worktree lease"))?;
+        let mut lease = self.get_lease(worktree_id).await?.ok_or_else(|| {
+            ProtoError::new(ErrorCode::LeaseHeld, "unknown scoped worktree lease")
+        })?;
         if lease.owner_fp != self.owner_fp {
             return Err(ProtoError::new(
                 ErrorCode::LeaseHeld,
@@ -580,7 +659,18 @@ impl LeaseRegistry {
                 "stale lease epoch; renew before releasing",
             ));
         }
+        self.check_live(&lease)?;
         let abs_path = &lease.abs_path;
+        let status = run_git(
+            Path::new(abs_path),
+            &["status", "--porcelain=v1", "-uall", "-z"],
+        )?;
+        if !status.status_ok || !status.stdout.is_empty() {
+            return Err(ProtoError::new(
+                ErrorCode::PathConflict,
+                "worktree is dirty or cannot be verified; retained without deletion",
+            ));
+        }
         let unlock_out = run_git(&self.root, &["worktree", "unlock", abs_path])?;
         if !unlock_out.status_ok {
             return Err(ProtoError::new(
@@ -588,11 +678,18 @@ impl LeaseRegistry {
                 format!("git worktree unlock failed: {}", unlock_out.stderr),
             ));
         }
-        let remove_out = run_git(&self.root, &["worktree", "remove", "--force", abs_path])?;
-        if !remove_out.status_ok {
+        // Git itself rechecks cleanliness. Never force a removal; re-lock on
+        // failure, because another local process may have edited since status.
+        let remove_out = run_git(&self.root, &["worktree", "remove", abs_path]);
+        if !remove_out.as_ref().is_ok_and(|o| o.status_ok) {
+            let reason = format!("peerpact lease {}", lease.worktree_id);
+            let _ = run_git(
+                &self.root,
+                &["worktree", "lock", "--reason", &reason, abs_path],
+            );
             return Err(ProtoError::new(
                 ErrorCode::PathConflict,
-                format!("git worktree remove failed: {}", remove_out.stderr),
+                "git worktree remove refused; worktree retained",
             ));
         }
         lease.state = LeaseState::Released;
@@ -633,10 +730,9 @@ impl LeaseRegistry {
         worktree_id: &str,
         lease_epoch: u64,
     ) -> Result<RenewResult, ProtoError> {
-        let mut lease = self
-            .load_lease_kv(worktree_id)
-            .await?
-            .ok_or_else(|| ProtoError::new(ErrorCode::LeaseHeld, "unknown worktree lease"))?;
+        let mut lease = self.get_lease(worktree_id).await?.ok_or_else(|| {
+            ProtoError::new(ErrorCode::LeaseHeld, "unknown scoped worktree lease")
+        })?;
         if lease.owner_fp != self.owner_fp {
             return Err(ProtoError::new(
                 ErrorCode::LeaseHeld,
@@ -649,6 +745,7 @@ impl LeaseRegistry {
                 "stale lease epoch; re-read the lease before renewing",
             ));
         }
+        self.check_live(&lease)?;
         let now = Self::now_ms();
         lease.lease_epoch = lease.lease_epoch.saturating_add(1);
         lease.lease_expires_at = now + (self.lease_ttl_seconds * 1000);
@@ -679,7 +776,7 @@ impl LeaseRegistry {
             .map_err(|err| ProtoError::new(ErrorCode::HashMismatch, err.to_string()))?;
         let live: Vec<_> = worktrees.iter().collect();
         for proj in projections {
-            let Some(mut lease) = self.load_lease_kv(&proj.worktree_id).await? else {
+            let Some(mut lease) = self.get_lease(&proj.worktree_id).await? else {
                 continue;
             };
             if lease.state != LeaseState::Claimed {

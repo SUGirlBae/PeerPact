@@ -1271,7 +1271,7 @@ pub async fn load_deck_and_graph(
     let telemetry_rows_res = if let Some(ref pid) = filter_trimmed {
         sqlx::query(
             "SELECT event_id, project_id, kind, severity, peer_fp, detail_json, created_at
-             FROM telemetry_events WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100",
+             FROM telemetry_events WHERE project_id = ? AND kind NOT IN ('graph.board.observe.v1','graph.board.pending.v1') ORDER BY created_at DESC, rowid DESC LIMIT 100",
         )
         .bind(pid)
         .fetch_all(node.store.pool())
@@ -1279,7 +1279,7 @@ pub async fn load_deck_and_graph(
     } else {
         sqlx::query(
             "SELECT event_id, project_id, kind, severity, peer_fp, detail_json, created_at
-             FROM telemetry_events ORDER BY created_at DESC, rowid DESC LIMIT 100",
+             FROM telemetry_events WHERE kind NOT IN ('graph.board.observe.v1','graph.board.pending.v1') ORDER BY created_at DESC, rowid DESC LIMIT 100",
         )
         .fetch_all(node.store.pool())
         .await
@@ -2218,8 +2218,75 @@ pub async fn load_deck_and_graph(
         }
     }
 
+    let observed = match filter_trimmed.as_deref() {
+        Some(project) => crate::graph_observation::visible(node, project)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    for o in &observed {
+        if !include_activity_ts(o.ts_ms) {
+            continue;
+        }
+        edges.push(GraphEdge {
+            id: format!("observed:{}", o.edge_id),
+            kind: "unicast".into(),
+            from: o.from_fp.clone(),
+            to: o.to_fp.clone(),
+            label: if o.recipient_reported {
+                "Board metadata: recipient reported persisted"
+            } else {
+                "Board metadata: sender reported persisted"
+            }
+            .into(),
+            weight: 1,
+            state: if o.recipient_reported {
+                "recipient_reported"
+            } else {
+                "sender_reported"
+            }
+            .into(),
+            transport_path: None,
+            channel: None,
+            seq: None,
+            ref_id: None,
+            ts_ms: o.ts_ms,
+        });
+    }
+
     // 10. Flows (chronological replay stream combining DB history + FlowEvent ring buffer).
     let mut flows: Vec<GraphFlowItem> = Vec::new();
+    if let Some(project) = filter_trimmed.as_deref() {
+        for o in observed {
+            if !include_activity_ts(o.ts_ms) {
+                continue;
+            }
+            flows.push(GraphFlowItem {
+                id: format!("observed:{}", o.edge_id),
+                seq: o.seq,
+                ts_ms: o.ts_ms,
+                kind: "unicast".into(),
+                from_name: resolve_name(project, &o.from_fp),
+                to_name: Some(resolve_name(project, &o.to_fp)),
+                from_model: resolve_model(&o.from_fp),
+                to_model: resolve_model(&o.to_fp),
+                from_fp: o.from_fp,
+                to_fp: Some(o.to_fp),
+                channel: None,
+                summary: if o.recipient_reported {
+                    "Board metadata: recipient reported persisted"
+                } else {
+                    "Board metadata: sender reported persisted"
+                }
+                .into(),
+                delivery_evidence: None,
+                ref_id: None,
+                transport_path: None,
+                tags: Vec::new(),
+            });
+        }
+    }
+
     for msg in &raw_messages {
         if !include_activity_ts(msg.created_at) {
             continue;

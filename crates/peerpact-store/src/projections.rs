@@ -749,6 +749,35 @@ impl Store {
         &self,
         input: &NewLocalDomainEvent,
     ) -> Result<AppendEventOutcome, StoreError> {
+        self.append_event_and_project_inner(input, None).await
+    }
+
+    /// Atomically append a conversation-binding event, project its local thread,
+    /// and persist the immutable signed local mapping. Repeated exact inputs are
+    /// idempotent; a conflicting mapping is refused without changing either.
+    /// # Errors
+    /// Returns a validation, conflict or storage error rather than replacing a binding.
+    pub async fn append_conversation_binding_and_project(
+        &self,
+        input: &NewLocalDomainEvent,
+        key: &str,
+        value: &str,
+    ) -> Result<AppendEventOutcome, StoreError> {
+        if !key.starts_with("conversation.v1.local.") || key.len() > 128 || value.len() > 16 * 1024
+        {
+            return Err(StoreError::EventValidation(
+                "invalid conversation binding".into(),
+            ));
+        }
+        self.append_event_and_project_inner(input, Some((key, value)))
+            .await
+    }
+
+    async fn append_event_and_project_inner(
+        &self,
+        input: &NewLocalDomainEvent,
+        local_binding: Option<(&str, &str)>,
+    ) -> Result<AppendEventOutcome, StoreError> {
         let (payload_json, metadata_json) = validate_new_event(input)?;
         retry_on_busy(|| async {
             let mut conn = self.pool.acquire().await?;
@@ -815,6 +844,48 @@ impl Store {
                 }
             }
 
+            if let Some((key, value)) = local_binding {
+                let result: Result<(), StoreError> = async {
+                    if outcome.is_duplicate {
+                        // A generic duplicate event receipt is not permission
+                        // to insert a new mapping under a different key.
+                        if outcome.event.stream_kind != input.stream_kind
+                            || outcome.event.stream_id != input.stream_id
+                            || outcome.event.origin_device_fp != input.origin_device_fp
+                            || outcome.event.event_type != input.event_type
+                            || outcome.event.payload != input.payload
+                        {
+                            return Err(StoreError::EventValidation(
+                                "conversation event replay conflict".into(),
+                            ));
+                        }
+                    } else {
+                        sqlx::query(
+                            "INSERT INTO local_device (k,v) VALUES (?,?) ON CONFLICT(k) DO NOTHING",
+                        )
+                        .bind(key)
+                        .bind(value)
+                        .execute(&mut *conn)
+                        .await?;
+                    }
+                    let actual: String =
+                        sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                            .bind(key)
+                            .fetch_one(&mut *conn)
+                            .await?;
+                    if actual != value {
+                        return Err(StoreError::EventValidation(
+                            "conversation binding conflict".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = result {
+                    let _rollback = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    return Err(err);
+                }
+            }
             if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
                 let _rollback = sqlx::query("ROLLBACK").execute(&mut *conn).await;
                 return Err(StoreError::from(err));

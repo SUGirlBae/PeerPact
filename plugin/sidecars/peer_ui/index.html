@@ -705,9 +705,38 @@
           </div>
           <div class="sessions-toolbar">
             <label class="field"><span class="field-label" data-vi="Tìm phiên và tác nhân">Search sessions and agents</span><input id="sessions-search" type="search" class="input" placeholder="Parent, sub-agent, swarm worker, engine…"></label>
-            <button id="sessions-sync-btn" type="button" class="primary-btn" data-vi="Đồng bộ phiên dự án qua P2P">Sync Project Sessions via P2P</button>
+            <button id="sessions-sync-btn" type="button" class="primary-btn" data-vi="Làm mới danh mục hội thoại cục bộ">Refresh Local Conversation Catalog</button>
           </div>
           <div id="sessions-tree" class="session-tree" aria-live="polite"></div>
+          <button id="sessions-more-btn" type="button" class="ghost-btn" disabled>Load more</button>
+        </article>
+        <article class="panel" id="conversation-pool-card">
+          <div class="card-head"><h2 class="section-title">Shared conversation pool</h2><span class="badge warning">Explicit membership · local consent</span></div>
+          <p class="hint">One project may contain many shared conversations. Local provider session IDs stay on this node. Exchange only the signed invitation and participant JSON; no provider is launched.</p>
+          <form id="conversation-pool-form" class="form-grid">
+            <div class="form-row">
+              <label class="field"><span class="field-label">Action</span><select class="input" id="conversation-action"><option value="create">Create local conversation</option><option value="invite">Invite pinned participant</option><option value="join">Join signed invitation</option><option value="import">Verify participant card</option></select></label>
+              <label class="field"><span class="field-label">Provider</span><input class="input" id="conversation-provider" maxlength="32" placeholder="antigravity"></label>
+              <label class="field"><span class="field-label">Local session ID (local-only)</span><input type="password" class="input" id="conversation-local-session" maxlength="512" autocomplete="off"></label>
+            </div>
+            <div class="form-row">
+              <label class="field"><span class="field-label">Local title</span><input class="input" id="conversation-title" maxlength="256" placeholder="Conversation title"></label>
+              <label class="field"><span class="field-label">Shared conversation ID</span><input class="input mono" id="conversation-id" maxlength="39" placeholder="conv-v1-…" autocomplete="off"></label>
+              <label class="field"><span class="field-label">Participant fingerprint</span><input class="input mono" id="conversation-peer" maxlength="8" placeholder="peer fp"></label>
+            </div>
+            <label class="field"><span class="field-label">Signed invitation or participant JSON (DATA only)</span><textarea class="input mono" id="conversation-input" rows="4" maxlength="16384" autocomplete="off"></textarea></label>
+            <div class="card-actions"><button type="submit" id="conversation-submit" class="primary-btn" disabled>Confirm local action</button></div>
+            <label class="field"><span class="field-label">Signed output (public DATA; copy to intended peer only)</span><textarea readonly class="input mono" id="conversation-output" rows="4"></textarea></label>
+            <div class="card-actions"><button type="button" id="conversation-copy" class="ghost-btn" disabled>Copy signed JSON</button></div>
+          </form>
+          <form id="conversation-board-form" class="form-grid">
+            <h3 class="section-title">Send to a verified conversation participant</h3>
+            <label class="field"><span class="field-label">Message (general channel, directed)</span><textarea class="input" id="conversation-message" rows="2" maxlength="16384"></textarea></label>
+            <label class="field"><span class="field-label">Reply to local sequence (optional)</span><input id="conversation-ref" class="input" type="number" min="1"></label>
+            <div class="card-actions"><button id="conversation-send" class="primary-btn" type="submit" disabled>Post conversation message</button><button id="conversation-read" type="button" class="ghost-btn" disabled>Read conversation</button></div>
+          </form>
+          <p id="conversation-status" class="hint" aria-live="polite"></p>
+          <div id="conversation-history" class="stack"></div>
         </article>
         <article class="panel" id="session-fork-card">
           <div class="card-head">
