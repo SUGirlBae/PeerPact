@@ -921,6 +921,8 @@ struct PeerCell {
     outbox_meta: Mutex<HashMap<String, OutboxMeta>>,
     /// In-memory latest inbound frame timestamps keyed by `(project_id, fp_lower)`.
     last_seen_ms: Mutex<HashMap<(String, String), i64>>,
+    /// Exact project/full-signing-key authenticated inbound timestamps.
+    verified_seen_ms: Mutex<HashMap<String, i64>>,
     /// Last SQLite `peers.last_seen_at` write timestamps keyed by `(project_id, fp_lower)`.
     last_seen_db_ms: Mutex<HashMap<(String, String), i64>>,
     /// Peers (lowercase fp) whose latest outbound delivery attempt failed and
@@ -982,6 +984,7 @@ impl Default for PeerCell {
             flow_seq: AtomicU64::new(0),
             outbox_meta: Mutex::new(HashMap::new()),
             last_seen_ms: Mutex::new(HashMap::new()),
+            verified_seen_ms: Mutex::new(HashMap::new()),
             last_seen_db_ms: Mutex::new(HashMap::new()),
             delivery_failed_peers: Mutex::new(HashSet::new()),
             outbox_last_error: Mutex::new(HashMap::new()),
@@ -2158,7 +2161,7 @@ impl Node {
             Err(_) => return serde_json::json!({"project_id": project_filter, "peers": []}),
         };
         let endpoints = self.list_peer_endpoints().await.unwrap_or_default();
-        let online_list = self.online_sessions();
+        let online_list = self.display_online_sessions();
         let peers_online = online_list
             .iter()
             .filter(|(_, pid)| project_filter.is_none_or(|filter| filter == pid))
@@ -2178,6 +2181,7 @@ impl Node {
             let is_online = online_list
                 .iter()
                 .any(|(f, p)| f.eq_ignore_ascii_case(&fp) && p == &row_pid);
+            let (presence_state, last_verified_at_ms) = self.verified_presence(&row_pid, &fp);
             let transport_path = self.peer_transport_path(&row_pid, &fp);
             let route = self.peer_route(&row_pid, &fp);
             let endpoint_configured = self.peer.direct_sink.has_endpoint(&fp)
@@ -2212,6 +2216,8 @@ impl Node {
                 "display_name": row.try_get::<String, _>("display_name").unwrap_or_default(),
                 "trust_state": trust,
                 "online": is_online,
+                "presence_mode":if crate::peer::server::hosted_ws_only(){"authenticated"}else{"legacy"},
+                "presence_state":presence_state,"last_verified_at_ms":last_verified_at_ms,
                 "transport_path": transport_path,
                 "route": route,
                 "endpoint_configured": endpoint_configured,
@@ -2827,9 +2833,79 @@ impl Node {
             .and_then(|map| map.get(&key).copied())
     }
 
+    pub(crate) fn hosted_wss_ready(&self, project: &str) -> bool {
+        self.relay_telemetry.lock().is_ok_and(|entries| {
+            entries.iter().any(|e| {
+                e.project_id == project
+                    && e.route == "shared_relay"
+                    && e.peer_fp.is_none()
+                    && e.mode == "wss"
+            })
+        })
+    }
+
+    pub(crate) async fn restore_verified_presence(&self) {
+        let Ok(rows)=sqlx::query_as::<_,(String,String)>("SELECT k,v FROM local_device WHERE k LIKE 'verified-seen.v1.%' ORDER BY CAST(v AS INTEGER) DESC LIMIT 1024").fetch_all(self.store.pool()).await else{return;};
+        if let Ok(mut map) = self.peer.verified_seen_ms.lock() {
+            for (key, raw) in rows {
+                if let Ok(at) = raw.parse::<i64>() {
+                    if at >= 0 {
+                        map.insert(key, at);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn verified_presence(
+        &self,
+        project: &str,
+        peer: &str,
+    ) -> (&'static str, Option<i64>) {
+        let Some(pin) = self
+            .live_peer_session_status(peer)
+            .filter(|s| s.has_session && !s.revoked && s.project_id == project)
+        else {
+            return ("unknown", None);
+        };
+        let key = crate::adaptive_probe::verified_key(project, &pin.identity.signing_key);
+        let now = peerpact_store::now_ms();
+        let at = self
+            .peer
+            .verified_seen_ms
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).copied())
+            .filter(|at| *at >= 0 && *at <= now);
+        (crate::adaptive_probe::presence_state(at, now), at)
+    }
+
+    pub(crate) fn display_online_sessions(&self) -> Vec<(String, String)> {
+        let sessions = self.online_sessions();
+        if !crate::peer::server::hosted_ws_only() {
+            return sessions;
+        }
+        sessions
+            .into_iter()
+            .filter(|(fp, project)| self.verified_presence(project, fp).0 == "recent")
+            .collect()
+    }
+
     pub(crate) async fn touch_peer_last_seen(&self, project_id: &str, peer_fp: &str) {
         let now = peerpact_store::now_ms();
         let key = (project_id.to_owned(), peer_fp.to_ascii_lowercase());
+        let verified_key = self
+            .live_peer_session_status(peer_fp)
+            .filter(|s| s.has_session && !s.revoked && s.project_id == project_id)
+            .map(|s| crate::adaptive_probe::verified_key(project_id, &s.identity.signing_key));
+        if let Some(ref vk) = verified_key {
+            if let Ok(mut map) = self.peer.verified_seen_ms.lock() {
+                if map.len() > 1024 {
+                    map.clear();
+                }
+                map.insert(vk.clone(), now);
+            }
+        }
         if let Ok(mut map) = self.peer.last_seen_ms.lock() {
             if map.len() > 1024 {
                 map.clear();
@@ -2852,6 +2928,11 @@ impl Node {
             }
         };
         if should_write_db {
+            if let Some(vk) = verified_key {
+                if let Err(err) = self.store.set_local(&vk, &now.to_string()).await {
+                    tracing::debug!(error=%err,"authenticated peer presence persistence deferred");
+                }
+            }
             let _updated = sqlx::query(
                 "UPDATE peers SET last_seen_at = ?
                  WHERE project_id = ? AND LOWER(fingerprint) = LOWER(?)",
@@ -2867,7 +2948,7 @@ impl Node {
     /// The peers with an established session that are not delivery-offline.
     #[must_use]
     pub fn peers_online(&self) -> usize {
-        self.online_sessions().len()
+        self.display_online_sessions().len()
     }
 
     /// The project each live session belongs to, keyed by peer fingerprint.
@@ -4270,7 +4351,7 @@ impl Node {
         };
 
         let online_sessions: HashSet<(String, String)> = self
-            .online_sessions()
+            .display_online_sessions()
             .into_iter()
             .filter(|(_, pid)| filter_project.is_none_or(|filter| filter == pid))
             .map(|(fp, pid)| (fp.to_ascii_lowercase(), pid))
@@ -4443,6 +4524,8 @@ impl Node {
             }
 
             let is_online = online_sessions.contains(&(fp_low.clone(), project_id.clone()));
+            let (presence_state, last_verified_at_ms) =
+                self.verified_presence(&project_id, &fingerprint);
             let active_tasks_count = active_tasks_by_key.get(&proj_fp).copied().unwrap_or(0);
             let active_leases_count = active_leases_by_key.get(&proj_fp).copied().unwrap_or(0);
             let outbox_pending = outbox_by_key.get(&proj_fp).copied().unwrap_or(0);
@@ -4474,6 +4557,8 @@ impl Node {
                 "github_username": github_username,
                 "project_id": project_id,
                 "online": is_online,
+                "presence_mode":if crate::peer::server::hosted_ws_only(){"authenticated"}else{"legacy"},
+                "presence_state":presence_state,"last_verified_at_ms":last_verified_at_ms,
                 "activity_state": activity_state,
                 "tags": merged_tags,
                 "self_tags": tag_rec.self_tags,

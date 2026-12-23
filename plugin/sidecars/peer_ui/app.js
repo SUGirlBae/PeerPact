@@ -155,6 +155,17 @@
     return (Array.isArray(list) ? list : []).map((t) => String(t ?? '').trim()).filter(Boolean);
   }
 
+  // Hosted relay health is local connectivity, never remote presence.
+  // Unknown/stale is distinct from a failed transport. Legacy servers that do
+  // not emit verified presence fields keep their existing presentation.
+  function peerPresenceLabel(peer) {
+    if (peer?.presence_mode !== 'authenticated') return peer?.online === true ? 'online' : 'offline';
+    const state = String(peer?.presence_state || '');
+    if (state === 'recent') return peer?.online === true ? 'verified recent' : 'last verified';
+    if (state === 'stale') return 'stale';
+    return 'unknown';
+  }
+
   /**
    * Normalize a deck local_node / peer row into one member view model.
    * Editable tags are the authoritative self tags for the local node and the
@@ -177,6 +188,10 @@
       role_callsign: normalizeCallsign(s.role_callsign || s.callsign),
       trust_state: isSelf ? 'self' : String(s.trust_state || ''),
       activity_state: String(s.activity_state || (s.online ? 'online' : (isSelf ? 'waiting' : 'offline'))),
+      presence_mode: String(s.presence_mode || ''),
+      presence_state: String(s.presence_state || ''),
+      presence_label: isSelf ? '' : peerPresenceLabel(s),
+      last_verified_at_ms: s.last_verified_at_ms ?? null,
       transport_path: s.transport_path ? String(s.transport_path) : '',
       transport_state: s.transport_state ? String(s.transport_state) : '',
       endpoint: s.endpoint ? String(s.endpoint) : '',
@@ -235,7 +250,12 @@
       push('transport', member.listening ? 'listening' : '', 'Peer listener bound');
       push('host', baseName(member.workspace_root) ? `ws:${baseName(member.workspace_root)}` : '', 'Bound workspace');
     } else {
-      push('seen', `last seen ${formatAgo(member.last_seen_at, now)}`, 'Last seen');
+      if (member.presence_mode === 'authenticated') {
+        push('seen', member.presence_label, 'Authenticated presence');
+        if (member.last_verified_at_ms != null) push('seen', `last verified ${formatAgo(member.last_verified_at_ms, now)}`, 'Last authenticated inbound frame');
+      } else {
+        push('seen', `last seen ${formatAgo(member.last_seen_at, now)}`, 'Last seen');
+      }
     }
     for (const ch of member.channels) push('channel', `#${ch}`, 'Channel');
     if (member.outbox_pending > 0) push('outbox', `outbox: ${member.outbox_pending} queued`, 'Unacked frames');
@@ -1376,7 +1396,9 @@
     const head = el('div', 'card-head');
     head.appendChild(el('div', 'card-title', member.display_name));
     head.appendChild(el('span', 'badge callsign-badge', member.is_self ? uiState.callsign || displayCallsign(member) : displayCallsign(member)));
-    head.appendChild(el('span', `badge ${member.activity_state}`, member.activity_state));
+    const activityLabel = member.presence_mode === 'authenticated' && member.activity_state === 'offline'
+      ? member.presence_label : member.activity_state;
+    head.appendChild(el('span', `badge ${member.activity_state}`, activityLabel));
     card.appendChild(head);
 
     const meta = el('div', 'card-meta');
@@ -3510,8 +3532,11 @@
       trEl.appendChild(el('td', 'mono', latency == null ? '—' : `${latency} ms`));
       const stateCell = el('td', 'mono');
       const pendingCount = Number(peer.outbox_pending || 0);
-      const onlineText = peer.online === true ? 'online' : 'offline';
+      const onlineText = peerPresenceLabel(peer);
       stateCell.appendChild(el('span', `badge ${peer.online === true ? 'ok' : 'warning'}`, onlineText));
+      if (peer.presence_mode === 'authenticated' && peer.last_verified_at_ms != null) {
+        stateCell.appendChild(el('span', 'meta-text', ` · verified ${formatAgo(peer.last_verified_at_ms)}`));
+      }
       if (pendingCount > 0) {
         stateCell.appendChild(el('span', 'meta-text', ` · ${pendingCount} pending`));
       }

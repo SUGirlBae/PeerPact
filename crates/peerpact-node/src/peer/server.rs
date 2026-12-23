@@ -1558,11 +1558,40 @@ async fn probe_once(node: &crate::tools::Node) {
 async fn serve_probe_beat(node: SharedNode, period: std::time::Duration) {
     // Let the transports start before the first tick. Never overlap batches or
     // burst through missed ticks after the machine resumes from sleep.
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let adaptive = hosted_ws_only();
+    let period = if adaptive {
+        period.max(std::time::Duration::from_secs(10))
+    } else {
+        period
+    };
+    // Deterministic per-node jitter; only the existing timer is reused. The
+    // durable network proof budget is independent of this local check cadence.
+    let jitter = if adaptive {
+        let digest = blake3::hash(node.identity().public().signing_key.as_bytes());
+        let mut b = [0; 8];
+        b.copy_from_slice(&digest.as_bytes()[..8]);
+        std::time::Duration::from_millis(
+            u64::from_le_bytes(b)
+                % u64::try_from(period.as_millis().min(60_000))
+                    .unwrap_or(60_000)
+                    .max(1),
+        )
+    } else {
+        std::time::Duration::ZERO
+    };
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period + jitter, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        probe_once(&node).await;
+        if adaptive {
+            // Invalid/disabled hosted setup never falls through to an all-pin
+            // sweep. Explicit manual probes and direct/self-host delivery work.
+            if let Some(project) = relay_url().as_deref().and_then(hosted_configuration) {
+                crate::adaptive_probe::tick(&node, &project).await;
+            }
+        } else {
+            probe_once(&node).await;
+        }
     }
 }
 
@@ -1584,6 +1613,7 @@ pub async fn spawn_with_ingress(node: SharedNode, ingress: Option<Relay>) -> Pee
         tracing::warn!(code = code.as_str(), "could not restore persisted sessions");
     }
     node.restore_persisted_relay_state().await;
+    node.restore_verified_presence().await;
     let direct_sink = node.direct_sink();
     if let Err(code) = node.register_persisted_endpoints(&direct_sink).await {
         tracing::warn!(
@@ -2084,7 +2114,7 @@ impl Drop for RelayTelemetryGuard {
 // Opt-in hosted receiver: the declared shared relay owns all stable aliases
 // under the exact same origin. No implicit changes to normal peer/self-host
 // relay behavior, and no HTTP drain loop during a hosted WSS outage.
-fn hosted_ws_only() -> bool {
+pub(crate) fn hosted_ws_only() -> bool {
     relay_poll_only_value(std::env::var("PEERPACT_RELAY_WS_ONLY").ok().as_deref())
 }
 

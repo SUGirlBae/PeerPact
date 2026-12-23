@@ -23,7 +23,7 @@ const binary=resolve(target,'peerpact-node');
 const env={...Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('PEERPACT_'))),NO_PROXY:'127.0.0.1,localhost',no_proxy:'127.0.0.1,localhost',PEERPACT_COLDSTART:'off',PEERPACT_PEER_BIND:'127.0.0.1',PEERPACT_LOG_LEVEL:'warn'};
 const port=()=>new Promise((resolve,reject)=>{const s=net.createServer();s.on('error',reject);s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>resolve(p));});});
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const children=[];let mf, proxy, tcpProxy, selfProxy; const sockets=new Set(); let selfSubmits=0,selfMatched=0,selfCommitted=0;const selfRegistered=new Set();let directFrames=0,armDrop=false, dropped=0, droppedCiphertext=null, matchedRelay=0, armedMarker=null;
+const children=[];let mf, proxy, tcpProxy, selfProxy; const sockets=new Set(); let selfSubmits=0,selfMatched=0,selfCommitted=0;const submitStatus={hosted:{},self:{}};let watermarkConflictsWithLast=0,watermarkRecovered=0,watermarkInvalid=0;const watermarkPending=new Set(),conflictStages={};let labStage='initial';const selfRegistered=new Set();let directFrames=0,armDrop=false, dropped=0, droppedCiphertext=null, matchedRelay=0, armedMarker=null;
 process.once('SIGTERM',()=>{for(const child of children)child.kill();process.exit(143);});
 process.once('SIGINT',()=>{for(const child of children)child.kill();process.exit(130);});
 const cli=async(node,args,{allowFailure=false}={})=>{
@@ -72,11 +72,28 @@ try{
   assert.equal(rejected.status,400);
   console.log('native DO admission, bearer, malformed signed request denial PASS');
   // Actual locally trusted HTTPS bridge into workerd. CA scoped to synthetic child processes.
+  // Count only status and typed resync/retry outcomes. No ciphertext,
+  // identifiers, bearer, headers, or raw error response are logged.
+  const noteSubmit=async(authority,r,chunks)=>{
+    submitStatus[authority][r.status]=(submitStatus[authority][r.status]??0)+1;
+    const request=JSON.parse(Buffer.concat(chunks));
+    const digest=hex(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(request.ciphertext)));
+    const key=authority+':'+request.from+':'+digest;
+    if(r.status===409){
+      const error=await r.clone().json().catch(()=>null);
+      if(Number.isSafeInteger(error?.last_watermark)&&error.last_watermark>=request.watermark){
+        watermarkConflictsWithLast++;watermarkPending.add(key);const stageKey=authority+':'+labStage;conflictStages[stageKey]=(conflictStages[stageKey]??0)+1;
+      } else watermarkInvalid++;
+    } else if(r.ok&&watermarkPending.delete(key)){watermarkRecovered++;}
+  };
   proxy=https.createServer({key:await readFile(leafKey),cert:await readFile(leafCert)},async(req,res)=>{
     try{
       const chunks=[];for await(const c of req)chunks.push(c);
       const headers={...req.headers};delete headers.host;delete headers['content-length'];delete headers.connection;
       const r=await mf.dispatchFetch(virtual+req.url,{method:req.method,headers,body:req.method==='POST'?Buffer.concat(chunks):undefined});
+      if(req.url.includes('/v1/relay/submit')){
+        await noteSubmit('hosted',r,chunks);
+      }
       if(r.status===200){if(req.url.includes('/v1/relay/submit')){relaySubmits++;const body=JSON.parse(Buffer.concat(chunks));const sender=nodes.find(n=>n.fp===body.from);assert.ok(sender);assert.equal(req.url,'/n/'+sender.id+'/v1/relay/submit','each success uses its authenticated own alias');if(droppedCiphertext&&body.ciphertext===droppedCiphertext){assert.equal(req.url,'/n/'+nodes[0].id+'/v1/relay/submit','sender uses its own hosted alias');matchedRelay++;}}if(req.url.includes('/v1/relay/drain'))relayDrains++;if(req.url.includes('/v1/relay/ack'))relayAcks++;}
       res.writeHead(r.status,Object.fromEntries(r.headers));res.end(Buffer.from(await r.arrayBuffer()));
     }catch{res.writeHead(502);res.end();}
@@ -97,6 +114,7 @@ try{
       const r=await fetch('http://127.0.0.1:'+selfPort+req.url,{method:req.method,headers,body:req.method==='POST'?Buffer.concat(chunks):undefined});
       if(r.ok&&req.url.includes('/v1/relay/register'))selfRegistered.add(JSON.parse(Buffer.concat(chunks)).peer);
       if(req.url.includes('/v1/relay/submit')){
+        await noteSubmit('self',r,chunks);
         const body=JSON.parse(Buffer.concat(chunks));
         if(r.ok)selfSubmits++;
         if(droppedCiphertext&&body.ciphertext===droppedCiphertext){
@@ -167,6 +185,7 @@ try{
   // longer validates. Existing bound-card approvals stay intact. Transport
   // must reach the peer through those exact routes, then a fresh signed Probe
   // must replace the invalid declaration with a higher sequence.
+  labStage='scope-refresh';
   const storedKey='route-set.v1.'+Buffer.from(project).toString('hex')+':'+b.key;
   await exec('python3',['-c','import sqlite3,sys,json;c=sqlite3.connect(sys.argv[1]);v=json.loads(c.execute("SELECT v FROM local_device WHERE k=?",(sys.argv[2],)).fetchone()[0]);v["claims"]["expires_ms"]=0;c.execute("UPDATE local_device SET v=? WHERE k=?",(json.dumps(v),sys.argv[2]));c.commit()',resolve(a.dir,'replica.db'),storedKey]);
   const beforeRefresh=scopeA[0].sequence;
@@ -176,6 +195,7 @@ try{
   // Explicit route withdrawal: deliberately delete only the local consent KV
   // in this synthetic DB, *without clearing existing live direct transport*.
   // A legacy global cache would still send TCP. Scoped dispatch must not.
+  labStage='direct-withdrawn';
   const approvedEndpointKey='peer_endpoint.'+b.fp;
   await exec('python3',['-c','import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);r=c.execute("DELETE FROM local_device WHERE k=?",(sys.argv[2],));assert r.rowcount==1;c.commit()',resolve(a.dir,'replica.db'),approvedEndpointKey]);
   for(let i=0;i<30&&selfRegistered.size<2;i++)await sleep(300);
@@ -195,6 +215,7 @@ try{
   // independent ACK-loss case; never alter any host or product config.
   await exec('python3',['-c','import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.execute("INSERT INTO local_device(k,v) VALUES(?,?)",(sys.argv[2],sys.argv[3]));c.commit()',resolve(a.dir,'replica.db'),approvedEndpointKey,endpoint]);
   console.log('scope refresh + durable route withdrawal PASS (no direct cache fallback)');
+  labStage='direct-and-selfhost-receipt-loss';
   await sleep(1000);armDrop=true; const relayBefore=relaySubmits;
   const marker='registry-local-'+hex(crypto.getRandomValues(new Uint8Array(6)));armedMarker=marker;
   const sent=await cli(a,['message','--project-id',project,'send','--to',b.fp,'--text',marker]);assert.equal(sent.ok,true);
@@ -219,6 +240,7 @@ try{
   assert.equal(dbA.filter(x=>x[0]===inboundId).length,1);assert.equal(dbB.filter(x=>x[0]===inboundId).length,1);
   // Withdraw only the original self-host route in A's synthetic replica;
   // direct remains failed and the configured hosted service alone is eligible.
+  labStage='selfhost-withdrawn';
   const approvedRelayKey='peer_relay.'+b.fp;
   await exec('python3',['-c','import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);r=c.execute("DELETE FROM local_device WHERE k=?",(sys.argv[2],));assert r.rowcount==1;c.commit()',resolve(a.dir,'replica.db'),approvedRelayKey]);
   const disabledSelfBefore=selfSubmits,hostedBefore=relaySubmits;
@@ -230,6 +252,7 @@ try{
   await exec('python3',['-c','import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.execute("INSERT INTO local_device(k,v) VALUES(?,?)",(sys.argv[2],sys.argv[3]));c.commit()',resolve(a.dir,'replica.db'),approvedRelayKey,selfUrl]);
   // Remove the developer/default hosted service from only A's process config,
   // keeping the explicit bound self-host card route. No second card required.
+  labStage='hosted-disabled-sender-restart';
   a.child.kill();await new Promise(r=>{if(a.child.exitCode!==null||a.child.signalCode!==null)r();else a.child.once('exit',r);});
   a.child=start(binary,a.args,{PEERPACT_RELAY_POLL_ONLY:'1',PEERPACT_SIGNED_ROUTE_SET:'1',PEERPACT_SIGNED_ROUTE_DISPATCH:'1'});await health(a.metrics);
   const noHostedBefore=relaySubmits,onlySelfBefore=selfSubmits;
@@ -240,6 +263,7 @@ try{
   assert.equal(hostedDisabledRows.length,1);assert.ok(selfSubmits>onlySelfBefore);assert.equal(relaySubmits,noHostedBefore);
   console.log('independently withdraw direct / self-host / hosted PASS; exact byte failover across all three');
   // Restore exact test configuration for the independent offline hosted case.
+  labStage='hosted-restored-sender-restart-offline';
   a.child.kill();await new Promise(r=>{if(a.child.exitCode!==null||a.child.signalCode!==null)r();else a.child.once('exit',r);});
   a.child=start(binary,a.args,{PEERPACT_RELAY_URL:a.url,PEERPACT_RELAY_TOKEN:relayToken,PEERPACT_RELAY_POLL_ONLY:'1',PEERPACT_SIGNED_ROUTE_SET:'1',PEERPACT_SIGNED_ROUTE_DISPATCH:'1',PEERPACT_RELAY_PROJECT_ID:project});await health(a.metrics);
   // Withdraw the test self-host route again so the offline message reaches the
@@ -260,6 +284,9 @@ try{
   assert.equal(offlineRows.length,1);
   assert.equal((await dbRows(b,marker)).filter(x=>x[0]===inboundId).length,1);
   assert.equal((await dbRows(a,offline)).filter(x=>x[0]===offlineRows[0][0]).length,1);
+  assert.equal(watermarkInvalid,0,'all replay conflicts returned a typed advancing watermark');
+  assert.equal(watermarkPending.size,0,'every typed conflict resolved without losing sealed message');
+  console.log('bounded submit status counts',submitStatus,'typed advance conflicts',watermarkConflictsWithLast,'same-ciphertext recovered',watermarkRecovered,'invalid conflicts',watermarkInvalid,'unresolved typed',watermarkPending.size,'stages',conflictStages);
   console.log('PASS actual 2-node v2 Board via native project DO & Rust WASM proof; exact IDs; offline mailbox persists across workerd/B restart; submits/drains/acks',relaySubmits,relayDrains,relayAcks);
 }finally{
   for(const s of sockets)s.destroy();if(tcpProxy)await new Promise(r=>tcpProxy.close(r));

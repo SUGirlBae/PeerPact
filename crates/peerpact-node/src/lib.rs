@@ -31,6 +31,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub(crate) mod adaptive_probe;
 pub mod blob;
 pub mod bound_auth;
 pub mod checkpoint;

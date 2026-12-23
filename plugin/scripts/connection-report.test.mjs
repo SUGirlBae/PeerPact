@@ -553,3 +553,28 @@ test('PeerUI diagnostics renders real route, RTT/probe, pending/offline, explici
     await mock.close();
   }
 });
+
+test('hosted diagnostics distinguishes recently authenticated, stale and unknown peers from local relay health', async () => {
+  const mock = await startMockNode();
+  const now=Date.now();
+  Object.assign(mock.state.peers[0],{presence_mode:'authenticated',presence_state:'recent',last_verified_at_ms:now-1000,online:true});
+  Object.assign(mock.state.peers[1],{presence_mode:'authenticated',presence_state:'stale',last_verified_at_ms:now-600_000,online:false});
+  mock.state.peers.push({...mock.state.peers[1],fingerprint:'ee55ff66',display_name:'peer-unverified',presence_state:'unknown',last_verified_at_ms:null});
+  const server=await startPeerUiHttpServer({port:mock.port,token:SECRET_TOKEN});
+  let frontend;
+  try {
+    frontend=await evalPeerUiFrontend(server.baseUrl);
+    await frontend.click('#tabbtn-peers');
+    await frontend.waitForUi(()=>frontend.document.getElementById('diag-table-body').textContent.includes('peer-unverified'));
+    const table=frontend.document.getElementById('diag-table-body').textContent;
+    assert.match(table,/verified recent/);
+    assert.match(table,/stale/);
+    assert.match(table,/unknown/);
+    assert.match(frontend.document.getElementById('diag-summary').textContent,/3 peers · 1 online/);
+    assert.deepEqual(frontend.getErrors(),[]);
+  } finally {
+    frontend?.dispose();
+    await server.close();
+    await mock.close();
+  }
+});

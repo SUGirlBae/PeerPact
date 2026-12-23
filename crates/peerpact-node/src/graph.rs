@@ -1510,7 +1510,7 @@ pub async fn load_deck_and_graph(
     };
 
     let online_sessions: HashSet<(String, String)> = node
-        .online_sessions()
+        .display_online_sessions()
         .into_iter()
         .map(|(fp, pid)| (fp.to_ascii_lowercase(), pid))
         .collect();
@@ -1523,6 +1523,8 @@ pub async fn load_deck_and_graph(
         let fp_low = p.fingerprint.to_ascii_lowercase();
         let proj_fp_key = (p.project_id.clone(), fp_low.clone());
         let is_online = online_sessions.contains(&(fp_low.clone(), p.project_id.clone()));
+        let (presence_state, last_verified_at_ms) =
+            node.verified_presence(&p.project_id, &p.fingerprint);
         let active_tasks_count = active_tasks_by_proj_fp
             .get(&proj_fp_key)
             .copied()
@@ -1573,6 +1575,8 @@ pub async fn load_deck_and_graph(
             "github_username": p.github_username,
             "project_id": p.project_id,
             "online": is_online,
+            "presence_mode":if crate::peer::server::hosted_ws_only(){"authenticated"}else{"legacy"},
+            "presence_state":presence_state,"last_verified_at_ms":last_verified_at_ms,
             "activity_state": activity_state,
             "tags": merged_tags,
             "self_tags": tag_rec.self_tags,
