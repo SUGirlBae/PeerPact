@@ -92,7 +92,7 @@ export const GET_ROUTES = Object.freeze({
     since: query?.since ?? data?.since, limit: query?.limit ?? data?.limit, project_id: query?.project_id ?? data?.project_id,
   }, { signal: opts?.signal }),
   '/api/events/next': (client, data, query, opts) => client.fetchEventsNext({
-    since: query?.since ?? data?.since, timeout: query?.timeout ?? data?.timeout, project_id: query?.project_id ?? data?.project_id,
+    since: query?.since ?? data?.since, timeout: query?.timeout ?? data?.timeout, project_id: query?.project_id ?? data?.project_id, projection_epoch: query?.projection_epoch ?? data?.projection_epoch,
   }, { signal: opts?.signal }),
   '/api/state': (client, data, query) => Promise.resolve(client.fetchDeck(query?.project_id ?? data?.project_id)).then(withSidecarCapabilities),
   '/api/graph': (client, data, query) => client.fetchGraph({

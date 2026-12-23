@@ -609,6 +609,7 @@
         const pollStartedAt = Date.now();
         try {
           const query = new URLSearchParams({ since: String(cursorSeq), timeout: String(longPollTimeoutSec) });
+          if (projectionEpoch > 0) query.set('projection_epoch', String(projectionEpoch));
           if (project()) query.set('project_id', project());
           const reply = await apiGet(`/api/events/next?${query}`, { signal: requestAbort.signal });
           if (abortController === requestAbort) abortController = null;

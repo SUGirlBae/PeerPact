@@ -40,6 +40,7 @@ pub mod egress_guard;
 pub mod events;
 pub mod git_collab;
 pub mod graph;
+mod graph_observation;
 pub mod handoff_capsule;
 pub mod identity;
 pub mod killswitch;

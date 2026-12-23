@@ -1185,6 +1185,23 @@ test('comms graph distinguishes an offline link, an intended send and an observe
   assert.equal(byKind['received-reply'].caption, 'received reply');
 });
 
+test('third-party graph reports show metadata-only directed edges with truthful receipt status', () => {
+  const source = readFileSync(join(SIDECAR_DIR, 'hive.js'), 'utf8');
+  const ctx = vm.createContext({});
+  vm.runInContext(source, ctx, { filename: 'hive.js' });
+  const { edgeEvidence, aggregateEdges } = ctx.__PEER_HIVE__;
+  const sender = aggregateEdges([{ from: 'A', to: 'B', kind: 'unicast', state: 'sender_reported' }])[0];
+  const recipient = aggregateEdges([{ from: 'A', to: 'B', kind: 'unicast', state: 'recipient_reported' }])[0];
+  assert.equal(edgeEvidence(sender, 'C').directional, true);
+  assert.equal(edgeEvidence(sender, 'C').caption, 'metadata · delivery unconfirmed');
+  assert.equal(edgeEvidence(recipient, 'C').caption, 'metadata · recipient reported persisted');
+  const combined = aggregateEdges([
+    { from: 'A', to: 'B', kind: 'unicast', state: 'sender_reported' },
+    { from: 'A', to: 'B', kind: 'unicast', state: 'recipient_reported' },
+  ])[0];
+  assert.equal(edgeEvidence(combined, 'C').caption, 'metadata · 1/2 recipient reports');
+});
+
 test('overview_selects_newest_workflow_by_timestamp_not_unspecified_deck_order', () => {
   const logic = uiLogic();
   const workflow = (id, created_at, headline, progress_done) => ({ workflow_id: id, created_at, overview: { headline, phase: { label: headline, index: 2, total: 4 }, progress_done, progress_total: 5 } });

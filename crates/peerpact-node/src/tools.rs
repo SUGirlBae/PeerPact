@@ -4737,10 +4737,28 @@ impl Node {
         if let Err(err) = validate_tags(&tags) {
             return mcp::err(err.code, err.detail);
         }
-        let markers = match parse_markers_arg(args) {
+        let mut markers = match parse_markers_arg(args) {
             Ok(m) => m,
             Err(err) => return mcp::err(err.code, err.detail),
         };
+        let observe_graph = match value_arg(args, "observe_graph") {
+            None => None,
+            Some(Value::Bool(value)) => Some(value),
+            Some(_) => {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "observe_graph must be a boolean",
+                )
+            }
+        };
+        crate::graph_observation::prepare_markers(
+            self,
+            &project_id,
+            to.is_some(),
+            observe_graph,
+            &mut markers,
+        )
+        .await;
         let explicit_mentions = string_vec_arg(args, "mentions").unwrap_or_default();
         let wake_target =
             match value_arg(args, "wake_target") {
@@ -5131,6 +5149,9 @@ impl Node {
         {
             return store_error(err);
         }
+
+        crate::graph_observation::local_intent(self, &project_id, &msg_id, to.as_deref(), &markers)
+            .await;
 
         // Seal and queue for every established peer. A failure here is not a tool
         // failure: the message is already durable locally, and the frame stays in the
@@ -11058,7 +11079,7 @@ impl Node {
         use sqlx::Row;
         let rows = sqlx::query(
             "SELECT kind, severity, peer_fp, created_at FROM telemetry_events
-             ORDER BY created_at DESC LIMIT ?",
+             WHERE kind <> 'graph.board.observe.v1' ORDER BY created_at DESC LIMIT ?",
         )
         .bind(limit)
         .fetch_all(self.store.pool())

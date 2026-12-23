@@ -459,6 +459,10 @@ pub fn control_router(state: ApiState) -> Router {
             get(get_sync_settings_handler).post(set_sync_settings_handler),
         )
         .route("/v1/graph", get(graph_handler))
+        .route(
+            "/v1/graph/observation-policy",
+            post(graph_observation_policy_handler),
+        )
         .route("/v1/members/tags", post(members_tags_handler))
         .route(
             "/v1/node/profile",
@@ -1274,6 +1278,8 @@ struct NextQuery {
     audience: Option<String>,
     #[serde(default)]
     project_id: Option<String>,
+    #[serde(default)]
+    projection_epoch: Option<u64>,
 }
 
 async fn ui_events_pending_handler(
@@ -1304,7 +1310,11 @@ async fn next_handler(
         .min(MAX_LONG_POLL_S);
     let timeout = std::time::Duration::from_secs(timeout_s);
     if query.audience.as_deref() == Some("ui") {
-        if state.node.ui_events.needs_resync(since) {
+        if query
+            .projection_epoch
+            .is_some_and(|epoch| epoch != 0 && epoch != state.node.ui_events.projection_epoch())
+            || state.node.ui_events.needs_resync(since)
+        {
             return (
                 StatusCode::OK,
                 Json(json!({
@@ -1803,6 +1813,28 @@ struct GraphQuery {
     window_ms: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
+}
+
+async fn graph_observation_policy_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<crate::graph_observation::Policy>,
+) -> impl IntoResponse {
+    if state.control_token.is_none() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "local control token required",
+            )),
+        );
+    }
+    match crate::graph_observation::install_policy(&state.node, body).await {
+        Ok(()) => (StatusCode::OK, Json(mcp::ok(json!({"updated":true})))),
+        Err(code) => (
+            StatusCode::FORBIDDEN,
+            Json(mcp::err(code, "invalid project-scoped observation policy")),
+        ),
+    }
 }
 
 async fn graph_handler(

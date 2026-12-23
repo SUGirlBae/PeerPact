@@ -1113,6 +1113,8 @@ export function createNodeClient(options = {}) {
         ? Math.min(Math.floor(rawTimeout), MAX_EVENT_LONG_POLL_TIMEOUT_S)
         : MAX_EVENT_LONG_POLL_TIMEOUT_S;
       query.set('timeout', String(timeoutSec));
+      const epoch = Number(params?.projection_epoch);
+      if (Number.isSafeInteger(epoch) && epoch > 0) query.set('projection_epoch', String(epoch));
       const pid = nonEmptyString(params?.project_id);
       if (pid) query.set('project_id', pid);
       const reqTimeoutMs = (timeoutSec + 10) * 1000;

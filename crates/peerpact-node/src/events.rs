@@ -86,7 +86,17 @@ impl UiEventStream {
                 notify: Arc::new(Notify::new()),
                 seq: AtomicI64::new(0),
                 dropped_events: AtomicU64::new(0),
-                projection_epoch: AtomicU64::new(1),
+                // A browser can reconnect after this process restarts at the
+                // same device fingerprint. Different boot epochs force a
+                // durable snapshot rather than accepting a reused cursor.
+                projection_epoch: AtomicU64::new({
+                    let salt = crate::manual_auth::generate_epoch_salt();
+                    // Keep below JavaScript's exact-integer bound, with room
+                    // to increment the epoch during this process lifetime.
+                    (u64::from_le_bytes(salt[..8].try_into().unwrap_or([0; 8]))
+                        & ((1u64 << 51) - 1))
+                        .saturating_add(1)
+                }),
             }),
         }
     }
@@ -150,10 +160,17 @@ impl UiEventStream {
     /// Never blocks on network I/O, never holds the mutex across `.await`,
     /// and assigns a monotonically increasing `ui_event_seq`.
     pub fn push(&self, mut event: UiEvent) -> UiEvent {
-        let next_seq = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        event.ui_event_seq = next_seq;
-        event.projection_epoch = self.projection_epoch();
-        if let Ok(mut queue) = self.inner.events.lock() {
+        {
+            // Allocate and insert under one mutex so concurrent publishers
+            // cannot append a higher sequence before a lower one.
+            let mut queue = self
+                .inner
+                .events
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let next_seq = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            event.ui_event_seq = next_seq;
+            event.projection_epoch = self.projection_epoch();
             while queue.len() >= UI_EVENT_QUEUE_CAPACITY {
                 queue.pop_front();
                 self.inner.dropped_events.fetch_add(1, Ordering::Relaxed);
@@ -496,6 +513,45 @@ mod tests {
             thread_id: None,
             channel_subscribed: None,
         }
+    }
+
+    #[test]
+    fn ui_stream_boot_epoch_and_concurrent_order() {
+        let stream = UiEventStream::new();
+        assert_ne!(
+            stream.projection_epoch(),
+            UiEventStream::new().projection_epoch()
+        );
+        let workers = (0..8)
+            .map(|_| {
+                let stream = stream.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..16 {
+                        stream.push(UiEvent {
+                            ui_event_seq: 0,
+                            origin_device_fp: "synthetic".into(),
+                            project_id: "p1".into(),
+                            panel: "graph".into(),
+                            kind: "graph.test".into(),
+                            entity_id: None,
+                            durable: false,
+                            projection_epoch: 0,
+                            occurred_at: 0,
+                            durable_seq: None,
+                        });
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let seqs = stream
+            .pending_after(0, 512)
+            .into_iter()
+            .map(|ev| ev.ui_event_seq)
+            .collect::<Vec<_>>();
+        assert_eq!(seqs, (1..=128).collect::<Vec<_>>());
     }
 
     #[test]

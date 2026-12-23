@@ -124,11 +124,15 @@
           label: '',
           transport_path: '',
           latest_ts: 0,
+          observed_intents: 0,
+          observed_receipts: 0,
         };
         map.set(key, agg);
       }
       agg.count += cat === 'transport' ? Math.max(1, Number(e.weight) || 1) : 1;
       if (!agg.kinds.includes(e.kind)) agg.kinds.push(e.kind);
+      if (e.state === 'sender_reported') agg.observed_intents += 1;
+      if (e.state === 'recipient_reported') agg.observed_receipts += 1;
       if (e.state) agg.state = str(e.state);
       if (!agg.label && e.label) agg.label = str(e.label);
       if (e.transport_path) agg.transport_path = str(e.transport_path);
@@ -151,6 +155,14 @@
     if (agg.to === selfId) {
       const reply = agg.kinds.includes('reply');
       return { kind: reply ? 'received-reply' : 'received', caption: reply ? 'received reply' : 'received', directional: true };
+    }
+    const observations = (agg.observed_intents || 0) + (agg.observed_receipts || 0);
+    if (observations > 0) {
+      const reports = agg.observed_receipts || 0;
+      const caption = observations === 1
+        ? (reports ? 'metadata · recipient reported persisted' : 'metadata · delivery unconfirmed')
+        : `metadata · ${reports}/${observations} recipient reports`;
+      return { kind: 'replicated', caption, directional: true };
     }
     return { kind: 'replicated', caption: 'replicated activity', directional: true };
   }

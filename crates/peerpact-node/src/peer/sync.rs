@@ -277,7 +277,14 @@ pub(crate) async fn apply_with_prev_hello_locked(
             kind,
             severity,
             detail_json,
-        } => apply_telemetry(node, author_fp, project_id, kind, severity, detail_json).await,
+        } => {
+            if kind == crate::graph_observation::KIND {
+                crate::graph_observation::apply(node, project_id, severity, detail_json, wake_auth)
+                    .await
+            } else {
+                apply_telemetry(node, author_fp, project_id, kind, severity, detail_json).await
+            }
+        }
         PeerFrame::Blob {
             project_id,
             hash,
@@ -642,6 +649,8 @@ async fn apply_board(
     if !inserted {
         return Ok(InboundOutcome::ignored("duplicate board message"));
     }
+
+    crate::graph_observation::recipient_receipt(node, project_id, msg_id, markers, wake_auth).await;
 
     let channel_subscribed = node
         .channel_subscription_state(project_id, channel)

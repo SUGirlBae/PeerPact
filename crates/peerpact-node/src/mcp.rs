@@ -212,6 +212,11 @@ pub const TOOLS: [ToolSpec; 51] = [
         required: &["text"],
         optional: &[
             ToolArgSpec {
+                name: "observe_graph",
+                json_type: "boolean",
+                description: "Opt into project-approved metadata-only directed Graph observation; false suppresses sharing even when the project default is enabled",
+            },
+            ToolArgSpec {
                 name: "project_id",
                 json_type: "string",
                 description: "Project identifier (defaults to \"default\")",

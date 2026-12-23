@@ -915,3 +915,42 @@ async fn p0_ui_long_poll_next_returns_immediate_resync_required_for_stale_cursor
     assert!(body["event"].is_null());
     assert_eq!(body["event_head_seq"], json!(1));
 }
+
+#[tokio::test]
+async fn p0_ui_long_poll_resyncs_immediately_for_stale_boot_epoch_even_with_valid_cursor() {
+    let store = Store::open_in_memory_with_additive_migrations()
+        .await
+        .expect("store");
+    let (node, _dir) = make_test_node(store);
+    let state = ApiState::new(node.clone());
+    let stale = node.ui_events.projection_epoch().saturating_add(1);
+    let uri = format!(
+        "/v1/events/next?audience=ui&project_id=proj-1&since=0&timeout=30&projection_epoch={stale}"
+    );
+    let response = tokio::time::timeout(
+        Duration::from_secs(1),
+        control_router(state).oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("host", "127.0.0.1:8787")
+                .body(Body::empty())
+                .expect("request"),
+        ),
+    )
+    .await
+    .expect("stale epoch must not long-poll")
+    .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(
+        &response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes(),
+    )
+    .expect("JSON");
+    assert_eq!(value["resync_required"], true);
+    assert_eq!(value["projection_epoch"], node.ui_events.projection_epoch());
+    assert!(value["event"].is_null());
+}
