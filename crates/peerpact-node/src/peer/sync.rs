@@ -277,7 +277,13 @@ pub(crate) async fn apply_with_prev_hello_locked(
             kind,
             severity,
             detail_json,
-        } => apply_telemetry(node, author_fp, project_id, kind, severity, detail_json).await,
+        } => {
+            if kind == crate::task_status::KIND {
+                crate::task_status::apply(node, project_id, severity, detail_json, wake_auth).await
+            } else {
+                apply_telemetry(node, author_fp, project_id, kind, severity, detail_json).await
+            }
+        },
         PeerFrame::Blob {
             project_id,
             hash,

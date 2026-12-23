@@ -14,7 +14,7 @@ mod relay_pairing;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use peerpact_crypto::session::{
@@ -1048,6 +1048,9 @@ pub struct Node {
     pub events: EventQueue,
     pub(crate) direct_wake_enabled: bool,
     pub(crate) direct_wake_notify: Arc<tokio::sync::Notify>,
+    pub(crate) task_status_due: Arc<AtomicI64>,
+    pub(crate) task_status_dispatching: Arc<AtomicBool>,
+    pub(crate) task_status_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) direct_wake_wait_sessions: Arc<Mutex<HashSet<String>>>,
     /// Bounded UI invalidation stream (separate from hook/peer event cursors).
     pub ui_events: UiEventStream,
@@ -1179,6 +1182,9 @@ impl Node {
             direct_wake_enabled: std::env::var("PEERPACT_DIRECT_WAKE_ENABLED").as_deref()
                 == Ok("1"),
             direct_wake_notify: Arc::new(tokio::sync::Notify::new()),
+            task_status_due: Arc::new(AtomicI64::new(0)),
+            task_status_dispatching: Arc::new(AtomicBool::new(false)),
+            task_status_lock: Arc::new(tokio::sync::Mutex::new(())),
             direct_wake_wait_sessions: Arc::new(Mutex::new(HashSet::new())),
             ui_events,
             blobs,
@@ -2399,8 +2405,17 @@ impl Node {
         &self,
         project: Option<&str>,
     ) -> Result<GitWorkspaceScope, peerpact_proto::ProtoError> {
-        use peerpact_proto::ProtoError;
         let guard = Arc::clone(&self.git_scope_gate).read_owned().await;
+        self.git_scope_with_guard(project, guard).await
+    }
+
+    pub(crate) async fn try_git_scope_for_status(&self, project: &str) -> Result<GitWorkspaceScope, peerpact_proto::ProtoError> {
+        let guard = Arc::clone(&self.git_scope_gate).try_read_owned().map_err(|_| peerpact_proto::ProtoError::new(ErrorCode::RateLimited, "workspace binding is busy"))?;
+        self.git_scope_with_guard(Some(project), guard).await
+    }
+
+    async fn git_scope_with_guard(&self, project: Option<&str>, guard: tokio::sync::OwnedRwLockReadGuard<()>) -> Result<GitWorkspaceScope, peerpact_proto::ProtoError> {
+        use peerpact_proto::ProtoError;
         let requested = project.map(str::trim);
         if requested == Some("") {
             return Err(ProtoError::new(
@@ -7438,6 +7453,7 @@ impl Node {
                 // `conflict_*` and `env_doctor` see the new value immediately.
                 git_collab::invalidate_git_read_cache(Some(&path));
                 self.set_workspace_root(Some(path));
+                self.task_status_due.store(0, Ordering::Release);
                 mcp::ok(json!({"binding_id": binding_id, "abs_root": abs_root}))
             }
             Err(err) => store_error(StoreError::Sqlx(err)),
@@ -8286,6 +8302,11 @@ impl Node {
         };
         let workspace_guard = self.git_workspace_lock(&root).lock_owned().await;
         if action != GitBranchAction::List {
+            if action != GitBranchAction::Create {
+                if let Err(err) = crate::task_status::deny_generic(self, &scope.project_id).await {
+                    return mcp::err(err.code,err.detail);
+                }
+            }
             if let Err(err) = crate::team_scope::deny_generic_mutation(self, &root, None).await {
                 return mcp::err(err.code, err.detail);
             }
@@ -8342,6 +8363,9 @@ impl Node {
         let (root, claim) = match self.git_task_worktree(&scope, args).await {
             Ok(Some((root, claim))) => (root, Some(claim)),
             Ok(None) => {
+                if let Err(err)=crate::task_status::deny_generic(self, &scope.project_id).await {
+                    return mcp::err(err.code,err.detail);
+                }
                 if let Err(err) =
                     crate::team_scope::deny_generic_mutation(self, &scope.root, None).await
                 {
@@ -8407,6 +8431,11 @@ impl Node {
             // Narrow the gap between assignment/lease validation and Git execution.
             if let Err(err) = self.git_task_worktree(&scope, args).await {
                 return mcp::err(err.code, err.detail);
+            }
+        }
+        if let Some(claim)=claim.as_ref() {
+            if let Err(err)=crate::task_status::check_claim(self, &scope, &claim.session.task_id, &claim.branch, &claim.session.owned_paths).await {
+                return mcp::err(err.code,err.detail);
             }
         }
         let expected_head = str_arg(args, "expected_head_sha").unwrap_or("").to_owned();
@@ -11604,6 +11633,20 @@ impl Node {
             )
             .await
             .map(|msg_id| msg_id.is_some())
+    }
+
+    pub(crate) async fn enqueue_task_status_to(&self, project_id: &str, observer: &PublicIdentity, body: &PeerFrame) -> Result<String, ErrorCode> {
+        let fp = observer.fingerprint.to_hex();
+        let access = self.peer_mutation_access(&fp).map_err(|_| ErrorCode::RateLimited)?;
+        if !self.pinned_peer_identity(&fp).is_ok_and(|(id, role, scope)| &id == observer && scope == project_id && matches!(role.as_str(), "owner" | "collaborator")) {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        let mut peer_keys = HELD_INBOUND_PEER_LOCKS.try_with(|held|held.borrow().clone()).unwrap_or_default();
+        peer_keys.insert(fp.clone());
+        let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+        let result = HELD_INBOUND_PEER_LOCKS.scope(std::cell::RefCell::new(peer_keys),self.enqueue_frame_to_locked(&enqueue_guard,project_id,&fp,body)).await?;
+        drop(access);
+        result.ok_or(ErrorCode::NotPaired)
     }
 
     /// Seal `body` for one specific established peer, queue it in the outbox,
@@ -15482,6 +15525,7 @@ impl Node {
     /// unacked and its `next_attempt_at` is pushed forward, so one dead peer cannot
     /// spin the loop or block the rows behind it.
     pub async fn flush_outbox(&self) -> usize {
+        crate::task_status::reconcile(self).await;
         let mut total_sent = 0usize;
         for _ in 0..=(crate::manual_auth::MAX_EXPORT_SALTS + 4) {
             for (proj, peer_fp) in self.pending_reconcile_peers() {

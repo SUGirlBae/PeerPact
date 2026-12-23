@@ -1836,6 +1836,9 @@ pub async fn git_sync(node: &Node, opts: GitSyncOpts) -> Result<GitSyncResult, P
     };
     let _workspace_guard = node.git_workspace_lock(&scope.root).lock_owned().await;
     if opts.mode != GitSyncMode::Inbox {
+        if opts.mode == GitSyncMode::Apply && opts.apply_patch {
+            crate::task_status::deny_generic(node, &scope.project_id).await?;
+        }
         crate::team_scope::deny_generic_mutation(node, &scope.root, None).await?;
         if opts.mode == GitSyncMode::Apply
             && opts.apply_patch
@@ -2269,6 +2272,7 @@ pub async fn apply_inbound_git_sync(
     let scope = node.git_scope(Some(&frame.project_id)).await?;
     let _workspace_guard = node.git_workspace_lock(&scope.root).lock_owned().await;
     if apply_to_branch {
+        crate::task_status::deny_generic(node, &scope.project_id).await?;
         crate::team_scope::deny_generic_mutation(node, &scope.root, None).await?;
     }
     apply_inbound_git_sync_at(node, &scope.root, sender_fp, frame, apply_to_branch).await

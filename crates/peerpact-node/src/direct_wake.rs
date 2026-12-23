@@ -219,7 +219,7 @@ async fn active_grant(
 /// Exact historical signed bound-v2 transcript and current pin/role; expiration
 /// was enforced at pairing. Reverify at the final millisecond of the original
 /// signed card lifetime solely to check historical signatures (not re-pair).
-async fn bound_pin(
+pub(crate) async fn bound_pin(
     tx: &mut Transaction<'_, Sqlite>,
     node: &Node,
     project: &str,

@@ -494,6 +494,8 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/mesh/status", get(mesh_status_handler))
         .route("/v1/mesh/settings", post(mesh_settings_handler))
         .route("/v1/harness/state", get(harness_state_handler))
+        .route("/v1/harness/task-status/policy", post(task_status_policy_handler))
+        .route("/v1/harness/task-status", get(task_status_get_handler))
         .route(
             "/v1/harness/task-ownership",
             post(harness_task_ownership_handler),
@@ -3259,6 +3261,30 @@ struct TaskOwnershipBody {
     ttl_seconds: Option<i64>,
 }
 
+async fn task_status_policy_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let p: crate::task_status::Policy = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::BAD_REQUEST,Json(mcp::err(peerpact_proto::ErrorCode::ConsentRequired,"invalid task status policy"))).into_response(),
+    };
+    let project_id=p.project_id.clone();
+    match crate::task_status::install_policy(&state.node,p).await {
+        Ok(()) => {crate::task_status::kick(&state.node);(StatusCode::OK,Json(mcp::ok(json!({"project_id":project_id,"saved":true})))).into_response()},
+        Err(code) => (StatusCode::FORBIDDEN,Json(mcp::err(code,"task status policy requires exact current project pins"))).into_response(),
+    }
+}
+
+async fn task_status_get_handler(State(state):State<ApiState>,Query(query):Query<HarnessStateQuery>)->impl IntoResponse {
+    let scope=match scoped_harness_workspace(&state.node,query.project_id.as_deref(),query.workspace.as_deref()).await{
+        Ok(scope)=>Some(scope),
+        Err(_response) if query.project_id.is_some() && query.workspace.is_none()=>None,
+        Err(response)=>return response,
+    };
+    let project=scope.as_ref().map(|scope|scope.project_id.as_str()).or(query.project_id.as_deref()).unwrap_or("");
+    match crate::task_status::summary(&state.node,project,scope.as_ref()).await {
+        Ok(summary)=>(StatusCode::OK,Json(mcp::ok(summary))).into_response(),
+        Err(code)=>(StatusCode::CONFLICT,Json(mcp::err(code,"task status unavailable"))).into_response(),
+    }
+}
 async fn harness_task_ownership_handler(
     State(state): State<ApiState>,
     body: Bytes,
@@ -3391,8 +3417,10 @@ async fn harness_task_ownership_handler(
                 .into_response()
         }
     };
+    drop(_guard);
+    drop(scope);
     match result {
-        Ok(claim) => (StatusCode::OK, Json(mcp::ok(json!({"claim":claim})))).into_response(),
+        Ok(claim) => {crate::task_status::kick(&state.node);(StatusCode::OK, Json(mcp::ok(json!({"claim":claim})))).into_response()},
         Err(err) => (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response(),
     }
 }
@@ -3420,6 +3448,9 @@ async fn harness_state_handler(
         Err(response) if state.node.workspace_root().is_none() && query.workspace.is_none() => {
             let _ = response;
             None
+        }
+        Err(response) if query.workspace.is_none() && query.project_id.is_some() => {
+            if crate::task_status::configured(&state.node,query.project_id.as_deref().unwrap_or("")).await {None} else {return response;}
         }
         Err(response) => return response,
     };
@@ -3679,10 +3710,15 @@ async fn harness_state_handler(
         },
         None => Vec::new(),
     };
+    let task_remote_status=match project_id.as_deref(){
+        Some(project)=>crate::task_status::summary(&state.node,project,scope.as_ref()).await.unwrap_or_else(|_|json!({"enabled":true,"coordination":"unknown","peers":[],"conflicts":[]})),
+        None=>json!({"enabled":false,"coordination":"disabled","peers":[],"conflicts":[]}),
+    };
     (
         StatusCode::OK,
         Json(mcp::ok(json!({
             "task_claims": task_claims,
+            "task_remote_status": task_remote_status,
             "project_id": project_id,
             "workspace_bound": workspace_bound,
             "worktrees": worktrees,
@@ -4722,6 +4758,9 @@ async fn harness_integrate_action_handler(
 
     if let Err(err) = crate::team_scope::deny_generic_mutation(&state.node, &root, None).await {
         return (StatusCode::CONFLICT, Json(mcp::err(err.code, err.detail))).into_response();
+    }
+    if let Err(err)=crate::task_status::check_integration(&state.node,&scope).await {
+        return (StatusCode::CONFLICT,Json(mcp::err(err.code,err.detail))).into_response();
     }
     let result = git_harness_integrate_validated(
         &root,

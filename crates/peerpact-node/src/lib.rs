@@ -59,6 +59,7 @@ pub mod roster;
 pub mod route_sign;
 pub mod server;
 mod team_scope;
+mod task_status;
 pub mod tools;
 pub mod tunnel;
 pub mod version_check;
