@@ -51,6 +51,8 @@ pub mod peer;
 pub mod process_lease;
 pub mod provider_bridge;
 pub mod rate_limit;
+/// Explicit owner-sponsored discovery snapshots.
+pub mod roster;
 pub mod server;
 pub mod tools;
 pub mod tunnel;
