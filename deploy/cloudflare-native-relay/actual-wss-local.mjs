@@ -18,6 +18,7 @@ const exec=promisify(execFile);
 const hex=b=>Array.from(new Uint8Array(b),n=>n.toString(16).padStart(2,'0')).join('');
 const project='local-native-do-board';
 const relayToken=hex(crypto.getRandomValues(new Uint8Array(32)));
+  const beta=process.env.PEERPACT_TEST_CLOSED_BETA==='1';
 const dir=await mkdtemp(resolve(os.tmpdir(),'peerpact-registry-board-'));
 const target=resolve(process.env.PEERPACT_TEST_BIN_DIR??resolve(import.meta.dirname,'../../target/debug'));
 const binary=resolve(target,'peerpact-node');
@@ -37,32 +38,32 @@ try{
   const nodes=[];
   for(let i=0;i<2;i++){
     const node={dir:resolve(dir,'node'+i),mcp:await port(),peer:await port(),metrics:await port(),ingress:await port()};await mkdir(node.dir,{mode:0o700});
-    const init=await cli(node,['init','--name','node-'+i]);node.key=init.identity.signing_key;node.fp=init.device_fp;node.id=await nodeIdFor(node.key);
+    const init=await cli(node,['init','--name','node-'+i]);node.key=init.identity.signing_key;node.fp=init.device_fp;node.id=await nodeIdFor(node.key);node.credential=beta?hex(crypto.getRandomValues(new Uint8Array(32))):relayToken;
     // Explicit test-fixture project row, no real node state involved.
     await exec('python3',['-c','import sqlite3,sys,time;c=sqlite3.connect(sys.argv[1]);c.execute("INSERT OR IGNORE INTO projects(project_id,name,last_seq,created_at,updated_at) VALUES(?,?,0,?,?)",(sys.argv[2],sys.argv[2],int(time.time()*1000),int(time.time()*1000)));c.commit();c.close()',resolve(node.dir,'replica.db'),project]);
     nodes.push(node);
   }
-  const rows=nodes.map(n=>({nodeId:n.id,nodeKey:n.key,project}));
+  const rows=await Promise.all(nodes.map(async n=>({nodeId:n.id,nodeKey:n.key,project,...(beta?{credentialHash:hex(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('peerpact-native-node-bearer-v1:'+n.credential))),grantId:hex(crypto.getRandomValues(new Uint8Array(16))),expiresAtMs:Date.now()+3600000}:{})})));
   const root=import.meta.dirname;
   const counts={};let relaySubmits=0,relayDrains=0,relayAcks=0,upgrades=0,pushed=0,wsAcks=0,drainAttempts=0,httpAttempts=0,upgradeAttempts=0;
   wss=new WebSocketServer({noServer:true});
   const options={cf:false,telemetry:{enabled:false},resourcePersistencePath:resolve(dir,'registry'),workers:[{name:'local-native-relay',modulesRoot:root,
     modules:[
-      {type:'ESModule',path:resolve(root,'worker.mjs')},
+      {type:'ESModule',path:resolve(root,'worker.mjs')},{type:'ESModule',path:resolve(root,'closed-beta-policy.mjs')},
       {type:'ESModule',path:resolve(root,'generated/peerpact_relay_core.js')},
       {type:'CompiledWasm',path:resolve(root,'generated/peerpact_relay_core_bg.wasm')},
     ],
     compatibilityDate:'2026-12-01',durableObjects:{PROJECTS:{className:'ProjectRelay',useSQLite:true}},
-    bindings:{NATIVE_RELAY_TOKEN:relayToken,NATIVE_RELAY_ROSTER:JSON.stringify(rows),NATIVE_RELAY_ENABLE_WS:'1'},
+    bindings:{...(beta?{NATIVE_RELAY_CLOSED_BETA:'1'}:{NATIVE_RELAY_TOKEN:relayToken}),NATIVE_RELAY_ROSTER:JSON.stringify(rows),NATIVE_RELAY_ENABLE_WS:'1'},
     outboundService:async()=>assert.fail('native relay must never contact an upstream')
   }]};
   mf=new Miniflare(convertV4MiniflareOptions(options));
   const virtual='https://worker.example.org';
   const known=(n,path)=>virtual+'/n/'+n.id+path;
-  assert.equal((await mf.dispatchFetch(known(nodes[0],'/health'))).status,200);
-  assert.equal((await mf.dispatchFetch(virtual+'/n/'+'0'.repeat(64)+'/health')).status,404);
+  assert.equal((await mf.dispatchFetch(known(nodes[0],'/health'),{headers:{authorization:'Bearer '+nodes[0].credential}})).status,200);
+  assert.equal((await mf.dispatchFetch(virtual+'/n/'+'0'.repeat(64)+'/health')).status,beta?401:404);
   assert.equal((await mf.dispatchFetch(known(nodes[0],'/v1/relay/drain')+'?project_id='+project+'&peer='+nodes[0].fp)).status,401);
-  const rejected=await mf.dispatchFetch(known(nodes[0],'/v1/relay/register'),{method:'POST',headers:{authorization:'Bearer '+relayToken,'content-type':'application/json'},body:'{}'});
+  const rejected=await mf.dispatchFetch(known(nodes[0],'/v1/relay/register'),{method:'POST',headers:{authorization:'Bearer '+nodes[0].credential,'content-type':'application/json'},body:'{}'});
   assert.equal(rejected.status,400);
   console.log('native DO admission, bearer, malformed signed request denial PASS');
   // Test-only loopback HTTP bridge dispatches HTTPS into actual workerd.
@@ -101,7 +102,7 @@ try{
   for(const n of nodes){
     n.url=base+'/n/'+n.id;
     n.args=['--data-dir',n.dir,'--mcp-port',String(n.mcp),'--peer-port',String(n.peer),'--metrics-port',String(n.metrics),'--tunnel-ingress-port',String(n.ingress),'serve'];
-    n.child=start(binary,n.args,{PEERPACT_RELAY_URL:n.url,PEERPACT_RELAY_TOKEN:relayToken,PEERPACT_RELAY_WS_ONLY:'1',PEERPACT_RELAY_PROJECT_ID:project});
+    n.child=start(binary,n.args,{PEERPACT_RELAY_URL:n.url,PEERPACT_RELAY_TOKEN:n.credential,PEERPACT_RELAY_WS_ONLY:'1',PEERPACT_RELAY_PROJECT_ID:project});
     await health(n.metrics);
   }
   const [a,b]=nodes;
@@ -140,7 +141,7 @@ try{
   for(let i=0;i<12&&relaySubmits===before;i++)await sleep(300);
   assert.ok(relaySubmits>before,'offline message committed via native DO');
   for(const s of sockets)s.terminate();await mf.dispose();mf=new Miniflare(convertV4MiniflareOptions(options));
-  b.child=start(binary,b.args,{PEERPACT_RELAY_URL:b.url,PEERPACT_RELAY_TOKEN:relayToken,PEERPACT_RELAY_WS_ONLY:'1',PEERPACT_RELAY_PROJECT_ID:project});await health(b.metrics);
+  b.child=start(binary,b.args,{PEERPACT_RELAY_URL:b.url,PEERPACT_RELAY_TOKEN:b.credential,PEERPACT_RELAY_WS_ONLY:'1',PEERPACT_RELAY_PROJECT_ID:project});await health(b.metrics);
   let offlineRows;
   for(let i=0;i<15;i++){offlineRows=await dbRows(b,offline);if(offlineRows.length)break;await sleep(600);}
   assert.equal(offlineRows.length,1);

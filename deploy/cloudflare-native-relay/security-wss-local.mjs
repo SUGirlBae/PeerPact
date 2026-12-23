@@ -24,7 +24,7 @@ const bindings={NATIVE_RELAY_TOKEN:token,NATIVE_RELAY_ROSTER:JSON.stringify(publ
 execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1','-keyout',resolve(dir,'key.pem'),'-out',resolve(dir,'cert.pem')],{stdio:'ignore'});
 const ca=await readFile(resolve(dir,'cert.pem'),'utf8'),privateKey=await readFile(resolve(dir,'key.pem'),'utf8');
 const opts={https:true,httpsCert:ca,httpsKey:privateKey,cf:false,telemetry:{enabled:false},resourcePersistencePath:dir,workers:[{name:'native-relay-sec',modulesRoot:root,modules:[
-  {type:'ESModule',path:resolve(root,'worker.mjs')},{type:'ESModule',path:resolve(root,'generated/peerpact_relay_core.js')},{type:'CompiledWasm',path:resolve(root,'generated/peerpact_relay_core_bg.wasm')}
+  {type:'ESModule',path:resolve(root,'worker.mjs')},{type:'ESModule',path:resolve(root,'closed-beta-policy.mjs')},{type:'ESModule',path:resolve(root,'generated/peerpact_relay_core.js')},{type:'CompiledWasm',path:resolve(root,'generated/peerpact_relay_core_bg.wasm')}
 ],compatibilityDate:'2026-12-01',durableObjects:{PROJECTS:{className:'ProjectRelay',useSQLite:true}},bindings,outboundService:async()=>assert.fail('unexpected outbound')} ]};
 let mf;
 let count=0;

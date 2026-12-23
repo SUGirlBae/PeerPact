@@ -140,7 +140,17 @@ outbox ACKs. The first 6-second receipt check timed out, but read-only SQL
 showed the message had arrived exactly once; a bounded continuation on that
 same pair verified the reverse and offline marker. Temporary Worker deletion
 returned 200 and subsequent exact settings GET 404; scoped OAuth logged out
-and synthetic secret/state files were removed. No public WSS test yet.
+and synthetic secret/state files were removed. Public WSS subsequently verified on two independent Linux x86_64 lab hosts
+with the exact reviewed Rust binary and native Worker. 25-second idle both
+reports `mode=wss`, `drain_requests=0`, `failures=0`; mutual V2 pairing,
+directed Board A→B and B→A each exact once in recipient SQL, then B offline
+and restarted recovered the third exact once. Total 85.1s and both daemons
+stopped. An earlier cloud-only attempt could not connect via the native
+direct TCP WSS path; an HTTP proxy upgrade request reached the Worker and
+was correctly rejected for missing proof, but was not a successful 101.
+Both temporary Workers were deleted (200 + settings 404) and scoped OAuth
+logged out. No claim of separate wire ACK evidence or Cloudflare billing
+metrics for the independent public test.
 
 ## Free-tier sustainability and next phase
 
@@ -212,3 +222,92 @@ Official sources:
 - [DO pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)
 - [DO WebSocket hibernation](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)
 - [Cloudflare Tunnel requires domain for public application](https://developers.cloudflare.com/tunnel/get-started/)
+
+## Closed beta — operator-issued project/node capabilities (local verification)
+
+The earlier global bearer/static roster is **experimental lab mode only**.
+Do not put a shared developer bearer in any public installer. Closed beta
+is a separate explicit mode `NATIVE_RELAY_CLOSED_BETA=1` with no external
+signup endpoint, no anonymous health, no arbitrary relay forwarding and
+no automatic model/control authority. Each admitted full signing key has
+one exact project and its own unpredictable 32-byte/64-hex credential;
+the Worker roster stores only the domain-separated SHA256 digest, unique
+grant generation, expiry (1–30 days) and public identity. Distinct grant
+digests may never be reused across identities. Signed requests must match
+the exact credential-bound alias and full signing pin even when sending to
+another member. A credential alone cannot impersonate a signed peer.
+Existing scoped hosted clients already send via their own shared alias,
+using `PEERPACT_RELAY_TOKEN` in protected node-local configuration; no wire
+change or account-wide token needed.
+
+The operator must verify the peer's full key and project membership by an
+approved out-of-band workflow before issuing anything. The CLI below is
+offline, requires explicit confirmation, refuses overwrite/duplicate
+grants, performs no account calls, and never generates or exports a
+PeerPact signing private key:
+
+```sh
+node deploy/cloudflare-native-relay/issue-closed-beta.mjs issue   <new-private-grant-dir> <project-id> <full-signing-public-key> <days-1-to-30> --confirm
+node deploy/cloudflare-native-relay/issue-closed-beta.mjs assemble   <new-private-roster-dir> <approved-grant-dir>/operator-grant.json ... --confirm
+```
+
+The first command produces a mode-0600 `node-credential.txt` (only transfer
+to its exact recipient using an encrypted out-of-band envelope) and an
+`operator-grant.json` containing public metadata/digest. Never commit either
+operator roster or plaintext credentials to Git, embed in the installer,
+paste in messages, or export signing secrets. The second command creates
+`operator-bindings.json` with **all 17 roster shards**, including explicit
+empty arrays for old shards, to prevent stale entries surviving bulk secret
+updates. Operator deployment is separate and not automated here. For
+rotation issue a new grant for the same identity, replace its old roster
+entry, distribute new credential securely, assemble the entire roster
+again. For revocation omit grant from the full assembled roster, including
+all old shards. A no-members emergency shutdown should disable the Worker
+or deploy an all-empty roster; the Worker fails closed. WSS attachments
+bind the grant ID and digest, and lease end is bounded by grant expiry.
+Revalidation on push/ACK/expiry and config rollout closes old sessions;
+operator deployment adoption may not be immediate. Existing encrypted
+mailbox state is preserved rather than silently deleted on revocation;
+operator retention/purge workflow is a future reviewed feature.
+
+**Durable quota** before signed proof, after credential authentication:
+30 events/minute and 600/day per admitted node; 300/minute and divided
+share of a 15,000/day authenticated-event budget per project (15,000 for
+one project, 7,500 each if two). Max two closed-beta projects and 50 total
+admitted nodes. HTTP request/handshake and incoming socket ACK consume
+quota; outgoing pushes and runtime protocol ping/pong do not require
+application-level poll loops. SQLite per-node/project ledger reserves both
+budgets atomically, refuses over-limit requests without advancing mailbox
+state, handles UTC minute/day windows without timers, rejects clock rollback
+and cleans old ledger subjects on next day. Do not reallocate project count
+mid-day; cross-project account-level quota coordination is not implemented.
+Budget is conservative planning, not actual Cloudflare billing verification.
+Free account's shared limits and public unauthenticated traffic can still
+exhaust the platform. No open signup, account-wide token, production
+default, or unattended public exposure until operator admission/revocation
+UI, service-wide abuse controls, Free usage measurement/alerts, privacy/
+retention policy and public closed-beta verification are complete.
+Direct/P2P and self-hosted native relay behavior remain unchanged; no
+automatic third-party route fallback.
+
+Local verification commands:
+
+```sh
+node deploy/cloudflare-native-relay/test-closed-beta-issuer.mjs
+PEERPACT_TEST_TOOLS=<isolated-tool-dir> node deploy/cloudflare-native-relay/security-closed-beta-local.mjs
+PEERPACT_TEST_TOOLS=<isolated-tool-dir> node deploy/cloudflare-native-relay/quota-project-local.mjs
+PEERPACT_TEST_CLOSED_BETA=1 PEERPACT_TEST_TOOLS=<isolated-tool-dir>   PEERPACT_TEST_BIN_DIR=<absolute-cargo-target-debug-dir> node deploy/cloudflare-native-relay/actual-wss-local.mjs
+```
+
+Actual local workerd: distinct credentials on two real V2 native nodes,
+3/3 Board submit/push/socket ACK, exact mailbox IDs both directions and
+offline restart, zero HTTP drain or ACK attempts, 25-second idle no HTTP
+or reconnect attempts. Independent adversarial harness 51 requests verified
+credential mismatch, signed sender alias mismatch, expired grants, project
+isolation, grant rotation/revocation and durable node minute cap; pure
+day/minute and rollback planner validated. Aggregate project harness admitted
+300 local calls across ten distinct grants, refused an unused eleventh and
+preserved other project capacity and cap across actual restart. Operator
+issuer test assembled and cleared stale shards for 50 grants. Legacy
+HTTP/WSS security harnesses (96/14 local requests) remain green. Closed-beta
+mode itself has never been publicly deployed.

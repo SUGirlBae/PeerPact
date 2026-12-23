@@ -22,7 +22,7 @@ const dir=await mkdtemp(resolve(os.tmpdir(),'native-relay-security-'));
 const bindings={NATIVE_RELAY_TOKEN:token,NATIVE_RELAY_ROSTER:JSON.stringify(publicRows.slice(0,15))};
 for(let i=1;i<=3;i++)bindings['NATIVE_RELAY_ROSTER_'+i]=JSON.stringify(publicRows.slice(i*15,(i+1)*15));
 const opts={cf:false,telemetry:{enabled:false},resourcePersistencePath:dir,workers:[{name:'native-relay-sec',modulesRoot:root,modules:[
-  {type:'ESModule',path:resolve(root,'worker.mjs')},{type:'ESModule',path:resolve(root,'generated/peerpact_relay_core.js')},{type:'CompiledWasm',path:resolve(root,'generated/peerpact_relay_core_bg.wasm')}
+  {type:'ESModule',path:resolve(root,'worker.mjs')},{type:'ESModule',path:resolve(root,'closed-beta-policy.mjs')},{type:'ESModule',path:resolve(root,'generated/peerpact_relay_core.js')},{type:'CompiledWasm',path:resolve(root,'generated/peerpact_relay_core_bg.wasm')}
 ],compatibilityDate:'2026-12-01',durableObjects:{PROJECTS:{className:'ProjectRelay',useSQLite:true}},bindings,outboundService:async()=>assert.fail('unexpected outbound')} ]};
 let mf;
 let count=0;

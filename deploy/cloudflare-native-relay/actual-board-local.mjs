@@ -46,7 +46,7 @@ try{
   let relaySubmits=0,relayDrains=0,relayAcks=0;
   const options={cf:false,telemetry:{enabled:false},resourcePersistencePath:resolve(dir,'registry'),workers:[{name:'local-native-relay',modulesRoot:root,
     modules:[
-      {type:'ESModule',path:resolve(root,'worker.mjs')},
+      {type:'ESModule',path:resolve(root,'worker.mjs')},{type:'ESModule',path:resolve(root,'closed-beta-policy.mjs')},
       {type:'ESModule',path:resolve(root,'generated/peerpact_relay_core.js')},
       {type:'CompiledWasm',path:resolve(root,'generated/peerpact_relay_core_bg.wasm')},
     ],
