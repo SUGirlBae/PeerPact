@@ -475,7 +475,18 @@ pub(crate) async fn local_bound_declaration(
             }
         })
         .collect();
-    let routes = add_configured(original, configured);
+    let mut routes = add_configured(original, configured);
+    if let Some(policy) = crate::project_transport_policy::load_runtime(&node.store, project).await.ok()? {
+        use crate::project_transport_policy::ResolvedPath;
+        routes.retain(|r| {
+            let path = match r {
+                RouteCandidate::Direct { .. } => ResolvedPath::Direct,
+                RouteCandidate::Hosted { url } | RouteCandidate::SelfHosted { url } =>
+                    ResolvedPath::Relay { local_base: url },
+            };
+            policy.require_path(project, policy.revision(), path).is_ok()
+        });
+    }
     if routes.is_empty() {
         return None;
     }

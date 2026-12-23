@@ -1901,6 +1901,9 @@ impl Node {
         let mut queued = 0usize;
         let sessions = self.established_sessions_summary();
         for (peer_fp, project_id) in sessions {
+            if !matches!(crate::project_transport_policy::load_runtime(&self.store, &project_id).await, Ok(None)) {
+                continue;
+            }
             let Ok(voucher) = crate::mesh::MeshPeerVoucher::create_signed(
                 &self.identity,
                 crate::mesh::MeshVoucherClaims {
@@ -15440,6 +15443,29 @@ impl Node {
             }
         }
         total_sent
+    }
+
+    // A legacy SPAKE proof carries only the signature. Fence it against
+    // the actual subscription project using the local pending pairing scope,
+    // not remote JSON or a default project. Old unconfigured projects keep
+    // their wire behavior; explicit modes never use cross-project pairing.
+    pub(crate) async fn observe_relay_bytes_scoped(
+        &self, bytes: &[u8], relay_project: &str
+    ) -> Result<(), ErrorCode> {
+        if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+            if value.get("signature").is_some() && value.get("project_id").is_none() {
+                let pending = self.peer.state.lock().map_err(|_| ErrorCode::NotPaired)?
+                    .pending.as_ref().map(|p| p.project_id.clone());
+                if let Some(project) = pending {
+                    if project != relay_project &&
+                        (!matches!(crate::project_transport_policy::load_runtime(&self.store, &project).await, Ok(None))
+                        || !matches!(crate::project_transport_policy::load_runtime(&self.store, relay_project).await, Ok(None))) {
+                        return Err(ErrorCode::HashMismatch);
+                    }
+                }
+            }
+        }
+        self.observe_relay_bytes(bytes).await
     }
 
     /// Feed a relay-delivered payload that is not a sealed frame to the pairing layer.
