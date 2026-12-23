@@ -53,7 +53,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
@@ -67,7 +67,7 @@ pub const DEFAULT_PORT: u16 = 8788;
 pub const DEFAULT_PROJECT_ID: &str = "default";
 
 /// Allowed clock skew window (`±5 minutes`) for signed relay requests.
-pub const AUTH_TS_WINDOW_MS: u64 = 300_000;
+pub const AUTH_TS_WINDOW_MS: u64 = peerpact_relay_core::AUTH_TS_WINDOW_MS;
 
 /// How many log records the relay keeps before it drops the oldest.
 ///
@@ -77,7 +77,7 @@ pub const AUTH_TS_WINDOW_MS: u64 = 300_000;
 pub const LOG_CAPACITY: usize = 4_096;
 
 /// How many frames one mailbox may hold.
-pub const MAILBOX_CAPACITY: usize = 1_024;
+pub const MAILBOX_CAPACITY: usize = peerpact_relay_core::MAILBOX_CAPACITY;
 
 /// How often an idle WebSocket is pinged, in seconds.
 pub const WS_PING_INTERVAL_S: u64 = 15;
@@ -539,7 +539,7 @@ impl Relay {
 
         self.check_storage()?;
         let last = inner.watermarks.get(&sender_key).copied().unwrap_or(0);
-        if watermark <= last {
+        if !peerpact_relay_core::watermark_advances(last, watermark) {
             inner.log(LogRecord {
                 event: "replay".to_owned(),
                 peer: Some(from.to_owned()),
@@ -578,10 +578,7 @@ impl Relay {
             return Err(RelayError::MailboxFull(to.to_owned()));
         }
 
-        let delivery_seq = mailbox
-            .next_delivery_seq
-            .checked_add(1)
-            .ok_or(RelayError::StorageFull)?;
+        let delivery_seq = peerpact_relay_core::next_delivery_sequence(mailbox.next_delivery_seq).ok_or(RelayError::StorageFull)?;
         let previous = self.before_mutation(&inner);
         let mailbox = inner
             .mailboxes
@@ -671,11 +668,8 @@ impl Relay {
         let Some(mailbox) = inner.mailboxes.get(&key) else {
             return Err(RelayError::UnknownMailbox(peer.to_owned()));
         };
-        if watermark > mailbox.next_delivery_seq {
-            return Err(RelayError::FutureAck);
-        }
         let current = inner.delivered_watermarks.get(&key).copied().unwrap_or(0);
-        let updated = current.max(watermark);
+        let updated = peerpact_relay_core::acknowledged(current, mailbox.next_delivery_seq, watermark).ok_or(RelayError::FutureAck)?;
         if updated == current {
             return Ok(current);
         }
@@ -915,8 +909,7 @@ fn now_ms() -> u64 {
 }
 
 fn fingerprint_from_pubkey(pk: &[u8; 32]) -> String {
-    let digest = blake3::hash(pk);
-    hex::encode(&digest.as_bytes()[..4])
+    peerpact_relay_core::fingerprint_from_pubkey(pk)
 }
 
 fn verify_peer_signature(
@@ -926,35 +919,8 @@ fn verify_peer_signature(
     expected_fp: &str,
     message: &str,
 ) -> Result<[u8; 32], Refusal> {
-    if ts_ms.abs_diff(now_ms()) > AUTH_TS_WINDOW_MS {
-        return Err(refusal(
-            StatusCode::FORBIDDEN,
-            "timestamp outside allowed window",
-        ));
-    }
-    let pk_vec = hex::decode(pubkey_hex.trim())
-        .map_err(|_| refusal(StatusCode::FORBIDDEN, "invalid pubkey hex"))?;
-    let pk_bytes: [u8; 32] = pk_vec
-        .try_into()
-        .map_err(|_| refusal(StatusCode::FORBIDDEN, "pubkey must be 32 bytes"))?;
-    let verifying_key = VerifyingKey::from_bytes(&pk_bytes)
-        .map_err(|_| refusal(StatusCode::FORBIDDEN, "invalid ed25519 pubkey"))?;
-    if fingerprint_from_pubkey(&pk_bytes) != expected_fp {
-        return Err(refusal(
-            StatusCode::FORBIDDEN,
-            "pubkey fingerprint does not match peer",
-        ));
-    }
-    let sig_vec = hex::decode(sig_hex.trim())
-        .map_err(|_| refusal(StatusCode::FORBIDDEN, "invalid signature hex"))?;
-    let sig_bytes: [u8; 64] = sig_vec
-        .try_into()
-        .map_err(|_| refusal(StatusCode::FORBIDDEN, "signature must be 64 bytes"))?;
-    let sig = Signature::from_bytes(&sig_bytes);
-    verifying_key
-        .verify(message.as_bytes(), &sig)
-        .map_err(|_| refusal(StatusCode::FORBIDDEN, "signature verification failed"))?;
-    Ok(pk_bytes)
+    peerpact_relay_core::verify_peer_signature(pubkey_hex, ts_ms, sig_hex, expected_fp, message, now_ms())
+        .map_err(|message| refusal(StatusCode::FORBIDDEN, message))
 }
 
 struct PeerAuthCreds<'a> {
@@ -995,10 +961,7 @@ fn verify_pinned_request(
         .trim()
         .parse::<u64>()
         .map_err(|_| refusal(StatusCode::FORBIDDEN, "invalid auth timestamp"))?;
-    let msg = match watermark {
-        Some(w) => format!("peerpact-relay-{action}-v1:{project_id}:{peer}:{ts_ms}:{w}"),
-        None => format!("peerpact-relay-{action}-v1:{project_id}:{peer}:{ts_ms}"),
-    };
+    let msg = peerpact_relay_core::action_message(action, project_id, peer, ts_ms, watermark);
     let pk_bytes = verify_peer_signature(creds.pubkey_hex, ts_ms, creds.sig_hex, peer, &msg)?;
     let Ok(inner) = relay.inner.lock() else {
         return Err(refusal(
@@ -1067,10 +1030,7 @@ async fn register_handler(
         if let Err(err) = validate_ident(&request.peer) {
             return relay_refusal(&err);
         }
-        let msg = format!(
-            "peerpact-relay-register-v1:{}:{}:{ts_ms}",
-            request.project_id, request.peer
-        );
+        let msg = peerpact_relay_core::register_message(&request.project_id, &request.peer, ts_ms);
         let pk_bytes = match verify_peer_signature(pubkey_hex, ts_ms, sig_hex, &request.peer, &msg)
         {
             Ok(pk) => pk,
@@ -1183,11 +1143,8 @@ async fn submit_handler(
         if let Err(err) = validate_ident(&request.to) {
             return relay_refusal(&err);
         }
-        let ciphertext_hash = blake3::hash(&request.ciphertext).to_hex().to_string();
-        let msg = format!(
-            "peerpact-relay-submit-v1:{}:{}:{}:{}:{ciphertext_hash}",
-            request.project_id, request.from, request.to, request.watermark
-        );
+        let ciphertext_hash = peerpact_relay_core::ciphertext_hash(&request.ciphertext);
+        let msg = peerpact_relay_core::submit_message(&request.project_id, &request.from, &request.to, request.watermark, &ciphertext_hash);
         let pk_bytes = match verify_peer_signature(pubkey_hex, ts_ms, sig_hex, &request.from, &msg)
         {
             Ok(pk) => pk,

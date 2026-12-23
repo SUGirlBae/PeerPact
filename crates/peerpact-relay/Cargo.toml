@@ -13,6 +13,7 @@ name = "peerpact-relay"
 path = "src/main.rs"
 
 [dependencies]
+peerpact-relay-core = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

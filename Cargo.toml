@@ -8,6 +8,7 @@ members = [
     "crates/peerpact-node",
     "crates/peerpact-sync",
     "crates/peerpact-relay",
+    "crates/peerpact-relay-core",
 ]
 
 [workspace.package]
@@ -30,6 +31,7 @@ peerpact-store = { path = "crates/peerpact-store" }
 peerpact-transport = { path = "crates/peerpact-transport" }
 peerpact-sync = { path = "crates/peerpact-sync" }
 peerpact-relay = { path = "crates/peerpact-relay" }
+peerpact-relay-core = { path = "crates/peerpact-relay-core" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
