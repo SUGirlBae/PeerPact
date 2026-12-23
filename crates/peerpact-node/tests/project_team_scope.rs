@@ -351,3 +351,306 @@ async fn concurrent_same_repo_claims_have_one_winner_and_no_cross_project_leak()
     assert_eq!(st, StatusCode::OK);
     assert_eq!(own["data"]["claims"], json!([]));
 }
+
+async fn remote_status(app: &Router) -> Value {
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/harness/task-status?project_id=A")
+                .header("host", "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice::<Value>(&bytes).unwrap()["data"].clone()
+}
+
+async fn relay_pump(relay: &peerpact_relay::Relay, n: &Node) {
+    n.flush_outbox().await;
+    for frame in relay.drain_in("A", &n.device_fp).unwrap() {
+        let sealed: peerpact_node::SealedFrame = serde_json::from_slice(&frame.ciphertext).unwrap();
+        let outcome = n.handle_inbound_frame(&sealed).await;
+        assert!(outcome.is_ok(), "encrypted frames must open: {outcome:?}");
+        relay.ack_in("A", &n.device_fp, frame.delivery_seq).unwrap();
+    }
+}
+async fn converge_status(
+    relay: &peerpact_relay::Relay,
+    a: &Node,
+    b: &Node,
+    app: &Router,
+    wanted: &str,
+) -> Value {
+    for _ in 0..150 {
+        relay_pump(relay, a).await;
+        relay_pump(relay, b).await;
+        let s = remote_status(app).await;
+        if s["coordination"] == wanted {
+            return s;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let s = remote_status(app).await;
+    panic!("status not {wanted}: {s}");
+}
+
+#[tokio::test]
+async fn signed_remote_claim_conflict_blocks_commit_until_release() {
+    use peerpact_node::{
+        bound_auth::{import_bound_reply, open_bound_auth, reply_bound_auth, BoundAuthOptions},
+        InProcessRelaySink,
+    };
+    let (a, _ad) = node().await;
+    let (b, _bd) = node().await;
+    let ar = repo();
+    let br = repo();
+    bind(&a, "A", ar.path()).await;
+    bind(&b, "A", br.path()).await;
+    let opts = || BoundAuthOptions {
+        project_id: "A".into(),
+        display_name: "synthetic".into(),
+        peer_endpoint: None,
+        relay_url: None,
+        ttl_secs: 600,
+    };
+    let opening = open_bound_auth(&a, opts()).await.unwrap();
+    let reply = reply_bound_auth(&b, &opening, opts(), "collaborator")
+        .await
+        .unwrap();
+    import_bound_reply(&a, &reply, "A", "collaborator")
+        .await
+        .unwrap();
+    let relay = peerpact_relay::Relay::new();
+    for n in [&a, &b] {
+        relay.register_in("A", &n.device_fp).unwrap();
+        n.set_sink(Arc::new(InProcessRelaySink::new(
+            relay.clone(),
+            n.device_fp.clone(),
+        )));
+    }
+    let aa = control_router(ApiState::new(a.clone()));
+    let ba = control_router(ApiState::new(b.clone()));
+    let wa = wt(&aa, "A", "feat/a", "worktrees/a").await;
+    let wb = wt(&ba, "A", "feat/b", "worktrees/b").await;
+    task(&a, "A", "task-a").await;
+    task(&b, "A", "task-b").await;
+    let policy = |peer: &Node, share| {
+        json!({"project_id":"A","repo_alias":"test-repository","share_task_status":share,
+        "share_branch_metadata":share,"share_file_metadata":share,"accept_branch_metadata":true,"accept_file_metadata":true,
+        "require_clear_remote_status":share,"share_with":[peer.public_identity()],"accept_from":[peer.public_identity()]})
+    };
+    let (status, r) = call(&aa, "/v1/harness/task-status/policy", policy(&b, true)).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    let (status, r) = call(&ba, "/v1/harness/task-status/policy", policy(&a, true)).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    let ac = converge_status(&relay, &a, &b, &aa, "observed_clear_not_exclusive").await;
+    assert!(ac["peers"][0]["report"]["claims"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    converge_status(&relay, &a, &b, &ba, "observed_clear_not_exclusive").await;
+    // Partition simulated by withholding relay deliveries: both sides see a fresh clear
+    // snapshot but cannot know about the other concurrent claim.
+    let (st, ca) = call(
+        &aa,
+        "/v1/harness/task-ownership",
+        json!({"project_id":"A","action":"claim","token":"11".repeat(32),
+        "session":session("private-chat-a","task-a",&wa,"src/ui")}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ca}");
+    let (st, cb) = call(
+        &ba,
+        "/v1/harness/task-ownership",
+        json!({"project_id":"A","action":"claim","token":"22".repeat(32),
+        "session":session("private-chat-b","task-b",&wb,"src/ui/button.rs")}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cb}");
+    let ca = &ca["data"]["claim"];
+    let cb = &cb["data"]["claim"];
+    let a_seq = a.ui_events.head_seq();
+    let wait_ui1 = a.ui_events.clone();
+    let wait_ui2 = a.ui_events.clone();
+    let watch = |stream: peerpact_node::events::UiEventStream| async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut seq = a_seq;
+        loop {
+            let next = stream
+                .wait_for(
+                    seq,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await
+                .unwrap();
+            seq = next.ui_event_seq;
+            if next.project_id == "A" && next.kind == "task.status.remote.committed" {
+                return next;
+            }
+        }
+    };
+    let (conflict, u1, u2) = tokio::join!(
+        converge_status(&relay, &a, &b, &aa, "conflict"),
+        watch(wait_ui1),
+        watch(wait_ui2)
+    );
+    assert_eq!(u1, u2);
+    assert_eq!(conflict["conflicts"].as_array().unwrap().len(), 1);
+    assert!(!conflict.to_string().contains("private-chat-b"));
+    assert!(!conflict.to_string().contains(&"22".repeat(32)));
+    assert!(a
+        .ui_events
+        .pending_after(a_seq, 32)
+        .iter()
+        .any(|e| e.project_id == "A" && e.kind == "task.status.remote.committed"));
+    converge_status(&relay, &a, &b, &ba, "conflict").await;
+    let path = ar.path().join("worktrees/a");
+    std::fs::create_dir_all(path.join("src/ui")).unwrap();
+    std::fs::write(path.join("src/ui/button.rs"), "synthetic\n").unwrap();
+    let before = git(&path, &["rev-parse", "HEAD"]);
+    let req = json!({"project_id":"A","task_claim_id":ca["claim_id"],"task_generation":ca["generation"],
+        "task_capability":"11".repeat(32),"expected_head_sha":before,"message":"scope test","paths":["src/ui/button.rs"]});
+    let blocked = a.call("peerpact_git_commit", &req).await;
+    assert!(!mcp::is_ok(&blocked), "{blocked}");
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("overlapping remote"),
+        "{blocked}"
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), before);
+    assert!(git(&path, &["diff", "--cached", "--name-only"]).is_empty());
+    let (st, r) = call(
+        &ba,
+        "/v1/harness/task-ownership",
+        json!({"project_id":"A","action":"release","claim_id":cb["claim_id"],
+        "generation":cb["generation"],"token":"22".repeat(32)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    converge_status(&relay, &a, &b, &aa, "observed_clear_not_exclusive").await;
+    let accepted = a.call("peerpact_git_commit", &req).await;
+    assert!(mcp::is_ok(&accepted), "{accepted}");
+    let committed_head = git(&path, &["rev-parse", "HEAD"]);
+    assert_ne!(committed_head, before);
+    // A stale snapshot must not grant task capability mutation. Simulate age
+    // without sleeping 120 seconds; never alter the genuine signed payload.
+    let (k, stored): (String, String) =
+        sqlx::query_as("SELECT k,v FROM local_device WHERE k LIKE 'task.status.remote.v1.%'")
+            .fetch_one(a.store.pool())
+            .await
+            .unwrap();
+    let mut stale: Value = serde_json::from_str(&stored).unwrap();
+    stale["received_at_ms"] = json!(peerpact_store::now_ms() - 121_000);
+    a.store.set_local(&k, &stale.to_string()).await.unwrap();
+    assert_eq!(remote_status(&aa).await["peers"][0]["status"], "stale");
+    std::fs::write(path.join("src/ui/button.rs"), "synthetic revised\n").unwrap();
+    let mut stale_req = req.clone();
+    stale_req["expected_head_sha"] = json!(committed_head);
+    let stale_blocked = a.call("peerpact_git_commit", &stale_req).await;
+    assert!(!mcp::is_ok(&stale_blocked), "{stale_blocked}");
+    assert!(
+        stale_blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("remote ownership unknown"),
+        "{stale_blocked}"
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), committed_head);
+    assert!(git(&path, &["diff", "--cached", "--name-only"]).is_empty());
+    let (st, r) = call(&ba, "/v1/harness/task-status/policy", policy(&a, false)).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let withdrawn = loop {
+        relay_pump(&relay, &a).await;
+        relay_pump(&relay, &b).await;
+        let s = remote_status(&aa).await;
+        if s["peers"][0]["status"] == "withdrawn" {
+            break s;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "withdrawal not received: {s}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(withdrawn["coordination"], "unknown");
+    // Replay a signed observation inside a NEW encrypted transport frame. This
+    // exercises the application revision fence, not just session nonce replay.
+    let sql = "SELECT v FROM local_device WHERE k LIKE ?";
+    let outgoing: String = sqlx::query_scalar(sql)
+        .bind("task.status.outgoing.v1.%")
+        .fetch_one(b.store.pool())
+        .await
+        .unwrap();
+    let signed = serde_json::from_str::<Value>(&outgoing).unwrap()["signed"].clone();
+    let before_remote: String = sqlx::query_scalar(sql)
+        .bind("task.status.remote.v1.%")
+        .fetch_one(a.store.pool())
+        .await
+        .unwrap();
+    let before_hook = a.events.head_seq();
+    let envelope = |signed: Value| peerpact_node::PeerFrame::Telemetry {
+        project_id: "A".into(),
+        kind: "graph.task.status.v1".into(),
+        severity: "info".into(),
+        detail_json: signed.to_string(),
+    };
+    assert!(b
+        .send_frame_to("A", &a.device_fp, &envelope(signed.clone()))
+        .await
+        .unwrap());
+    let mut ignored = false;
+    for frame in relay.drain_in("A", &a.device_fp).unwrap() {
+        let sealed = serde_json::from_slice(&frame.ciphertext).unwrap();
+        let outcome = a.handle_inbound_frame(&sealed).await.unwrap();
+        ignored |= outcome.summary.contains("duplicate task report") && outcome.written == 0;
+        relay.ack_in("A", &a.device_fp, frame.delivery_seq).unwrap();
+    }
+    assert!(ignored);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(sql)
+            .bind("task.status.remote.v1.%")
+            .fetch_one(a.store.pool())
+            .await
+            .unwrap(),
+        before_remote
+    );
+    // A frame encrypted by the right transport peer cannot forge its report
+    // revision or change its claimed signed identity.
+    let mut forged = signed.clone();
+    forged["observation"]["revision"] =
+        json!(signed["observation"]["revision"].as_u64().unwrap() + 1);
+    assert!(b
+        .send_frame_to("A", &a.device_fp, &envelope(forged))
+        .await
+        .unwrap());
+    let mut rejected = false;
+    for frame in relay.drain_in("A", &a.device_fp).unwrap() {
+        let sealed = serde_json::from_slice(&frame.ciphertext).unwrap();
+        rejected |= a.handle_inbound_frame(&sealed).await.is_err();
+        relay.ack_in("A", &a.device_fp, frame.delivery_seq).unwrap();
+    }
+    assert!(rejected);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(sql)
+            .bind("task.status.remote.v1.%")
+            .fetch_one(a.store.pool())
+            .await
+            .unwrap(),
+        before_remote
+    );
+    assert_eq!(a.events.head_seq(), before_hook);
+    let revoked = a
+        .call("peerpact_pair_revoke", &json!({"fingerprint":b.device_fp}))
+        .await;
+    assert!(mcp::is_ok(&revoked), "{revoked}");
+    let view = remote_status(&aa).await;
+    assert_eq!(view["peers"][0]["status"], "revoked_or_unbound");
+    assert!(view["peers"][0]["report"].is_null());
+}
