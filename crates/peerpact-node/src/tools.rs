@@ -18859,6 +18859,39 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(conflict.code, ErrorCode::LeaseHeld);
+        // Explicit project binding is now required before Git mutation policy
+        // checks. Exercise both the scope gate and the original strict lease gate.
+        let unbound = node
+            .call(
+                "peerpact_git_sync",
+                &json!({
+                    "project_id": "p", "mode": "apply", "apply_patch": true,
+                    "bundle_hash": "00"
+                }),
+            )
+            .await;
+        assert_eq!(mcp::error_code(&unbound), Some(ErrorCode::ConsentRequired));
+        assert!(unbound["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no local workspace binding"));
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .current_dir(workspace.path())
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let bound = node
+            .call(
+                "peerpact_workspace_bind",
+                &json!({
+                    "project_id": "p", "abs_root": workspace.path()
+                }),
+            )
+            .await;
+        assert!(mcp::is_ok(&bound), "{bound}");
         let apply = node
             .call(
                 "peerpact_git_sync",
