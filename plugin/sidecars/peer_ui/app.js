@@ -497,15 +497,15 @@
       refreshDeck = async () => null, refreshActivePanel = async () => {}, getProjectId = () => '',
       setLiveStatus = () => {}, WebSocketCtor, documentRef, windowRef,
       setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout, randomFn = Math.random,
-      coalesceMs = 75, longPollTimeoutSec = 240, errorBackoffMinMs = 15000, errorBackoffMaxMs = 30000,
+      coalesceMs = 75, shouldReconcile = null, longPollTimeoutSec = 240, errorBackoffMinMs = 15000, errorBackoffMaxMs = 30000,
     } = deps;
     let cursorSeq = 0; let projectionEpoch = 0; let originDeviceFp = '';
     let projectGeneration = 0; let socketGeneration = 0; let socket = null; let abortController = null;
     let stopped = false; let started = false; let hidden = false; let mode = 'idle'; let errors = 0; let timer = 0; let coalesceTimer = 0;
-    let yieldTimer = 0; let yieldResolve = null; let refreshInFlight = false; let refreshPending = false; let pendingAck = []; let pendingReset = false; let refreshPromise = null;
+    let wsOpenTimer = 0; let yieldTimer = 0; let yieldResolve = null; let refreshInFlight = false; let refreshPending = false; let pendingAck = []; let pendingReset = false; let refreshPromise = null;
     let droppedEvents = 0; const seenKeys = new Set(); const seenOrder = []; const dirtyKeys = new Set();
     const project = () => String(getProjectId() || '').trim();
-    const loopbackWs = (value) => typeof value === 'string' && /^ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/ui\/events\/ws$/i.test(value);
+    const loopbackWs = (value) => typeof value === 'string' && /^ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/ui\/events\/ws$/i.test(value) && (!windowRef?.location?.host || value.split('/')[2] === windowRef.location.host);
     const clearTimer = () => { if (timer) clearTimeoutFn(timer); timer = 0; };
     const clearYield = () => {
       if (yieldTimer) clearTimeoutFn(yieldTimer);
@@ -578,18 +578,25 @@
       seenKeys.add(key); seenOrder.push(key);
       if (seenOrder.length > 2048) seenKeys.delete(seenOrder.shift());
       pendingAck.push(Math.floor(seq));
-      if (coalesceTimer) clearTimeoutFn(coalesceTimer);
+      if (coalesceTimer) return;
       coalesceTimer = setTimeoutFn(() => { coalesceTimer = 0; void refresh(); }, coalesceMs);
     };
     const failBackoff = () => {
       errors += 1;
+      if (shouldReconcile) setLiveStatus('stale', 'Reconnecting');
       const span = Math.max(0, errorBackoffMaxMs - errorBackoffMinMs);
       const delay = errorBackoffMinMs + Math.floor(Math.max(0, Math.min(0.999999, Number(randomFn()) || 0)) * span);
-      clearTimer(); timer = setTimeoutFn(() => { timer = 0; void connect(); }, delay);
+      clearTimer(); timer = setTimeoutFn(async () => {
+        timer = 0;
+        // Reconcile only following explicit transport failure, never an idle timer loop.
+        if (shouldReconcile?.()) await refresh();
+        if (!stopped && !hidden) void connect();
+      }, delay);
     };
     const stopTransport = () => {
       if (abortController) { abortController.abort(); abortController = null; }
       const old = socket; socket = null; socketGeneration += 1;
+      if (wsOpenTimer) clearTimeoutFn(wsOpenTimer); wsOpenTimer = 0;
       try { old?.close(1000, 'pause'); } catch { /* already closed */ }
       clearTimer(); clearYield(); if (coalesceTimer) clearTimeoutFn(coalesceTimer); coalesceTimer = 0;
     };
@@ -597,16 +604,18 @@
       if (stopped || hidden || generation !== projectGeneration) return;
       mode = 'poll';
       while (!stopped && !hidden && generation === projectGeneration && mode === 'poll') {
-        abortController = new AbortController();
+        const requestAbort = new AbortController();
+        abortController = requestAbort;
         const pollStartedAt = Date.now();
         try {
           const query = new URLSearchParams({ since: String(cursorSeq), timeout: String(longPollTimeoutSec) });
           if (project()) query.set('project_id', project());
-          const reply = await apiGet(`/api/events/next?${query}`, { signal: abortController.signal });
-          abortController = null;
+          const reply = await apiGet(`/api/events/next?${query}`, { signal: requestAbort.signal });
+          if (abortController === requestAbort) abortController = null;
           if (generation !== projectGeneration || stopped || hidden) return;
           if (!reply?.ok) throw new Error('event poll failed');
           errors = 0;
+          if (shouldReconcile) setLiveStatus('ok', 'Live');
           const body = reply.body?.data ?? reply.body ?? {};
           const needsResync = body.resync_required || (body.projection_epoch != null && projectionEpoch && body.projection_epoch !== projectionEpoch)
               || (body.origin_device_fp && originDeviceFp && body.origin_device_fp !== originDeviceFp)
@@ -624,7 +633,7 @@
             });
           }
         } catch (err) {
-          abortController = null;
+          if (abortController === requestAbort) abortController = null;
           if (generation !== projectGeneration || stopped || hidden || err?.name === 'AbortError') return;
           failBackoff(); return;
         }
@@ -643,6 +652,13 @@
         mode = 'ws'; errors = 0;
         const myGeneration = ++socketGeneration;
         const ws = new WebSocketCtor(data.ws_url); socket = ws;
+        wsOpenTimer = setTimeoutFn(() => {
+          wsOpenTimer = 0;
+          if (myGeneration !== socketGeneration || socket !== ws) return;
+          socket = null; socketGeneration += 1;
+          try { ws.close(); } catch { /* unavailable */ }
+          if (!stopped && !hidden) void pollLoop(generation);
+        }, 5000);
         ws.onopen = () => {
           if (myGeneration !== socketGeneration || socket !== ws) return;
           const hello = { type: 'hello', protocol_version: 1, since_seq: cursorSeq, projection_epoch: projectionEpoch, project_id: project() };
@@ -653,6 +669,7 @@
           if (myGeneration !== socketGeneration || socket !== ws) return;
           let frame; try { frame = JSON.parse(event.data); } catch { return; }
           if (frame.type === 'snapshot-meta' || frame.type === 'synchronized') {
+            if (wsOpenTimer) clearTimeoutFn(wsOpenTimer); wsOpenTimer = 0;
             const prevFp = originDeviceFp;
             const prevEpoch = projectionEpoch;
             syncFromDeck(frame);
@@ -660,7 +677,7 @@
                 || (prevEpoch && frame.projection_epoch != null && Number(frame.projection_epoch) !== prevEpoch)) void fullResync();
             return;
           }
-          if (frame.type === 'snapshot-required') { void fullResync(); return; }
+          if (frame.type === 'snapshot-required') { if (wsOpenTimer) clearTimeoutFn(wsOpenTimer); wsOpenTimer = 0; void fullResync(); return; }
           if (frame.type === 'invalidate') {
             const ev = frame.event || {};
             if (ev.projection_epoch && projectionEpoch && ev.projection_epoch !== projectionEpoch) { void fullResync(); return; }
@@ -670,6 +687,7 @@
         };
         ws.onclose = () => {
           if (myGeneration !== socketGeneration || stopped || hidden) return;
+          if (wsOpenTimer) clearTimeoutFn(wsOpenTimer); wsOpenTimer = 0;
           socket = null; mode = 'poll'; void pollLoop(generation);
         };
         ws.onerror = () => { if (myGeneration === socketGeneration && socket === ws) { try { ws.close(); } catch { /* ignored */ } } };
@@ -678,7 +696,7 @@
     const onVisibility = () => {
       hidden = Boolean(documentRef?.hidden);
       if (hidden) stopTransport();
-      else { void refresh().finally(() => { if (!stopped && !hidden) void connect(); }); }
+      else { void refresh().finally(() => { if (!stopped && !hidden) { void connect(); } }); }
     };
     const onPageHide = () => controller.stop();
     const controller = {
@@ -689,7 +707,7 @@
         documentRef?.addEventListener?.('visibilitychange', onVisibility);
         windowRef?.addEventListener?.('pagehide', onPageHide);
         windowRef?.addEventListener?.('beforeunload', onPageHide);
-        if (!hidden) void connect();
+        if (!hidden) { void connect(); }
       },
       stop() {
         if (stopped) return;
@@ -701,7 +719,7 @@
       syncFromDeck,
       onProjectChanged() {
         projectGeneration += 1; stopTransport();
-        void refresh().finally(() => { if (!stopped && !hidden) void connect(); });
+        void refresh().finally(() => { if (!stopped && !hidden) { void connect(); } });
       },
       getState: () => ({ cursorSeq, projectionEpoch, originDeviceFp, projectGeneration, mode }),
     };
@@ -821,6 +839,11 @@
   const uiState = {
     tab: 'tasks',
     projectFilter: '',
+    projectRevision: 0,
+    loadedProjectRevision: -1,
+    boardRenderSignature: null,
+    boardDrafts: new Map(),
+    boardComposerProject: '',
     deck: null,
     capabilities: {},
     graph: null,
@@ -829,7 +852,7 @@
     tunnelRevision: 0,
     tailscaleCheck: null,
     versionInfo: null,
-    inFlight: false,
+    deckPromise: null,
     refreshPending: false,
     toastTimer: 0,
     tagDrafts: new Map(),
@@ -1622,26 +1645,62 @@
     }
   }
 
+  function syncBoardComposer(projectId) {
+    const next = String(projectId || '').trim();
+    if (next === uiState.boardComposerProject) return;
+    const fields = ['board-text', 'board-channel', 'board-to'];
+    const previous = uiState.boardComposerProject;
+    if (previous) uiState.boardDrafts.set(previous, fields.map(id => $(id).value));
+    // Drafts are tied to their original project; switching never silently
+    // redirects a partially typed message or recipient to another project.
+    const saved = uiState.boardDrafts.get(next) || (previous ? ['', '', ''] : fields.map(id => $(id).value));
+    fields.forEach((id, index) => { $(id).value = saved[index]; });
+    $('board-project').value = next;
+    uiState.boardComposerProject = next;
+  }
+
   function renderBoardAndAudit(deck) {
     const boardContainer = $('board-list');
     const auditContainer = $('audit-list');
-    const messages = Array.isArray(deck?.board_messages) ? deck.board_messages : [];
+    const raw = Array.isArray(deck?.board_messages) ? deck.board_messages : [];
+    const seen = new Set();
+    const messages = raw.filter(msg => {
+      if (uiState.projectFilter.trim() && msg?.project_id && msg.project_id !== uiState.projectFilter.trim()) return false;
+      const id = msg?.msg_id;
+      if (!id) return Boolean(msg);
+      const key = JSON.stringify([msg.project_id, id]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    const signature = JSON.stringify(messages);
+    const boardChanged = uiState.boardRenderSignature !== signature;
+    uiState.boardRenderSignature = signature;
     const auditTail = Array.isArray(deck?.audit_tail) ? deck.audit_tail : [];
     $('count-board').textContent = String(messages.length);
 
-    if (messages.length === 0) {
+    if (!boardChanged) { /* Keep existing nodes, focus and scroll on unchanged snapshots. */ }
+    else if (messages.length === 0) {
       renderEmpty(boardContainer, 'No board messages yet.');
     } else {
+      const scroller = boardContainer.closest?.('.main');
+      const scrollTop = scroller?.scrollTop;
+      const anchor = Array.from(boardContainer.children || []).find(card => card.id && card.getBoundingClientRect?.().bottom > (scroller?.getBoundingClientRect?.().top ?? 0));
+      const anchorTop = anchor?.getBoundingClientRect?.().top;
       const frag = document.createDocumentFragment();
+      const usedIds = new Set();
       for (const msg of messages) {
         const card = el('article', 'card');
         const head = el('div', 'card-head');
         head.appendChild(el('div', 'card-title', msg.author_name || msg.author_fp || 'peer'));
-        const tag = msg.channel_id || msg.channel || 'general';
+        const channel = msg.channel_id || msg.channel || 'general';
+        const tag = msg.project_id && !String(channel).startsWith(msg.project_id + ':') ? msg.project_id + ':' + channel : channel;
         head.appendChild(el('span', 'badge mono', msg.seq ? `#${msg.seq} · ${tag}` : tag));
         const seq = Number(msg.seq);
         if (Number.isInteger(seq) && seq > 0) {
-          card.id = `board-msg-${seq}`;
+          const baseId = `board-msg-${seq}`;
+          card.id = usedIds.has(baseId) ? `${baseId}-${usedIds.size}` : baseId;
+          usedIds.add(card.id);
           card.setAttribute('tabindex', '-1');
         }
         card.appendChild(head);
@@ -1649,6 +1708,11 @@
         frag.appendChild(card);
       }
       boardContainer.replaceChildren(frag);
+      if (scroller && Number.isFinite(scrollTop)) {
+        const replacement = anchor?.id ? $(anchor.id) : null;
+        const newTop = replacement?.getBoundingClientRect?.().top;
+        scroller.scrollTop = scrollTop + (Number.isFinite(anchorTop) && Number.isFinite(newTop) ? newTop - anchorTop : 0);
+      }
     }
 
     if (auditTail.length === 0) {
@@ -1673,6 +1737,7 @@
   function renderDeck(deck, graphSnapshot = null) {
     const previousProject = currentProjectId();
     uiState.deck = deck;
+    syncBoardComposer(uiState.projectFilter.trim());
     applyCapabilities(deck?.capabilities);
     if (!uiState.callsign) setCallsign(deck?.local_node?.role_callsign);
     if (previousProject !== currentProjectId()) {
@@ -1759,14 +1824,27 @@
 
   let eventController = null;
 
-  async function refreshDeck() {
-    if (uiState.inFlight) { uiState.refreshPending = true; return null; }
-    uiState.inFlight = true;
+  function refreshDeck() {
+    if (uiState.deckPromise) { uiState.refreshPending = true; return uiState.deckPromise; }
+    uiState.deckPromise = (async () => {
+      let deck;
+      do {
+        uiState.refreshPending = false;
+        deck = await fetchDeckOnce();
+      } while (uiState.refreshPending);
+      return deck;
+    })().finally(() => { uiState.deckPromise = null; });
+    return uiState.deckPromise;
+  }
+
+  async function fetchDeckOnce() {
     const pid = uiState.projectFilter.trim();
+    const revision = uiState.projectRevision;
+    const isCurrent = () => revision === uiState.projectRevision && pid === uiState.projectFilter.trim();
     try {
       const query = pid ? `?project_id=${encodeURIComponent(pid)}` : '';
       const reply = await apiGet(`/api/state${query}`);
-      if (pid !== uiState.projectFilter.trim()) return null;
+      if (!isCurrent()) return null;
       if (!reply.ok) {
         if (reply.status === 401 || reply.status === 403) {
           setLiveStatus('error', `Auth ${reply.status}`);
@@ -1782,22 +1860,20 @@
       const deck = unwrapDeck(reply.body);
       if (deck) {
         const graphSnapshot = uiState.tab === 'graph' ? await fetchGraphSnapshot() : null;
-        if (pid !== uiState.projectFilter.trim()) return null;
+        if (!isCurrent()) return null;
         uiState.graph = graphSnapshot;
+        uiState.loadedProjectRevision = revision;
         renderDeck(deck, graphSnapshot);
         eventController?.syncFromDeck(deck);
         return deck;
       }
       return null;
     } catch (err) {
+      if (!isCurrent()) return null;
       setLiveStatus('stale', 'Offline');
       setErrorBanner(`Deck refresh failed: ${err?.message || err}`);
     } finally {
-      uiState.inFlight = false;
-      if (uiState.refreshPending || pid !== uiState.projectFilter.trim()) {
-        uiState.refreshPending = false;
-        void refreshDeck();
-      }
+      if (!isCurrent()) uiState.refreshPending = true;
     }
   }
 
@@ -1818,6 +1894,8 @@
       } catch (err) {
         console.error('[peer_ui] graph refresh failed:', err);
       }
+      void refreshDeck();
+    } else if (tabName === 'board') {
       void refreshDeck();
     } else if (tabName === 'updates') {
       void refreshVersionInfo(false);
@@ -3226,6 +3304,12 @@
   $('project-filter').addEventListener('change', (ev) => {
     clearSessions();
     uiState.projectFilter = String(ev.target.value || '');
+    uiState.projectRevision += 1;
+    // Clear old content immediately, even if a previous snapshot is in flight.
+    uiState.boardRenderSignature = null;
+    renderEmpty($('board-list'), tr('Loading project messages…', 'Đang tải tin nhắn dự án…'));
+    $('count-board').textContent = '0';
+    syncBoardComposer(uiState.projectFilter.trim());
     uiState.permissionDirty = false;
     $('auth-export-output').value = '';
     $('auth-export-copy-btn').disabled = true;
@@ -3591,10 +3675,15 @@
       const text = $('board-text').value.trim();
       if (!text) return;
       const payload = { text };
-      const projectId = $('board-project').value.trim();
+      const projectId = uiState.boardComposerProject;
+      if (!projectId || projectId !== currentProjectId() || uiState.loadedProjectRevision !== uiState.projectRevision) {
+        showToast(tr('Select a project in the Project filter and wait for it to load.', 'Chọn dự án trong bộ lọc Dự án và chờ tải xong.'));
+        return;
+      }
+      const originalDraft = $('board-text').value;
       const channel = $('board-channel').value.trim();
       const to = $('board-to').value.trim();
-      if (projectId) payload.project_id = projectId;
+      payload.project_id = projectId;
       if (channel) payload.channel = channel;
       if (to) payload.to = to;
       const res = await apiPost('/api/actions/board-post', payload);
@@ -3602,8 +3691,12 @@
         showToast(`Board post failed: ${formatErrorReply(res)}`);
         return;
       }
-      $('board-text').value = '';
-      showToast('Board message posted');
+      if (uiState.boardComposerProject === projectId && $('board-text').value === originalDraft) $('board-text').value = '';
+      else if (uiState.boardComposerProject !== projectId) {
+        const saved = uiState.boardDrafts.get(projectId);
+        if (saved?.[0] === originalDraft) saved[0] = '';
+      }
+      showToast(tr('Board message recorded. Delivery may be queued.', 'Đã lưu tin nhắn. Có thể đang chờ gửi.'));
       await refreshDeck();
     });
   });
@@ -3844,8 +3937,10 @@
 
   syncCloudflareModeFields();
   eventController = createEventController({
-    apiGet, apiPost, refreshDeck, refreshActivePanel, getProjectId: currentProjectId,
-    setLiveStatus, WebSocketCtor: typeof WebSocket === 'function' ? WebSocket : null,
+    apiGet, apiPost, refreshDeck, refreshActivePanel, getProjectId: () => uiState.projectFilter.trim(),
+    shouldReconcile: () => uiState.tab === 'board',
+    // Sidecar fetch reaches the daemon host; a viewer-local WebSocket does not.
+    setLiveStatus, WebSocketCtor: !window.sidecar?.fetch && typeof WebSocket === 'function' ? WebSocket : null,
     documentRef: document, windowRef: window,
   });
   void refreshDeck().finally(() => eventController.start());

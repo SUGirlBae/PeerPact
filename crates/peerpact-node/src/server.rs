@@ -1510,6 +1510,10 @@ async fn deck_handler(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // Capture the UI cursor before reading data, so a concurrent inbound
+    // commit cannot be skipped when the client subscribes from the snapshot.
+    let ui_event_seq = state.node.ui_events.head_seq();
+    let projection_epoch = state.node.ui_events.projection_epoch();
     let snapshot = crate::graph::load_deck_and_graph(
         &state.node,
         project_filter,
@@ -1519,8 +1523,6 @@ async fn deck_handler(
     .await;
     let project_id = snapshot.project_id.clone();
     let head_event_seq = state.node.events.head_seq();
-    let ui_event_seq = state.node.ui_events.head_seq();
-    let projection_epoch = state.node.ui_events.projection_epoch();
     let ui_dropped_events = state.node.ui_events.dropped_events();
     let ui_oldest_retained_seq = state.node.ui_events.oldest_retained_seq();
     let origin_device_fp = state.node.device_fp.clone();

@@ -2077,6 +2077,8 @@ test('fetch rejection and malformed success recovery restores controls without u
     assert.equal(doc.querySelector('[data-action="task-resume"]').disabled, false);
     await frontend.click('#kill-switch-btn');
     assert.equal(doc.getElementById('kill-switch-btn').disabled, false);
+    frontend.setValue('#project-filter', 'proj-1');
+    await frontend.flush();
     frontend.setValue('#board-text', 'reject me');
     await frontend.submit('#board-form');
     assert.equal(doc.querySelector('#board-form button[type="submit"]').disabled, false);
@@ -2443,4 +2445,96 @@ test('handler installed-copy update fails closed when no health verifier is avai
   const reply = await handler.handleApi('POST', '/api/actions/update-apply', { mode: 'incremental', dry_run: false });
   assert.equal(reply.status, 502);
   assert.match(JSON.stringify(reply.body), /missing_health_verifier|health/i);
+});
+
+test('embedded Board receives project events without Refresh and binds drafts/recipients to selected project', async () => {
+  const mock = await startMockNode();
+  const base = createNodeClient({ port: mock.port, token: SECRET_TOKEN });
+  let posted = [], waits = [], deckCalls = 0, lastDeckDelay = null;
+  const events = [];
+  const client = {
+    ...base,
+    fetchDeck: async project => {
+      deckCalls++;
+      const reply = await base.fetchDeck(project);
+      const data = reply.body.data;
+      data.project_id = project || 'proj-1';
+      data.event_head_seq = events.length;
+      data.projection_epoch = 1;
+      data.origin_device_fp = 'aa11bb22';
+      if (lastDeckDelay && project === lastDeckDelay.project) {
+        const delay = lastDeckDelay; lastDeckDelay = null;
+        await delay.ready;
+      }
+      return reply;
+    },
+    fetchEventsNext: async ({ since, project_id }) => {
+      waits.push({since, project_id});
+      await new Promise(resolve => setTimeout(resolve, 80));
+      const event = events.find(e => e.ui_event_seq > since && (!project_id || e.project_id === project_id)) || null;
+      return {status:200, ok:true, body:{ok:true, event, projection_epoch:1, origin_device_fp:'aa11bb22'}};
+    },
+    postBoard: async payload => { posted.push(payload); return base.postBoard(payload); },
+    createUiEventsTicket: async () => { throw new Error('embedded must not request viewer-loopback WebSocket'); },
+  };
+  const server = await startPeerUiServer(createPeerUiHandler({nodeClient:client}));
+  let frontend;
+  try {
+    frontend = await evalPeerUiFrontend(`http://127.0.0.1:${server.port}`);
+    const doc = frontend.document;
+    await frontend.click('#tabbtn-board');
+    frontend.setValue('#board-text','choose before sending');
+    await frontend.submit('#board-form');
+    assert.equal(posted.length,0);
+    assert.match(doc.getElementById('toast').textContent,/Select a project/);
+    frontend.setValue('#project-filter','proj-2');
+    await frontend.waitForUi(() => doc.getElementById('board-project').value === 'proj-2' && waits.some(w=>w.project_id==='proj-2'));
+    assert.equal(doc.getElementById('board-project').getAttribute('readonly'), '');
+    frontend.setValue('#board-text','draft-two');
+    frontend.setValue('#board-to','peer-two');
+    const before = deckCalls;
+    const remote = {msg_id:'incoming-two',seq:42,project_id:'proj-2',channel:'general',author_fp:'peer-two',text:'remote live marker <img src=x>'};
+    mock.state.boardPosts.push(remote,remote,{...remote,msg_id:'distinct-two',text:'distinct same seq'},{...remote,msg_id:'wrong-project',project_id:'proj-1',text:'must not leak'});
+    events.push({ui_event_seq:1,project_id:'proj-2',origin_device_fp:'aa11bb22',panel:'board',kind:'event.board'});
+    await frontend.waitForUi(() => doc.getElementById('board-list').textContent.includes('remote live marker'), {timeoutMs:4000});
+    assert.ok(deckCalls > before);
+    assert.equal(doc.getElementById('count-board').textContent,'2');
+    assert.equal(doc.querySelectorAll('img').length,0);
+    assert.ok(doc.getElementById('board-msg-42'));
+    assert.ok(doc.getElementById('board-msg-42-1'));
+    assert.doesNotMatch(doc.getElementById('board-list').textContent,/must not leak/);
+    assert.equal(doc.getElementById('board-text').value,'draft-two');
+    assert.equal(doc.getElementById('board-to').value,'peer-two');
+    const originalCard = doc.getElementById('board-msg-42');
+    const unchangedBefore = deckCalls;
+    events.push({ui_event_seq:2,project_id:'proj-2',origin_device_fp:'aa11bb22',panel:'board',kind:'event.board'});
+    await frontend.waitForUi(() => deckCalls > unchangedBefore);
+    await frontend.flush();
+    assert.equal(doc.getElementById('board-msg-42'),originalCard);
+    // A -> B -> A: old A snapshot is captured before switching away and back.
+    let release;
+    lastDeckDelay = {project:'proj-2',ready:new Promise(r=>{release=r})};
+    events.push({ui_event_seq:3,project_id:'proj-2',origin_device_fp:'aa11bb22',panel:'board',kind:'event.board'});
+    await frontend.waitForUi(() => lastDeckDelay === null);
+    frontend.setValue('#project-filter','proj-1');
+    frontend.setValue('#project-filter','proj-2');
+    assert.equal(doc.getElementById('board-text').value,'draft-two');
+    assert.equal(doc.getElementById('board-to').value,'peer-two');
+    assert.doesNotMatch(doc.getElementById('board-list').textContent,/remote live marker/);
+    mock.state.boardPosts.push({...remote,msg_id:'new-generation',seq:43,text:'new generation marker'});
+    release();
+    await frontend.waitForUi(() => doc.getElementById('board-list').textContent.includes('new generation marker'), {timeoutMs:4000});
+    assert.match(doc.getElementById('board-list').textContent,/remote live marker/);
+    await frontend.submit('#board-form');
+    assert.equal(posted.at(-1).project_id,'proj-2');
+    assert.equal(posted.at(-1).to,'peer-two');
+    frontend.setValue('#board-text','broadcast here');
+    frontend.setValue('#board-to','');
+    await frontend.submit('#board-form');
+    assert.equal(posted.at(-1).project_id,'proj-2');
+    assert.equal(Object.hasOwn(posted.at(-1),'to'),false);
+    assert.deepEqual(frontend.getErrors(),[]);
+  } finally {
+    frontend?.dispose(); await server.close(); await mock.close();
+  }
 });

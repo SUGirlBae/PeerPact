@@ -76,3 +76,12 @@ test('m1_controller_ticket_hello_and_epoch_origin_resync',async()=>{
  ws.onmessage({data:JSON.stringify({type:'invalidate',event:{ui_event_seq:3,projection_epoch:2,origin_device_fp:'fp2'}})});await flush();await flush();
  assert.equal(deckCalls,3);assert.equal(c.getState().originDeviceFp,'fp2');assert.ok(ws.sent.filter(f=>f.type==='resubscribe').length>=2);c.stop();
 });
+
+test('board WS handshake timeout falls back to project-scoped long poll; no idle deck timer', async()=>{
+ const flush=()=>new Promise(r=>setImmediate(r));const sandbox={globalThis:null,URLSearchParams,AbortController,setTimeout,clearTimeout,Math,JSON,Set,Map,Number,String,Boolean,Object,Array,RegExp,Date};sandbox.globalThis=sandbox;vm.runInNewContext(appCode,sandbox);
+ const timers=[];const st=(fn,ms)=>{const t={fn,ms,cleared:false};timers.push(t);return t};const ct=t=>{if(t)t.cleared=true};
+ let ws,polls=0,decks=0;
+ class Socket{constructor(){ws=this;this.readyState=0}send(){}close(){this.readyState=3;this.onclose?.()}}
+ const c=sandbox.__PEER_UI_LOGIC__.createEventController({apiPost:async()=>({ok:true,body:{data:{ws_url:'ws://127.0.0.1:8787/ui/events/ws'}}}),apiGet:async url=>{polls++;assert.match(url,/project_id=project-two/);return new Promise(()=>{})},refreshDeck:async()=>{decks++;return{event_head_seq:0}},getProjectId:()=> 'project-two',shouldReconcile:()=>true,WebSocketCtor:Socket,setTimeoutFn:st,clearTimeoutFn:ct});
+ c.start();await flush();ws.readyState=1;ws.onopen();const timeout=timers.find(t=>t.ms===5000&&!t.cleared);assert.ok(timeout);timeout.fn();await flush();assert.equal(polls,1);assert.equal(decks,0);assert.equal(c.getState().mode,'poll');c.stop();
+});
