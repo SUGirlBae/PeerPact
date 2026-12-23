@@ -40,9 +40,9 @@ pub mod events;
 pub mod git_collab;
 pub mod graph;
 pub mod handoff_capsule;
-pub mod identity;
 #[cfg(unix)]
 pub(crate) mod hosted_renewal;
+pub mod identity;
 pub mod killswitch;
 pub mod manual_auth;
 pub mod mcp;
@@ -56,6 +56,7 @@ pub mod provider_bridge;
 pub mod rate_limit;
 /// Explicit owner-sponsored discovery snapshots.
 pub mod roster;
+pub mod route_set;
 pub mod route_sign;
 pub mod server;
 pub mod tools;

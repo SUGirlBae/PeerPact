@@ -204,6 +204,9 @@ pub enum PeerFrame {
         reply_requested: bool,
         /// Sender clock, milliseconds since the Unix epoch.
         sent_at_ms: i64,
+        /// Optional signed, model-independent route capability and declaration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_set: Option<crate::route_set::SignedRouteSet>,
     },
     /// A node-only response to a reachability check.
     ProbeAck {
@@ -217,6 +220,9 @@ pub enum PeerFrame {
         detail: String,
         /// Time the peer received the probe, milliseconds since the Unix epoch.
         received_at_ms: i64,
+        /// Optional declaration returned only to an authenticated capable peer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_set: Option<crate::route_set::SignedRouteSet>,
     },
     /// Ephemeral X25519 re-key announcement between pinned peers.
     Hello {

@@ -431,6 +431,9 @@ pub struct ManagedBearer {
 }
 impl ManagedBearer {
     /// Publish the committed credential and its exact expiration.
+    ///
+    /// # Errors
+    /// Rejects invalid or expired credentials and unavailable credential state.
     pub fn replace(&self, credential: String, expires_at_ms: u64) -> Result<(), WireError> {
         if credential.len() != 64
             || !credential
@@ -626,6 +629,9 @@ impl RelayHttpWsTransport {
     /// Send only a typed lifecycle control request through the same verified
     /// HTTPS/CONNECT client and exact configured origin. No arbitrary URL,
     /// fallback, redirect, raw errors, or response payload logging.
+    ///
+    /// # Errors
+    /// Invalid lifecycle action or credential, unavailable transport, or bounded response decoding failure.
     pub async fn renewal_request(
         &self,
         action: &str,

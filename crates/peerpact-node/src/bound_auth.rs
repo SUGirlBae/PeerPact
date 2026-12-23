@@ -389,6 +389,7 @@ pub async fn import_bound_reply(
     let session = Session::establish_salted_static(node.identity(), &peer, &reply.session_salt()?)
         .map_err(|_| invalid("bound session setup failed"))?;
     node.commit_bound_fresh(&peer, &reply.responder, local_role, reply, session, true)
-        .await
-        .map(|_| ())
+        .await?;
+    crate::route_set::offer_after_bound_import(node, project_id, &peer.fingerprint.to_hex()).await;
+    Ok(())
 }

@@ -685,6 +685,10 @@ pub struct CompositeSink {
     local_tunnel_ingress_url: Option<Arc<std::sync::RwLock<Option<String>>>>,
     local_ingress: Option<Relay>,
     dynamic_relays: std::sync::Mutex<HashMap<String, Arc<RelayHttpSink>>>,
+    // Signed route selection uses project/full-pin scoped direct connections.
+    // Relays share the existing authority/project sender gate with legacy
+    // traffic, so there cannot be two independent watermark sequences.
+    scoped_directs: std::sync::Mutex<HashMap<String, Arc<DirectTcpSink>>>,
     peer_relay_cache: Arc<std::sync::Mutex<HashMap<String, String>>>,
     tunnel_routed_peers: std::sync::Mutex<std::collections::HashSet<String>>,
     cooldowns: std::sync::Mutex<HashMap<String, tokio::time::Instant>>,
@@ -720,6 +724,7 @@ impl CompositeSink {
             local_tunnel_ingress_url: None,
             local_ingress: None,
             dynamic_relays: std::sync::Mutex::new(HashMap::new()),
+            scoped_directs: std::sync::Mutex::new(HashMap::new()),
             peer_relay_cache: Arc::default(),
             tunnel_routed_peers: std::sync::Mutex::new(std::collections::HashSet::new()),
             cooldowns: std::sync::Mutex::new(HashMap::new()),
@@ -746,12 +751,178 @@ impl CompositeSink {
             local_tunnel_ingress_url: Some(node.local_tunnel_ingress_url_arc()),
             local_ingress: None,
             dynamic_relays: std::sync::Mutex::new(HashMap::new()),
+            scoped_directs: std::sync::Mutex::new(HashMap::new()),
             peer_relay_cache: node.peer_relay_cache(),
             tunnel_routed_peers: std::sync::Mutex::new(std::collections::HashSet::new()),
             cooldowns: std::sync::Mutex::new(HashMap::new()),
             path_cooldowns: std::sync::Mutex::new(HashMap::new()),
             cooldown: std::time::Duration::from_secs(30),
         }
+    }
+
+    fn scope_route_key(project: &str, pin: &[u8; 32], address: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!(
+            "{}:{}:{}",
+            hex::encode(project.as_bytes()),
+            hex::encode(pin),
+            hex::encode(Sha256::digest(address.as_bytes()))
+        )
+    }
+
+    fn exact_hosted_scope(
+        &self,
+        project: &str,
+        remote_url: &str,
+        remote_pin: &[u8; 32],
+        own_pin: &[u8; 32],
+    ) -> bool {
+        let Some(local) = self.default_relay.as_ref() else {
+            return false;
+        };
+        if std::env::var("PEERPACT_RELAY_PROJECT_ID").ok().as_deref() != Some(project)
+            || (local.bearer_token.is_none() && local.managed_bearer.is_none())
+            || local.project_scope.as_deref().is_some_and(|v| v != project)
+            || !same_hosted_relay_origin(local.base_url(), remote_url)
+        {
+            return false;
+        }
+        let Some(local_alias) = hosted_alias(local.base_url()) else {
+            return false;
+        };
+        let Some(remote_alias) = hosted_alias(remote_url) else {
+            return false;
+        };
+        local_alias.scheme() == "https"
+            && remote_alias.scheme() == "https"
+            && local_alias.path() == format!("/n/{}", crate::route_set::hosted_node_alias(own_pin))
+            && remote_alias.path()
+                == format!("/n/{}", crate::route_set::hosted_node_alias(remote_pin))
+    }
+
+    async fn submit_scoped_routes(
+        &self,
+        project: &str,
+        to: &str,
+        frame: &[u8],
+        own_pin: &[u8; 32],
+        plan: crate::route_set::ScopedDispatch,
+    ) -> Result<SubmitReceipt, ErrorCode> {
+        use crate::route_set::RouteCandidate;
+        let ready: Vec<_> = plan
+            .routes
+            .into_iter()
+            .filter(|r| match r {
+                RouteCandidate::Direct { .. } => true,
+                RouteCandidate::Hosted { url } => {
+                    self.exact_hosted_scope(project, url, &plan.peer_key, own_pin)
+                }
+                RouteCandidate::SelfHosted { url } => {
+                    // A locally approved explicit self-hosted card may use its own
+                    // relay without a bearer. Never send the hosted credential to
+                    // it, and never instantiate a bearerless sender for a hosted
+                    // service or an alias on a differently configured origin.
+                    hosted_alias(url).is_none()
+                        && !self
+                            .default_relay
+                            .as_ref()
+                            .and_then(|relay| hosted_alias(relay.base_url()))
+                            .zip(reqwest::Url::parse(url).ok())
+                            .is_some_and(|(local, remote)| local.origin() == remote.origin())
+                }
+            })
+            .collect();
+        let mut failed: Vec<(String, ErrorCode)> = Vec::new();
+        let count = ready.len();
+        let mut last = ErrorCode::NotPaired;
+        for (i, r) in ready.into_iter().enumerate() {
+            let (address, label) = match &r {
+                RouteCandidate::Direct { endpoint } => (endpoint.as_str(), "signed_direct"),
+                RouteCandidate::Hosted { url } => (url.as_str(), "signed_hosted"),
+                RouteCandidate::SelfHosted { url } => (url.as_str(), "signed_selfhost"),
+            };
+            let key = Self::scope_route_key(project, &plan.peer_key, address);
+            let later = i + 1 < count;
+            if later && self.path_in_cooldown("signed", &format!("{label}:{key}")) {
+                continue;
+            }
+            let result = match r {
+                RouteCandidate::Direct { endpoint } => {
+                    let sink = (|| -> Result<Arc<DirectTcpSink>, ErrorCode> {
+                        let mut cache = self
+                            .scoped_directs
+                            .lock()
+                            .map_err(|_| ErrorCode::NotPaired)?;
+                        if let Some(s) = cache.get(&key) {
+                            Ok(Arc::clone(s))
+                        } else {
+                            if cache.len() >= 256 {
+                                return Err(ErrorCode::RateLimited);
+                            }
+                            let sink = Arc::new(DirectTcpSink::new());
+                            sink.register_endpoint(to, &endpoint)
+                                .map_err(ErrorCode::from)?;
+                            cache.insert(key.clone(), Arc::clone(&sink));
+                            Ok(sink)
+                        }
+                    })();
+                    match sink {
+                        Ok(sink) => sink.submit_direct(to, frame, later).await,
+                        Err(code) => Err(code),
+                    }
+                }
+                RouteCandidate::Hosted { .. } => self
+                    .default_relay
+                    .as_ref()
+                    .ok_or(ErrorCode::NotPaired)?
+                    .submit_with_wire_error(project, to, frame, later)
+                    .await
+                    .map_err(|(code, _)| code),
+                RouteCandidate::SelfHosted { url } => {
+                    if self.matches_default_relay(&url) {
+                        self.default_relay
+                            .as_ref()
+                            .ok_or(ErrorCode::NotPaired)?
+                            .submit_with_wire_error(project, to, frame, later)
+                            .await
+                            .map_err(|(code, _)| code)
+                    } else {
+                        // Existing relay pool shares its sender gate with legacy
+                        // sessions for the same explicit approved URL. Its
+                        // transports are project-scoped; full-key selection has
+                        // already happened above. No remote bearer is accepted.
+                        match self.get_or_create_dynamic_relay(&url, None) {
+                            Ok(sink) => sink
+                                .submit_with_wire_error(project, to, frame, later)
+                                .await
+                                .map_err(|(code, _)| code),
+                            Err(code) => Err(code),
+                        }
+                    }
+                }
+            };
+            match result {
+                Ok(receipt) => {
+                    for (failure_key, code) in failed {
+                        self.record_path_cooldown_with_detail(
+                            "signed",
+                            &failure_key,
+                            code.as_str(),
+                            self.cooldown,
+                        );
+                    }
+                    return Ok(receipt);
+                }
+                Err(
+                    err @ (ErrorCode::Killed | ErrorCode::HashMismatch | ErrorCode::PeerRevoked),
+                ) => return Err(err),
+                Err(code) => {
+                    last = code;
+                    failed.push((format!("{label}:{key}"), code));
+                }
+            }
+        }
+        Err(last)
     }
 
     fn local_ingress_url(&self) -> Option<String> {
@@ -960,6 +1131,24 @@ impl FrameSink for CompositeSink {
         to: &str,
         frame: &[u8],
     ) -> Result<SubmitReceipt, ErrorCode> {
+        if let (Some(store), Some(secret)) = (&self.store, self.signing_key) {
+            let own_pin = ed25519_dalek::SigningKey::from_bytes(&secret)
+                .verifying_key()
+                .to_bytes();
+            if let Some(plan) = crate::route_set::scoped_dispatch_plan(
+                store,
+                project_id,
+                to,
+                &own_pin,
+                peerpact_store::now_ms(),
+            )
+            .await?
+            {
+                return self
+                    .submit_scoped_routes(project_id, to, frame, &own_pin, plan)
+                    .await;
+            }
+        }
         let key = to.trim().to_ascii_lowercase();
 
         // Resolve available relay fallbacks up front so we never suppress a sole
@@ -1512,6 +1701,11 @@ fn relay_token() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+// Expose configuration presence to route metadata only, never the bearer itself.
+pub(crate) fn hosted_route_credential_configured() -> bool {
+    relay_token().is_some() || managed_renewal_requested()
 }
 
 /// Opt-in process-local relay receive diagnostic. Never changes authentication.
@@ -2092,10 +2286,10 @@ async fn serve_project_relay_inbox(
     renewal: Option<HostedRenewal>,
 ) {
     if hosted_ws_only() {
-        if hosted_configuration(&base_url).as_deref() == Some(project_id.as_str()) {
-            if !managed_renewal_requested() || renewal.is_some() {
-                serve_hosted_ws_only(node, base_url, project_id, renewal).await;
-            }
+        if hosted_configuration(&base_url).as_deref() == Some(project_id.as_str())
+            && (!managed_renewal_requested() || renewal.is_some())
+        {
+            serve_hosted_ws_only(node, base_url, project_id, renewal).await;
         }
         return;
     }
@@ -3205,6 +3399,7 @@ mod tests {
                 probe_id: "probe-1".to_owned(),
                 reply_requested: false,
                 sent_at_ms: 0,
+                route_set: None,
             },
         )
         .await;

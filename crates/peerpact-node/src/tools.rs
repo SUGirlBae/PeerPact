@@ -4102,6 +4102,8 @@ impl Node {
                     probe_id: waiter.key.2.clone(),
                     reply_requested: true,
                     sent_at_ms,
+                    route_set: crate::route_set::local_bound_declaration(self, project_id, to)
+                        .await,
                 };
                 self.enqueue_frame_to_locked(&guard, project_id, to, &frame)
                     .await?

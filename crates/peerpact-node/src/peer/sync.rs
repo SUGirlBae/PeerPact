@@ -141,6 +141,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
             project_id,
             probe_id,
             reply_requested,
+            route_set,
             ..
         } => {
             let received_at_ms = peerpact_store::now_ms();
@@ -150,6 +151,11 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 format!("probe received from {author_fp} probe_id={probe_id}"),
             )
             .await;
+            let accepted_route = if let Some(route) = route_set {
+                crate::route_set::accept_from_bound_peer(node, project_id, author_fp, route).await
+            } else {
+                false
+            };
             if *reply_requested {
                 let ack = PeerFrame::ProbeAck {
                     project_id: project_id.clone(),
@@ -157,6 +163,11 @@ pub(crate) async fn apply_with_prev_hello_locked(
                     status: 200,
                     detail: "received".into(),
                     received_at_ms,
+                    route_set: if accepted_route {
+                        crate::route_set::local_bound_declaration(node, project_id, author_fp).await
+                    } else {
+                        None
+                    },
                 };
                 // TCP and relay handlers flush after apply. Flushing inline could
                 // re-enter the outbox flush lock during simultaneous probes.
@@ -174,8 +185,12 @@ pub(crate) async fn apply_with_prev_hello_locked(
             probe_id,
             status,
             detail,
+            route_set,
             ..
         } => {
+            if let Some(route) = route_set {
+                crate::route_set::accept_from_bound_peer(node, project_id, author_fp, route).await;
+            }
             // The requester logs a matched ack with its measured latency.
             if !node.complete_probe(project_id, author_fp, probe_id, *status, detail) {
                 let level = match status {
@@ -3150,6 +3165,7 @@ mod tests {
                 status,
                 detail: "test".into(),
                 received_at_ms: 2,
+                route_set: None,
             };
             assert_eq!(ack.project_id(), "p");
             assert_eq!(ack.kind(), peerpact_proto::FrameKind::Heartbeat);
