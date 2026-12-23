@@ -110,6 +110,9 @@ pub enum RelayError {
     /// A subscriber asked for a mailbox that is not registered.
     #[error("unknown mailbox {0}")]
     UnknownMailbox(String),
+    /// The registered recipient cannot accept more unacknowledged frames yet.
+    #[error("mailbox is full for {0}")]
+    MailboxFull(String),
 }
 
 /// One forwarded frame, as the relay sees it.
@@ -411,7 +414,9 @@ impl Relay {
     /// Returns [`RelayError::Replay`] when the watermark does not advance,
     /// [`RelayError::Empty`] for an empty payload, [`RelayError::BadIdentifier`]
     /// for invalid identifiers, and [`RelayError::UnknownMailbox`] when `(project_id, to)`
-    /// has not registered.
+    /// has not registered, or [`RelayError::MailboxFull`] when its unacknowledged
+    /// queue is at capacity. A full mailbox leaves the sender watermark and
+    /// delivery sequence unchanged so this submission can be retried.
     pub fn submit(
         &self,
         project_id: &str,
@@ -471,7 +476,15 @@ impl Relay {
             return Err(RelayError::UnknownMailbox(to.to_owned()));
         };
         if mailbox.frames.len() >= MAILBOX_CAPACITY {
-            mailbox.frames.remove(0);
+            inner.log(LogRecord {
+                event: "mailbox_full".to_owned(),
+                peer: Some(from.to_owned()),
+                project_id: Some(project_id.to_owned()),
+                watermark: Some(watermark),
+                ciphertext_len: Some(ciphertext.len()),
+                ciphertext_hash: Some(hash),
+            });
+            return Err(RelayError::MailboxFull(to.to_owned()));
         }
 
         mailbox.next_delivery_seq = mailbox.next_delivery_seq.saturating_add(1);
@@ -715,6 +728,7 @@ fn relay_refusal(err: &RelayError) -> Refusal {
         RelayError::Empty => StatusCode::BAD_REQUEST,
         RelayError::BadIdentifier(_) => StatusCode::BAD_REQUEST,
         RelayError::UnknownMailbox(_) => StatusCode::NOT_FOUND,
+        RelayError::MailboxFull(_) => StatusCode::TOO_MANY_REQUESTS,
     };
     let message = err.to_string();
     match err {
@@ -1508,16 +1522,42 @@ mod tests {
     }
 
     #[test]
-    fn a_full_mailbox_drops_the_oldest() {
+    fn a_full_mailbox_preserves_unacked_frames_and_accepts_retry_after_ack() {
         let relay = relay_with_two_peers();
-        for watermark in 1..=(MAILBOX_CAPACITY as u64 + 3) {
+        let capacity = MAILBOX_CAPACITY as u64;
+        for watermark in 1..=capacity {
             relay
                 .submit("p1", "alice", "bob", watermark, b"x")
                 .expect("accepted");
         }
-        let drained = relay.drain_in("p1", "bob").expect("drain");
-        assert_eq!(drained.len(), MAILBOX_CAPACITY);
-        assert_eq!(drained.first().map(|f| f.watermark), Some(4));
+        let before = relay.drain_in("p1", "bob").expect("drain");
+        assert_eq!(before.len(), MAILBOX_CAPACITY);
+        assert_eq!(before.first().map(|f| f.watermark), Some(1));
+        assert_eq!(before.last().map(|f| f.delivery_seq), Some(capacity));
+
+        for _ in 0..2 {
+            assert_eq!(
+                relay.submit("p1", "alice", "bob", capacity + 1, b"new"),
+                Err(RelayError::MailboxFull("bob".to_owned()))
+            );
+        }
+        assert_eq!(relay.watermark("p1", "alice"), capacity);
+        assert_eq!(relay.drain_in("p1", "bob").expect("still full"), before);
+
+        relay.ack_in("p1", "bob", 1).expect("ack");
+        let accepted = relay
+            .submit("p1", "alice", "bob", capacity + 1, b"new")
+            .expect("retry after capacity opens");
+        assert_eq!(accepted.delivery_seq, capacity + 1);
+        assert_eq!(relay.watermark("p1", "alice"), capacity + 1);
+        assert!(matches!(
+            relay.submit("p1", "alice", "bob", capacity + 1, b"new"),
+            Err(RelayError::Replay { .. })
+        ));
+        let after = relay.drain_in("p1", "bob").expect("drain");
+        assert_eq!(after.len(), MAILBOX_CAPACITY);
+        assert_eq!(&after[..MAILBOX_CAPACITY - 1], &before[1..]);
+        assert_eq!(after.last(), Some(&accepted));
     }
 
     #[test]
@@ -1566,9 +1606,12 @@ mod tests {
     fn the_log_is_bounded() {
         let relay = relay_with_two_peers();
         for watermark in 1..=(LOG_CAPACITY as u64 + 10) {
-            relay
+            let accepted = relay
                 .submit("p1", "alice", "bob", watermark, b"x")
                 .expect("accepted");
+            relay
+                .ack_in("p1", "bob", accepted.delivery_seq)
+                .expect("ack");
         }
         assert_eq!(relay.log().len(), LOG_CAPACITY);
     }

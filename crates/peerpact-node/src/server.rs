@@ -2266,6 +2266,8 @@ struct AuthImportHttpBody {
     #[serde(default)]
     content: String,
     #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
     role: Option<String>,
     #[serde(default)]
     accept_pair: Option<bool>,
@@ -2328,8 +2330,21 @@ async fn auth_import_handler(State(state): State<ApiState>, body: Bytes) -> impl
         role: req.role,
         accept_pair,
     };
-    match crate::manual_auth::import_peer_auth(&state.node, state.node.identity_ref(), opts).await {
-        Ok(outcome) => (
+    match crate::manual_auth::import_peer_auth_cards(
+        &state.node,
+        state.node.identity_ref(),
+        opts,
+        req.project_id.as_deref(),
+    )
+    .await
+    {
+        Ok(crate::manual_auth::AuthImportResult::Bulk(outcome)) => (
+            StatusCode::OK,
+            Json(mcp::ok(
+                serde_json::to_value(outcome).unwrap_or(Value::Null),
+            )),
+        ),
+        Ok(crate::manual_auth::AuthImportResult::Single(outcome)) => (
             StatusCode::OK,
             Json(mcp::ok(json!({
                 "imported": true,

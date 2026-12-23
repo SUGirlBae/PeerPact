@@ -1946,6 +1946,7 @@ mod tests {
             ("404 Not Found", false, true),
             ("530 Origin Error", false, true),
             ("502 Bad Gateway", false, false),
+            ("429 Too Many Requests", true, false),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();

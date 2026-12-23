@@ -3771,7 +3771,7 @@
       }
       const role = normalizeAuthRole($('auth-import-role')?.value);
       const accept_pair = Boolean($('auth-import-accept')?.checked);
-      const res = await apiPost('/api/actions/auth-import', { content, role, accept_pair });
+      const res = await apiPost('/api/actions/auth-import', { content, role, accept_pair, ...(content.startsWith('[') ? { project_id: currentProjectId() } : {}) });
       if (!res.ok) {
         showToast(`Connect failed: ${formatErrorReply(res)}`);
         return;
@@ -3780,7 +3780,10 @@
       const resultEl = $('auth-import-result');
       if (resultEl) {
         resultEl.className = 'confirm-box';
-        const summary = [
+        const summary = Array.isArray(data.results) ? [
+          'Imported ' + data.imported + ', skipped ' + data.skipped + ', rejected ' + data.rejected + ', failed ' + (data.failed || 0),
+          ...data.results.map(r => '#' + (r.index + 1) + ' ' + (r.fingerprint || '') + ' ' + r.status + (r.reason ? ': ' + r.reason : '')),
+        ].join('\n') : [
           `Connected peer ${data.display_name || data.peer_fp || 'unknown'} (${data.peer_fp || ''})`,
           `role: ${data.role || role}`,
           data.relay_url ? `relay: ${data.relay_url}` : '',
@@ -3789,7 +3792,7 @@
         ].filter(Boolean).join(' · ');
         resultEl.textContent = summary;
       }
-      showToast('Peer card imported and pinned');
+      showToast(Array.isArray(data.results) ? 'Imported ' + data.imported + ' cards; ' + data.rejected + ' rejected; ' + (data.failed || 0) + ' failed' : 'Peer card imported and pinned');
       await refreshDeck();
     });
   });

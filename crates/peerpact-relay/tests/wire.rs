@@ -17,7 +17,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use ed25519_dalek::{Signer, SigningKey};
-use peerpact_relay::{relay_router, Relay, RelayAuthConfig};
+use peerpact_relay::{relay_router, Relay, RelayAuthConfig, MAILBOX_CAPACITY};
 
 const MARKER: &str = "PLAINTEXT-MARKER-wire-9c1d";
 
@@ -247,6 +247,45 @@ async fn a_replay_over_http_is_a_conflict() {
     let (second, body) = post_json(&relay, "/v1/relay/submit", request).await;
     assert_eq!(second, StatusCode::CONFLICT);
     assert!(body.contains("not above the last accepted"));
+}
+
+#[tokio::test]
+async fn full_mailbox_http_refusal_preserves_ciphertext_and_allows_retry() {
+    let relay = Relay::new();
+    relay.register_in("p1", "bob").expect("bob");
+    let capacity = MAILBOX_CAPACITY as u64;
+    for watermark in 1..=capacity {
+        relay
+            .submit("p1", "alice", "bob", watermark, b"queued")
+            .expect("accepted");
+    }
+    let ciphertext = marked_ciphertext();
+    let request = serde_json::json!({
+        "project_id": "p1",
+        "from": "alice",
+        "to": "bob",
+        "watermark": capacity + 1,
+        "ciphertext": hex(&ciphertext),
+    });
+    let (status, body) = post_json(&relay, "/v1/relay/submit", request.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let refusal: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(refusal["ok"], false);
+    assert!(!body.contains(MARKER));
+    assert!(!body.contains(&hex(&ciphertext)));
+    assert_eq!(relay.watermark("p1", "alice"), capacity);
+    assert_eq!(
+        relay.drain_in("p1", "bob").expect("drain").len(),
+        MAILBOX_CAPACITY
+    );
+
+    relay.ack_in("p1", "bob", 1).expect("ack");
+    let (status, body) = post_json(&relay, "/v1/relay/submit", request.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let ack: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(ack["delivery_seq"], capacity + 1);
+    let (status, _) = post_json(&relay, "/v1/relay/submit", request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]

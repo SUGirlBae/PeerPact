@@ -1230,13 +1230,18 @@ pub const TOOLS: [ToolSpec; 51] = [
     ToolSpec {
         name: "peerpact_auth_import",
         group: ToolGroup::Auth,
-        summary: "Verify and import a manual peer auth card (.md, .txt, or .json)",
+        summary: "Verify and import one manual auth card or a bounded JSON array",
         required: &[],
         optional: &[
             ToolArgSpec {
                 name: "content",
                 json_type: "string",
                 description: "Inline manual peer auth card text",
+            },
+            ToolArgSpec {
+                name: "cards",
+                json_type: "array",
+                description: "JSON array of 1 to 64 signed auth card objects (requires project_id)",
             },
             ToolArgSpec {
                 name: "path",
@@ -1247,6 +1252,11 @@ pub const TOOLS: [ToolSpec; 51] = [
                 name: "format",
                 json_type: "string",
                 description: "Optional format override: md, txt, or json",
+            },
+            ToolArgSpec {
+                name: "project_id",
+                json_type: "string",
+                description: "Required project for a JSON array (up to 64 auth cards)",
             },
             ToolArgSpec {
                 name: "role",
@@ -1290,9 +1300,13 @@ pub fn input_schema(spec: &ToolSpec) -> Value {
             schema["items"] = match opt.name {
                 "seqs" => json!({"type": "integer"}),
                 "markers" | "residual_risks" => json!({"type": ["string", "object"]}),
-                "attachments" | "findings" | "subtasks" => json!({"type": "object"}),
+                "attachments" | "findings" | "subtasks" | "cards" => json!({"type": "object"}),
                 _ => json!({"type": "string"}),
             };
+        }
+        if spec.name == "peerpact_auth_import" && opt.name == "cards" {
+            schema["minItems"] = json!(1);
+            schema["maxItems"] = json!(64);
         }
         if spec.name == "peerpact_probe" && opt.name == "timeout_ms" {
             schema["minimum"] = json!(1);

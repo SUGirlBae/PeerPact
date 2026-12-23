@@ -437,6 +437,9 @@ enum AuthCommand {
         /// Explicit format override (`md`, `txt`, or `json`).
         #[arg(long)]
         format: Option<String>,
+        /// Required for bulk JSON arrays; all cards must belong to this project.
+        #[arg(long)]
+        project_id: Option<String>,
         /// Role to grant (`owner`, `collaborator`, or `observer`).
         #[arg(long, default_value = "observer")]
         role: String,
@@ -494,11 +497,12 @@ impl AuthCommand {
                 in_path,
                 content,
                 format,
+                project_id,
                 role,
                 accept_pair,
             } => {
                 let mut args = json!({
-                    "format": format, "role": role, "accept_pair": accept_pair,
+                    "format": format, "role": role, "accept_pair": accept_pair, "project_id": project_id,
                 });
                 match in_path {
                     Some(p) if p == Path::new("-") => {

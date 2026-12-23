@@ -6,7 +6,8 @@
 //! long-term Ed25519 key, and are verified against a strict pre-export and
 //! pre-import secret scanner.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use peerpact_crypto::session::{Session, SessionSnapshot};
@@ -21,6 +22,11 @@ use crate::tools::{
     CandidateSession, Node, PersistedCandidateSpec, PersistedPreviousSnapshot,
     PersistedProbeRollback, PromotedCandidateMeta,
 };
+
+/// Maximum number of cards in a bulk import.
+pub const MAX_BULK_AUTH_CARDS: usize = 64;
+/// Maximum bytes in a manual auth input.
+pub const MAX_AUTH_IMPORT_BYTES: usize = 128 * 1024;
 
 /// Current schema version for [`ManualPeerAuthCard`].
 pub const AUTH_SCHEMA: u32 = 1;
@@ -1073,26 +1079,318 @@ pub async fn import_peer_auth(
     identity: &Identity,
     opts: AuthImportOptions,
 ) -> Result<AuthImportOutcome, AuthError> {
-    let role = opts.role.unwrap_or_else(|| "observer".to_owned());
-    if !matches!(role.as_str(), "owner" | "collaborator" | "observer") {
-        return Err(AuthError::InvalidRole(role));
-    }
+    let (content, format) = read_import_content(&opts)?;
+    let card = ManualPeerAuthCard::parse(&content, format)?;
+    let guard = node.auth_membership_lock.lock().await;
+    import_card_locked(
+        node,
+        identity,
+        card,
+        opts.role.unwrap_or_else(|| "observer".to_owned()),
+        opts.accept_pair,
+        false,
+        guard,
+    )
+    .await
+}
 
-    let (raw_content, inferred_format) = match (opts.content, opts.path) {
-        (Some(content), _) => (content, opts.format),
-        (None, Some(path)) => {
-            let text = read_card_file(&path)?;
-            let fmt = opts.format.or_else(|| AuthFormat::from_path(&path));
-            (text, fmt)
-        }
+fn read_import_content(
+    opts: &AuthImportOptions,
+) -> Result<(String, Option<AuthFormat>), AuthError> {
+    let (content, format) = match (&opts.content, &opts.path) {
+        (Some(content), _) => (content.clone(), opts.format),
+        (None, Some(path)) => (
+            read_card_file(path)?,
+            opts.format.or_else(|| AuthFormat::from_path(path)),
+        ),
         (None, None) => {
             return Err(AuthError::MissingInput(
                 "either content or path must be provided".to_owned(),
             ))
         }
     };
+    if content.len() > MAX_AUTH_IMPORT_BYTES {
+        return Err(AuthError::InvalidFormat(
+            "auth input exceeds 128 KiB".to_owned(),
+        ));
+    }
+    Ok((content, format))
+}
 
-    let card = ManualPeerAuthCard::parse(&raw_content, inferred_format)?;
+/// Import result preserving the original single-card response.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum AuthImportResult {
+    /// A single card.
+    Single(AuthImportOutcome),
+    /// A bounded array.
+    Bulk(BulkAuthImportOutcome),
+}
+
+/// Result of processing an array of independently signed cards.
+#[derive(Debug, Serialize)]
+pub struct BulkAuthImportOutcome {
+    /// Explicitly selected project.
+    pub project_id: String,
+    /// Successfully imported cards.
+    pub imported: usize,
+    /// Duplicate or already pinned cards left unchanged.
+    pub skipped: usize,
+    /// Rejected cards (preflight failed).
+    pub rejected: usize,
+    /// Operational import failures; local state may need inspection.
+    pub failed: usize,
+    /// Results in input order.
+    pub results: Vec<BulkAuthCardResult>,
+}
+
+/// Safe result for a single array entry; no raw card material.
+#[derive(Debug, Serialize)]
+pub struct BulkAuthCardResult {
+    /// Zero-based index in the supplied array.
+    pub index: usize,
+    /// Verified fingerprint, if available.
+    pub fingerprint: Option<String>,
+    /// imported, duplicate, already_pinned, rejected, or failed.
+    pub status: &'static str,
+    /// Sanitized reason where relevant.
+    pub reason: Option<&'static str>,
+}
+
+/// Import one card or a bounded JSON array in an explicit project.
+/// Bulk imports never update existing pins; the single-card API is unchanged.
+///
+/// # Errors
+/// Rejects malformed envelopes, invalid role, missing project, oversized input,
+/// forbidden secrets, or a blocked live pairing request.
+pub async fn import_peer_auth_cards(
+    node: &Node,
+    identity: &Identity,
+    opts: AuthImportOptions,
+    project_id: Option<&str>,
+) -> Result<AuthImportResult, AuthError> {
+    let (raw, format) = read_import_content(&opts)?;
+    if !raw.trim_start().starts_with('[') {
+        let card = ManualPeerAuthCard::parse(&raw, format)?;
+        let guard = node.auth_membership_lock.lock().await;
+        return import_card_locked(
+            node,
+            identity,
+            card,
+            opts.role.unwrap_or_else(|| "observer".to_owned()),
+            opts.accept_pair,
+            false,
+            guard,
+        )
+        .await
+        .map(AuthImportResult::Single);
+    }
+    if format.is_some_and(|f| f != AuthFormat::Json) {
+        return Err(AuthError::InvalidFormat(
+            "bulk auth input must use JSON".to_owned(),
+        ));
+    }
+    let project_id = project_id
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AuthError::MissingInput("bulk import requires project_id".to_owned()))?;
+    let role = opts.role.as_deref().unwrap_or("observer");
+    if !matches!(role, "owner" | "collaborator" | "observer") {
+        return Err(AuthError::InvalidRole(role.to_owned()));
+    }
+    if opts.accept_pair && node.kill_switch.guard().is_err() {
+        return Err(AuthError::Killed);
+    }
+    scan_secrets(&raw)?;
+    // Preserve original card bytes and duplicate JSON field rejection.
+    let entries: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(&raw)
+        .map_err(|_| AuthError::InvalidFormat("invalid auth JSON array".to_owned()))?;
+    if entries.is_empty() || entries.len() > MAX_BULK_AUTH_CARDS {
+        return Err(AuthError::InvalidFormat(
+            "bulk auth requires 1 to 64 cards".to_owned(),
+        ));
+    }
+    let now = peerpact_store::now_ms();
+    let mut verified = Vec::with_capacity(entries.len());
+    let mut claims: HashMap<String, (String, String)> = HashMap::new();
+    let mut conflicts = HashSet::new();
+    for entry in &entries {
+        let result =
+            ManualPeerAuthCard::parse(entry.get(), Some(AuthFormat::Json)).and_then(|card| {
+                let public = card.verify(now)?;
+                // Verify the X25519 point before writes, including nonzero low-order points.
+                Session::establish_salted_static(identity, &public, &[0u8; 16])
+                    .map_err(|_| AuthError::InvalidFormat("invalid static key".to_owned()))?;
+                Ok((card, public))
+            });
+        let result = match result {
+            Ok((card, public))
+                if card.project_id == project_id
+                    && !public.fingerprint.ct_eq(&identity.fingerprint()) =>
+            {
+                let fp = public.fingerprint.to_hex();
+                let keys = (
+                    public.signing_key.to_ascii_lowercase(),
+                    public.static_key.to_ascii_lowercase(),
+                );
+                if claims.get(&fp).is_some_and(|previous| previous != &keys) {
+                    conflicts.insert(fp.clone());
+                }
+                claims.entry(fp).or_insert(keys);
+                Ok((card, public))
+            }
+            Ok(_) => Err("wrong_project_or_self"),
+            Err(AuthError::Expired(_)) => Err("expired"),
+            Err(_) => Err("invalid_card"),
+        };
+        verified.push(result);
+    }
+    let mut results = Vec::with_capacity(entries.len());
+    let mut seen = HashSet::new();
+    let mut imported = 0;
+    let mut skipped = 0;
+    let mut rejected = 0;
+    let mut failed = 0;
+    // All signatures/scope verified before mutation. Recheck local membership
+    // under the import/approval/revocation lock; SQL also refuses a new row
+    // if a simultaneous live pairing has claimed its fingerprint.
+    for (index, item) in verified.into_iter().enumerate() {
+        let mut result = BulkAuthCardResult {
+            index,
+            fingerprint: None,
+            status: "rejected",
+            reason: None,
+        };
+        match item {
+            Ok((card, public)) => {
+                let fp = public.fingerprint.to_hex();
+                result.fingerprint = Some(fp.clone());
+                let keys = (
+                    public.signing_key.to_ascii_lowercase(),
+                    public.static_key.to_ascii_lowercase(),
+                );
+                if conflicts.contains(&fp) {
+                    result.reason = Some("identity_conflict");
+                } else if !seen.insert(keys) {
+                    result.status = "duplicate";
+                } else {
+                    let guard = node.auth_membership_lock.lock().await;
+                    match existing_bulk_membership(node, project_id, role, &public).await {
+                        Ok(true) => result.status = "already_pinned",
+                        Ok(false) => match import_card_locked(
+                            node,
+                            identity,
+                            card,
+                            role.to_owned(),
+                            opts.accept_pair,
+                            true,
+                            guard,
+                        )
+                        .await
+                        {
+                            Ok(_) => result.status = "imported",
+                            Err(_) => {
+                                result.status = "failed";
+                                result.reason = Some("inspect_local_state_before_retry");
+                            }
+                        },
+                        Err(reason) => result.reason = Some(reason),
+                    }
+                }
+            }
+            Err(reason) => result.reason = Some(reason),
+        }
+        match result.status {
+            "imported" => imported += 1,
+            "rejected" => rejected += 1,
+            "failed" => failed += 1,
+            _ => skipped += 1,
+        }
+        results.push(result);
+    }
+    Ok(AuthImportResult::Bulk(BulkAuthImportOutcome {
+        project_id: project_id.to_owned(),
+        imported,
+        skipped,
+        rejected,
+        failed,
+        results,
+    }))
+}
+
+async fn existing_bulk_membership(
+    node: &Node,
+    project_id: &str,
+    role: &str,
+    public: &PublicIdentity,
+) -> Result<bool, &'static str> {
+    use sqlx::Row;
+    let fp = public.fingerprint.to_hex();
+    let signing = hex::decode(&public.signing_key).map_err(|_| "identity_conflict")?;
+    let rows = sqlx::query(
+        "SELECT project_id, role, pubkey, trust_state FROM peers WHERE LOWER(fingerprint) = ?",
+    )
+    .bind(&fp)
+    .fetch_all(node.store.pool())
+    .await
+    .map_err(|_| "store_error")?;
+    if rows
+        .iter()
+        .any(|r| r.get::<String, _>("trust_state") == "revoked")
+    {
+        return Err("revoked");
+    }
+    if rows.iter().any(|r| {
+        r.get::<String, _>("project_id") != project_id
+            || r.get::<String, _>("role") != role
+            || r.get::<Vec<u8>, _>("pubkey") != signing
+            || r.get::<String, _>("trust_state") != "pinned"
+    }) {
+        return Err("membership_conflict");
+    }
+    let live = node.live_peer_session_status(&fp);
+    let raw = node
+        .store
+        .get_local(&format!("session.{fp}"))
+        .await
+        .map_err(|_| "store_error")?;
+    let stored = raw
+        .as_ref()
+        .map(|s| serde_json::from_str::<StoredPeerSession>(s))
+        .transpose()
+        .map_err(|_| "session_conflict")?;
+    if live.as_ref().is_some_and(|s| s.revoked) || stored.as_ref().is_some_and(|s| s.revoked) {
+        return Err("revoked");
+    }
+    if live
+        .as_ref()
+        .is_some_and(|s| s.project_id != project_id || s.identity != *public)
+        || stored.as_ref().is_some_and(|s| {
+            s.project_id != project_id || s.identity.as_ref() != Some(public) || s.role != role
+        })
+    {
+        return Err("session_conflict");
+    }
+    if rows.is_empty() && (live.is_some() || stored.is_some()) {
+        return Err("session_conflict");
+    }
+    if !rows.is_empty() && live.is_none() && stored.is_none() {
+        return Err("unverified_existing_static_key");
+    }
+    Ok(!rows.is_empty())
+}
+
+async fn import_card_locked(
+    node: &Node,
+    identity: &Identity,
+    card: ManualPeerAuthCard,
+    role: String,
+    accept_pair: bool,
+    new_only: bool,
+    guard: tokio::sync::MutexGuard<'_, ()>,
+) -> Result<AuthImportOutcome, AuthError> {
+    if !matches!(role.as_str(), "owner" | "collaborator" | "observer") {
+        return Err(AuthError::InvalidRole(role));
+    }
     let now_ms = peerpact_store::now_ms();
     let peer_pub = card.verify(now_ms)?;
 
@@ -1103,7 +1401,7 @@ pub async fn import_peer_auth(
     }
 
     // Egress guard MUST precede any DB or session mutation when accept_pair is requested.
-    if opts.accept_pair && node.kill_switch.guard().is_err() {
+    if accept_pair && node.kill_switch.guard().is_err() {
         return Err(AuthError::Killed);
     }
 
@@ -1111,12 +1409,21 @@ pub async fn import_peer_auth(
     let pubkey_bytes = decode_hex_32(&peer_pub.signing_key, "signing_key")?;
     let peer_salt_bytes = decode_hex_16(&card.auth_epoch_salt, "auth_epoch_salt")?;
 
-    node.store
-        .upsert_project(&card.project_id, &card.project_id, None)
-        .await
-        .map_err(|err| AuthError::Store(err.to_string()))?;
+    if new_only {
+        sqlx::query("INSERT INTO projects (project_id, name, last_seq, created_at, updated_at) VALUES (?, ?, 0, ?, ?) ON CONFLICT(project_id) DO NOTHING")
+            .bind(&card.project_id).bind(&card.project_id).bind(now_ms).bind(now_ms)
+            .execute(node.store.pool()).await.map_err(|err| AuthError::Store(err.to_string()))?;
+    } else {
+        node.store
+            .upsert_project(&card.project_id, &card.project_id, None)
+            .await
+            .map_err(|err| AuthError::Store(err.to_string()))?;
+    }
 
-    sqlx::query(
+    let insert_sql = if new_only {
+        "INSERT INTO peers (project_id, fingerprint, display_name, github_username, os_arch, role, pubkey, paired_at, last_seen_at, trust_state)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pinned' WHERE NOT EXISTS (SELECT 1 FROM peers WHERE LOWER(fingerprint) = ?) ON CONFLICT DO NOTHING"
+    } else {
         "INSERT INTO peers
            (project_id, fingerprint, display_name, github_username, os_arch, role, pubkey,
             paired_at, last_seen_at, trust_state)
@@ -1128,20 +1435,31 @@ pub async fn import_peer_auth(
             role = excluded.role,
             pubkey = excluded.pubkey,
             last_seen_at = excluded.last_seen_at,
-            trust_state = 'pinned'",
-    )
-    .bind(&card.project_id)
-    .bind(&peer_fp_hex)
-    .bind(&card.display_name)
-    .bind(card.github_username.as_deref())
-    .bind(&card.os_arch)
-    .bind(&role)
-    .bind(pubkey_bytes.as_slice())
-    .bind(now_ms)
-    .bind(now_ms)
-    .execute(node.store.pool())
-    .await
-    .map_err(|err| AuthError::Store(err.to_string()))?;
+            trust_state = 'pinned'"
+    };
+    let mut insert = sqlx::query(insert_sql)
+        .bind(&card.project_id)
+        .bind(&peer_fp_hex)
+        .bind(&card.display_name)
+        .bind(card.github_username.as_deref())
+        .bind(&card.os_arch)
+        .bind(&role)
+        .bind(pubkey_bytes.as_slice())
+        .bind(now_ms)
+        .bind(now_ms);
+    if new_only {
+        insert = insert.bind(&peer_fp_hex);
+    }
+    let inserted = insert
+        .execute(node.store.pool())
+        .await
+        .map_err(|err| AuthError::Store(err.to_string()))?;
+
+    if new_only && inserted.rows_affected() == 0 {
+        return Err(AuthError::InvalidFormat(
+            "membership changed during bulk import".to_owned(),
+        ));
+    }
 
     if let Some(ref endpoint) = card.peer_endpoint {
         node.save_peer_endpoint(&peer_fp_hex, endpoint)
@@ -1429,7 +1747,8 @@ pub async fn import_peer_auth(
 
     node.clear_peer_backoff(&peer_fp_hex).await;
 
-    let pair_hello_queued = if opts.accept_pair {
+    drop(guard);
+    let pair_hello_queued = if accept_pair {
         node.initiate_hello_rekey(&card.project_id, &peer_fp_hex)
             .await
             .map_err(|err| match err {
@@ -1443,7 +1762,7 @@ pub async fn import_peer_auth(
     let detail = json!({
         "project_id": card.project_id,
         "role": role,
-        "accept_pair": opts.accept_pair,
+        "accept_pair": accept_pair,
         "has_endpoint": card.peer_endpoint.is_some(),
         "has_relay": card.relay_url.is_some(),
     })
@@ -2483,7 +2802,24 @@ fn read_card_file(path: &Path) -> Result<String, AuthError> {
     if meta.file_type().is_symlink() {
         return Err(AuthError::SymlinkRefused(path.display().to_string()));
     }
-    std::fs::read_to_string(path).map_err(|err| AuthError::Io(format!("{}: {err}", path.display())))
+    if !meta.is_file() || meta.len() > MAX_AUTH_IMPORT_BYTES as u64 {
+        return Err(AuthError::InvalidFormat(
+            "auth input must be a regular file of at most 128 KiB".to_owned(),
+        ));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_AUTH_IMPORT_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        })
+        .map_err(|err| AuthError::Io(format!("{}: {err}", path.display())))?;
+    if text.len() > MAX_AUTH_IMPORT_BYTES {
+        return Err(AuthError::InvalidFormat(
+            "auth input exceeds 128 KiB".to_owned(),
+        ));
+    }
+    Ok(text)
 }
 
 fn write_card_file(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {

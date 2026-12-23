@@ -1781,3 +1781,65 @@ async fn ui_ticket_cookie_auth_and_loopback_assets() {
     assert_eq!(api_json["ok"], true);
     assert_eq!(api_json["data"]["device_fp"], node.device_fp);
 }
+
+#[tokio::test]
+async fn bulk_auth_http_preserves_single_response_and_reports_indexed_results() {
+    let (importer, _dir) = make_node("BulkHTTP", 0).await;
+    let token = "ctrl-tok-bulk-import-test";
+    let app = control_router(ApiState::with_control_token(
+        Arc::clone(&importer),
+        Some(token.to_owned()),
+    ));
+    let signed = peerpact_node::manual_auth::ManualPeerAuthCard::create_signed(
+        &Identity::generate(),
+        "http-bulk",
+        "TestPeer",
+        None,
+        "linux/x86_64",
+        None,
+        None,
+        "00112233445566778899aabbccddeeff",
+        None,
+        None,
+    )
+    .unwrap();
+    let mut tampered = signed.clone();
+    tampered.display_name = "Changed without signature".to_owned();
+    let content = serde_json::to_string(&[signed.clone(), tampered]).unwrap();
+    let (st, body) = http_req(
+        app.clone(),
+        "POST",
+        "/v1/auth/import",
+        Some(token),
+        Some(&json!({"content":content,"project_id":"http-bulk","role":"observer"}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["imported"], 1);
+    assert_eq!(body["data"]["rejected"], 1);
+    assert_eq!(body["data"]["results"][1]["reason"], "invalid_card");
+    let single = peerpact_node::manual_auth::ManualPeerAuthCard::create_signed(
+        &Identity::generate(),
+        "http-bulk",
+        "SecondPeer",
+        None,
+        "linux/x86_64",
+        None,
+        None,
+        "112233445566778899aabbccddeeff00",
+        None,
+        None,
+    )
+    .unwrap();
+    let (st, body) = http_req(
+        app,
+        "POST",
+        "/v1/auth/import",
+        Some(token),
+        Some(&json!({"content":serde_json::to_string(&single).unwrap()}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["imported"], true);
+    assert_eq!(body["data"]["peer_fp"], single.fingerprint);
+}

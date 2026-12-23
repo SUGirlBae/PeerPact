@@ -3925,3 +3925,232 @@ async fn pre_existing_offline_and_revoked_outbox_rows_recover_with_db_wipe_and_r
         task_r2.abort();
     }
 }
+
+fn bulk_card(project: &str, label: &str, expires: Option<i64>) -> ManualPeerAuthCard {
+    ManualPeerAuthCard::create_signed(
+        &Identity::generate(),
+        project,
+        label,
+        None,
+        "linux/x86_64",
+        None,
+        None,
+        "00112233445566778899aabbccddeeff",
+        None,
+        expires,
+    )
+    .unwrap()
+}
+
+async fn bulk_call(node: &Node, cards: &[ManualPeerAuthCard], role: &str) -> serde_json::Value {
+    node.call(
+        "peerpact_auth_import",
+        &json!({
+            "cards": cards,
+            "project_id": "bulk-lab",
+            "role": role,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn bulk_auth_eight_and_fifty_cards_use_existing_mcp_entrypoint() {
+    for count in [8, 50] {
+        let (node, _, _, _dir) = make_node(None).await;
+        let cards: Vec<_> = (0..count)
+            .map(|i| bulk_card("bulk-lab", &format!("peer-{i}"), None))
+            .collect();
+        let result = bulk_call(&node, &cards, "collaborator").await;
+        assert_eq!(result["data"]["imported"], count, "{result}");
+        assert_eq!(result["data"]["rejected"], 0, "{result}");
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM peers WHERE project_id = 'bulk-lab' AND role = 'collaborator' AND trust_state = 'pinned'")
+            .fetch_one(node.store.pool()).await.unwrap();
+        assert_eq!(stored, count);
+        let repeated = bulk_call(&node, &cards, "collaborator").await;
+        assert_eq!(repeated["data"]["skipped"], count, "{repeated}");
+        assert_eq!(repeated["data"]["imported"], 0, "{repeated}");
+    }
+}
+
+#[tokio::test]
+async fn bulk_auth_prevalidates_duplicates_invalid_signatures_expired_and_cross_project() {
+    let (node, _, _, _dir) = make_node(None).await;
+    let valid = bulk_card("bulk-lab", "valid", None);
+    let mut bad = bulk_card("bulk-lab", "tampered", None);
+    bad.display_name = "modified-after-signing".to_owned();
+    let expired = bulk_card("bulk-lab", "expired", Some(peerpact_store::now_ms() - 1000));
+    let foreign = bulk_card("foreign-project", "foreign", None);
+    let result = bulk_call(
+        &node,
+        &[valid.clone(), valid, bad, expired, foreign],
+        "observer",
+    )
+    .await;
+    assert_eq!(result["data"]["imported"], 1, "{result}");
+    assert_eq!(result["data"]["skipped"], 1);
+    assert_eq!(result["data"]["rejected"], 3);
+    assert_eq!(result["data"]["results"][1]["status"], "duplicate");
+    assert_eq!(result["data"]["results"][2]["reason"], "invalid_card");
+    assert_eq!(result["data"]["results"][3]["reason"], "expired");
+    assert_eq!(
+        result["data"]["results"][4]["reason"],
+        "wrong_project_or_self"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM peers")
+        .fetch_one(node.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let foreign_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE project_id = 'foreign-project'")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(foreign_count, 0);
+}
+
+#[tokio::test]
+async fn bulk_auth_rejects_conflicts_revoked_pins_and_concurrent_role_changes() {
+    let (node, _, _, _dir) = make_node(None).await;
+    let card = bulk_card("bulk-lab", "member", None);
+    let single = node
+        .call(
+            "peerpact_auth_import",
+            &json!({
+                "content": card.render(AuthFormat::Json).unwrap(), "role":"observer"
+            }),
+        )
+        .await;
+    assert_eq!(single["data"]["fingerprint"], card.fingerprint);
+    let role_conflict = bulk_call(&node, std::slice::from_ref(&card), "owner").await;
+    assert_eq!(
+        role_conflict["data"]["results"][0]["reason"],
+        "membership_conflict"
+    );
+    let revoke = node
+        .call(
+            "peerpact_pair_revoke",
+            &json!({"fingerprint":card.fingerprint}),
+        )
+        .await;
+    assert_eq!(revoke["ok"], true, "{revoke}");
+    let revoked = bulk_call(&node, std::slice::from_ref(&card), "observer").await;
+    assert_eq!(revoked["data"]["results"][0]["reason"], "revoked");
+    let state: String = sqlx::query_scalar("SELECT trust_state FROM peers WHERE fingerprint=?")
+        .bind(&card.fingerprint)
+        .fetch_one(node.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(state, "revoked");
+
+    // Two simultaneous bulk calls cannot both create or update the same role.
+    let second = bulk_card("bulk-lab", "new", None);
+    let cards = [second.clone()];
+    let (a, b) = tokio::join!(
+        bulk_call(&node, &cards, "observer"),
+        bulk_call(&node, &cards, "collaborator")
+    );
+    assert_eq!(
+        a["data"]["imported"].as_i64().unwrap() + b["data"]["imported"].as_i64().unwrap(),
+        1
+    );
+    assert_eq!(
+        a["data"]["rejected"].as_i64().unwrap() + b["data"]["rejected"].as_i64().unwrap(),
+        1
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM peers WHERE fingerprint=?")
+        .bind(&second.fingerprint)
+        .fetch_one(node.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn bulk_auth_limits_missing_project_and_single_card_compatibility() {
+    let (node, _, _, _dir) = make_node(None).await;
+    let card = bulk_card("bulk-lab", "member", None);
+    for content in [
+        serde_json::to_string(&vec![card.clone(); 65]).unwrap(),
+        "[]".to_owned(),
+        format!("[{}]", " ".repeat(128 * 1024)),
+    ] {
+        let result = node
+            .call(
+                "peerpact_auth_import",
+                &json!({"content":content,"project_id":"bulk-lab"}),
+            )
+            .await;
+        assert_eq!(result["ok"], false, "{result}");
+    }
+    let result = node
+        .call(
+            "peerpact_auth_import",
+            &json!({"content":serde_json::to_string(std::slice::from_ref(&card)).unwrap()}),
+        )
+        .await;
+    assert_eq!(result["ok"], false);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM peers")
+        .fetch_one(node.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let result = node
+        .call(
+            "peerpact_auth_import",
+            &json!({"content":card.render(AuthFormat::Md).unwrap()}),
+        )
+        .await;
+    assert_eq!(result["data"]["fingerprint"], card.fingerprint);
+}
+
+#[tokio::test]
+async fn bulk_auth_conflicting_static_keys_and_existing_project_metadata() {
+    let (node, _, _, _dir) = make_node(None).await;
+    let original = Identity::generate();
+    let rotated = Identity::from_secret_bytes(
+        &original.signing_secret_bytes(),
+        &Identity::generate().static_secret_bytes(),
+    )
+    .unwrap();
+    let make = |id: &Identity| {
+        ManualPeerAuthCard::create_signed(
+            id,
+            "bulk-lab",
+            "member",
+            None,
+            "linux/x86_64",
+            None,
+            None,
+            "00112233445566778899aabbccddeeff",
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let first = make(&original);
+    let second = make(&rotated);
+    let both = bulk_call(&node, &[first.clone(), second.clone()], "observer").await;
+    assert_eq!(both["data"]["rejected"], 2, "{both}");
+    assert_eq!(both["data"]["results"][0]["reason"], "identity_conflict");
+    node.store
+        .upsert_project("bulk-lab", "Custom name", Some("https://example.org/repo"))
+        .await
+        .unwrap();
+    let result = bulk_call(&node, &[first], "observer").await;
+    assert_eq!(result["data"]["imported"], 1, "{result}");
+    let conflict = bulk_call(&node, &[second], "observer").await;
+    assert_eq!(conflict["data"]["results"][0]["reason"], "session_conflict");
+    let name: String = sqlx::query_scalar("SELECT name FROM projects WHERE project_id='bulk-lab'")
+        .fetch_one(node.store.pool())
+        .await
+        .unwrap();
+    let repo: String =
+        sqlx::query_scalar("SELECT repo_url FROM projects WHERE project_id='bulk-lab'")
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(name, "Custom name");
+    assert_eq!(repo, "https://example.org/repo");
+}

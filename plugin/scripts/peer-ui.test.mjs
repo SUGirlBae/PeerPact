@@ -324,6 +324,16 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
             res.end(JSON.stringify({ ok: false, error: { code: 'invalid_params', message: `unknown role '${role}'` } }));
             return;
           }
+          if (body.content?.trim().startsWith('[')) {
+            state.importedCards.push(body);
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, data: {
+              project_id: body.project_id, imported: 1, skipped: 0, rejected: 1,
+              results: [{index: 0, fingerprint: 'ee55ff66', status: 'imported'},
+                        {index: 1, status: 'rejected', reason: 'invalid_card'}],
+            } }));
+            return;
+          }
           const imported = {
             imported: true,
             peer_fp: 'ee55ff66',
@@ -1362,6 +1372,13 @@ test('r2_r4_connect_tab_tunnel_and_peerpact_auth_export_import', async () => {
     assert.equal(mock.state.importedCards.length, 1);
     assert.equal(mock.state.importedCards[0].role, 'collaborator');
     assert.match(doc.getElementById('auth-import-result').textContent, /RemotePeer/);
+
+    frontend.setValue('#auth-import-input', '[{},{}]');
+    await frontend.submit('#auth-import-form');
+    assert.equal(mock.state.importedCards.length, 2);
+    assert.ok(mock.state.importedCards[1].project_id, 'bulk import must send explicit selected project');
+    assert.match(doc.getElementById('auth-import-result').textContent, /Imported 1, skipped 0, rejected 1/);
+    assert.match(doc.getElementById('auth-import-result').textContent, /invalid_card/);
 
     // Stop tunnel
     await frontend.click('#tunnel-ts-stop-btn');

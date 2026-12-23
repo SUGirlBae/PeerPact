@@ -967,6 +967,8 @@ pub struct Node {
     git_workspace_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
     /// Serializes inbound open/apply/outcome and direct peer-session mutations.
     inbound_peer_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Serialize manual imports, SPAKE2 membership installation, and explicit membership changes.
+    pub(crate) auth_membership_lock: Arc<tokio::sync::Mutex<()>>,
     /// Peer sessions, pairing exchanges and the outbound sink.
     peer: Arc<PeerCell>,
     /// Plans produced by `peerpact_env_doctor`, keyed by `plan_sha256`.
@@ -1070,6 +1072,7 @@ impl Node {
             workspace_root: Arc::new(RwLock::new(workspace_root)),
             git_workspace_locks: Arc::new(Mutex::new(HashMap::new())),
             inbound_peer_locks: Arc::new(Mutex::new(HashMap::new())),
+            auth_membership_lock: Arc::new(tokio::sync::Mutex::new(())),
             peer: Arc::new(PeerCell::default()),
             plans: Arc::new(Mutex::new(HashMap::new())),
             last_doctor: Arc::new(Mutex::new(None)),
@@ -3134,6 +3137,7 @@ impl Node {
                 if let Err(err) = self.clear_local_key(KEY_PAIR_JOINER_RESPONSE).await {
                     tracing::warn!(error = %err, "failed to clear persisted joiner response");
                 }
+                let membership_guard = self.auth_membership_lock.lock().await;
                 let peer_fp = peer.fingerprint.to_hex();
                 let (persisted_extra_snaps, persisted_was_revoked) = self
                     .load_persisted_session_snapshots_for_reconcile(&peer_fp, &response.project_id)
@@ -3163,6 +3167,7 @@ impl Node {
                     response.github.username.as_deref(),
                 )
                 .await;
+                drop(membership_guard);
                 // Hand the proof to the host now, over whatever sink is installed. The
                 // tool result still carries it, because a caller with no sink (a test, a
                 // shell on a machine with no relay) must be able to deliver it by hand.
@@ -3233,6 +3238,7 @@ impl Node {
     }
 
     async fn pair_approve(&self, args: &Value) -> Value {
+        let _membership_guard = self.auth_membership_lock.lock().await;
         if let Err(code) = self.kill_switch.guard() {
             return mcp::err(code, "kill switch is engaged");
         }
@@ -3334,6 +3340,7 @@ impl Node {
     }
 
     async fn pair_revoke(&self, args: &Value) -> Value {
+        let _membership_guard = self.auth_membership_lock.lock().await;
         if let Err(code) = self.kill_switch.guard() {
             return mcp::err(code, "kill switch is engaged");
         }
@@ -8105,14 +8112,32 @@ impl Node {
             },
             None => None,
         };
+        let content = if let Some(cards) = args.get("cards").filter(|v| !v.is_null()) {
+            if !cards.is_array() || str_arg(args, "content").is_some() || path.is_some() {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "cards must be an array and cannot be combined with content or path",
+                );
+            }
+            Some(cards.to_string())
+        } else {
+            str_arg(args, "content").map(str::to_owned)
+        };
         let opts = AuthImportOptions {
-            content: str_arg(args, "content").map(str::to_owned),
+            content,
             path,
             format,
             role: str_arg(args, "role").map(str::to_owned),
             accept_pair,
         };
-        match manual_auth::import_peer_auth(self, &self.identity, opts).await {
+        match manual_auth::import_peer_auth_cards(
+            self,
+            &self.identity,
+            opts,
+            str_arg(args, "project_id"),
+        )
+        .await
+        {
             Ok(outcome) => mcp::ok(serde_json::to_value(outcome).unwrap_or(Value::Null)),
             Err(err) => mcp::err_with_hint(err.code(), err.to_string(), err.hint()),
         }
@@ -14784,6 +14809,7 @@ impl Node {
                 }
                 let _cleared = self.clear_local_key(KEY_PAIR_HOST_REQUEST).await;
                 let _persisted = self.persist_host_sessions().await;
+                let membership_guard = self.auth_membership_lock.lock().await;
                 let fingerprint = established.peer.fingerprint.to_hex();
                 let (persisted_extra_snaps, persisted_was_revoked) = self
                     .load_persisted_session_snapshots_for_reconcile(
@@ -14821,6 +14847,7 @@ impl Node {
                     request.github_username.as_deref(),
                 )
                 .await;
+                drop(membership_guard);
                 if self.kill_switch.guard().is_ok() {
                     let _synced = self
                         .enqueue_local_member_tags_to(&request.project_id, &fingerprint)

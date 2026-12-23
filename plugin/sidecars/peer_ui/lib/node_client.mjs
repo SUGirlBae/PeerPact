@@ -1034,6 +1034,8 @@ export function createNodeClient(options = {}) {
         });
       }
       const body = { content };
+      const projectId = nonEmptyString(params?.project_id);
+      if (projectId) body.project_id = projectId;
       if (role) body.role = role;
       if (typeof params?.accept_pair === 'boolean') body.accept_pair = params.accept_pair;
       return requestJson('POST', '/v1/auth/import', body);
