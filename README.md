@@ -180,7 +180,7 @@ drives them.
 | `peerpact-node git {status,diff,branch,commit,sync}` | Non-interactive local Git collaboration & peer patch sync. | `peerpact_git_*` |
 | `peerpact-node auth {export,import}` | Export/import single auth cards or import up to 64 signed JSON cards in one explicit project. | `peerpact_auth_*` |
 | `peerpact-node message {send,read,wait}` | Target a paired agent, read board history, or await an addressed event through the running daemon. | `peerpact_board_post`, `peerpact_board_read`, `peerpact_wait` |
-| `peerpact-node connect doctor` | Inspect route, signed probe status, relay telemetry and pending outbox. | `GET /v1/connection/report` |
+| `peerpact-node connect doctor` | Inspect route, signed probe status, relay receive policy, scoped sanitized error counts and pending outbox. | `GET /v1/connection/report` |
 
 Board delivery evidence is intentionally conservative. A successful Board post
 sets `local_persisted: true`; `remote_delivery_status: "unknown"` and
@@ -341,6 +341,8 @@ No variables, no action: if Antigravity is not running, the daemon polls and doe
 | `PEERPACT_RECLAIM_EXPIRED_LEASES` | empty | Truthy value triggers immediate `maintenance_tick` reclaim of active tasks on expired leases |
 | `PEERPACT_CONTROL_TOKEN` | empty | Override Bearer token for `127.0.0.1:8787` (otherwise auto-generated in `<data_dir>/control.token`) |
 | `PEERPACT_RELAY_TOKEN` | empty | Optional shared Bearer token enforced by `peerpact-relay` and sent by `peerpact-node` |
+| `PEERPACT_RELAY_POLL_ONLY` | unset (off) | Diagnostic opt-in: skip relay WebSocket receives and use signed HTTP register/drain/ACK with bounded polling/backoff; outbound signing and authorization unchanged |
+
 | `PEERPACT_RELAY_STATE_DIR` | unset (volatile) | Opt-in private Unix local-disk directory for standalone durable relay state |
 | `PEERPACT_PORT_TUNNEL_INGRESS` | `8789` | Loopback port for the embedded Peer-Ingress Relay (`0` = ephemeral; auto-falls back if `8789` is busy) |
 | `PEERPACT_TUNNEL_INGRESS_TOKEN` | empty | Optional shared Bearer token on the embedded Peer-Ingress Relay (decoupled from `PEERPACT_RELAY_TOKEN`) |

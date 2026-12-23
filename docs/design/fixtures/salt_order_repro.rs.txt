@@ -1,0 +1,184 @@
+//! Temporary deterministic repro only; not included in the diagnostic commit.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use peerpact_crypto::Identity;
+use peerpact_node::manual_auth::{
+    export_peer_auth, import_peer_auth, AuthExportOptions, AuthExportOutcome, AuthFormat,
+    AuthImportOptions,
+};
+use peerpact_node::{FrameSink, InProcessRelaySink, Node, Ports, SealedFrame};
+use peerpact_proto::ErrorCode;
+use peerpact_relay::Relay;
+use peerpact_store::Store;
+use serde_json::json;
+use std::sync::Arc;
+const PROJECT: &str = "salt-order-lab";
+struct TestNode {
+    node: Arc<Node>,
+    id: Identity,
+    _dir: tempfile::TempDir,
+}
+async fn make(relay: &Relay) -> TestNode {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::generate();
+    let own =
+        Identity::from_secret_bytes(&id.signing_secret_bytes(), &id.static_secret_bytes()).unwrap();
+    let node = Arc::new(
+        Node::with_identity(
+            Store::open(&dir.path().join("replica.db")).await.unwrap(),
+            Ports::default(),
+            own,
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap(),
+    );
+    relay.register_in(PROJECT, &node.device_fp).unwrap();
+    let sink: Arc<dyn FrameSink> = Arc::new(InProcessRelaySink::new(
+        relay.clone(),
+        node.device_fp.clone(),
+    ));
+    node.set_sink(sink);
+    TestNode {
+        node,
+        id,
+        _dir: dir,
+    }
+}
+async fn export(n: &TestNode) -> AuthExportOutcome {
+    export_peer_auth(
+        &n.node,
+        &n.id,
+        AuthExportOptions {
+            format: AuthFormat::Json,
+            project_id: Some(PROJECT.to_owned()),
+            ttl_secs: Some(1800),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+async fn import(n: &TestNode, card: &AuthExportOutcome) {
+    let out = import_peer_auth(
+        &n.node,
+        &n.id,
+        AuthImportOptions {
+            content: Some(card.content.clone()),
+            role: Some("collaborator".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(out.session_established);
+}
+async fn send(
+    relay: &Relay,
+    from: &TestNode,
+    to: &TestNode,
+    text: &str,
+) -> Result<String, ErrorCode> {
+    let response = from
+        .node
+        .call(
+            "peerpact_board_post",
+            &json!({"project_id":PROJECT,"to":to.node.device_fp,"text":text}),
+        )
+        .await;
+    assert_eq!(response["ok"], true, "{response}");
+    let frames = relay.drain_in(PROJECT, &to.node.device_fp).unwrap();
+    assert_eq!(frames.len(), 1, "expected one actual relay delivery");
+    let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).unwrap();
+    let result = to.node.handle_inbound_frame(&sealed).await;
+    relay
+        .ack_in(PROJECT, &to.node.device_fp, frames[0].delivery_seq)
+        .unwrap();
+    result.map(|o| o.event.expect("board persisted").body)
+}
+async fn older_bound_pair(relay: &Relay, issuer: &TestNode, peer: &TestNode) -> AuthExportOutcome {
+    let older = export(issuer).await;
+    let other = export(peer).await;
+    import(peer, &older).await;
+    import(issuer, &other).await;
+    assert_eq!(
+        send(relay, issuer, peer, "existing-peer-valid")
+            .await
+            .unwrap(),
+        "existing-peer-valid"
+    );
+    assert_eq!(
+        send(relay, peer, issuer, "existing-peer-reply")
+            .await
+            .unwrap(),
+        "existing-peer-reply"
+    );
+    older
+}
+#[tokio::test]
+async fn fresh_recipient_first_after_existing_peer_import_then_export_can_converge() {
+    let relay = Relay::new();
+    let issuer = make(&relay).await;
+    let existing = make(&relay).await;
+    let fresh = make(&relay).await;
+    older_bound_pair(&relay, &issuer, &existing).await;
+    let fresh_card = export(&fresh).await;
+    import(&issuer, &fresh_card).await;
+    let reply_card = export(&issuer).await;
+    import(&fresh, &reply_card).await;
+    assert_eq!(
+        send(&relay, &fresh, &issuer, "fresh-first").await.unwrap(),
+        "fresh-first"
+    );
+    assert_eq!(
+        send(&relay, &issuer, &fresh, "issuer-reply").await.unwrap(),
+        "issuer-reply"
+    );
+}
+#[tokio::test]
+async fn existing_peer_import_then_export_issuer_first_should_deliver_both_directions() {
+    let relay = Relay::new();
+    let issuer = make(&relay).await;
+    let existing = make(&relay).await;
+    let fresh = make(&relay).await;
+    older_bound_pair(&relay, &issuer, &existing).await;
+    let fresh_card = export(&fresh).await;
+    import(&issuer, &fresh_card).await;
+    let reply_card = export(&issuer).await;
+    import(&fresh, &reply_card).await;
+    let result = send(&relay, &issuer, &fresh, "issuer-first-should-work").await;
+    assert_eq!(
+        result,
+        Ok("issuer-first-should-work".to_owned()),
+        "valid mutually imported cards but fresh peer Board missing"
+    );
+    assert_eq!(
+        send(&relay, &fresh, &issuer, "fresh-reply").await.unwrap(),
+        "fresh-reply"
+    );
+}
+#[tokio::test]
+async fn reused_still_valid_earlier_card_after_newer_bound_export_should_deliver_both_directions() {
+    let relay = Relay::new();
+    let issuer = make(&relay).await;
+    let existing = make(&relay).await;
+    let newer = make(&relay).await;
+    let fresh = make(&relay).await;
+    let earlier = older_bound_pair(&relay, &issuer, &existing).await;
+    let later = older_bound_pair(&relay, &issuer, &newer).await;
+    assert_ne!(earlier.card.auth_epoch_salt, later.card.auth_epoch_salt);
+    let fresh_card = export(&fresh).await;
+    import(&fresh, &earlier).await;
+    import(&issuer, &fresh_card).await;
+    let result = send(&relay, &fresh, &issuer, "earlier-card-reuse-fresh-first").await;
+    assert_eq!(
+        result,
+        Ok("earlier-card-reuse-fresh-first".to_owned()),
+        "valid earlier signed card is still in TTL; both local pins established"
+    );
+    assert_eq!(
+        send(&relay, &issuer, &fresh, "earlier-card-reply")
+            .await
+            .unwrap(),
+        "earlier-card-reply"
+    );
+}

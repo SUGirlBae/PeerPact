@@ -12,7 +12,7 @@
 
 mod relay_pairing;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -376,6 +376,11 @@ struct RelayInboundEvidence {
     permanent_rejected: u64,
     transient_deferred: u64,
     resolution_unknown: u64,
+    // Closed ErrorCode vocabulary only; no relay-provided strings or payloads.
+    sealed_error_codes: BTreeMap<&'static str, u64>,
+    pairing_error_codes: BTreeMap<&'static str, u64>,
+    // Header kinds are merely claimed until cryptographic open succeeds.
+    claimed_sealed_error_codes_by_kind: BTreeMap<&'static str, BTreeMap<&'static str, u64>>,
 }
 
 /// Prune old telemetry entries, keeping at most one per `(project_id, route, peer_fp)`.
@@ -1908,6 +1913,7 @@ impl Node {
         &self,
         project_id: &str,
         evidence: DeliveryEvidence,
+        error_stage: Option<(Option<peerpact_proto::FrameKind>, ErrorCode)>,
     ) {
         if let Ok(mut entries) = self.relay_inbound_evidence.lock() {
             let pos = entries
@@ -1928,6 +1934,24 @@ impl Node {
                 _ => &mut entry.resolution_unknown,
             };
             *counter = counter.saturating_add(1);
+            if let Some((kind, code)) = error_stage {
+                let codes = if kind.is_some() {
+                    &mut entry.sealed_error_codes
+                } else {
+                    &mut entry.pairing_error_codes
+                };
+                let count = codes.entry(code.as_str()).or_default();
+                *count = count.saturating_add(1);
+                if let Some(kind) = kind {
+                    let count = entry
+                        .claimed_sealed_error_codes_by_kind
+                        .entry(kind.as_str())
+                        .or_default()
+                        .entry(code.as_str())
+                        .or_default();
+                    *count = count.saturating_add(1);
+                }
+            }
             entries.push(entry);
             if entries.len() > 256 {
                 entries.remove(0);
@@ -2189,6 +2213,7 @@ impl Node {
             "delivery_evidence_scope": "node_local_observations_not_end_to_end_receipts",
             "online_semantics": "established_session_transport_status_not_message_delivery",
             "relay_inbound_evidence_scope": "node_local_attempts_since_start_not_unique_messages",
+            "relay_receive_policy": if crate::peer::server::relay_poll_only() { "http_poll_only" } else { "ws_preferred" },
             "transport_kind": kind.map(TransportKind::as_str),
             "peers_online": peers_online,
             "outbox_pending": pending,
