@@ -115,6 +115,12 @@ enum Command {
     },
     /// Send to one agent, wait for an event or read the durable board on the running daemon.
     Message(cli_message::Message),
+    /// Apply an explicit local shared conversation action from bounded JSON stdin.
+    Conversation {
+        /// Confirm the local action; no automatic provider execution.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Peer tunnel management via the running loopback daemon.
     Tunnel {
         /// What to do.
@@ -861,6 +867,25 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             .ok_or("message requires a running peerpact-node serve")?;
             return print_control_result(&result, json_output);
         }
+        Command::Conversation { confirm } => {
+            if !confirm {
+                return Err("conversation requires explicit --confirm and JSON on stdin".into());
+            }
+            let raw = stdin_text(16 * 1024)?;
+            let args: Value =
+                serde_json::from_str(&raw).map_err(|_| "invalid conversation JSON")?;
+            let result = daemon_http(
+                ports.mcp,
+                resolve_control_token(&data_dir).as_deref(),
+                "/v1/conversations",
+                Some(&args),
+                None,
+                CONTROL_TIMEOUT,
+            )
+            .await?
+            .ok_or("conversation requires a running peerpact-node serve")?;
+            return print_control_result(&result, json_output);
+        }
         Command::Peers { project_id } => {
             Some(("peerpact_peer_list", project_args(project_id.as_deref())?))
         }
@@ -1003,9 +1028,10 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             let (tool, args) = fallback.ok_or("missing offline tool")?;
             run_tool(&node, tool, &args, json_output).await
         }
-        Command::Tunnel { .. } | Command::Connect { .. } | Command::Message(_) => {
-            Err("running daemon required".into())
-        }
+        Command::Tunnel { .. }
+        | Command::Connect { .. }
+        | Command::Message(_)
+        | Command::Conversation { .. } => Err("running daemon required".into()),
         Command::Goal { action } => match action {
             GoalCommand::Create {
                 title,

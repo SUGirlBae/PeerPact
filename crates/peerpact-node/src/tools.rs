@@ -4786,6 +4786,62 @@ impl Node {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        // Managed conversation threads are a reserved global app namespace.
+        // Never send them as project-wide broadcast or inherit across unrelated replies.
+        let parent_thread = if let Some(parent_seq) = ref_seq {
+            self.resolve_thread_id_for_ref_seq(&project_id, &channel_id, parent_seq)
+                .await
+        } else {
+            None
+        };
+        let managed = crate::conversation::reserved_thread(explicit_thread_id.as_deref())
+            || crate::conversation::reserved_thread(parent_thread.as_deref());
+        let conversation_guard = if managed {
+            // Direct-wake grants are currently project-scoped, not bound to a
+            // conversation's distinct local provider session. Do not wake the
+            // wrong pooled conversation until a conversation-scoped grant exists.
+            if wake_target.is_some() {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "conversation-specific wake authority not supported",
+                );
+            }
+            if ref_seq.is_some()
+                && (parent_thread.is_none()
+                    || explicit_thread_id
+                        .as_ref()
+                        .is_some_and(|id| parent_thread.as_ref() != Some(id)))
+            {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "conversation reply must match its parent thread",
+                );
+            }
+            let Some(conversation) = parent_thread.as_deref().or(explicit_thread_id.as_deref())
+            else {
+                return mcp::err(ErrorCode::ConsentRequired, "conversation identity missing");
+            };
+            let Some(recipient) = to.as_deref() else {
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "conversation posts require explicit participant recipient",
+                );
+            };
+            match crate::conversation::authorize_board_peer(
+                self,
+                &project_id,
+                conversation,
+                recipient,
+            )
+            .await
+            {
+                Ok(guard) => Some(guard),
+                Err(code) => return mcp::err(code, "conversation participant not authorized"),
+            }
+        } else {
+            None
+        };
+        let thread_id = parent_thread.or(explicit_thread_id);
         // Two-phase attachment validation: verify paths, secrets, hashes, and
         // the 64 KiB total inline budget before persisting any blob or message.
         struct PreparedAttachment {
@@ -5038,14 +5094,6 @@ impl Node {
         } else {
             None
         };
-        let thread_id = if let Some(parent_seq) = ref_seq {
-            self.resolve_thread_id_for_ref_seq(&project_id, &channel_id, parent_seq)
-                .await
-                .or(explicit_thread_id)
-        } else {
-            explicit_thread_id
-        };
-
         let seq = match self.store.next_seq(&project_id, &channel_id).await {
             Ok(seq) => seq,
             Err(err) => return store_error(err),
@@ -5153,7 +5201,21 @@ impl Node {
             attachments: frame_attachments,
         };
         if let Some(ref target_fp) = to {
-            if let Err(code) = self.send_frame_to(&project_id, target_fp, &frame).await {
+            if managed {
+                // Commit local Board and sealed outbox while membership is fenced,
+                // then release the guard before any network flush.
+                let queued = self.enqueue_frame_to(&project_id, target_fp, &frame).await;
+                drop(conversation_guard);
+                match queued {
+                    Ok(true) => {
+                        let _flushed = self.flush_outbox().await;
+                    }
+                    Ok(false) => {}
+                    Err(code) => {
+                        return mcp::err(code, format!("unicast delivery to {target_fp} failed"))
+                    }
+                }
+            } else if let Err(code) = self.send_frame_to(&project_id, target_fp, &frame).await {
                 return mcp::err(code, format!("unicast delivery to {target_fp} failed"));
             }
         } else if let Err(code) = self.send_frame(&project_id, &frame).await {

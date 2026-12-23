@@ -15,6 +15,9 @@ pub(crate) struct Message {
     /// Bare board channel name.
     #[arg(long, global = true, default_value = "general")]
     channel: String,
+    /// Optional shared conversation ID (conv-v1-...).
+    #[arg(long, global = true)]
+    conversation_id: Option<String>,
     #[command(subcommand)]
     action: Action,
 }
@@ -74,6 +77,16 @@ impl Message {
             return Err("invalid channel".into());
         }
         args["channel"] = json!(self.channel);
+        if let Some(id) = &self.conversation_id {
+            if !id.strip_prefix("conv-v1-").is_some_and(|h| {
+                h.len() == 32
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }) {
+                return Err("invalid conversation id".into());
+            }
+            args["thread_id"] = json!(id);
+        }
         Ok(match &self.action {
             Action::Send {
                 to,

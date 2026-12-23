@@ -549,8 +549,8 @@ test('proxy mapping preserves namespaces and rejects traversal', async (t) => {
   });
   const get = await handler.dispatch({ url: '/api/sessions/tree?project_id=a%20b&workspace=D%3A%5Cwork' });
   assert.equal(get.status, 200);
-  assert.equal(get.body.data.sessions.length, 1);
-  assert.equal(get.body.data.sessions[0].session_id, 'local-1');
+  assert.equal(get.body.data.proxied, true);
+  assert.equal(get.body.data.sessions, undefined);
   const post = await handler.dispatch({ method: 'POST', url: '/api/harness/permissions', body: { mode: 'read_only' } });
   assert.equal(post.status, 200);
   assert.equal(seen[0].url, '/v1/sessions/tree?project_id=a+b&workspace=D%3A%5Cwork');

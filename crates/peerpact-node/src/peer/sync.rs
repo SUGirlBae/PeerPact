@@ -417,6 +417,50 @@ async fn apply_board(
         return Err(ErrorCode::ConsentRequired);
     }
 
+    let channel_id = format!("{project_id}:{channel}");
+    // A known id is authoritative. An absent parent (e.g. another unicast)
+    // must not resolve to an unrelated local message with the same sequence.
+    let resolved_ref_seq = if let Some(parent) = ref_msg_id {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM messages WHERE msg_id = ? AND project_id = ?
+             AND channel_id = ? AND kind = 'board' AND seq IS NOT NULL",
+        )
+        .bind(parent)
+        .bind(project_id)
+        .bind(&channel_id)
+        .fetch_optional(node.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?
+    } else {
+        resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await
+    };
+    let incoming_thread_id = thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let resolved_thread_id =
+        if (ref_seq.is_some() || ref_msg_id.is_some()) && resolved_ref_seq.is_none() {
+            None
+        } else if let Some(r) = resolved_ref_seq {
+            node.resolve_thread_id_for_ref_seq(project_id, &channel_id, r)
+                .await
+                .or_else(|| incoming_thread_id.map(str::to_owned))
+        } else {
+            incoming_thread_id.map(str::to_owned)
+        };
+
+    let managed = crate::conversation::reserved_thread(incoming_thread_id)
+        || crate::conversation::reserved_thread(resolved_thread_id.as_deref());
+    let conversation_guard = if managed {
+        if wake_target.is_some() {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        if incoming_thread_id != resolved_thread_id.as_deref() {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        let id = incoming_thread_id.ok_or(ErrorCode::ConsentRequired)?;
+        Some(crate::conversation::authorize_board_peer(node, project_id, id, author_fp).await?)
+    } else {
+        None
+    };
+
     // Two-phase attachment verification: validate every hash, size cap, and
     // relative path before mutating the blob store or SQLite.
     let limit_u64 = u64::try_from(crate::tools::INLINE_BLOB_LIMIT).unwrap_or(65_536);
@@ -544,7 +588,6 @@ async fn apply_board(
     node.ensure_project_and_channel(project_id, channel)
         .await
         .map_err(store_code)?;
-    let channel_id = format!("{project_id}:{channel}");
 
     let mut resolved_mentions = node
         .extract_and_resolve_mentions(project_id, text, mentions)
@@ -553,34 +596,6 @@ async fn apply_board(
     if is_handoff {
         resolved_mentions.retain(|m| !m.eq_ignore_ascii_case("@all"));
     }
-    // A known id is authoritative. An absent parent (e.g. another unicast)
-    // must not resolve to an unrelated local message with the same sequence.
-    let resolved_ref_seq = if let Some(parent) = ref_msg_id {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT seq FROM messages WHERE msg_id = ? AND project_id = ?
-             AND channel_id = ? AND kind = 'board' AND seq IS NOT NULL",
-        )
-        .bind(parent)
-        .bind(project_id)
-        .bind(&channel_id)
-        .fetch_optional(node.store.pool())
-        .await
-        .map_err(|_| ErrorCode::HashMismatch)?
-    } else {
-        resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await
-    };
-    let incoming_thread_id = thread_id.map(str::trim).filter(|s| !s.is_empty());
-    let resolved_thread_id =
-        if (ref_seq.is_some() || ref_msg_id.is_some()) && resolved_ref_seq.is_none() {
-            None
-        } else if let Some(r) = resolved_ref_seq {
-            node.resolve_thread_id_for_ref_seq(project_id, &channel_id, r)
-                .await
-                .or_else(|| incoming_thread_id.map(str::to_owned))
-        } else {
-            incoming_thread_id.map(str::to_owned)
-        };
-
     // The remote author assigned its own sequence number. Record the local one too
     // so `messages_since` orders a mixed-author channel with no gaps: the local
     // sequencer owns this replica's numbering, and the author's number is kept in
@@ -639,6 +654,7 @@ async fn apply_board(
     .await
     .map_err(store_code)?;
 
+    drop(conversation_guard);
     if !inserted {
         return Ok(InboundOutcome::ignored("duplicate board message"));
     }

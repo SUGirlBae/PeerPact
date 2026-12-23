@@ -662,6 +662,16 @@ export function createNodeClient(options = {}) {
       if (projectId) body.project_id = projectId;
       if (channel) body.channel = channel;
       if (to) body.to = to;
+      if (params.thread_id !== undefined) {
+        if (typeof params.thread_id !== 'string' || !/^conv-v1-[a-f0-9]{32}$/.test(params.thread_id) || !to) {
+          return Promise.resolve({ok:false,status:400,body:{ok:false,error:'invalid_conversation_scope'}});
+        }
+        body.thread_id = params.thread_id;
+        if (params.ref_seq !== undefined) {
+          if (!Number.isSafeInteger(params.ref_seq) || params.ref_seq < 1) return Promise.resolve({ok:false,status:400,body:{ok:false,error:"invalid_conversation_reply"}});
+          body.ref_seq = params.ref_seq;
+        }
+      }
       return requestJson('POST', '/v1/tools/peerpact_board_post', body);
     },
 

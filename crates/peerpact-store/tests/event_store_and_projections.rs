@@ -507,3 +507,65 @@ async fn projections_backfill_and_deterministic_rebuild_bump_epoch() {
         .expect("sessions after");
     assert_eq!(sessions_before, sessions_after);
 }
+
+#[tokio::test]
+async fn conversation_binding_projection_and_event_rollback_on_conflict() {
+    let store = Store::open_in_memory_with_additive_migrations()
+        .await
+        .unwrap();
+    let open = sample_event(
+        "aa11",
+        "conversation-thread-a",
+        0,
+        "thread.opened",
+        "conv-a",
+        json!({"thread_id":"conversation-thread-a","project_id":"p","title":"A"}),
+    );
+    let other = sample_event(
+        "aa11",
+        "conversation-thread-b",
+        0,
+        "thread.opened",
+        "conv-b",
+        json!({"thread_id":"conversation-thread-b","project_id":"p","title":"B"}),
+    );
+    let key = "conversation.v1.local.fixture-a";
+    let first = store
+        .append_conversation_binding_and_project(&open, key, "fixture-a")
+        .await
+        .unwrap();
+    assert!(!first.is_duplicate);
+    assert!(
+        store
+            .append_conversation_binding_and_project(&open, key, "fixture-a")
+            .await
+            .unwrap()
+            .is_duplicate
+    );
+    assert!(store
+        .append_conversation_binding_and_project(
+            &open,
+            "conversation.v1.local.fixture-b",
+            "fixture-a"
+        )
+        .await
+        .is_err());
+    assert!(store
+        .append_conversation_binding_and_project(&other, key, "fixture-b")
+        .await
+        .is_err());
+    let threads = store.list_thread_projections("aa11").await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].thread_id, "conversation-thread-a");
+    assert_eq!(
+        store.get_local(key).await.unwrap().as_deref(),
+        Some("fixture-a")
+    );
+    assert_eq!(
+        store
+            .get_local("conversation.v1.local.fixture-b")
+            .await
+            .unwrap(),
+        None
+    );
+}

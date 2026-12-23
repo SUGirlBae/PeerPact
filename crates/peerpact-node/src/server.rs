@@ -529,6 +529,12 @@ pub fn control_router(state: ApiState) -> Router {
         )
         .route("/v1/harness/saga/status", get(harness_saga_status_handler))
         .route("/v1/sessions/tree", get(sessions_tree_handler))
+        .route("/v1/conversations", post(conversation_handler))
+        .route("/v1/sessions/conversation", post(conversation_handler))
+        .route(
+            "/v1/sessions/conversation-board",
+            get(conversation_board_handler),
+        )
         .route("/v1/sessions/sync", post(sessions_sync_handler))
         .route("/v1/sessions/fork", post(sessions_fork_handler))
         .route("/v1/ui/ticket", post(ui_ticket_handler))
@@ -580,6 +586,12 @@ fn ui_router(state: ApiState) -> Router {
         .route("/ui/api/ops/debug-bundle", get(ops_debug_bundle_handler))
         .route("/ui/api/mesh/status", get(mesh_status_handler))
         .route("/ui/api/sessions/tree", get(sessions_tree_handler))
+        .route("/ui/api/conversations", post(conversation_handler))
+        .route("/ui/api/sessions/conversation", post(conversation_handler))
+        .route(
+            "/ui/api/sessions/conversation-board",
+            get(conversation_board_handler),
+        )
         .route("/ui/api/harness/state", get(harness_state_handler))
         .route("/ui/api/hot-reload/check", get(ui_hot_reload_check_handler))
         .route("/ui/api/events/pending", get(ui_events_pending_handler))
@@ -822,6 +834,10 @@ fn is_m3_body_limited_path(path: &str) -> bool {
             | "/ui/api/provider/observe-only"
             | "/ui/api/handoff/v2/prepare"
             | "/ui/api/handoff/v2/receive"
+            | "/v1/conversations"
+            | "/v1/sessions/conversation"
+            | "/ui/api/conversations"
+            | "/ui/api/sessions/conversation"
     )
 }
 
@@ -1784,6 +1800,7 @@ async fn deck_handler(
                 "open_in_browser": false,
                 "clipboard_backend": false,
                 "bound_auth_v2": true,
+                "conversation_v1": true,
             }),
         );
         object.insert("tunnel".to_owned(), json!(tunnel_snap));
@@ -3869,8 +3886,13 @@ struct SessionsTreeQuery {
     #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     workspace: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    before_updated_at: Option<i64>,
+    #[serde(default)]
+    before_thread_id: Option<String>,
 }
 
 /// Worktree action request body (additive M2 actions).
@@ -5167,316 +5189,265 @@ fn project_id_from(opt: &Option<String>) -> &str {
     opt.as_deref().unwrap_or("default")
 }
 
+// The shared Sessions UI is a read model of PeerPact-owned local projections,
+// never a fallback scanner of provider-native history or arbitrary imported JSON.
 async fn sessions_tree_handler(
     State(state): State<ApiState>,
     Query(query): Query<SessionsTreeQuery>,
 ) -> impl IntoResponse {
-    let project_id = query
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| state.node.active_project(), str::to_owned);
-
-    let capsule_key = format!("sessions.capsule.{project_id}");
-    let tree_key = format!("sessions.tree.{project_id}");
-    let persisted_rows = match sqlx::query("SELECT k, v FROM local_device WHERE k IN (?, ?)")
-        .bind(&capsule_key)
-        .bind(&tree_key)
-        .fetch_all(state.node.store.pool())
-        .await
+    let project_id = query.project_id.as_deref().unwrap_or_default();
+    if project_id.is_empty()
+        || project_id.len() > 128
+        || project_id.trim() != project_id
+        || project_id.chars().any(char::is_control)
+        || query.before_updated_at.is_some() != query.before_thread_id.is_some()
+        || query
+            .before_thread_id
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || v.len() > 256)
+        || query.limit.is_some_and(|v| v == 0 || v > 100)
     {
-        Ok(rows) => rows,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(mcp::err(
-                    peerpact_proto::ErrorCode::HashMismatch,
-                    err.to_string(),
-                )),
-            );
-        }
-    };
-    let mut persisted = HashMap::new();
-    for row in persisted_rows {
-        persisted.insert(
-            row.try_get::<String, _>("k").unwrap_or_default(),
-            row.try_get::<String, _>("v").unwrap_or_default(),
-        );
-    }
-    let capsule = persisted
-        .get(&capsule_key)
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-
-    let mut sessions: Vec<Value> = Vec::new();
-    let mut seen_ids = std::collections::HashSet::<String>::new();
-    if let Some(raw) = persisted.get(&tree_key) {
-        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
-            for item in items {
-                if let Some(id) = item.get("id").and_then(Value::as_str) {
-                    if seen_ids.insert(id.to_owned()) {
-                        sessions.push(item);
-                    }
-                }
-            }
-        }
-    }
-
-    let handoff_channel_id = format!("{project_id}:handoff");
-    if let Ok(rows) = sqlx::query(
-        "SELECT msg_id, author_fp, body_json, created_at
-         FROM messages
-         WHERE project_id = ?
-           AND (channel_id = ? OR CASE WHEN json_valid(body_json) THEN (
-                (json_type(body_json, '$.markers') = 'array'
-                 AND EXISTS (SELECT 1 FROM json_each(body_json, '$.markers') AS m
-                        WHERE m.type = 'object'
-                          AND CASE WHEN m.type = 'object'
-                                   THEN json_extract(m.value, '$.kind') END = 'context_handoff'))
-                OR (json_type(body_json, '$.tags') = 'array'
-                    AND EXISTS (SELECT 1 FROM json_each(body_json, '$.tags') AS t
-                                WHERE t.type = 'text' AND t.atom = 'auto-stop'))
-              ) ELSE 0 END)
-         ORDER BY created_at DESC, rowid DESC LIMIT 50",
-    )
-    .bind(&project_id)
-    .bind(&handoff_channel_id)
-    .fetch_all(state.node.store.pool())
-    .await
-    {
-        for row in rows {
-            let msg_id = row.try_get::<String, _>("msg_id").unwrap_or_default();
-            if msg_id.is_empty() || !seen_ids.insert(msg_id.clone()) {
-                continue;
-            }
-            let author_fp = row.try_get::<String, _>("author_fp").unwrap_or_default();
-            let body_json = row.try_get::<String, _>("body_json").unwrap_or_default();
-            let created_at = row.try_get::<i64, _>("created_at").unwrap_or(0);
-            let text = crate::tools::extract_board_text(&body_json);
-            let summary = if author_fp == state.node.device_fp {
-                text
-            } else {
-                crate::tools::wrap_peer_content(&author_fp, &text)
-            };
-            sessions.push(json!({
-                "id": msg_id,
-                "project_id": project_id,
-                "title": format!("Handoff capsule ({author_fp})"),
-                "kind": "handoff_capsule",
-                "source": "board",
-                "author_fp": author_fp,
-                "created_at": created_at,
-                "summary": summary,
-            }));
-        }
-    }
-
-    if let Ok(profiles) = crate::node_profile::load_all_peer_profiles(&state.node.store).await {
-        for (fp, prof) in profiles {
-            if let Some(capsule) = prof.session_capsule {
-                let id = format!("capsule:{fp}:{}", prof.updated_at_ms);
-                if seen_ids.insert(id.clone()) {
-                    sessions.push(json!({
-                        "id": id,
-                        "project_id": project_id,
-                        "title": format!("Mesh capsule ({fp})"),
-                        "kind": "mesh_capsule",
-                        "source": capsule.format,
-                        "role_callsign": prof.role_callsign,
-                        "author_fp": fp,
-                        "created_at": prof.updated_at_ms,
-                    }));
-                }
-            }
-        }
-    }
-
-    (
-        StatusCode::OK,
-        Json(mcp::ok(json!({
-            "project_id": project_id,
-            "sessions": sessions,
-            "capsule": capsule,
-        }))),
-    )
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct SessionsSyncBody {
-    #[serde(default)]
-    project_id: Option<String>,
-    #[serde(default)]
-    sessions: Option<Vec<Value>>,
-    #[serde(default)]
-    capsule: Option<crate::mesh::MeshSessionCapsule>,
-}
-
-async fn sessions_sync_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
-    let req = if body.is_empty() {
-        SessionsSyncBody::default()
-    } else {
-        match serde_json::from_slice::<SessionsSyncBody>(&body) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(mcp::err(
-                        peerpact_proto::ErrorCode::ConsentRequired,
-                        format!("invalid sessions sync payload: {err}"),
-                    )),
-                );
-            }
-        }
-    };
-    if req.sessions.is_none() && req.capsule.is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(mcp::err(
                 peerpact_proto::ErrorCode::ConsentRequired,
-                "sessions or capsule is required",
+                "explicit project and valid bounded catalog cursor required",
             )),
-        );
+        )
+            .into_response();
     }
-    let project_id = req
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| state.node.active_project(), str::to_owned);
-
-    if let Some(ref capsule) = req.capsule {
-        if let Err(code) = capsule.validate() {
+    let owner = &state.node.device_fp;
+    // Resolve the exact project binding, not the mutable active workspace.
+    let project =
+        sqlx::query_scalar::<_, String>("SELECT project_id FROM projects WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_optional(state.node.store.pool())
+            .await;
+    match project {
+        Ok(Some(_)) => {}
+        Ok(None) => {
             return (
-                StatusCode::BAD_REQUEST,
-                Json(mcp::err(code, "invalid session capsule")),
-            );
+                StatusCode::NOT_FOUND,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    "unknown project",
+                )),
+            )
+                .into_response()
         }
-    }
-
-    let capsule_encoded = match req.capsule.as_ref() {
-        Some(capsule) => match serde_json::to_string(capsule) {
-            Ok(encoded) if encoded.len() <= 64 * 1024 => Some(encoded),
-            Ok(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(mcp::err(
-                        peerpact_proto::ErrorCode::ConsentRequired,
-                        "capsule payload exceeds 64 KiB cap",
-                    )),
-                );
-            }
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(mcp::err(
-                        peerpact_proto::ErrorCode::HashMismatch,
-                        format!("capsule serialization failed: {err}"),
-                    )),
-                );
-            }
-        },
-        None => None,
-    };
-    let sessions_encoded = match req.sessions.as_ref() {
-        Some(sessions) => match serde_json::to_string(sessions) {
-            Ok(encoded) if encoded.len() <= 64 * 1024 => Some(encoded),
-            Ok(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(mcp::err(
-                        peerpact_proto::ErrorCode::ConsentRequired,
-                        "sessions payload exceeds 64 KiB cap",
-                    )),
-                );
-            }
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(mcp::err(
-                        peerpact_proto::ErrorCode::HashMismatch,
-                        format!("sessions serialization failed: {err}"),
-                    )),
-                );
-            }
-        },
-        None => None,
-    };
-
-    let sessions_count = req.sessions.as_ref().map_or(0, Vec::len);
-    let mut writes = Vec::with_capacity(2);
-    if let Some(encoded) = capsule_encoded {
-        writes.push((format!("sessions.capsule.{project_id}"), encoded));
-    }
-    if let Some(encoded) = sessions_encoded {
-        writes.push((format!("sessions.tree.{project_id}"), encoded));
-    }
-
-    let mut tx = match state.node.store.pool().begin().await {
-        Ok(tx) => tx,
-        Err(err) => {
+        Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(mcp::err(
                     peerpact_proto::ErrorCode::HashMismatch,
-                    format!("session transaction failed: {err}"),
+                    "catalog storage unavailable",
                 )),
-            );
+            )
+                .into_response()
         }
-    };
-    for (key, encoded) in writes {
-        if let Err(err) = sqlx::query(
-            "INSERT INTO local_device (k, v) VALUES (?, ?)
-             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-        )
-        .bind(key)
-        .bind(encoded)
-        .execute(&mut *tx)
-        .await
-        {
+    }
+    let binding = sqlx::query_scalar::<_, String>(
+        "SELECT abs_root FROM workspace_bindings WHERE project_id = ? AND device_fp = ? AND is_default = 1 LIMIT 2"
+    ).bind(project_id).bind(owner).fetch_all(state.node.store.pool()).await;
+    let binding = match binding {
+        Ok(rows) if rows.len() <= 1 => rows.into_iter().next(),
+        _ => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(mcp::err(
                     peerpact_proto::ErrorCode::HashMismatch,
-                    format!("session write failed: {err}"),
+                    "ambiguous or unavailable workspace binding",
                 )),
-            );
+            )
+                .into_response()
+        }
+    };
+    if let Some(requested) = query.workspace.as_deref() {
+        // Caller cannot choose an arbitrary directory or use an unbound project
+        // to discover native sessions. Canonicalization failure is a refusal.
+        let expected = binding
+            .as_deref()
+            .and_then(|path| std::fs::canonicalize(path).ok());
+        let supplied = std::fs::canonicalize(requested).ok();
+        if expected.is_none() || supplied.is_none() || expected != supplied {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    "workspace does not match project binding",
+                )),
+            )
+                .into_response();
         }
     }
-    if let Err(err) = tx.commit().await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(mcp::err(
-                peerpact_proto::ErrorCode::HashMismatch,
-                format!("session commit failed: {err}"),
-            )),
-        );
+    let limit = query.limit.unwrap_or(50);
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT thread_id, title, state, worktree_id, active_turn_id, created_at, updated_at FROM thread_projections WHERE owner_fp = "
+    );
+    qb.push_bind(owner)
+        .push(" AND project_id = ")
+        .push_bind(project_id);
+    if let (Some(updated), Some(thread)) =
+        (query.before_updated_at, query.before_thread_id.as_deref())
+    {
+        qb.push(" AND (updated_at < ")
+            .push_bind(updated)
+            .push(" OR (updated_at = ")
+            .push_bind(updated)
+            .push(" AND thread_id > ")
+            .push_bind(thread)
+            .push("))");
     }
-
-    let detail = json!({
-        "project_id": project_id,
-        "sessions_count": sessions_count,
-        "has_capsule": req.capsule.is_some(),
-    })
-    .to_string();
-    let _audit = state
-        .node
-        .store
-        .audit(
-            "user",
-            "sessions.sync",
-            Some(&project_id),
-            peerpact_store::AuditResult::Ok,
-            Some(&detail),
-        )
-        .await;
-
+    qb.push(" ORDER BY updated_at DESC, thread_id ASC LIMIT ")
+        .push_bind(i64::from(limit) + 1);
+    let mut rows = match qb.build().fetch_all(state.node.store.pool()).await {
+        Ok(rows) => rows,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    "catalog storage unavailable",
+                )),
+            )
+                .into_response()
+        }
+    };
+    let has_more = rows.len() > limit as usize;
+    if has_more {
+        rows.pop();
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|row| {
+            json!({
+                "before_updated_at": row.get::<i64, _>("updated_at"),
+                "before_thread_id": row.get::<String, _>("thread_id"),
+            })
+        })
+    } else {
+        None
+    };
+    let mut sessions = Vec::with_capacity(rows.len());
+    for row in rows {
+        let thread = row.get::<String, _>("thread_id");
+        let scoped = json!([owner, project_id, thread]);
+        let id = format!(
+            "local-thread-{}",
+            blake3::hash(scoped.to_string().as_bytes()).to_hex()
+        );
+        let mut item = json!({
+            "id": id, "thread_id": thread, "project_id": project_id, "owner_fp": owner,
+            "title": row.get::<String, _>("title"), "state": row.get::<String, _>("state"),
+            "kind": "local_thread", "source": "durable_projection",
+            "has_worktree": row.get::<Option<String>, _>("worktree_id").is_some(),
+            "active": row.get::<Option<String>, _>("active_turn_id").is_some(),
+            "created_at": row.get::<i64, _>("created_at"), "updated_at": row.get::<i64, _>("updated_at"),
+        });
+        if thread.starts_with("conversation-thread-") {
+            match crate::conversation::catalog_conversation(&state.node, project_id, &thread).await
+            {
+                Ok(Some(mapping)) => item["shared_conversation"] = mapping,
+                Ok(None) => {}
+                Err(_) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(mcp::err(
+                            peerpact_proto::ErrorCode::HashMismatch,
+                            "conversation mapping unavailable",
+                        )),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        sessions.push(item);
+    }
     (
         StatusCode::OK,
         Json(mcp::ok(json!({
             "project_id": project_id,
-            "synced": true,
-            "sessions_count": sessions_count,
+            "owner_fp": owner,
+            "sessions": sessions,
+            "next_cursor": next_cursor,
+            "workspace_bound": binding.is_some(),
+            "scope": "local_durable_catalog",
+            "shared_conversation_supported": true,
         }))),
+    )
+        .into_response()
+}
+
+async fn conversation_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    if body.len() > 16 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(mcp::err(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                "conversation request too large",
+            )),
+        );
+    }
+    let req = match serde_json::from_slice::<crate::conversation::Request>(&body) {
+        Ok(req) => req,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    "invalid conversation request",
+                )),
+            )
+        }
+    };
+    match crate::conversation::execute(&state.node, req).await {
+        Ok(value) => (StatusCode::OK, Json(mcp::ok(value))),
+        Err(code) => (
+            StatusCode::FORBIDDEN,
+            Json(mcp::err(code, "conversation request refused")),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConversationBoardQuery {
+    project_id: String,
+    conversation_id: String,
+    #[serde(default)]
+    since_seq: i64,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+async fn conversation_board_handler(
+    State(state): State<ApiState>,
+    Query(q): Query<ConversationBoardQuery>,
+) -> impl IntoResponse {
+    match crate::conversation::read_board(
+        &state.node,
+        &q.project_id,
+        &q.conversation_id,
+        q.since_seq,
+        q.limit.unwrap_or(50),
+    )
+    .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(code) => (
+            StatusCode::FORBIDDEN,
+            Json(mcp::err(code, "conversation history unavailable")),
+        ),
+    }
+}
+
+async fn sessions_sync_handler() -> impl IntoResponse {
+    // Preserve old data untouched. A legacy raw-session upload was only a local
+    // KV write, not P2P sync, and is not a safe conversation membership API.
+    (
+        StatusCode::GONE,
+        Json(json!({
+            "ok": false,
+            "error": "raw_session_sync_disabled",
+            "message": "Raw session sync is disabled. Use explicit signed DATA-only handoff capsules.",
+        })),
     )
 }
 
@@ -5486,7 +5457,7 @@ async fn sessions_fork_handler() -> impl IntoResponse {
         Json(json!({
             "ok": false,
             "error": "remote_fork_unsupported",
-            "message": "Cross-peer remote session fork/spawn is not implemented in peerpact-node; use local handoff capsules via POST /v1/sessions/sync instead.",
+            "message": "Cross-peer remote session fork/spawn is not implemented in peerpact-node; use explicit signed DATA-only handoff capsules instead.",
         })),
     )
 }

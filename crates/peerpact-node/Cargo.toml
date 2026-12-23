@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 blake3 = { workspace = true }
+rand = { workspace = true }
 thiserror = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true }

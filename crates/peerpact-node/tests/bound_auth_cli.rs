@@ -1,6 +1,7 @@
 //! Actual CLI -> authenticated loopback daemon -> signed Board delivery.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -35,6 +36,9 @@ impl Daemon {
             .env_remove("PEERPACT_RELAY_URL")
             .env_remove("PEERPACT_RELAY_TOKEN")
             .env("PEERPACT_COLDSTART", "off")
+            .env("PEERPACT_PEER_BIND", "127.0.0.1")
+            .env("PEERPACT_UPDATE_OFFLINE", "1")
+            .env("PEERPACT_PROBE_INTERVAL_S", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -66,6 +70,53 @@ impl Daemon {
         let json: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(json["ok"], true, "{json}");
         json["data"].clone()
+    }
+    fn conversation(&self, input: &Value) -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_peerpact-node"))
+            .arg("--data-dir")
+            .arg(&self.dir)
+            .arg("--mcp-port")
+            .arg(self.mcp.to_string())
+            .arg("--json")
+            .args(["conversation", "--confirm"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "conversation CLI failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        response["data"].clone()
+    }
+    async fn bind_workspace(&self, project: &str) {
+        let token = std::fs::read_to_string(self.dir.join("control.token")).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response: Value = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/tools/peerpact_workspace_bind",
+                self.mcp
+            ))
+            .bearer_auth(token.trim())
+            .json(&json!({"project_id":project,"abs_root":self.dir}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["ok"], true, "{response}");
     }
     async fn wait_ready(&self) {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -170,4 +221,68 @@ async fn cli_bound_open_reply_import_then_actual_two_way_board() {
         "bound-cli-opener-reply",
     ]);
     issuer.wait_board("bound-cli-opener-reply").await;
+    let p = "bound-cli-lab";
+    issuer.bind_workspace(p).await;
+    opener.bind_workspace(p).await;
+    let made=issuer.conversation(&json!({"action":"create","project_id":p,"provider":"codex","local_session_id":"fixture-local-A","title":"A shared"}));
+    let conv = made["conversation_id"].as_str().unwrap();
+    let invite = issuer.conversation(
+        &json!({"action":"invite","project_id":p,"conversation_id":conv,"recipient_fp":opener_fp}),
+    );
+    let participant=opener.conversation(&json!({"action":"join","project_id":p,"provider":"antigravity","local_session_id":"fixture-local-B","title":"B shared","invitation":invite["invitation"]}));
+    issuer.conversation(
+        &json!({"action":"import","project_id":p,"card":participant["participant_card"]}),
+    );
+    assert!(!made.to_string().contains("fixture-local-A"));
+    assert!(!participant.to_string().contains("fixture-local-B"));
+    issuer.call(&[
+        "message",
+        "--project-id",
+        p,
+        "--conversation-id",
+        conv,
+        "send",
+        "--to",
+        opener_fp,
+        "--text",
+        "conversation-CLI-directed",
+    ]);
+    opener.wait_board("conversation-CLI-directed").await;
+    let scoped = opener.call(&[
+        "message",
+        "--project-id",
+        p,
+        "--conversation-id",
+        conv,
+        "read",
+    ]);
+    assert!(scoped.to_string().contains("conversation-CLI-directed"));
+    assert!(!scoped.to_string().contains("bound-cli-issuer-first"));
+    assert_eq!(scoped["messages"].as_array().unwrap().len(), 1);
+    let seq = scoped["messages"][0]["seq"].as_i64().unwrap().to_string();
+    opener.call(&[
+        "message",
+        "--project-id",
+        p,
+        "--conversation-id",
+        conv,
+        "send",
+        "--to",
+        issuer_fp,
+        "--ref-seq",
+        &seq,
+        "--text",
+        "conversation-CLI-reply",
+    ]);
+    issuer.wait_board("conversation-CLI-reply").await;
+    let scoped = issuer.call(&[
+        "message",
+        "--project-id",
+        p,
+        "--conversation-id",
+        conv,
+        "read",
+    ]);
+    assert_eq!(scoped["messages"].as_array().unwrap().len(), 2);
+    assert!(!scoped.to_string().contains("bound-cli-opener-reply"));
 }

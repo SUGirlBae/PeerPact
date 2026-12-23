@@ -709,7 +709,7 @@ pub(crate) async fn wait_once(node: &Node, request: WaitRequest) -> WakeResult<V
                 .await
                 .is_err()
             {
-                let _ = settle(
+                let _settled = settle(
                     node,
                     Settlement {
                         grant_id: request.grant_id.clone(),
@@ -758,6 +758,7 @@ pub(crate) async fn settle(node: &Node, request: Settlement) -> WakeResult<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::{
@@ -891,7 +892,7 @@ mod tests {
             .unwrap();
         assert_eq!(board_count, 1);
         // A transport replay cannot manufacture a second projection.
-        let _ = b.handle_inbound_frame(&frame).await;
+        let _replay = b.handle_inbound_frame(&frame).await;
         assert_eq!(next(&b, query()).await.unwrap().len(), 1);
         let reservation = claim(&b, claim_req(seq)).await.unwrap();
         assert!(claim(&b, claim_req(seq)).await.is_err());

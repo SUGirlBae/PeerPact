@@ -25,13 +25,6 @@ try {
   updaterModule = null;
 }
 
-let sessionTreeModule = null;
-try {
-  sessionTreeModule = await import('../../../scripts/session-tree-sync.mjs');
-} catch {
-  sessionTreeModule = null;
-}
-
 let harnessManagerModule = null;
 try {
   harnessManagerModule = await import('../../../scripts/harness-manager.mjs');
@@ -342,12 +335,6 @@ export function createPeerUiHandler(options) {
         checked_at_ms:Date.now(),error:e?.message || 'External catalog verification failed'}});
     }
   }
-  const sessionIndexCache = new Map();
-  const sessionIndexInFlight = new Map();
-  const sessionCacheTtlMs = Number.isFinite(Number(options.sessionCacheTtlMs))
-    ? Math.max(0, Number(options.sessionCacheTtlMs))
-    : 15_000;
-
   function statMtime(file) {
     try { return statSync(file).mtimeMs; } catch { return null; }
   }
@@ -619,115 +606,10 @@ export function createPeerUiHandler(options) {
     return jsonReply(200, { ok: true, ...check, update, daemon_update: daemonUpdate?.data ?? null, restarting: restartScheduled });
   }
 
-  async function loadLocalSessions(workspace) {
-    const indexer = options.indexSessions ?? sessionTreeModule?.indexSessions;
-    if (typeof indexer !== 'function') return [];
-    const envRootsRaw = typeof env?.SESSION_TREE_ROOTS === 'string' ? env.SESSION_TREE_ROOTS.trim() : '';
-    const roots = options.sessionRoots ?? (
-      envRootsRaw
-        ? envRootsRaw.split(process.platform === 'win32' ? ';' : ':').filter(Boolean).map((p) => ({ path: p }))
-        : undefined
-    );
-    const cacheKey = `${workspace || ''}|${JSON.stringify(roots || null)}`;
-    const cached = sessionIndexCache.get(cacheKey);
-    const now = Date.now();
-    if (cached && sessionCacheTtlMs > 0 && (now - cached.at) < sessionCacheTtlMs) {
-      return cached.sessions;
-    }
-    if (sessionIndexInFlight.has(cacheKey)) {
-      return sessionIndexInFlight.get(cacheKey);
-    }
-    const promise = (async () => {
-      try {
-        const indexResult = await indexer({
-          ...(workspace ? { workspace } : {}),
-          ...(roots ? { roots } : {}),
-        });
-        const list = Array.isArray(indexResult?.sessions) ? indexResult.sessions : [];
-        if (sessionCacheTtlMs > 0) {
-          sessionIndexCache.set(cacheKey, { at: Date.now(), sessions: list });
-        }
-        return list;
-      } catch {
-        return [];
-      } finally {
-        sessionIndexInFlight.delete(cacheKey);
-      }
-    })();
-    sessionIndexInFlight.set(cacheKey, promise);
-    return promise;
-  }
-
-  function normalizeWorkspaceKey(value) {
-    return String(value || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  }
-
-  function matchesWorkspaceScope(candidate, requested) {
-    const normReq = normalizeWorkspaceKey(requested);
-    if (!normReq) return true;
-    const normWs = normalizeWorkspaceKey(candidate);
-    if (!normWs) return false;
-    return normWs === normReq || normWs.startsWith(`${normReq}/`);
-  }
-
-  async function handleSessionsTree(route, query) {
-    let nodeReply = null;
-    if (typeof nodeClient.proxy === 'function') {
-      nodeReply = await nodeClient.proxy('GET', route, undefined);
-      if (nodeReply.status === 401 || nodeReply.status === 403) {
-        return jsonReply(nodeReply.status, nodeReply.body ?? { ok: false, error: 'unauthorized' });
-      }
-    }
-    const nodeOk = Boolean(nodeReply && nodeReply.status >= 200 && nodeReply.status < 300 && nodeReply.body?.ok !== false);
-    if (nodeReply && !nodeOk && nodeReply.status !== 404) {
-      return jsonReply(nodeReply.status || 502, nodeReply.body ?? { ok: false, error: 'empty_reply' });
-    }
-    const nodeData = nodeOk ? (nodeReply.body?.data ?? nodeReply.body ?? {}) : {};
-    const nodeSessions = Array.isArray(nodeData?.sessions) ? nodeData.sessions : [];
-    const requestedWorkspace = typeof query?.workspace === 'string' && query.workspace.trim() ? query.workspace.trim() : '';
-    const requestedProject = typeof query?.project_id === 'string' && query.project_id.trim()
-      ? query.project_id.trim()
-      : (typeof nodeData?.project_id === 'string' && nodeData.project_id.trim() ? nodeData.project_id.trim() : '');
-
-    const localSessions = await loadLocalSessions(requestedWorkspace);
-    const mergedById = new Map();
-    const upsert = (raw, fromLocal) => {
-      if (!raw || typeof raw !== 'object') return;
-      const sid = String(raw.session_id ?? raw.id ?? '').trim();
-      if (!sid) return;
-      if (fromLocal && requestedWorkspace && !matchesWorkspaceScope(raw.workspace, requestedWorkspace)) return;
-      const { messages: rawMessages, ...rest } = raw;
-      const normalized = {
-        ...rest,
-        id: String(raw.id ?? sid),
-        session_id: String(raw.session_id ?? sid),
-        ...(Array.isArray(rawMessages) && rest.message_count === undefined ? { message_count: rawMessages.length } : {}),
-        ...(requestedProject && !rest.project_id ? { project_id: requestedProject } : {}),
-      };
-      const existing = mergedById.get(sid);
-      if (!existing) {
-        mergedById.set(sid, normalized);
-      } else {
-        mergedById.set(sid, {
-          ...existing,
-          ...normalized,
-          id: existing.id || normalized.id,
-          session_id: sid,
-        });
-      }
-    };
-
-    for (const item of localSessions) upsert(item, true);
-    for (const item of nodeSessions) upsert(item, false);
-
-    return jsonReply(200, {
-      ok: true,
-      data: {
-        ...(nodeData && typeof nodeData === 'object' ? nodeData : {}),
-        ...(requestedProject ? { project_id: requestedProject } : {}),
-        sessions: [...mergedById.values()],
-      },
-    });
+  async function handleSessionsTree(route) {
+    if (typeof nodeClient.proxy !== 'function') return jsonReply(503, { ok: false, error: 'daemon_unavailable' });
+    const result = await nodeClient.proxy('GET', route, undefined);
+    return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
   }
 
   async function handleHarnessNamespace(upperMethod, pathname, route, data, query) {
@@ -899,9 +781,6 @@ export function createPeerUiHandler(options) {
     const route = pathname + (method === 'GET' && query && Object.keys(query).length ? `?${new URLSearchParams(query)}` : '');
     if (method === 'GET' && pathname === '/api/sessions/tree') {
       return handleSessionsTree(route, query);
-    }
-    if (method === 'POST' && pathname === '/api/sessions/sync') {
-      sessionIndexCache.clear();
     }
     if (pathname.startsWith('/api/harness/')) {
       return handleHarnessNamespace(method, pathname, route, payload, query);
