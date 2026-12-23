@@ -272,6 +272,7 @@ impl FrameSink for InProcessRelaySink {
 pub struct RelayHttpSink {
     base_url: String,
     project_id: String,
+    project_scope: Option<String>,
     local_fp: String,
     signing_key: Option<[u8; 32]>,
     bearer_token: Option<String>,
@@ -303,6 +304,7 @@ impl RelayHttpSink {
         Ok(Self {
             base_url: normalised,
             project_id: project_id.into(),
+            project_scope: None,
             local_fp: local_fp.into(),
             signing_key: None,
             bearer_token: None,
@@ -327,6 +329,11 @@ impl RelayHttpSink {
         self
     }
 
+    fn with_project_scope(mut self, scope: Option<String>) -> Self {
+        self.project_scope = scope;
+        self
+    }
+
     /// The normalised base URL.
     #[must_use]
     pub fn base_url(&self) -> &str {
@@ -344,6 +351,13 @@ impl RelayHttpSink {
         } else {
             project_id
         };
+        if self
+            .project_scope
+            .as_deref()
+            .is_some_and(|scope| scope != project)
+        {
+            return Err(ErrorCode::NotPaired);
+        }
         let key = (project.to_owned(), to.to_owned());
         let sender_gate = self
             .project_gates
@@ -794,9 +808,11 @@ impl CompositeSink {
 
     fn matches_default_relay(&self, url: &str) -> bool {
         let norm = normalise_relay_url(url);
-        self.default_relay
-            .as_ref()
-            .is_some_and(|relay| normalise_relay_url(relay.base_url()) == norm)
+        self.default_relay.as_ref().is_some_and(|relay| {
+            normalise_relay_url(relay.base_url()) == norm
+                || (relay.project_scope.is_some()
+                    && same_hosted_relay_origin(relay.base_url(), &norm))
+        })
     }
 
     fn is_tunnel_routed_peer(&self, key: &str) -> bool {
@@ -1379,13 +1395,22 @@ pub async fn spawn_with_ingress(node: SharedNode, ingress: Option<Relay>) -> Pee
     }
 
     let mut default_relay = None;
-    if let Some(base_url) = relay_url() {
-        match RelayHttpSink::new(base_url.clone(), "default", node.device_fp.clone()) {
+    if let Some(base_url) =
+        relay_url().filter(|url| !hosted_ws_only() || hosted_configuration(url).is_some())
+    {
+        let project_scope = if hosted_ws_only() {
+            hosted_configuration(&base_url)
+        } else {
+            None
+        };
+        let default_project = project_scope.as_deref().unwrap_or("default");
+        match RelayHttpSink::new(base_url.clone(), default_project, node.device_fp.clone()) {
             Ok(relay_sink) => {
                 default_relay = Some(
                     relay_sink
                         .with_signing_key(node.signing_secret_bytes())
-                        .with_bearer_token(relay_token()),
+                        .with_bearer_token(relay_token())
+                        .with_project_scope(project_scope),
                 );
                 tasks.push(tokio::spawn(serve_relay_client(
                     Arc::clone(&node),
@@ -1815,7 +1840,154 @@ impl Drop for RelayTelemetryGuard {
     }
 }
 
+// Opt-in hosted receiver: the declared shared relay owns all stable aliases
+// under the exact same origin. No implicit changes to normal peer/self-host
+// relay behavior, and no HTTP drain loop during a hosted WSS outage.
+fn hosted_ws_only() -> bool {
+    relay_poll_only_value(std::env::var("PEERPACT_RELAY_WS_ONLY").ok().as_deref())
+}
+
+fn hosted_configuration(url: &str) -> Option<String> {
+    if relay_poll_only() || hosted_alias(url).is_none() || relay_token().is_none() {
+        return None;
+    }
+    let project = std::env::var("PEERPACT_RELAY_PROJECT_ID").ok()?;
+    if project.is_empty()
+        || project.len() > 128
+        || !project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    {
+        return None;
+    }
+    Some(project)
+}
+
+fn hosted_alias(url: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(&normalise_relay_url(url)).ok()?;
+    let alias = url.path().strip_prefix("/n/")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || alias.len() != 64
+        || !alias
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    if url.scheme() != "https" && !(url.scheme() == "http" && url.host_str() == Some("127.0.0.1")) {
+        return None;
+    }
+    Some(url)
+}
+
+fn same_hosted_relay_origin(a: &str, b: &str) -> bool {
+    hosted_alias(a)
+        .zip(hosted_alias(b))
+        .is_some_and(|(a, b)| a.origin() == b.origin())
+}
+
+fn hosted_ws_backoff(failures: u32) -> std::time::Duration {
+    let seconds = 1_u64
+        .checked_shl(failures.saturating_sub(1).min(9))
+        .unwrap_or(512);
+    std::time::Duration::from_secs(seconds.min(300))
+}
+
+async fn serve_hosted_ws_only(node: SharedNode, base_url: String, project_id: String) {
+    let route = "shared_relay";
+    let transport = match RelayHttpWsTransport::new(
+        normalise_relay_url(&base_url),
+        project_id.clone(),
+        node.device_fp.clone(),
+        node.device_fp.clone(),
+    ) {
+        Ok(transport) => transport
+            .with_signing_key(node.signing_secret_bytes())
+            .with_bearer_token(relay_token()),
+        Err(_) => return,
+    };
+    let _guard = RelayTelemetryGuard {
+        node: Arc::clone(&node),
+        project_id: project_id.clone(),
+        route,
+        peer_fp: None,
+    };
+    let (mut failures, mut frames, mut consecutive) = (0_u64, 0_u64, 0_u32);
+    loop {
+        if node.kill_switch.is_engaged() {
+            node.set_transport_state(TransportState::OfflineOutbox);
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            continue;
+        }
+        let connection = if transport.register().await.is_ok() {
+            transport.connect_ws().await.ok()
+        } else {
+            None
+        };
+        if let Some(mut stream) = connection {
+            // The native hosted server pushes the durable mailbox immediately.
+            // Do not perform an extra HTTP drain or ever enter a polling loop.
+            node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
+            node.record_relay_telemetry(&project_id, route, None, "wss", frames, 0, failures);
+            let connected = tokio::time::Instant::now();
+            let mut idle = connected + WS_IDLE_TIMEOUT;
+            let mut ping = connected + WS_KEEPALIVE_INTERVAL;
+            loop {
+                if node.kill_switch.is_engaged() {
+                    break;
+                }
+                tokio::select! {
+                    event = RelayHttpWsTransport::next_ws_event(&mut stream) => {
+                        match event {
+                            Some(Ok(RelayWsEvent::Frame(inbound))) => {
+                                idle = tokio::time::Instant::now() + WS_IDLE_TIMEOUT;
+                                frames = frames.saturating_add(1);
+                                node.record_relay_telemetry(&project_id, route, None, "wss", frames, 0, failures);
+                                if node.kill_switch.is_engaged() {
+                                    break;
+                                }
+                                match apply_relay_ws_inbound(&node, &transport, &mut stream, &inbound).await {
+                                    Ok(RelayInboundOutcome::TransientError) | Err(_) => break,
+                                    _ => {}
+                                }
+                            }
+                            Some(Ok(RelayWsEvent::Activity)) => idle = tokio::time::Instant::now() + WS_IDLE_TIMEOUT,
+                            _ => break,
+                        }
+                    }
+                    () = tokio::time::sleep_until(idle) => break,
+                    () = tokio::time::sleep_until(ping) => {
+                        if RelayHttpWsTransport::ws_ping(&mut stream).await.is_err() {
+                            break;
+                        }
+                        ping = tokio::time::Instant::now() + WS_KEEPALIVE_INTERVAL;
+                    }
+                }
+            }
+            // A real healthy session (including a normal server lease expiry)
+            // resets backoff; immediately broken upgrades cannot retry rapidly.
+            if connected.elapsed() >= WS_KEEPALIVE_INTERVAL {
+                consecutive = 0;
+            }
+        }
+        node.set_transport_state(TransportState::OfflineOutbox);
+        failures = failures.saturating_add(1);
+        consecutive = consecutive.saturating_add(1);
+        node.record_relay_telemetry(&project_id, route, None, "backoff", frames, 0, failures);
+        tokio::time::sleep(hosted_ws_backoff(consecutive)).await;
+    }
+}
+
 async fn serve_project_relay_inbox(node: SharedNode, base_url: String, project_id: String) {
+    if hosted_ws_only() {
+        if hosted_configuration(&base_url).as_deref() == Some(project_id.as_str()) {
+            serve_hosted_ws_only(node, base_url, project_id).await;
+        }
+        return;
+    }
     serve_project_relay_inbox_inner(
         node,
         base_url,
@@ -2521,6 +2693,11 @@ pub async fn serve_dynamic_tunnel_and_peer_relays(node: SharedNode) {
                 let norm = normalise_relay_url(&raw_url);
                 if norm.is_empty()
                     || global_relay.as_deref() == Some(norm.as_str())
+                    || (hosted_ws_only()
+                        && !relay_poll_only()
+                        && global_relay
+                            .as_ref()
+                            .is_some_and(|shared| same_hosted_relay_origin(shared, &norm)))
                     || local_ingress_norm.as_deref() == Some(norm.as_str())
                 {
                     continue;
@@ -2587,7 +2764,11 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
 
     loop {
         drop(notify_rx.borrow_and_update());
-        let active = node.active_relay_projects();
+        let mut active = node.active_relay_projects();
+        if hosted_ws_only() {
+            let scope = hosted_configuration(&base_url);
+            active.retain(|project| scope.as_deref() == Some(project.as_str()));
+        }
         let active_set: std::collections::HashSet<&str> =
             active.iter().map(String::as_str).collect();
         project_tasks.0.retain(|pid, handle| {
@@ -2622,6 +2803,26 @@ pub async fn serve_relay_client(node: SharedNode, base_url: String) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_relay_alias_scope_and_backoff() {
+        let a = format!("https://relay.test/n/{}", "a".repeat(64));
+        let b = format!("https://relay.test/n/{}", "b".repeat(64));
+        assert!(same_hosted_relay_origin(&a, &b));
+        assert!(!same_hosted_relay_origin(
+            &a,
+            &b.replace("relay.test", "other.test")
+        ));
+        assert!(!same_hosted_relay_origin(
+            &a,
+            &b.replace("relay.test", "relay.test:8443")
+        ));
+        assert!(!same_hosted_relay_origin(&a, &(b.clone() + "?q=x")));
+        assert!(!same_hosted_relay_origin(&a, &(b + "/extra")));
+        assert_eq!(hosted_ws_backoff(1).as_secs(), 1);
+        assert_eq!(hosted_ws_backoff(4).as_secs(), 8);
+        assert_eq!(hosted_ws_backoff(999).as_secs(), 300);
+    }
 
     #[test]
     fn probe_interval_defaults_to_one_minute_and_zero_disables() {

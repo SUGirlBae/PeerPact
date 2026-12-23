@@ -1,4 +1,4 @@
-# Native Cloudflare project relay — experimental HTTP-only lab
+# Native Cloudflare project relay — experimental HTTP + opt-in WSS lab
 
 This is a **native opaque mailbox relay**, not the previous Worker proxy or
 tunnel registry. No upstream origin, VM, domain purchase, tunnel, provider
@@ -52,8 +52,9 @@ frames, 512 KiB ciphertext; project: 8 MiB ciphertext; request body:
 are deliberately stricter than the standalone relay. New unregistered or
 removed roster keys cannot use the hosted service. Explicit operator
 membership changes remain local deployment decisions; no public enrolment or
-arbitrary URL fetch. Revocation of long-lived sockets is future work; there
-are no sockets accepted in this HTTP-only milestone.
+arbitrary URL fetch. WebSocket sessions are opt-in and use the same signed peer proof as the
+native Rust relay, with the full key, alias, project, mailbox pin and
+operator bearer verified before the upgrade.
 
 ## Build + local validation
 
@@ -71,6 +72,9 @@ npm install --prefix <isolated-tool-dir> wrangler@4.177.0 @noble/hashes@2.0.1 --
 PEERPACT_TEST_TOOLS=<isolated-tool-dir> PEERPACT_TEST_BIN_DIR=<absolute-cargo-target-debug-dir> \
   node deploy/cloudflare-native-relay/actual-board-local.mjs
 PEERPACT_TEST_TOOLS=<isolated-tool-dir> node deploy/cloudflare-native-relay/security-local.mjs
+PEERPACT_TEST_TOOLS=<isolated-tool-dir> node deploy/cloudflare-native-relay/security-wss-local.mjs
+PEERPACT_TEST_TOOLS=<isolated-tool-dir> PEERPACT_TEST_BIN_DIR=<absolute-cargo-target-debug-dir> \
+  node deploy/cloudflare-native-relay/actual-wss-local.mjs
 ```
 
 Generated WASM/JS are build artifacts ignored by Git, not executable binaries
@@ -117,6 +121,9 @@ PEERPACT_PUBLIC_TEST_BASE=https://<unique-lab-worker-name>.<account-subdomain>.w
   node deploy/cloudflare-native-relay/public-board-lab.mjs test <same-new-directory>
 ```
 
+For the later separately approved WSS lab, set `PEERPACT_PUBLIC_TEST_WSS=1`
+on both prepare and test to generate the explicit Worker WSS binding and
+configure the scoped WS-only client. This is not a deployment command.
 The harness validates the dedicated lab Worker hostname, starts only its
 two synthetic nodes, uses their unique alias URLs and secret token, pairs
 using v2, checks Board A→B and B→A exact durable IDs, restarts B and verifies
@@ -126,8 +133,14 @@ report the exact blocker rather than weaken TLS/auth or repeatedly poll.
 Delete only this temporary Worker and its DO namespace, verify absence
 using the official exact Worker settings endpoint, revoke/logout the isolated
 CLI and remove synthetic secrets/keys after the approved test. No account
-login or deployment is performed by the harness itself. This public harness
-is prepared and syntax-checked; actual public Board test remains pending.
+login or deployment is performed by the harness itself. The HTTP-only public test was verified on a dedicated Free workers.dev
+Worker: two new Rust v2 identities exchanged matching durable Board IDs in
+both directions, plus offline A→B recovered once after B restart; 3/3 sender
+outbox ACKs. The first 6-second receipt check timed out, but read-only SQL
+showed the message had arrived exactly once; a bounded continuation on that
+same pair verified the reverse and offline marker. Temporary Worker deletion
+returned 200 and subsequent exact settings GET 404; scoped OAuth logged out
+and synthetic secret/state files were removed. No public WSS test yet.
 
 ## Free-tier sustainability and next phase
 
@@ -135,18 +148,60 @@ is prepared and syntax-checked; actual public Board test remains pending.
   100,000 requests/day, 13,000 GB-s/day active duration, 5M rows read/day,
   100,000 rows written/day and 5GB storage. Per-variable size limit 5KB;
   optional `NATIVE_RELAY_ROSTER_1` ... `NATIVE_RELAY_ROSTER_16` shards
-  support up to 50 explicitly admitted nodes in this lab.
+  support up to 50 explicitly admitted nodes in this lab. One alias maps to
+  exactly one project; multi-project hosted membership is a future design
+  change, not inferred from shared local projects.
 - Current Rust polling ranges 250ms–2s; HTTP-only would exhaust Free
   allowance for a permanent multi-node service. A 90s bounded two-node lab
   is acceptable only with explicit approval. **Do not enable as product
   default or leave experimental polling running long-term.**
-- Next implement *incoming* WSS hibernation on the native project DO. Use
-  authenticated project/full-key connection attachments and tags, checks on
-  resume/send/ack, persistent frame/ACK database as source of truth, close
-  revoked/expired membership before any delivery; no outbound sockets or
-  periodic DO polling. Use existing Rust WS wire shape and peer proof,
-  bounded send/backpressure, tests for hibernation/reconnect/replay and
-  exact ACK. Until then /ws 503 explicitly chooses existing HTTP fallback.
+- Opt-in native inbound WSS uses the Cloudflare hibernation API, not
+  Worker-local WebSockets or outbound sockets. Set Worker binding
+  `NATIVE_RELAY_ENABLE_WS=1` explicitly and set the **shared relay** client
+  `PEERPACT_RELAY_WS_ONLY=1` with `PEERPACT_RELAY_PROJECT_ID=<admitted-project>`
+  (do not also set HTTP diagnostic polling). Both are off by default.
+  The client requires a full 64-hex /n/ alias, bearer, and exact project.
+  It will not register the node's unrelated default/other projects or try
+  to send their frames through this shared hosted relay. Same-origin aliases
+  in this hosted mode use the declared shared transport rather than new
+  bearerless peer-specific polling connections.
+  It does not fall back to HTTP drains during connection failure; durable
+  outbox and mailbox retain work, reconnect backs off 1s to 300s. Other
+  origins and self-host/direct/P2P settings are not silently rewritten.
+- One socket per admitted full key; persisted monotonic signed handshake
+  timestamp defeats replay and supersedes the previous attachment. Lease
+  lasts 15 minutes, with one earliest-expiry alarm per project, no repeated
+  idle timers. The attachment includes scope, full pin, token-generation
+  digest, signed-session generation and last pushed exact sequence (never
+  actual bearer or private key). Revalidation on push/ACK/alarm closes
+  superseded, expired, removed or mismatched generation. Configuration
+  revocation is bounded by Cloudflare version adoption and lease expiry;
+  do not promise instant global revocation on a deployment.
+- Push is triggered only after durable ciphertext transaction commit.
+  Initial socket open replays all unacknowledged frames; Rust verifies
+  and parses signed request and exact uint64 ACK, and clients deduplicate
+  durable message IDs. The mailbox is the authority, not a socket or
+  in-memory queue. Max queued bytes/frames remain the HTTP limits.
+- Local real workerd security tests cover upgrade bearer/scope, forged
+  and stale proofs, duplicated query fields, unregistered peer, handshake
+  replay, supersession close frame, exact max-u64 future ACK refusal,
+  unknown ACK fields, durable ACK and operator roster removal. A close
+  control frame was observed with local TLS; TCP teardown can be delayed
+  by workerd. Final local actual Rust node test recorded 3 Board submits,
+  3 pushes, 3 socket ACKs, zero HTTP drains/ACKs, 6 total HTTP attempts and
+  3 upgrades across the two nodes and restart; the 25-second healthy idle
+  window had zero HTTP attempts and zero reconnects. It uses a loopback
+  frame bridge, not public WSS or a report of actual Cloudflare GB-s billing.
+  All 40 Rust peer-server tests and 62 native relay/core tests passed.
+- A Free public relay can still be exhausted by abusive external
+  requests, intentionally excessive traffic or sustained client outage.
+  Validate real request/CPU/row counts and introduce an explicit
+  enrollment/rate/budget policy before any production default; Free
+  limits are not a service-level guarantee. A 15-minute lease implies up
+  to 96 renewals per node/day; register+upgrade for 50 idle nodes is about
+  9,600 HTTP requests/day before useful messages, and sustained 300s retry
+  backoff is about 28,800 requests/day for 50 nodes if both handshake calls
+  occur. These are rough protocol budgets, not measured Cloudflare charges.
 - No automatic fallback to a developer relay and no stable production
   metadata URL until user consent, real public Board/WSS evidence, abuse
   controls, measured limits and secure enrollment lifecycle. Preserve

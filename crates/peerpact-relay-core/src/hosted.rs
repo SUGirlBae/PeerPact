@@ -102,7 +102,7 @@ fn check(
                 Err(e) => error(403, e),
             }
         }
-        "drain" | "ack" => {
+        "drain" | "ack" | "ws" => {
             let (peer, offered) = if action == "ack" {
                 let Ok(v) = serde_json::from_str::<Ack>(body) else {
                     return error(400, "invalid ack");
@@ -132,7 +132,7 @@ fn check(
                 now,
             ) {
                 Ok(key) => {
-                    json!({"ok":true,"peer":peer,"key":hex::encode(key),"watermark":offered.map(|w|w.to_string())})
+                    json!({"ok":true,"peer":peer,"key":hex::encode(key),"watermark":offered.map(|w|w.to_string()),"timestamp":ts.to_string()})
                 }
                 Err(e) => error(403, e),
             }
@@ -159,6 +159,22 @@ pub fn inspect_wire(
     };
     value.to_string()
 }
+/// Parse the existing authenticated WebSocket cumulative ACK without rounding.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WsAck {
+    ack_watermark: u64,
+}
+#[wasm_bindgen]
+pub fn inspect_ws_ack(body: &str) -> String {
+    if body.len() > 128 {
+        return String::new();
+    }
+    serde_json::from_str::<WsAck>(body)
+        .map(|v| v.ack_watermark.to_string())
+        .unwrap_or_default()
+}
+
 /// Shared monotonic watermark decision, without JS Number truncation.
 #[wasm_bindgen]
 pub fn advances(last: &str, offered: &str) -> bool {
