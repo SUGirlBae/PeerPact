@@ -15,6 +15,10 @@ const id = (v) => typeof v === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(v);
 const matches = (a,b) => a.signingKey === b.signingKey && a.staticKey === b.staticKey;
 const keys = (v, k) => v && typeof v === 'object' && !Array.isArray(v)
   && Object.keys(v).length === k.length && k.every(x=>Object.hasOwn(v,x));
+const convId = v => typeof v === 'string' && /^conv-v1-[a-f0-9]{32}$/.test(v);
+const convScope = v => keys(v,['conversationId','provider']) && convId(v.conversationId) && typeof v.provider==='string' && /^[a-z0-9_-]{1,32}$/.test(v.provider);
+const optionalKeys = (v,k,opt) => keys(v,Object.hasOwn(v??{},opt)?[...k,opt]:k);
+export const sameConversationScope = (grant,candidate) => (grant.conversation?.conversationId??null)===(candidate.conversationId??null);
 const fullIdentity = v => keys(v,['signingKey','staticKey']) && hex64(v.signingKey) && hex64(v.staticKey);
 const validProject = v => typeof v === 'string' && v.trim() === v && Buffer.byteLength(v,'utf8') > 0
   && Buffer.byteLength(v,'utf8') <= 128 && !/[\p{Cc}\p{Cf}]/u.test(v);
@@ -26,7 +30,8 @@ const instruction = 'A locally authorized PeerPact direct mention is waiting. Re
 // Candidate fields must originate from the server's already-opened and
 // authorized inbound Board transaction (not presentation-layer Event).
 export function validateDirectCandidate(v) {
-  return keys(v,['schema','source','projectionSeq','messageId','projectId','kind','author','recipient','role','directTarget','receivedAtMs','frameDigest'])
+  return optionalKeys(v,['schema','source','projectionSeq','messageId','projectId','kind','author','recipient','role','directTarget','receivedAtMs','frameDigest'],'conversationId')
+    && (!Object.hasOwn(v,'conversationId')||convId(v.conversationId))
     && v.schema === 1 && v.source === DIRECT_WAKE_SOURCE && uint(v.projectionSeq) && v.projectionSeq > 0
     && id(v.messageId) && validProject(v.projectId) && v.kind === 'board.post'
     && fullIdentity(v.author) && fullIdentity(v.recipient) && v.author.signingKey !== v.recipient.signingKey
@@ -37,7 +42,8 @@ export function validateDirectCandidate(v) {
 // Default passive; a local human supplies an explicit expiring grant with
 // named full identities in one project. There is no wildcard or alias path.
 export function validateDirectGrant(grant, now) {
-  return keys(grant,['schema','enabled','grantId','projectId','local','senders','scope','expiresAtMs'])
+  return optionalKeys(grant,['schema','enabled','grantId','projectId','local','senders','scope','expiresAtMs'],'conversation')
+    && (!Object.hasOwn(grant,'conversation')||convScope(grant.conversation))
     && grant.schema === 1 && grant.enabled === true && id(grant.grantId) && validProject(grant.projectId)
     && fullIdentity(grant.local) && Array.isArray(grant.senders) && grant.senders.length > 0
     && grant.senders.length <= 50 && grant.senders.every(s=>fullIdentity(s)&&s.signingKey!==grant.local.signingKey)
@@ -47,7 +53,7 @@ export function validateDirectGrant(grant, now) {
 
 function admitted(grant, candidate, now) {
   return validateDirectGrant(grant,now) && validateDirectCandidate(candidate)
-    && candidate.projectId === grant.projectId && matches(candidate.recipient,grant.local)
+    && candidate.projectId === grant.projectId && sameConversationScope(grant,candidate) && matches(candidate.recipient,grant.local)
     && grant.senders.some(s=>matches(s,candidate.author))
     && candidate.receivedAtMs <= now && now-candidate.receivedAtMs <= DAY;
 }
@@ -65,7 +71,7 @@ function validState(s,grant) {
   return keys(s,['schema','grantId','projectId','cursor','items','attempts','active'])
     && s.schema===1 && s.grantId===grant.grantId && s.projectId===grant.projectId && uint(s.cursor)
     && Array.isArray(s.items) && s.items.length<=MAX_QUEUE && s.items.every(v=>keys(v,['candidate','status'])
-      && validateDirectCandidate(v.candidate)&&v.candidate.projectId===grant.projectId&&matches(v.candidate.recipient,grant.local)&&v.candidate.projectionSeq<=s.cursor
+      && validateDirectCandidate(v.candidate)&&v.candidate.projectId===grant.projectId&&sameConversationScope(grant,v.candidate)&&matches(v.candidate.recipient,grant.local)&&v.candidate.projectionSeq<=s.cursor
       && ['pending','launching','accepted','uncertain','denied'].includes(v.status))
     && new Set(s.items.map(v=>unique(v.candidate))).size===s.items.length
     && s.items.every((v,i)=>i===0||v.candidate.projectionSeq>s.items[i-1].candidate.projectionSeq)
@@ -109,7 +115,7 @@ export class DirectMentionWakeQueue {
     return this.#exclusive(async()=>{
       const now=this.now(), state=this.snapshot();
       if(!validateDirectCandidate(candidate)) return {status:'invalid-projection'};
-      if(candidate.projectId!==this.grant.projectId || !matches(candidate.recipient,this.grant.local)) return {status:'wrong-scope'};
+      if(candidate.projectId!==this.grant.projectId || !sameConversationScope(this.grant,candidate) || !matches(candidate.recipient,this.grant.local)) return {status:'wrong-scope'};
       if(candidate.projectionSeq<=state.cursor) return {status:'already-recorded'};
       if(!validateDirectGrant(this.grant,now)) return {status:'disabled'};
       const seen=state.items.some(x=>unique(x.candidate)===unique(candidate));
@@ -146,6 +152,7 @@ export class DirectMentionWakeQueue {
   async tick({checkKillSwitch,checkIdle,verifyCurrentPin,dispatch}={}) {
     return this.#exclusive(async()=>{
       const now=this.now();
+      if(this.grant.conversation) return {status:'managed-session-host-required'};
       if(!validateDirectGrant(this.grant,now)) return {status:'disabled'};
       if(typeof checkKillSwitch!=='function'||typeof checkIdle!=='function'||typeof verifyCurrentPin!=='function'||typeof dispatch!=='function') return {status:'unavailable'};
       const state=this.snapshot();

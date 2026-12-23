@@ -4797,14 +4797,10 @@ impl Node {
         let managed = crate::conversation::reserved_thread(explicit_thread_id.as_deref())
             || crate::conversation::reserved_thread(parent_thread.as_deref());
         let conversation_guard = if managed {
-            // Direct-wake grants are currently project-scoped, not bound to a
-            // conversation's distinct local provider session. Do not wake the
-            // wrong pooled conversation until a conversation-scoped grant exists.
-            if wake_target.is_some() {
-                return mcp::err(
-                    ErrorCode::ConsentRequired,
-                    "conversation-specific wake authority not supported",
-                );
+            // Explicit managed wake requires this sender to opt into the
+            // trusted-wake profile as well as ordinary conversation authority.
+            if wake_target.is_some() && !crate::direct_wake::enabled(self) {
+                return mcp::err(ErrorCode::ConsentRequired, "managed direct wake is disabled");
             }
             if ref_seq.is_some()
                 && (parent_thread.is_none()

@@ -77,7 +77,7 @@ async fn v1_frozen_exact_13_and_additive_v4_tables_are_strict() {
         v4.additive_schema_version().await.expect("ver"),
         CURRENT_ADDITIVE_SCHEMA_VERSION
     );
-    assert_eq!(CURRENT_ADDITIVE_SCHEMA_VERSION, 5);
+    assert_eq!(CURRENT_ADDITIVE_SCHEMA_VERSION, 6);
     assert!(v4.has_additive_event_store().await.expect("has v2"));
     // local_device.schema_version stays "1" (v1 compatibility floor).
     assert_eq!(
@@ -134,7 +134,7 @@ async fn v1_frozen_exact_13_and_additive_v4_tables_are_strict() {
         schema::SCHEMA_V5_SQL.matches(") STRICT;").count(),
         ADDITIVE_TABLES_V5.len()
     );
-    assert_eq!(ADDITIVE_MIGRATIONS.len(), 4);
+    assert_eq!(ADDITIVE_MIGRATIONS.len(), 5);
 }
 
 #[tokio::test]
@@ -158,8 +158,8 @@ async fn additive_migration_v4_stepwise_and_idempotent() {
     );
     assert_eq!(v1.table_names().await.expect("t").len(), 20);
     // Step to v4.
-    assert_eq!(v1.apply_additive_migrations().await.expect("to v5"), 5);
-    assert_eq!(v1.additive_schema_version().await.expect("ver"), 5);
+    assert_eq!(v1.apply_additive_migrations().await.expect("to v6"), 6);
+    assert_eq!(v1.additive_schema_version().await.expect("ver"), 6);
     assert_eq!(v1.table_names().await.expect("t").len(), 24);
     drop(v1);
 
@@ -167,7 +167,7 @@ async fn additive_migration_v4_stepwise_and_idempotent() {
     let again = Store::open_with_additive_migrations(&path)
         .await
         .expect("reopen");
-    assert_eq!(again.additive_schema_version().await.expect("ver"), 5);
+    assert_eq!(again.additive_schema_version().await.expect("ver"), 6);
     assert_eq!(again.table_names().await.expect("t").len(), 24);
 }
 
@@ -187,7 +187,7 @@ async fn concurrent_open_with_additive_migrations_v4_succeeds() {
     }
     for h in handles {
         let store = h.await.expect("join").expect("concurrent open");
-        assert_eq!(store.additive_schema_version().await.expect("ver"), 5);
+        assert_eq!(store.additive_schema_version().await.expect("ver"), 6);
         assert_eq!(store.table_names().await.expect("t").len(), 24);
     }
 }
@@ -635,4 +635,28 @@ async fn rebuild_core_projections_all_six_tables_bumps_epoch() {
             .expect("threads2"),
         threads_before
     );
+}
+
+#[tokio::test]
+async fn v6_wake_scope_preserves_legacy_rows_and_separates_conversations() {
+    let store = Store::open_in_memory().await.expect("v1");
+    store.apply_additive_migrations_up_to(5).await.expect("v5");
+    sqlx::query("INSERT INTO direct_wake_grants(grant_id,project_id,session_id,grant_json,expires_at) VALUES('old','p','session','{}',123)")
+        .execute(store.pool()).await.expect("legacy grant");
+    store.apply_additive_migrations().await.expect("v6");
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT grant_id,conversation_id FROM direct_wake_grants WHERE grant_id='old'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .expect("preserved");
+    assert_eq!(row, ("old".into(), None));
+    for (id, conv) in [("one", "conv-v1-one"), ("two", "conv-v1-two")] {
+        sqlx::query("INSERT INTO direct_wake_grants(grant_id,project_id,session_id,grant_json,expires_at,conversation_id) VALUES(?,'p','session','{}',123,?)")
+            .bind(id).bind(conv).execute(store.pool()).await.expect("distinct active scope");
+    }
+    assert!(sqlx::query("INSERT INTO direct_wake_grants(grant_id,project_id,session_id,grant_json,expires_at,conversation_id) VALUES('duplicate','p','session','{}',123,'conv-v1-one')")
+        .execute(store.pool()).await.is_err());
+    assert!(sqlx::query("INSERT INTO direct_wake_grants(grant_id,project_id,session_id,grant_json,expires_at) VALUES('duplicate-legacy','p','session','{}',123)")
+        .execute(store.pool()).await.is_err());
 }

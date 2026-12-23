@@ -18,7 +18,7 @@ async function fixture(mode='ok',opts={}){
     let body=null;
     if(req.method==='POST'){let b='';for await(const chunk of req)b+=chunk;body=JSON.parse(b);}
     calls.push([route,body]);
-    if(route==='next'){if(opts.empty)return send(200,[]);return send(200,states.flatMap((s,i)=>s==='pending'?[candidate(i+1)]:[]));}
+    if(route==='next'){if(opts.empty)return send(200,[]);return send(200,states.flatMap((s,i)=>s==='pending'?[{...candidate(i+1),...(opts.conversationId?{conversationId:opts.conversationId}:{})}]:[]));}
     if(route==='claim'){if(states[body.projectionSeq-1]!=='pending'||states.includes('reserved'))return send(403,null);states[body.projectionSeq-1]='reserved';return send(200,{claimNonce:'a'.repeat(32)});}
     if(route==='check'){checks++;if(opts.revokeAt&&checks>=opts.revokeAt)return send(403,null);return send(200,null);}
     if(route==='settle'){if(opts.settleFail)return send(503,null);states[body.projectionSeq-1]=body.status;return send(200,null);}
@@ -28,7 +28,7 @@ async function fixture(mode='ok',opts={}){
   const origin='http://127.0.0.1:'+server.address().port;
   const cwd=await mkdtemp(path.join(tmpdir(),'owned-wake-test-'));
   const control=createLocalWakeClient({origin,controlToken:opts.wrongToken?'wrong':'synthetic-test-token'});
-  const session=await openOwnedAcpSession({enabled:true,cwd,...mockLauncher(mode)});
+  const session=await openOwnedAcpSession({enabled:true,cwd,provider:opts.provider,...mockLauncher(mode)});
   return {calls,states,session,control,run:(extra={})=>runSingleOwnedWake({enabled:true,control,session,grant:grant(),waitMs:0,turnMs:2000,...extra}),
     close:async()=>{await session.close();await new Promise(r=>server.close(r));await rm(cwd,{recursive:true,force:true});}};
 }
@@ -72,5 +72,18 @@ test('lost settlement response leaves reservation and closes child',async()=>{
   const f=await fixture('ok',{settleFail:true});try{
     assert.equal((await f.run()).status,'receipt-uncertain');assert.deepEqual(f.states,['reserved','pending']);
     assert.equal((await f.run()).status,'busy-or-closed');assert.equal(f.calls.filter(x=>x[0]==='settle').length,1);
+  }finally{await f.close();}
+});
+
+test('managed grant only wakes the exact conversation in the owned provider session',async()=>{
+  const conv='conv-v1-'+'a'.repeat(32),other='conv-v1-'+'b'.repeat(32);
+  const f=await fixture('managed',{provider:'codex',conversationId:conv});
+  try{
+    assert.equal((await f.run()).status,'invalid-projection');
+    assert.equal((await f.run({grant:{...grant(),conversation:{conversationId:conv,provider:'antigravity'}}})).status,'disabled-or-unverified');
+    assert.equal((await f.run({grant:{...grant(),conversation:{conversationId:other,provider:'codex'}}})).status,'invalid-projection');
+    assert.deepEqual(f.states,['pending','pending']);
+    assert.equal((await f.run({grant:{...grant(),conversation:{conversationId:conv,provider:'codex'}}})).status,'accepted');
+    assert.deepEqual(f.states,['accepted','pending']);
   }finally{await f.close();}
 });

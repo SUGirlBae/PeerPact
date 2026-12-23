@@ -449,9 +449,6 @@ async fn apply_board(
     let managed = crate::conversation::reserved_thread(incoming_thread_id)
         || crate::conversation::reserved_thread(resolved_thread_id.as_deref());
     let conversation_guard = if managed {
-        if wake_target.is_some() {
-            return Err(ErrorCode::ConsentRequired);
-        }
         if incoming_thread_id != resolved_thread_id.as_deref() {
             return Err(ErrorCode::ConsentRequired);
         }

@@ -101,7 +101,7 @@ async fn v1_frozen_exact_13_and_additive_v3_tables_are_strict() {
         schema::SCHEMA_V5_SQL.matches(") STRICT;").count(),
         ADDITIVE_TABLES_V5.len()
     );
-    assert_eq!(ADDITIVE_MIGRATIONS.len(), 4);
+    assert_eq!(ADDITIVE_MIGRATIONS.len(), 5);
 }
 
 #[tokio::test]
@@ -126,8 +126,8 @@ async fn additive_migration_is_stepwise_and_idempotent() {
         2
     );
     // Step to v4 (OD-01: additive v4 checkpoint/worktree projections).
-    assert_eq!(v1.apply_additive_migrations().await.expect("to v5"), 5);
-    assert_eq!(v1.additive_schema_version().await.expect("ver"), 5);
+    assert_eq!(v1.apply_additive_migrations().await.expect("to v6"), 6);
+    assert_eq!(v1.additive_schema_version().await.expect("ver"), 6);
     assert_eq!(v1.table_names().await.expect("t").len(), 24);
     drop(v1);
 
@@ -135,7 +135,7 @@ async fn additive_migration_is_stepwise_and_idempotent() {
     let again = Store::open_with_additive_migrations(&path)
         .await
         .expect("reopen");
-    assert_eq!(again.additive_schema_version().await.expect("ver"), 5);
+    assert_eq!(again.additive_schema_version().await.expect("ver"), 6);
     assert_eq!(again.table_names().await.expect("t").len(), 24);
 }
 
@@ -155,7 +155,7 @@ async fn concurrent_open_with_additive_migrations_succeeds() {
     }
     for h in handles {
         let store = h.await.expect("join").expect("concurrent open");
-        assert_eq!(store.additive_schema_version().await.expect("ver"), 5);
+        assert_eq!(store.additive_schema_version().await.expect("ver"), 6);
     }
 }
 
@@ -166,7 +166,7 @@ async fn reopen_with_additive_migrations_skips_writes_under_lock() {
     let store = Store::open_with_additive_migrations(&path)
         .await
         .expect("open v4");
-    assert_eq!(store.additive_schema_version().await.expect("ver"), 5);
+    assert_eq!(store.additive_schema_version().await.expect("ver"), 6);
 
     let mut lock_conn = store.pool().acquire().await.expect("acquire");
     sqlx::query("BEGIN IMMEDIATE")
@@ -181,7 +181,7 @@ async fn reopen_with_additive_migrations_skips_writes_under_lock() {
     .await
     .expect("must not block under write lock")
     .expect("reopen");
-    assert_eq!(reopened.additive_schema_version().await.expect("ver"), 5);
+    assert_eq!(reopened.additive_schema_version().await.expect("ver"), 6);
 
     sqlx::query("ROLLBACK")
         .execute(&mut *lock_conn)

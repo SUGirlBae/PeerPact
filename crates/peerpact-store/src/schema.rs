@@ -71,8 +71,11 @@ pub const SCHEMA_V4_SQL: &str = include_str!("schema_v4.sql");
 /// Embedded additive v5 DDL for direct-wake grants and projections.
 pub const SCHEMA_V5_SQL: &str = include_str!("schema_v5.sql");
 
+/// Embedded additive v6 DDL for conversation-scoped wake.
+pub const SCHEMA_V6_SQL: &str = include_str!("schema_v6.sql");
+
 /// Highest additive schema version understood by this binary.
-pub const CURRENT_ADDITIVE_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_ADDITIVE_SCHEMA_VERSION: u32 = 6;
 
 /// One sequentially applied additive migration step.
 #[derive(Debug, Clone, Copy)]
@@ -86,7 +89,7 @@ pub struct MigrationSpec {
 }
 
 /// The ordered additive migrations shipped by this binary.
-pub const ADDITIVE_MIGRATIONS: [MigrationSpec; 4] = [
+pub const ADDITIVE_MIGRATIONS: [MigrationSpec; 5] = [
     MigrationSpec {
         version: 2,
         name: "additive_v2_event_store_and_migrations",
@@ -106,6 +109,11 @@ pub const ADDITIVE_MIGRATIONS: [MigrationSpec; 4] = [
         version: 5,
         name: "additive_v5_direct_wake",
         sql: SCHEMA_V5_SQL,
+    },
+    MigrationSpec {
+        version: 6,
+        name: "additive_v6_conversation_wake",
+        sql: SCHEMA_V6_SQL,
     },
 ];
 

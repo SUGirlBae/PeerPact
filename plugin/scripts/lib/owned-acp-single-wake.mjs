@@ -1,6 +1,6 @@
 // Experimental host-owned, one-projection ACP v1 bridge. No provider launcher,
 // automatic login, desktop attach, model loop, or production activation here.
-import {validateDirectCandidate,validateDirectGrant,DIRECT_WAKE_SCOPE} from './direct-mention-wake.mjs';
+import {validateDirectCandidate,validateDirectGrant,DIRECT_WAKE_SCOPE,sameConversationScope} from './direct-mention-wake.mjs';
 import {setTimeout as sleep} from 'node:timers/promises';
 const ID=/^[A-Za-z0-9._:-]{1,128}$/;
 const HEX32=/^[a-f0-9]{32}$/;
@@ -10,7 +10,7 @@ const activeSessions=new WeakMap();
 const localClients=new WeakSet();
 const bounded=(signal,ms)=>signal?AbortSignal.any([signal,AbortSignal.timeout(ms)]):AbortSignal.timeout(ms);
 const exact=(a,b)=>a?.signingKey===b?.signingKey&&a?.staticKey===b?.staticKey;
-const same=(grant,c)=>validateDirectCandidate(c)&&c.projectId===grant.projectId&&exact(c.recipient,grant.local)&&grant.senders.some(s=>exact(s,c.author))&&c.receivedAtMs<=Date.now()&&Date.now()-c.receivedAtMs<=86400000;
+const same=(grant,c)=>validateDirectCandidate(c)&&c.projectId===grant.projectId&&sameConversationScope(grant,c)&&exact(c.recipient,grant.local)&&grant.senders.some(s=>exact(s,c.author))&&c.receivedAtMs<=Date.now()&&Date.now()-c.receivedAtMs<=86400000;
 const grantShape=g=>{if(!g||!ID.test(g.sessionId??''))return false;const {sessionId,...policy}=g;return validateDirectGrant(policy,Date.now());};
 
 export function createLocalWakeClient({origin,controlToken}) {
@@ -91,19 +91,20 @@ function acpTransport(child,terminate){
 // Proof must enforce no local tool/process/network authority (except provider
 // inference transport), no secret-bearing workspace, and kill descendant jobs.
 // A dishonest callback cannot be made trustworthy by generic ACP.
-export async function openOwnedAcpSession({enabled=false,launchOwned,verifyEffectiveScope,cwd,signal}={}){
+export async function openOwnedAcpSession({enabled=false,launchOwned,verifyEffectiveScope,cwd,provider,signal}={}){
+  if(provider!==undefined&&(typeof provider!=='string'||! /^[a-z0-9_-]{1,32}$/.test(provider)))throw Error('invalid provider scope');
   if(enabled!==true||typeof launchOwned!=='function'||typeof verifyEffectiveScope!=='function'||typeof cwd!=='string'||!cwd)throw Error('owned launch not authorized');
   const initSignal=bounded(signal,10000);
   // Verification happens BEFORE any child startup; it must inspect effective
   // policy of the exact immutable trusted launcher, not just requested flags.
-  if(await verifyEffectiveScope({phase:'before-launch',scope:DIRECT_WAKE_SCOPE,cwd,signal:initSignal})!==true)throw Error('scope unverified');
+  if(await verifyEffectiveScope({phase:'before-launch',scope:DIRECT_WAKE_SCOPE,cwd,provider,signal:initSignal})!==true)throw Error('scope unverified');
   initSignal.throwIfAborted();
-  const launch=await launchOwned({cwd,signal:initSignal});
+  const launch=await launchOwned({cwd,provider,signal:initSignal});
   if(!launch?.child||typeof launch.terminate!=='function')throw Error('owned launch unavailable');
   let transport;
   try{
     transport=acpTransport(launch.child,launch.terminate);
-    if(await verifyEffectiveScope({phase:'after-launch',scope:DIRECT_WAKE_SCOPE,cwd,child:launch.child,signal:initSignal})!==true)throw Error('scope unverified');
+    if(await verifyEffectiveScope({phase:'after-launch',scope:DIRECT_WAKE_SCOPE,cwd,provider,child:launch.child,signal:initSignal})!==true)throw Error('scope unverified');
     const initialized=await transport.request('initialize',{protocolVersion:1,clientCapabilities:{fs:{readTextFile:false,writeTextFile:false},terminal:false},clientInfo:{name:'peerpact-owned-wake',version:'0.1.0'}},initSignal);
     if(initialized?.protocolVersion!==1)throw Error('unsupported ACP version');
     // No authenticate, load, list or resume. The provider may reject new if
@@ -112,7 +113,7 @@ export async function openOwnedAcpSession({enabled=false,launchOwned,verifyEffec
     if(!ID.test(session?.sessionId??''))throw Error('invalid owned session');
     transport.setSession(session.sessionId);
     const handle=Object.freeze({sessionId:session.sessionId,close:()=>transport.stop()});
-    activeSessions.set(handle,{transport,verifyEffectiveScope,cwd,child:launch.child,busy:false});
+    activeSessions.set(handle,{transport,verifyEffectiveScope,cwd,provider,child:launch.child,busy:false});
     return handle;
   }catch(e){if(transport)await transport.stop().catch(()=>{});else await launch.terminate(launch.child).catch(()=>{});throw e;}
 }
@@ -121,7 +122,7 @@ export async function openOwnedAcpSession({enabled=false,launchOwned,verifyEffec
 // most. No coalescing, claim retries, auto-resume, or repeated provider calls.
 export async function runSingleOwnedWake({enabled=false,control,grant,session,waitMs=25000,turnMs=30000,signal}={}){
   const owned=activeSessions.get(session);
-  if(enabled!==true||!owned||!grantShape(grant)||grant.sessionId!==session.sessionId||!localClients.has(control)||
+  if(enabled!==true||!owned||!grantShape(grant)||grant.sessionId!==session.sessionId||(grant.conversation&&grant.conversation.provider!==owned.provider)||!localClients.has(control)||
       !Number.isSafeInteger(waitMs)||waitMs<0||waitMs>240000||!Number.isSafeInteger(turnMs)||turnMs<1||turnMs>60000)return {status:'disabled-or-unverified'};
   if(owned.busy||owned.transport.isClosed())return {status:'busy-or-closed'};
   owned.busy=true;
@@ -135,7 +136,7 @@ export async function runSingleOwnedWake({enabled=false,control,grant,session,wa
     const candidate=list[0];
     if(!same(grant,candidate))return {status:'invalid-projection'};
     const turn=bounded(signal,Math.min(turnMs,Math.max(1,grant.expiresAtMs-Date.now())));
-    if(!grantShape(grant)||await owned.verifyEffectiveScope({phase:'before-turn',scope:DIRECT_WAKE_SCOPE,cwd:owned.cwd,child:owned.child,signal:turn})!==true)return {status:'scope-unverified'};
+    if(!grantShape(grant)||await owned.verifyEffectiveScope({phase:'before-turn',scope:DIRECT_WAKE_SCOPE,cwd:owned.cwd,provider:owned.provider,conversationId:grant.conversation?.conversationId,child:owned.child,signal:turn})!==true)return {status:'scope-unverified'};
     turn.throwIfAborted();
     const req={...scope,projectionSeq:candidate.projectionSeq};
     const claim=await control.claim(req,turn);
@@ -150,7 +151,7 @@ export async function runSingleOwnedWake({enabled=false,control,grant,session,wa
     const monitor=(async()=>{try{while(!live.aborted){await sleep(500,undefined,{signal:live});await control.check(reservation,live);}}catch{if(!live.aborted)cancel.abort(Error('authority-lost'));}})();
     try{
       launched=true;outcome='uncertain';
-      const result=await owned.transport.request('session/prompt',{sessionId:session.sessionId,prompt:[{type:'text',text:NOTICE+'\n'+JSON.stringify({projectId:candidate.projectId,messageId:candidate.messageId})}]},live);
+      const result=await owned.transport.request('session/prompt',{sessionId:session.sessionId,prompt:[{type:'text',text:NOTICE+'\n'+JSON.stringify({projectId:candidate.projectId,messageId:candidate.messageId,...(candidate.conversationId?{conversationId:candidate.conversationId}:{})})}]},live);
       // Fresh authority check after provider response; a cancelled/ambiguous
       // response or revoked grant remains uncertain, never retries.
       await control.check(reservation,live);

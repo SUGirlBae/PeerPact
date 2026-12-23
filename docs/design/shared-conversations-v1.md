@@ -116,3 +116,35 @@ worktree lease, provider bridge, checkpoints and signed DATA-only handoff
 capsules. Add project→conversation→run filtering, local permission-bound
 execution and monotonic lifecycle, reporting evidence rather than duplicating
 transcripts/repositories. No peer message can spawn or launch a local model.
+
+## Experimental conversation-scoped direct wake (v6 follow-up)
+
+Default remains passive. Managed Board wake is a separate explicit grant, not a
+property of joining a conversation. The local owner must already have created or
+joined the exact signed conversation using the actual provider-native session ID.
+A grant extends the existing owner-only loopback control payload with
+`"conversation":{"conversationId":"conv-v1-<32 hex>","provider":"codex"}`.
+The `sessionId` stays local and must match that signed mapping; a coincidentally
+equal ID from another provider or conversation is insufficient. Each managed
+conversation has its own active grant; legacy project grants never match managed
+threads. All existing full signing/static key, pairing, current role, expiry,
+direct unicast target and kill-switch checks remain. The sender must explicitly
+enable the trusted-wake profile; ordinary directed messages are unchanged.
+Revoking one grant does not revoke the other conversation's grant. The grant
+does not authorize any commands, edits, network requests, model swarm, or
+automatic work.
+
+A claim/check revalidates the actual participant, creator and local binding,
+and the durable projection carries the same opaque conversation ID. The test-only
+owned ACP host requires an explicitly declared provider and the exact locally
+owned session handle; an opaque notice includes only project/message/conversation
+IDs. The generic injected queue and legacy wait-only notice endpoint do not
+dispatch managed conversation notices, because they cannot prove the exact
+provider session ownership. No provider launcher, desktop auto-resume, or
+production wake is enabled by this branch. Real provider scope attestation
+remains required before using the experimental ACP host with a model.
+
+Migration v6 is additive and leaves historical v5 rows as ordinary legacy
+project grants. Do not reuse existing workspace/credential access or grant a
+remote peer shell authority to make the wake more convenient. Managed graph
+metadata visibility remains a separate signed consent decision.

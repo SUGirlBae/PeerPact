@@ -27,7 +27,7 @@ fn digest(v: &Value) -> String {
 fn valid_project(p: &str) -> bool {
     !p.is_empty() && p.len() <= 128 && p.trim() == p && !p.chars().any(char::is_control)
 }
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     s.strip_prefix("conv-v1-").is_some_and(|h| {
         h.len() == 32
             && h.bytes()
@@ -39,7 +39,7 @@ fn valid_handle(h: &str) -> bool {
         && h.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn valid_provider(p: &str) -> bool {
+pub(crate) fn valid_provider(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 32
         && p.bytes()
@@ -609,12 +609,23 @@ pub(crate) async fn authorize_board_peer<'a>(
         .auth_membership_lock
         .try_lock()
         .map_err(|_| ErrorCode::RateLimited)?;
+    authorize_member_locked(node, project, conversation, peer).await?;
+    Ok(guard)
+}
+
+/// Caller must hold auth_membership_lock through its authorized mutation.
+pub(crate) async fn authorize_member_locked(
+    node: &Node,
+    project: &str,
+    conversation: &str,
+    peer: &str,
+) -> Result<(), ErrorCode> {
     let local = local_conversation(node, project, conversation).await?;
     member(node, project, &local.card.scope().creator).await?;
     let pinned = crate::roster::pinned_member(node, project, peer, false).await?;
     member(node, project, &pinned).await?;
     if pinned == local.card.scope().creator {
-        return Ok(guard);
+        return Ok(());
     }
     let rows=sqlx::query_scalar::<_,String>("SELECT v FROM local_device WHERE k LIKE 'conversation.v1.participant.%' AND json_valid(v) AND json_extract(v,'$.body.invitation.body.project_id')=? AND json_extract(v,'$.body.invitation.body.conversation_id')=? AND json_extract(v,'$.body.participant.signing_key')=? LIMIT 64")
         .bind(project).bind(conversation).bind(&pinned.signing_key).fetch_all(node.store.pool()).await.map_err(|_|storage())?;
@@ -622,10 +633,36 @@ pub(crate) async fn authorize_board_peer<'a>(
         let card: ParticipantCard = serde_json::from_str(&raw).map_err(|_| storage())?;
         card.verify(project, peerpact_store::now_ms(), false)?;
         if card.body.participant == pinned && card.scope().creator == local.card.scope().creator {
-            return Ok(guard);
+            return Ok(());
         }
     }
     Err(deny())
+}
+
+/// An owner-local native provider session must match its exact previously
+/// created or joined signed binding. No search by a bare local ID or name.
+pub(crate) async fn validate_wake_binding(
+    node: &Node,
+    project: &str,
+    conversation: &str,
+    provider: &str,
+    session: &str,
+) -> Result<(), ErrorCode> {
+    let opaque = handle(node, project, provider, session)?;
+    let local = existing(node, &binding_key(project, provider, &opaque))
+        .await?
+        .ok_or_else(deny)?;
+    local
+        .card
+        .verify(project, peerpact_store::now_ms(), false)?;
+    if local.card.scope().conversation_id != conversation
+        || local.card.body.participant != node.public_identity()
+        || local.card.body.provider != provider
+        || local.card.body.opaque_handle != opaque
+    {
+        return Err(deny());
+    }
+    member(node, project, &local.card.scope().creator).await
 }
 
 pub(crate) async fn read_board(
