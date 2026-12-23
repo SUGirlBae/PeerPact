@@ -1331,11 +1331,12 @@ pub const TOOLS: [ToolSpec; 52] = [
     ToolSpec {
         name: "peerpact_artifact_transfer",
         group: ToolGroup::File,
-        summary: "Explicit scoped artifact offer, accept, pull, status, list, cancel, materialize or reoffer",
+        summary: "Explicit scoped artifact offer, accept, pull, pause, resume, status, list, cancel, materialize or reoffer",
         required: &["action", "project_id"],
         optional: &[
           ToolArgSpec { name: "peer_fp", json_type: "string", description: "Recipient fingerprint for offer" },
           ToolArgSpec { name: "id", json_type: "string", description: "Transfer ID" },
+          ToolArgSpec { name: "auto", json_type: "boolean", description: "Explicit auto-pull permission on accept" },
           ToolArgSpec { name: "rel_path", json_type: "string", description: "Explicit local workspace path" },
         ],
     },

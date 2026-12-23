@@ -19,6 +19,45 @@ const CHUNK: usize = 64 * 1024;
 const MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_RECORDS: usize = 16;
 const MAX_ACTIVE: usize = 2;
+const MAX_BLOB_STORAGE: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_BLOB_SCAN: usize = 8192;
+// Distinct byte credit for authenticated artifact data, not model/Board messages.
+// A full chunk is charged for both Pull and Data to bound response amplification.
+const PEER_BYTES_PER_SECOND: u64 = 8 * 1024 * 1024;
+const NODE_BYTES_PER_SECOND: u64 = 16 * 1024 * 1024;
+const REQUEST_RETRY_MS: i64 = 15_000;
+const MAX_RETRIES: u8 = 5;
+#[derive(Debug, Default)]
+pub(crate) struct BulkBudget {
+    second: i64,
+    node_bytes: u64,
+    peers: std::collections::HashMap<String, u64>,
+}
+impl BulkBudget {
+    fn admit(&mut self, peer: &str, now_ms: i64) -> Result<()> {
+        let second = now_ms.div_euclid(1000);
+        if second != self.second {
+            self.second = second;
+            self.node_bytes = 0;
+            self.peers.clear();
+        }
+        let bytes = CHUNK as u64;
+        if self.node_bytes.saturating_add(bytes) > NODE_BYTES_PER_SECOND {
+            return Err(ErrorCode::RateLimited);
+        }
+        if self.peers.len() >= MAX_RECORDS && !self.peers.contains_key(peer) {
+            return Err(ErrorCode::RateLimited);
+        }
+        let used = self.peers.entry(peer.into()).or_default();
+        if used.saturating_add(bytes) > PEER_BYTES_PER_SECOND {
+            return Err(ErrorCode::RateLimited);
+        }
+        *used += bytes;
+        self.node_bytes += bytes;
+        Ok(())
+    }
+}
+
 const LIFE_MS: i64 = 24 * 60 * 60 * 1000;
 type Result<T> = std::result::Result<T, ErrorCode>;
 fn io<T>(r: std::io::Result<T>) -> Result<T> {
@@ -123,6 +162,7 @@ impl Packet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
+    Preparing,
     Offered,
     Sending,
     Receiving,
@@ -136,6 +176,8 @@ struct Record {
     peer: PublicIdentity,
     #[serde(default)]
     incoming: bool,
+    #[serde(default)]
+    auto: bool,
     state: State,
     next: u32,
     requested: Option<u32>,
@@ -143,6 +185,10 @@ struct Record {
     request_at: i64,
     #[serde(default)]
     retries: u8,
+    #[serde(default)]
+    recovery_epoch: Option<u64>,
+    #[serde(default)]
+    receipt_queued: bool,
     expires: i64,
 }
 impl Record {
@@ -158,6 +204,20 @@ fn dir(node: &Node) -> Result<PathBuf> {
         .ok_or(ErrorCode::PathEscape)?
         .join("artifact-transfer-v1");
     io(fs::create_dir_all(&root))?;
+    let meta = io(fs::symlink_metadata(&root))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(ErrorCode::PathEscape);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            io(fs::set_permissions(
+                &root,
+                fs::Permissions::from_mode(0o700),
+            ))?;
+        }
+    }
     Ok(root)
 }
 fn record_path(root: &Path, id: &str) -> Result<PathBuf> {
@@ -206,8 +266,9 @@ fn records(root: &Path) -> Result<Vec<Record>> {
             .and_then(|v| v.to_str())
             .ok_or(ErrorCode::HashMismatch)?;
         let mut r = read(root, id)?;
-        if r.expires < now()
-            && matches!(r.state, State::Offered | State::Receiving | State::Sending)
+        if r.state == State::Preparing
+            || (r.expires < now()
+                && matches!(r.state, State::Offered | State::Receiving | State::Sending))
         {
             r.state = State::Cancelled;
             r.requested = None;
@@ -235,6 +296,67 @@ fn capacity(root: &Path, active: bool) -> Result<()> {
                 .filter(|r| matches!(r.state, State::Sending | State::Receiving))
                 .count()
                 >= MAX_ACTIVE)
+    {
+        return Err(ErrorCode::RateLimited);
+    }
+    Ok(())
+}
+fn stored_blob_bytes(node: &Node) -> Result<u64> {
+    let mut used = 0u64;
+    let mut entries = 0usize;
+    for e in io(fs::read_dir(node.blobs.root()))? {
+        let entry = io(e)?;
+        entries += 1;
+        if entries > MAX_BLOB_SCAN {
+            return Err(ErrorCode::RateLimited);
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !valid_hex(&name, 64) {
+            continue;
+        }
+        let meta = io(fs::symlink_metadata(entry.path()))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(ErrorCode::HashMismatch);
+        }
+        used = used.saturating_add(meta.len());
+    }
+    Ok(used)
+}
+fn reserve_blob_capacity(node: &Node, root: &Path, size: u64) -> Result<()> {
+    let reserved = records(root)?
+        .iter()
+        .filter(|r| r.incoming && r.state == State::Receiving)
+        .map(|r| r.offer.size)
+        .sum::<u64>();
+    if stored_blob_bytes(node)?
+        .saturating_add(reserved)
+        .saturating_add(size)
+        > MAX_BLOB_STORAGE
+    {
+        return Err(ErrorCode::RateLimited);
+    }
+    Ok(())
+}
+fn active_capacity(root: &Path, project: &str, size: u64) -> Result<()> {
+    if size > MAX_FILE {
+        return Err(ErrorCode::RateLimited);
+    }
+    let all = records(root)?;
+    let active = all
+        .iter()
+        .filter(|r| matches!(r.state, State::Sending | State::Receiving))
+        .collect::<Vec<_>>();
+    let project_bytes = active
+        .iter()
+        .filter(|r| r.project == project)
+        .map(|r| r.offer.size)
+        .sum::<u64>();
+    let node_bytes = active.iter().map(|r| r.offer.size).sum::<u64>();
+    if active.len() >= MAX_ACTIVE
+        || project_bytes.saturating_add(size) > MAX_FILE
+        || node_bytes.saturating_add(size) > MAX_FILE * MAX_ACTIVE as u64
     {
         return Err(ErrorCode::RateLimited);
     }
@@ -327,8 +449,26 @@ fn frame(project: &str, packet: Packet) -> PeerFrame {
         packet,
     }
 }
+fn schedule_pull(r: &mut Record) -> Result<Option<Packet>> {
+    if r.state != State::Receiving || r.next >= r.offer.total() {
+        return Ok(None);
+    }
+    if r.recovery_epoch.is_some()
+        || (r.requested.is_some()
+            && (now().saturating_sub(r.request_at) < REQUEST_RETRY_MS || r.retries >= MAX_RETRIES))
+    {
+        return Ok(None);
+    }
+    r.requested = Some(r.next);
+    r.request_at = now();
+    r.retries += 1;
+    Ok(Some(Packet::Pull {
+        id: r.offer.id.clone(),
+        index: r.next,
+    }))
+}
 fn status(r: &Record) -> Value {
-    json!({"id":r.offer.id,"hash":r.offer.hash,"size_bytes":r.offer.size,"name":r.offer.name,"state":r.state,"received_chunks":r.next,"total_chunks":r.offer.total(),"requested":r.requested})
+    json!({"id":r.offer.id,"hash":r.offer.hash,"size_bytes":r.offer.size,"name":r.offer.name,"state":r.state,"received_chunks":r.next,"total_chunks":r.offer.total(),"requested":r.requested,"auto":r.auto,"paused":r.retries>=MAX_RETRIES,"recovering":r.recovery_epoch.is_some(),"direction":if r.incoming{"incoming"}else{"outgoing"}})
 }
 fn finish(node: &Node, root: &Path, r: &mut Record) -> Result<()> {
     let p = partial(root, &r.offer.id);
@@ -339,14 +479,19 @@ fn finish(node: &Node, root: &Path, r: &mut Record) -> Result<()> {
         return Err(ErrorCode::HashMismatch);
     }
     let blob = node.blobs.path_for(&r.offer.hash);
-    if !blob.exists() {
+    let created = if !blob.exists() {
+        if stored_blob_bytes(node)?.saturating_add(r.offer.size) > MAX_BLOB_STORAGE {
+            return Err(ErrorCode::RateLimited);
+        }
         match fs::hard_link(&p, &blob) {
-            Ok(()) => {}
-            Err(_) if blob.exists() => {}
+            Ok(()) => true,
+            Err(_) if blob.exists() => false,
             Err(_) => return Err(ErrorCode::HashMismatch),
         }
-    }
-    if hash_file(&blob)? != (r.offer.hash.clone(), r.offer.size) {
+    } else {
+        false
+    };
+    if !created && hash_file(&blob)? != (r.offer.hash.clone(), r.offer.size) {
         return Err(ErrorCode::HashMismatch);
     }
     r.state = State::Complete;
@@ -389,10 +534,50 @@ fn materialize(node: &Node, root: &Path, r: &Record, dest: &str) -> Result<()> {
         if path(root, dest)? != dst {
             return Err(ErrorCode::PathEscape);
         }
+        node.kill_switch.guard()?;
+        if !pin(node, &r.project, &r.peer.fingerprint.to_hex())
+            .is_ok_and(|p| r.matches(&r.project, &p))
+        {
+            return Err(ErrorCode::ConsentRequired);
+        }
         io(fs::hard_link(&tmp, &dst))
     })();
     let _ignored = fs::remove_file(tmp);
     result
+}
+async fn record_completion(node: &Node, project: &str, packet: &Packet) -> Result<()> {
+    let Packet::Complete { id } = packet else {
+        return Ok(());
+    };
+    let root = dir(node)?;
+    let r = {
+        let _guard = node
+            .artifact_lock
+            .try_lock()
+            .map_err(|_| ErrorCode::RateLimited)?;
+        read(&root, id)?
+    };
+    if r.project != project || !r.incoming || r.state != State::Complete {
+        return Err(ErrorCode::ConsentRequired);
+    }
+    node.record_artifact_blob(&r.offer.hash, r.offer.size, None, Some(&r.offer.name), true)
+        .await
+        .map_err(|e| e.code().unwrap_or(ErrorCode::HashMismatch))
+}
+fn note_receipt_queued(node: &Node, project: &str, packet: &Packet) {
+    let Packet::Complete { id } = packet else {
+        return;
+    };
+    let Ok(root) = dir(node) else { return };
+    let Ok(_guard) = node.artifact_lock.try_lock() else {
+        return;
+    };
+    if let Ok(mut r) = read(&root, id) {
+        if r.project == project && r.incoming && r.state == State::Complete {
+            r.receipt_queued = true;
+            let _saved = save(&root, &r);
+        }
+    }
 }
 pub(crate) async fn tool(node: &Node, args: &Value) -> Value {
     match tool_inner(node, args).await {
@@ -416,16 +601,26 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
         None
     };
     let root = dir(node)?;
-    // State changes are synchronous and bounded; never hold this lock while network I/O runs.
-    let (r, outbound) = {
+    // Preserve the explicit workspace-binding guard while bounded filesystem I/O runs
+    // on the blocking pool. No model or network waits while artifact_lock is held.
+    let workspace = scope.as_ref().map(|s| s.root.clone());
+    let work_node = node.clone();
+    let work_args = args.clone();
+    let work_project = project.to_owned();
+    let work_action = action.to_owned();
+    let work_root = root.clone();
+    enum Phase {
+        Immediate(Value),
+        Transfer(Record, Option<Packet>),
+    }
+    let phase=tokio::task::spawn_blocking(move||->Result<Phase>{
+        let node=&work_node;let args=&work_args;let project=work_project.as_str();let action=work_action.as_str();let root=work_root;
         let _guard = node
             .artifact_lock
             .lock()
             .map_err(|_| ErrorCode::RateLimited)?;
         if action == "list" {
-            return Ok(
-                json!({"transfers":records(&root)?.iter().filter(|r|r.project==project).map(status).collect::<Vec<_>>() }),
-            );
+            return Ok(Phase::Immediate(json!({"transfers":records(&root)?.iter().filter(|r|r.project==project).map(status).collect::<Vec<_>>() })));
         }
         if action == "offer" {
             capacity(&root, true)?;
@@ -438,40 +633,25 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
                 .get("rel_path")
                 .and_then(Value::as_str)
                 .ok_or(ErrorCode::ConsentRequired)?;
-            let src = path(&scope.as_ref().ok_or(ErrorCode::ConsentRequired)?.root, rel)?;
-            let id = hex::encode(crate::manual_auth::generate_epoch_salt());
-            let p = partial(&root, &id);
-            let (hash, size) = match snapshot(&src, &p) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ignored = fs::remove_file(p);
-                    return Err(e);
-                }
-            };
-            let offer = Offer {
-                id,
-                hash,
-                size,
-                name: rel.into(),
-            };
-            offer.validate()?;
-            let r = Record {
-                offer: offer.clone(),
-                project: project.into(),
-                peer,
-                incoming: false,
-                state: State::Sending,
-                next: 0,
-                requested: None,
-                request_at: 0,
-                retries: 0,
-                expires: now() + LIFE_MS,
-            };
-            if let Err(e) = save(&root, &r) {
-                let _ignored = fs::remove_file(p);
-                return Err(e);
-            }
-            (r, Some(Packet::Offer { offer }))
+            let src = path(workspace.as_deref().ok_or(ErrorCode::ConsentRequired)?, rel)?;
+            let size=io(fs::metadata(&src))?.len();
+            active_capacity(&root,project,size)?;
+            let id=hex::encode(crate::manual_auth::generate_epoch_salt());
+            let p=partial(&root,&id);
+            let mut r=Record{offer:Offer{id:id.clone(),hash:"00".repeat(32),size,name:rel.into()},project:project.into(),peer,
+                incoming:false,auto:false,state:State::Preparing,next:0,requested:None,request_at:0,retries:0,recovery_epoch:None,receipt_queued:false,expires:now()+LIFE_MS};
+            save(&root,&r)?;
+            let copied=snapshot(&src,&p);
+            let result=(||{
+                let (hash,actual_size)=copied?;
+                if actual_size!=size{return Err(ErrorCode::HashMismatch)}
+                node.kill_switch.guard()?;
+                if !pin(node,project,&r.peer.fingerprint.to_hex()).is_ok_and(|p|r.matches(project,&p)){return Err(ErrorCode::ConsentRequired)}
+                r.offer.hash=hash;r.state=State::Sending;r.offer.validate()?;save(&root,&r)?;Ok(())
+            })();
+            if let Err(e)=result{r.state=State::Cancelled;let _saved=save(&root,&r);let _cleanup=fs::remove_file(p);return Err(e)}
+            let offer=r.offer.clone();
+            Ok(Phase::Transfer(r,Some(Packet::Offer { offer })))
         } else {
             let id = args
                 .get("id")
@@ -482,7 +662,7 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
                 return Err(ErrorCode::ConsentRequired);
             }
             if action == "status" {
-                return Ok(status(&r));
+                return Ok(Phase::Immediate(status(&r)));
             }
             let live_pin = pin(node, project, &r.peer.fingerprint.to_hex())
                 .is_ok_and(|p| r.matches(project, &p));
@@ -491,39 +671,38 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
             }
             let packet = match action {
                 "accept" if r.state == State::Offered => {
-                    if records(&root)?
-                        .iter()
-                        .filter(|x| matches!(x.state, State::Sending | State::Receiving))
-                        .count()
-                        >= MAX_ACTIVE
-                    {
-                        return Err(ErrorCode::RateLimited);
-                    }
+                    active_capacity(&root,project,r.offer.size)?;
+                    reserve_blob_capacity(node,&root,r.offer.size)?;
                     let p = partial(&root, id);
                     io(OpenOptions::new().write(true).create_new(true).open(p))?;
                     r.state = State::Receiving;
+                    r.auto = args.get("auto").and_then(Value::as_bool).unwrap_or(false);
+                    let packet = if r.auto { schedule_pull(&mut r)? } else { None };
                     save(&root, &r)?;
-                    None
+                    packet
                 }
                 "pull" if r.state == State::Receiving => {
                     if r.next == r.offer.total() {
                         finish(node, &root, &mut r)?;
                         Some(Packet::Complete { id: id.into() })
                     } else {
-                        if r.requested.is_some()
-                            && (now().saturating_sub(r.request_at) < 15_000 || r.retries >= 5)
-                        {
-                            return Err(ErrorCode::RateLimited);
-                        }
-                        r.requested = Some(r.next);
-                        r.request_at = now();
-                        r.retries += 1;
+                        let p = schedule_pull(&mut r)?.ok_or(ErrorCode::RateLimited)?;
                         save(&root, &r)?;
-                        Some(Packet::Pull {
-                            id: id.into(),
-                            index: r.next,
-                        })
+                        Some(p)
                     }
+                }
+                "resume" if r.state == State::Receiving => {
+                    // Explicit new local action renews the bounded retry budget.
+                    r.auto = true;
+                    if now().saturating_sub(r.request_at)>=REQUEST_RETRY_MS{r.requested=None;r.retries=0;}
+                    let p = schedule_pull(&mut r)?;
+                    save(&root, &r)?;
+                    p
+                }
+                "pause" if r.state == State::Receiving => {
+                    r.auto = false;
+                    save(&root, &r)?;
+                    None
                 }
                 "cancel"
                     if matches!(r.state, State::Offered | State::Sending | State::Receiving) =>
@@ -541,7 +720,7 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
                         .ok_or(ErrorCode::ConsentRequired)?;
                     materialize(
                         node,
-                        &scope.as_ref().ok_or(ErrorCode::ConsentRequired)?.root,
+                        workspace.as_deref().ok_or(ErrorCode::ConsentRequired)?,
                         &r,
                         dest,
                     )?;
@@ -555,16 +734,31 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
                 }),
                 _ => return Err(ErrorCode::ConsentRequired),
             };
-            (r, packet)
+            Ok(Phase::Transfer(r,packet))
         }
+    }).await.map_err(|_|ErrorCode::HashMismatch)??;
+    let (r, outbound) = match phase {
+        Phase::Immediate(v) => return Ok(v),
+        Phase::Transfer(r, p) => (r, p),
     };
+    mark_due(node);
+    let _ui = node.notify_ui(
+        project,
+        "artifacts",
+        "transfer_changed",
+        Some(r.offer.id.clone()),
+        false,
+        None,
+    );
     if let Some(packet) = outbound {
+        record_completion(node, project, &packet).await?;
         if !node
-            .enqueue_graph_frame_to(project, &r.peer, &frame(project, packet))
+            .enqueue_graph_frame_to(project, &r.peer, &frame(project, packet.clone()))
             .await?
         {
             return Err(ErrorCode::NotPaired);
         }
+        note_receipt_queued(node, project, &packet);
         let _ignored = node.flush_outbox().await;
     }
     Ok(status(&r))
@@ -588,12 +782,24 @@ pub(crate) async fn inbound(
     let root = dir(node)?;
     let id = packet.id();
     record_path(&root, id)?;
-    let out = {
+    let work_node = node.clone();
+    let work_root = root.clone();
+    let work_packet = packet.clone();
+    let work_peer = peer.clone();
+    let work_project = project.to_owned();
+    let work_id = id.to_owned();
+    let out = tokio::task::spawn_blocking(move || -> Result<Option<Packet>> {
+        let node = &work_node;
+        let root = work_root;
+        let packet = &work_packet;
+        let peer = work_peer;
+        let project = work_project.as_str();
+        let id = work_id.as_str();
         let _guard = node
             .artifact_lock
             .lock()
             .map_err(|_| ErrorCode::RateLimited)?;
-        match packet {
+        let response = match packet {
             Packet::Offer { offer } => {
                 offer.validate()?;
                 if record_path(&root, id)?.exists() {
@@ -611,11 +817,14 @@ pub(crate) async fn inbound(
                             project: project.into(),
                             peer: peer.clone(),
                             incoming: true,
+                            auto: false,
                             state: State::Offered,
                             next: 0,
                             requested: None,
                             request_at: 0,
                             retries: 0,
+                            recovery_epoch: None,
+                            receipt_queued: false,
                             expires: now() + LIFE_MS,
                         },
                     )?;
@@ -637,8 +846,14 @@ pub(crate) async fn inbound(
                 io(f.read_exact(&mut data))?;
                 if *index == r.next {
                     r.next += 1;
-                    save(&root, &r)?;
+                    r.retries = 0;
+                } else {
+                    if r.retries >= MAX_RETRIES {
+                        return Err(ErrorCode::RateLimited);
+                    }
+                    r.retries += 1;
                 }
+                save(&root, &r)?;
                 Some(Packet::Data {
                     id: id.into(),
                     index: *index,
@@ -669,7 +884,7 @@ pub(crate) async fn inbound(
                     {
                         return Err(ErrorCode::HashMismatch);
                     }
-                    return Ok(InboundOutcome::ignored("artifact already complete"));
+                    return Ok(None);
                 }
                 if !r.incoming || r.state != State::Receiving {
                     return Err(ErrorCode::ConsentRequired);
@@ -687,7 +902,7 @@ pub(crate) async fn inbound(
                     {
                         return Err(ErrorCode::HashMismatch);
                     }
-                    return Ok(InboundOutcome::ignored("artifact chunk already committed"));
+                    return Ok(None);
                 }
                 if r.requested != Some(*index)
                     || *index != r.next
@@ -707,12 +922,17 @@ pub(crate) async fn inbound(
                 io(f.sync_all())?;
                 drop(f);
                 r.next += 1;
+                r.recovery_epoch = None;
                 r.requested = None;
                 r.retries = 0;
                 save(&root, &r)?;
                 if r.next == r.offer.total() {
                     finish(node, &root, &mut r)?;
                     Some(Packet::Complete { id: id.into() })
+                } else if r.auto {
+                    let p = schedule_pull(&mut r)?;
+                    save(&root, &r)?;
+                    p
                 } else {
                     None
                 }
@@ -745,23 +965,313 @@ pub(crate) async fn inbound(
                 }
                 None
             }
-        }
-    };
+        };
+        Ok(response)
+    })
+    .await
+    .map_err(|_| ErrorCode::HashMismatch)??;
+    mark_due(node);
+    let _ui = node.notify_ui(
+        project,
+        "artifacts",
+        "transfer_changed",
+        Some(id.to_owned()),
+        false,
+        None,
+    );
     if let Some(p) = out {
-        let body = frame(project, p);
+        record_completion(node, project, &p).await?;
+        // A receiver chooses the next request; avoid bursts that can exceed the
+        // independently bounded authenticated data lane when both active files share peer.
+        if matches!(p, Packet::Pull { .. }) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let body = frame(project, p.clone());
         let fp = peer.fingerprint.to_hex();
         if let Some(g) = enqueue_guard {
             node.enqueue_frame_to_locked(g, project, &fp, &body).await?;
         } else {
             node.enqueue_frame_to(project, &fp, &body).await?;
         }
+        note_receipt_queued(node, project, &p);
     }
     Ok(InboundOutcome::ignored("artifact state updated"))
+}
+
+/// Rate-classify only exact, current, consented file packets. Unsolicited
+/// packets, offers/cancels, and agent messages still use the ordinary limiter.
+/// Inbound processing rechecks the same pin and transfer record before I/O.
+pub(crate) fn admit_bulk(
+    node: &Node,
+    project: &str,
+    packet: &Packet,
+    auth: Option<&crate::direct_wake::AuthenticatedBoard>,
+) -> Result<bool> {
+    let Some(auth) = auth else { return Ok(false) };
+    let Ok(peer) = pin(node, project, &auth.identity.fingerprint.to_hex()) else {
+        return Ok(false);
+    };
+    if auth.identity != peer
+        || auth.project_id != project
+        || !matches!(auth.role.as_str(), "owner" | "collaborator")
+    {
+        return Ok(false);
+    }
+    if !matches!(packet, Packet::Pull { .. } | Packet::Data { .. }) {
+        return Ok(false);
+    }
+    let _guard = node
+        .artifact_lock
+        .try_lock()
+        .map_err(|_| ErrorCode::RateLimited)?;
+    let root = dir(node)?;
+    let Ok(r) = read(&root, packet.id()) else {
+        return Ok(false);
+    };
+    if !r.matches(project, &peer) {
+        return Ok(false);
+    }
+    let authorized = match packet {
+        Packet::Pull { index, .. } => {
+            !r.incoming
+                && r.state == State::Sending
+                && r.offer.len(*index).is_ok()
+                && (*index == r.next
+                    || (index.saturating_add(1) == r.next && r.retries < MAX_RETRIES))
+        }
+        Packet::Data {
+            index, bytes_hex, ..
+        } => {
+            r.incoming
+                && r.state == State::Receiving
+                && r.requested == Some(*index)
+                && r.next == *index
+                && r.offer.len(*index).is_ok_and(|n| bytes_hex.len() == n * 2)
+        }
+        _ => false,
+    };
+    if !authorized {
+        return Ok(false);
+    }
+    node.artifact_bulk
+        .lock()
+        .map_err(|_| ErrorCode::RateLimited)?
+        .admit(&peer.signing_key, now())?;
+    Ok(true)
+}
+
+fn mark_due(node: &Node) {
+    node.artifact_due_ms
+        .store(0, std::sync::atomic::Ordering::Release);
+}
+pub(crate) fn maintenance_due(node: &Node) -> bool {
+    node.artifact_due_ms
+        .load(std::sync::atomic::Ordering::Acquire)
+        <= now()
+}
+
+/// Called by the already-existing daemon outbox tick, not by an AI loop.
+/// Only locally accepted auto transfers can enqueue one outstanding pull.
+/// A failed route leaves the same durable request pending, retries bounded.
+pub(crate) async fn reconcile(node: &Node) {
+    if node.kill_switch.guard().is_err() || !maintenance_due(node) {
+        return;
+    }
+    let Ok(root) = dir(node) else { return };
+    node.artifact_due_ms
+        .store(i64::MAX, std::sync::atomic::Ordering::Release);
+    let candidates = {
+        let Ok(_guard) = node.artifact_lock.try_lock() else {
+            mark_due(node);
+            return;
+        };
+        let Ok(all) = records(&root) else {
+            mark_due(node);
+            return;
+        };
+        all.into_iter()
+            .filter(|r| {
+                matches!(r.state, State::Sending | State::Receiving)
+                    || (r.incoming && r.state == State::Complete && !r.receipt_queued)
+            })
+            .collect::<Vec<_>>()
+    };
+    let next_due = candidates
+        .iter()
+        .map(|r| {
+            if r.incoming && r.state == State::Complete && !r.receipt_queued {
+                now() + 1000
+            } else if r.auto && r.state == State::Receiving && r.retries < MAX_RETRIES {
+                if r.recovery_epoch.is_some() || r.requested.is_none() {
+                    now() + 1000
+                } else {
+                    r.request_at
+                        .saturating_add(REQUEST_RETRY_MS)
+                        .max(now() + 1000)
+                }
+            } else {
+                r.expires.min(now() + 60_000)
+            }
+        })
+        .min()
+        .unwrap_or(i64::MAX);
+    let _prior = node
+        .artifact_due_ms
+        .fetch_min(next_due, std::sync::atomic::Ordering::AcqRel);
+    for r in candidates {
+        let fp = r.peer.fingerprint.to_hex();
+        if !pin(node, &r.project, &fp).is_ok_and(|p| r.matches(&r.project, &p)) {
+            if let Ok(_guard) = node.artifact_lock.try_lock() {
+                if let Ok(mut current) = read(&root, &r.offer.id) {
+                    if matches!(current.state, State::Sending | State::Receiving) {
+                        current.state = State::Cancelled;
+                        current.auto = false;
+                        if save(&root, &current).is_ok() {
+                            let _cleanup = fs::remove_file(partial(&root, &r.offer.id));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if r.incoming && r.state == State::Complete && !r.receipt_queued {
+            let packet = Packet::Complete {
+                id: r.offer.id.clone(),
+            };
+            if record_completion(node, &r.project, &packet).await.is_ok()
+                && node
+                    .enqueue_graph_frame_to(&r.project, &r.peer, &frame(&r.project, packet.clone()))
+                    .await
+                    .unwrap_or(false)
+            {
+                note_receipt_queued(node, &r.project, &packet);
+            }
+            continue;
+        }
+        if !r.auto || r.state != State::Receiving {
+            continue;
+        }
+
+        // Do not accumulate redundant durable requests while earlier delivery is pending.
+        let pending = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM outbox WHERE acked_at IS NULL AND project_id=? AND peer_fp=?",
+        )
+        .bind(&r.project)
+        .bind(&fp)
+        .fetch_one(node.store.pool())
+        .await;
+        if !pending.is_ok_and(|n| n == 0) {
+            continue;
+        }
+        enum RecoveryWork {
+            Packet(PublicIdentity, String, Packet),
+            Rekey(PublicIdentity, String),
+        }
+        let work = {
+            let Ok(_guard) = node.artifact_lock.try_lock() else {
+                mark_due(node);
+                continue;
+            };
+            let Ok(mut curr) = read(&root, &r.offer.id) else {
+                continue;
+            };
+            if !curr.auto || curr.state != State::Receiving || !curr.matches(&r.project, &r.peer) {
+                continue;
+            }
+            let epoch = node.artifact_session_epoch(&curr.project, &curr.peer);
+            if let Some(old) = curr.recovery_epoch {
+                if epoch.is_some_and(|new| new != old) {
+                    curr.recovery_epoch = None;
+                    curr.requested = None;
+                    let packet = schedule_pull(&mut curr).ok().flatten();
+                    if save(&root, &curr).is_err() {
+                        continue;
+                    }
+                    packet.map(|p| RecoveryWork::Packet(curr.peer, curr.project, p))
+                } else if now().saturating_sub(curr.request_at) >= REQUEST_RETRY_MS
+                    && curr.retries < MAX_RETRIES
+                {
+                    curr.request_at = now();
+                    curr.retries += 1;
+                    if save(&root, &curr).is_err() {
+                        continue;
+                    }
+                    Some(RecoveryWork::Rekey(curr.peer, curr.project))
+                } else {
+                    None
+                }
+            } else if curr.requested.is_some()
+                && now().saturating_sub(curr.request_at) >= REQUEST_RETRY_MS
+                && curr.retries < MAX_RETRIES
+            {
+                // An acknowledged-but-lost sealed request may leave an AEAD gap;
+                // never jump ordinary data counters. Recover via signed Hello.
+                let Some(current_epoch) = epoch else { continue };
+                curr.recovery_epoch = Some(current_epoch);
+                curr.request_at = now();
+                curr.retries += 1;
+                if save(&root, &curr).is_err() {
+                    continue;
+                }
+                Some(RecoveryWork::Rekey(curr.peer, curr.project))
+            } else {
+                let packet = if curr.next == curr.offer.total() {
+                    if finish(node, &root, &mut curr).is_ok() {
+                        Some(Packet::Complete {
+                            id: curr.offer.id.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    schedule_pull(&mut curr).ok().flatten()
+                };
+                if packet.is_some() && save(&root, &curr).is_err() {
+                    continue;
+                }
+                packet.map(|p| RecoveryWork::Packet(curr.peer, curr.project, p))
+            }
+        };
+        match work {
+            Some(RecoveryWork::Packet(peer, project, packet)) => {
+                if record_completion(node, &project, &packet).await.is_ok()
+                    && node
+                        .enqueue_graph_frame_to(&project, &peer, &frame(&project, packet.clone()))
+                        .await
+                        .unwrap_or(false)
+                {
+                    note_receipt_queued(node, &project, &packet);
+                }
+            }
+            Some(RecoveryWork::Rekey(peer, project)) => {
+                let _queued = node.queue_artifact_rekey(&project, &peer).await;
+            }
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_bulk_bytes_are_bounded_per_peer_and_node() {
+        let mut budget = BulkBudget::default();
+        for _ in 0..PEER_BYTES_PER_SECOND / CHUNK as u64 {
+            assert!(budget.admit("peer-a", 1000).is_ok());
+        }
+        assert_eq!(budget.admit("peer-a", 1000), Err(ErrorCode::RateLimited));
+        for _ in 0..PEER_BYTES_PER_SECOND / CHUNK as u64 {
+            assert!(budget.admit("peer-b", 1000).is_ok());
+        }
+        assert_eq!(budget.admit("peer-c", 1000), Err(ErrorCode::RateLimited));
+        assert!(budget.admit("peer-a", 2000).is_ok());
+        let ordinary = crate::RateLimiter::new();
+        for _ in 0..30 {
+            assert!(ordinary.admit("peer-a", "project", 2000).is_ok());
+        }
+        assert!(ordinary.admit("peer-a", "project", 2000).is_err());
+    }
     #[test]
     fn transfer_size_path_and_chunk_bounds() {
         let mut offer = Offer {

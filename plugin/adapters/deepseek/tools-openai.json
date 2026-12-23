@@ -947,7 +947,7 @@
     "type": "function",
     "function": {
       "name": "peerpact_artifact_transfer",
-      "description": "Explicit scoped artifact offer, accept, pull, status, list, cancel, materialize or reoffer",
+      "description": "Explicit scoped artifact offer, accept, pull, pause, resume, status, list, cancel, materialize or reoffer",
       "parameters": {
         "type": "object",
         "properties": {

@@ -1060,6 +1060,8 @@ pub struct Node {
     /// Content-addressed blobs.
     pub blobs: BlobStore,
     pub(crate) artifact_lock: Arc<Mutex<()>>,
+    pub(crate) artifact_bulk: Arc<Mutex<crate::artifact_transfer::BulkBudget>>,
+    pub(crate) artifact_due_ms: Arc<AtomicI64>,
     /// Bind addresses.
     pub ports: Ports,
     /// This node's fingerprint.
@@ -1193,6 +1195,8 @@ impl Node {
             ui_events,
             blobs,
             artifact_lock: Arc::new(Mutex::new(())),
+            artifact_bulk: Arc::new(Mutex::new(crate::artifact_transfer::BulkBudget::default())),
+            artifact_due_ms: Arc::new(AtomicI64::new(0)),
             ports,
             device_fp,
             identity,
@@ -11588,10 +11592,10 @@ impl Node {
             sealed.header.seq,
             peerpact_store::now_ms()
         );
-        self.store
-            .enqueue_to(&msg_id, project_id, Some(peer_fp), &bytes)
-            .await
-            .map_err(|err| err.code().unwrap_or(ErrorCode::HashMismatch))?;
+        if let PeerFrame::Artifact{packet:crate::artifact_transfer::Packet::Data{id,index,..},..}=body{
+            self.store.enqueue_artifact_data_to(&msg_id,project_id,peer_fp,&bytes,id,*index).await
+        }else{self.store.enqueue_to(&msg_id,project_id,Some(peer_fp),&bytes).await}
+            .map_err(|err|err.code().unwrap_or(ErrorCode::HashMismatch))?;
         let (kind_label, ch_opt, ref_opt, summary_base, tags) = frame_flow_meta(body);
         let is_hello_init = matches!(
             body,
@@ -12151,6 +12155,38 @@ impl Node {
         project_id: &str,
         peer_fp: &str,
     ) -> bool {
+        self.enqueue_recovery_rekey_locked(enqueue_guard,project_id,peer_fp,true).await
+    }
+
+    /// Current exact pinned session epoch for an explicitly accepted artifact.
+    pub(crate) fn artifact_session_epoch(&self,project:&str,peer:&PublicIdentity)->Option<u64>{
+        let state=self.peer.state.lock().ok()?;
+        let s=state.find_session(&peer.fingerprint.to_hex())?;
+        (s.project_id==project&&s.identity==*peer&&s.state==SessionState::Established&&matches!(s.role.as_str(),"owner"|"collaborator")).then_some(s.session_epoch)
+    }
+
+    /// Queue the existing signed Hello recovery handshake without invoking a
+    /// recursive outbox flush. A locally accepted file retry is the only caller.
+    pub(crate) async fn queue_artifact_rekey(&self,project:&str,peer:&PublicIdentity)->Result<(),ErrorCode>{
+        let fp=peer.fingerprint.to_hex();
+        let _access=self.peer_mutation_access_async(&fp).await;
+        HELD_INBOUND_PEER_LOCKS.scope(std::cell::RefCell::new(HashSet::from([fp.clone()])),async{
+            self.kill_switch.guard()?;
+            if self.artifact_session_epoch(project,peer).is_none(){return Err(ErrorCode::ConsentRequired)}
+            let guard=self.peer.outbox_enqueue_lock.lock().await;
+            // Reuse an already queued Hello for this exact pinned session.
+            if self.peer.state.lock().ok().is_some_and(|state|state.pending_hello.keys().any(|(p,_)|p==&fp)){return Ok(())}
+            if self.enqueue_recovery_rekey_locked(&guard,project,&fp,false).await{Ok(())}else{Err(ErrorCode::NotPaired)}
+        }).await
+    }
+
+    async fn enqueue_recovery_rekey_locked(
+        &self,
+        enqueue_guard:&tokio::sync::MutexGuard<'_,()>,
+        project_id:&str,
+        peer_fp:&str,
+        stale_only:bool,
+    )->bool{
         let Some(_workload_guard) = self.try_begin_workload() else {
             return false;
         };
@@ -12167,7 +12203,7 @@ impl Node {
         }
         let session_epoch = self.peer.state.lock().ok().and_then(|st| {
             st.find_session(&peer_canon)
-                .and_then(|s| (!s.rotated_by_reply).then_some(s.session_epoch))
+                .and_then(|s| (!stale_only||!s.rotated_by_reply).then_some(s.session_epoch))
         });
         let Some(session_epoch) = session_epoch else {
             return false;
@@ -13228,11 +13264,6 @@ impl Node {
                     "superseded hello frame on previous session ignored",
                 ));
             }
-            if !is_hello_body {
-                self.rate_limiter
-                    .admit(&sender, &session_project, peerpact_store::now_ms())
-                    .map_err(|_| ErrorCode::RateLimited)?;
-            }
             let wake_auth =
                 opened_identity
                     .clone()
@@ -13244,6 +13275,13 @@ impl Node {
                             .to_hex()
                             .to_string(),
                     });
+            let file_bulk=match &opened.body {
+                PeerFrame::Artifact{project_id,packet}=>crate::artifact_transfer::admit_bulk(self,project_id,packet,wake_auth.as_ref())?,
+                _=>false,
+            };
+            if !is_hello_body&&!file_bulk {
+                self.rate_limiter.admit(&sender,&session_project,peerpact_store::now_ms()).map_err(|_|ErrorCode::RateLimited)?;
+            }
             let outcome = match sync::apply_with_prev_hello_locked(
                 self,
                 &sender,
@@ -15707,6 +15745,7 @@ impl Node {
     /// spin the loop or block the rows behind it.
     pub async fn flush_outbox(&self) -> usize {
         crate::graph_observation::reconcile(self).await;
+        crate::artifact_transfer::reconcile(self).await;
         let mut total_sent = 0usize;
         for _ in 0..=(crate::manual_auth::MAX_EXPORT_SALTS + 4) {
             for (proj, peer_fp) in self.pending_reconcile_peers() {

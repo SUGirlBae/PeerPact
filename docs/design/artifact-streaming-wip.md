@@ -28,34 +28,69 @@ leaves all 51 legacy names and their order unchanged.
   24-hour authorization; receiver retries bounded. Cancel stops further bytes;
   no new traffic after peer revocation, and local cancel can remove staging.
 
-## Manual experimental entry point
+## Experimental entry point (manual or explicitly automatic)
 
-`peerpact_artifact_transfer` (requires `project_id`) supports:
-`offer` with peer_fp + rel_path; `list`, `status`, `accept`,
-`pull`, `cancel`, `materialize` with id + rel_path, `reoffer`,
-`finish_ack`. A user must approve offer, accept, and materialize explicitly.
-Do not authorize by a Board message. Both nodes must be running the prototype.
+`peerpact_artifact_transfer` requires `project_id` and supports:
+`offer` with peer_fp + rel_path; `list`, `status`, `accept` (optionally
+`auto:true`), `pull`, `pause`, `resume`, `cancel`, `materialize` with id +
+rel_path, `reoffer`, `finish_ack`. Local offer, acceptance, auto-pull and
+materialization require explicit consent. A Board message cannot authorize them.
+Both nodes need the artifact-capable revision; legacy small file tools are
+unchanged, but automatic capability negotiation with an old peer is not
+implemented, so do not send a new artifact offer to a legacy peer.
+
+Bulk iteration:
+
+- Uses the existing direct or private-server sealed transport, not a public
+  raw file endpoint. The 64 KiB chunk is portable across existing relay and
+  direct framing limits. One outstanding receiver pull (including disk cursor),
+  bounded retry budget, 20ms automatic pacing and a separate authenticated
+  byte-credit bucket (8 MiB/s peer, 16 MiB/s node; project cannot exceed node
+  budget). Only exact locally approved Pull/Data packets in their current
+  authorized state can enter this bucket; malformed/unsolicited traffic and
+  Board/agent messages retain the normal loop-breaker.
+- On local auto accept the daemon requests the first chunk, then each missing
+  chunk only after durable write. Idle recovery uses the existing outbox tick
+  and a due timestamp, not model polling. An acknowledged-but-lost encrypted
+  frame may leave a strict AEAD counter gap; the existing signed Hello v2
+  handshake recovers the session and advances its epoch before retry. No counter
+  rule, replay acceptance or long-term identity is changed. Retry is bounded.
+- File scanning and staging run on blocking workers; preparing metadata is
+  reserved before snapshot so interrupted staging can be cleaned. Max 2 GiB
+  per file and per-project active staging, two active transfers, 4 GiB global
+  staging, 8 GiB maximum content-addressed blob store admission. Owner-only
+  staging on Unix; safe path policy, content screening and explicit
+  materialize without overwrite. Existing blob table records verified hashes.
+- The sender retains its source snapshot until a verified recipient completion
+  receipt; it does not rely on retained encrypted outbox data for retry. The
+  new artifact-data-only enqueue path atomically records a local audit marker;
+  ACK compacts the marked ciphertext in the same transaction that records
+  actual sealed BLAKE3, byte size, ACK timestamp, transfer ID, chunk index,
+  project and peer. Ordinary Board, nonartifact frames and pending frames
+  retain their bytes and existing semantics. There is no new schema/table.
+- Progress events are UI-only invalidations; no model wake or message prose.
 
 ## Outstanding before release
 
-- This is a conservative correctness proof, not a practical high-throughput
-  file transfer yet: existing agent-message limits are 30 frames/min/peer and
-  600/hour/project. A 2 GiB, 64 KiB-chunk stream requires 32,768 chunks and
-  exceeds the 24h grant at those rates. Do not disable the message loop breaker.
-  Separate authenticated bulk-byte-rate/credit admission, opt-in event-driven
-  progress and an outbox credit/timeout policy are necessary. Preserve the
-  signed identity, no autoaccept, no remote commands and route-policy checks.
-- Add crash-recovery and disk quota/cleanup cases (including restart during
-  snapshot, revoked pin, expired state, interrupted finalize), verify streaming
-  content-secret policy at chunk boundaries; move file scans/copies to bounded
-  blocking workers so large files do not stall the network runtime.
-- Add UI/API integration, automatic resume within local opt-in and cancellation,
-  full 2 GiB test at 60% interrupted plus independent Windows/macOS tests.
-  Never use public relay capacity for a stress test; use direct/private relay
-  fixtures. This prototype has no new provider or third-party runtime dependency.
+- Original actual G2 2 GiB interrupted transfer remains unverified. Debug local
+  direct throughput on the 8 MiB fixture was about 0.195 MiB/s (40.96 s, before
+  compaction); a linear extrapolation is about 2.9 hours for 2 GiB in that
+  configuration, not an optimized benchmark or a service guarantee. Do not use
+  public relay quotas for a stress gate. Separate private-loopback opt-in test
+  needs disk/time guards and release-optimized benchmark.
+- Windows/macOS real transfer and UI workflow require acceptance. Automatic
+  old-peer capability negotiation remains open; public hosted relay quota
+  policies require separate explicit testing. The 64 KiB portable single-credit
+  path is conservative; do not enlarge the window without disk/queue/replay
+  checks.
+- Stress coverage should separately exercise crash during snapshot/finalize,
+  destination platform case conflicts, prolonged offline/expired pin and
+  concurrent transfers. A failed/bounded rekey does not relax cryptographic
+  counters; the transfer pauses for local intervention.
 
-The proof must not be interpreted as 2 GiB performance, cross-platform, or
-release acceptance. The original 2 GiB G2 gate remains open.
+This prototype has no new provider or third-party runtime dependency. The
+observed proof must not be interpreted as 2 GiB, cross-platform, or release
+acceptance. The original G2 gate remains open.
 
 ## Observed proof (local Linux)
 
@@ -68,3 +103,29 @@ BLAKE3 matched after explicit materialization. Incorrect chunk digest,
 conflicting duplicate, unintended paired-peer cancellation, premature pull,
 traversal, overwrite, and >2 GiB sparse file offer were refused; exact duplicate
 was idempotent. Actual 2 GiB transfer not run. No public relay usage.
+
+
+## Bulk iteration observed on Linux (signed local private HTTP and P2P TCP)
+
+- 3.125 MiB / 50 chunks; no pull/resume tool call after explicit auto accept.
+  Interruption after chunk 30: sender's next data response reached relay ACK,
+  its ACKed ciphertext was compacted, then response was deliberately dropped
+  before receiver application. Receiver Node recreated with same identity and
+  persisted session/file state, existing signed Hello recovered strict AEAD
+  gap, exact missing index was read from retained source; completed BLAKE3
+  matched, staging removed only after receipt. Ordinary Board receive bucket
+  still refuses excess messages. Full two-node suite 4/4 (43.42 s).
+- Direct-only real TCP listeners at loopback, P2P-only mode, daemon retry tasks,
+  no relay/model: 8 MiB / 128 chunks matched; blob completion recorded; source
+  and path checks. Earlier targeted artifact suite 3/3 (41.11 s), direct data
+  40.96 s. Final compaction regression is recorded separately below.
+- Store focused artifact ACK test 1/1: ordinary payload intact, marked payload
+  empty after ACK, retained resealed digest/size/transfer/index/ACK evidence,
+  duplicate ACK idempotent, pending bytes intact, invalid marker rollback,
+  payload read API does not return acknowledged compacted data.
+
+Sources are independent PeerPact code only. Research reference: LocalSend
+protocol specification and public application repository reviewed at
+`62bd3406ec80d62f2ed46269cdc06c4dcc391083` and
+`c9c3e3fc01fbf96a835838b067a30f51787344bc`. No copied source, tests, assets,
+or imported license bundle. PeerPact root license and NOTICE unchanged.

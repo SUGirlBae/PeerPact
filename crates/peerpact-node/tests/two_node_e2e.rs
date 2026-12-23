@@ -400,7 +400,10 @@ async fn revoked_peer_frames_are_rejected_with_peer_revoked() {
 /// pairing session and transfer cursor without restarting the transfer.
 #[tokio::test]
 async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
-    let relay = Relay::new();
+    let relay = Relay::with_auth(peerpact_relay::RelayAuthConfig {
+        require_peer_auth: true,
+        bearer_token: None,
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let relay_server = relay.clone();
@@ -426,7 +429,9 @@ async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
         );
         relay.register_in(PROJECT_ID, &n.device_fp).unwrap();
         n.set_sink(Arc::new(
-            peerpact_node::RelayHttpSink::new(url, PROJECT_ID, n.device_fp.clone()).unwrap(),
+            peerpact_node::RelayHttpSink::new(url, PROJECT_ID, n.device_fp.clone())
+                .unwrap()
+                .with_signing_key(n.signing_secret_bytes()),
         ));
         let bind = n
             .call(
@@ -448,7 +453,14 @@ async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
         let frames = drain_and_ack(relay, PROJECT_ID, &node.device_fp);
         for f in &frames {
             let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
-            node.handle_inbound_frame(&sealed).await.unwrap();
+            node.handle_inbound_frame(&sealed)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "delivery receiver={} sender={} seq={} kind={:?}: {e:?}",
+                        node.device_fp, sealed.header.sender, sealed.header.seq, sealed.header.kind
+                    )
+                });
         }
         let _flushed = node.flush_outbox().await;
         frames.len()
@@ -541,6 +553,7 @@ async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
             i + 1
         );
     }
+    eprintln!("receiver restart");
     let fp = b.device_fp.clone();
     drop(b);
     b = setup(&relay, &url, bd.path()).await;
@@ -597,6 +610,109 @@ async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
     assert_eq!(blake3::hash(&received), blake3::hash(&bytes));
     let overwrite=b.call("peerpact_artifact_transfer",&json!({"action":"materialize","id":id,"project_id":PROJECT_ID,"rel_path":"report.bin"})).await;
     assert!(!mcp::is_ok(&overwrite));
+    // Fifty chunks exceed the ordinary 30-frame/minute loop breaker; the
+    // explicitly accepted data lane must finish without model polling.
+    eprintln!("manual restart completed");
+    let large_bytes = (0..50 * 65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    std::fs::write(ad.path().join("workspace/auto.bin"), &large_bytes).unwrap();
+    let offered = call(
+        &a,
+        json!({"action":"offer","rel_path":"auto.bin","peer_fp":b.device_fp}),
+    )
+    .await;
+    let auto_id = offered["id"].as_str().unwrap().to_owned();
+    assert_eq!(deliver(&relay, &b).await, 1);
+    call(&b, json!({"action":"accept","id":auto_id,"auto":true})).await;
+    for _ in 0..30 {
+        assert_eq!(deliver(&relay, &a).await, 1);
+        assert_eq!(deliver(&relay, &b).await, 1);
+    }
+    assert_eq!(
+        call(&b, json!({"action":"status","id":auto_id})).await["received_chunks"],
+        30
+    );
+    // The sender receives pull 30 and its sealed data reaches the relay ACK.
+    // Drop that acknowledged response before receiver application. The sender
+    // compacted its ACKed outbox data, but retains its immutable source snapshot.
+    assert_eq!(deliver(&relay, &a).await, 1);
+    assert_eq!(drain_and_ack(&relay, PROJECT_ID, &b.device_fp).len(), 1);
+    let retained = ad
+        .path()
+        .join("artifact-transfer-v1")
+        .join(format!("{auto_id}.part"));
+    assert!(retained.is_file());
+    let compacted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox WHERE acked_at IS NOT NULL AND length(frame_blob)=0",
+    )
+    .fetch_one(a.store.pool())
+    .await
+    .unwrap();
+    assert!(compacted >= 31);
+    // Restart receiver. No code calls "pull" or "resume" again.
+
+    eprintln!("receiver restart");
+    let fp = b.device_fp.clone();
+    drop(b);
+    b = setup(&relay, &url, bd.path()).await;
+    assert_eq!(b.device_fp, fp);
+    assert_eq!(b.restore_persisted_sessions().await.unwrap(), 1);
+    assert_eq!(
+        call(&b, json!({"action":"status","id":auto_id})).await["received_chunks"],
+        30
+    );
+    let mut completed = false;
+    for _ in 0..220 {
+        let _flushed = b.flush_outbox().await;
+        // Drive only transport delivery; the recovery handshake and next pull
+        // are queued by the daemon, never by an agent/user command.
+        let _to_a = deliver(&relay, &a).await;
+        let _to_b = deliver(&relay, &b).await;
+        let received = call(&b, json!({"action":"status","id":auto_id})).await;
+        let sent = call(&a, json!({"action":"status","id":auto_id})).await;
+        if received["state"] == "complete" && sent["state"] == "complete" {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        completed,
+        "auto transfer not completed after signed session recovery"
+    );
+    assert_eq!(
+        call(&b, json!({"action":"status","id":auto_id})).await["received_chunks"],
+        50
+    );
+    call(
+        &b,
+        json!({"action":"materialize","id":auto_id,"rel_path":"auto.bin"}),
+    )
+    .await;
+    assert_eq!(
+        blake3::hash(&std::fs::read(bd.path().join("workspace/auto.bin")).unwrap()),
+        blake3::hash(&large_bytes)
+    );
+    assert!(
+        !retained.exists(),
+        "sender staging must survive until verified receipt and then be cleaned"
+    );
+    assert!(ad.path().join("workspace/auto.bin").is_file());
+    // Agent-message rate limits remain independent; explicitly exhaust the normal
+    // receive bucket after the transfer, then a signed Board frame must be refused.
+    for _ in 0..30 {
+        let _admitted = b
+            .rate_limiter
+            .admit(&a.device_fp, PROJECT_ID, peerpact_store::now_ms());
+    }
+    let board=a.call("peerpact_board_post",&json!({"project_id":PROJECT_ID,"channel":"general","text":"ordinary loop breaker still applies"})).await;
+    assert!(mcp::is_ok(&board), "{board}");
+    let messages = drain_and_ack(&relay, PROJECT_ID, &b.device_fp);
+    assert_eq!(messages.len(), 1);
+    let sealed: SealedFrame = serde_json::from_slice(&messages[0].ciphertext).unwrap();
+    assert_eq!(
+        b.handle_inbound_frame(&sealed).await.unwrap_err(),
+        ErrorCode::RateLimited
+    );
     let cd = tempfile::tempdir().unwrap();
     let c = setup(&relay, &url, cd.path()).await;
     pair_nodes(&b, &c, &relay, PROJECT_ID).await;
