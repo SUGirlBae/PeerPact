@@ -1310,7 +1310,12 @@ async fn serve_direct_outbox_retry(node: SharedNode) {
     flush_tick.tick().await;
     loop {
         flush_tick.tick().await;
-        if !node.kill_switch.is_engaged() && node.store.pending_count().await.unwrap_or(0) > 0 {
+        if !node.kill_switch.is_engaged()
+            && (node
+                .graph_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+                || node.store.pending_count().await.unwrap_or(0) > 0)
+        {
             let _flushed = node.flush_outbox().await;
         }
     }
@@ -1638,7 +1643,11 @@ async fn handle_connection(node: SharedNode, mut stream: tokio::net::TcpStream) 
         if ok && !node.kill_switch.is_engaged() {
             let flush_node = Arc::clone(&node);
             tokio::spawn(async move {
-                if flush_node.store.pending_count().await.unwrap_or(0) > 0 {
+                if flush_node
+                    .graph_pending
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    || flush_node.store.pending_count().await.unwrap_or(0) > 0
+                {
                     let _flushed = flush_node.flush_outbox().await;
                 }
             });
@@ -1756,7 +1765,10 @@ async fn apply_relay_inbound(
     node.record_relay_inbound_evidence(transport.configured_project_id(), evidence, error_stage);
     if outcome == RelayInboundOutcome::Accepted
         && !node.kill_switch.is_engaged()
-        && node.store.pending_count().await.unwrap_or(0) > 0
+        && (node
+            .graph_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+            || node.store.pending_count().await.unwrap_or(0) > 0)
     {
         let _flushed = node.flush_outbox().await;
     }

@@ -84,13 +84,20 @@ local invalidation API is project-scoped by design, not session/thread-scoped.
   mutex. Each process has a distinct boot epoch so a stale client must
   fetch the durable Graph snapshot on restart, rather than reuse a
   numerically plausible old cursor.
-- Graph report enqueue follows Board commitment and is best effort if
-  enqueue fails or the reporter crashes in the gap. This does not change
-  Board delivery guarantees. The lab verifies offline observer catchup
-  after a report has been durably queued, not loss-free telemetry after
-  arbitrary sender crash between transactions. A later bounded
-  transactional observation intent/reconciliation is required before
-  calling this a complete restart-proof observation service.
+- The opted-in Board transaction now stages each metadata-only report
+  and its exact recipient identity in a reserved local telemetry kind.
+  Existing outbox flush/retry work drains the staged reports with a bounded
+  round-robin batch and revalidates present authorization before sealing.
+  It deletes a stage only after durable encrypted enqueue. A process restart
+  before enqueue recovers the stage; a crash after enqueue but before deletion
+  can re-seal the same semantic ID, which the observer deduplicates. There is
+  no new network polling loop. Idle staging checks use an in-memory hint.
+  Retention and quota are intentional: pending reports expire after 24h;
+  saturation (512 pending/project, 4096 node-wide) omits optional observation
+  with a warning rather than blocking ordinary Board work. Existing queued
+  data follows the existing outbox's independent retry/delivery rules.
+  This does not make ordinary Board storage and outbound transport atomic,
+  or guarantee an observer that was unavailable beyond the retention horizon.
 - A report cannot erase an already delivered observation from other
   computers; revocation prevents further authorization/read visibility
   locally, not retrospective retraction from third parties.

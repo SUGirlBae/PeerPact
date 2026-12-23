@@ -1271,7 +1271,7 @@ pub async fn load_deck_and_graph(
     let telemetry_rows_res = if let Some(ref pid) = filter_trimmed {
         sqlx::query(
             "SELECT event_id, project_id, kind, severity, peer_fp, detail_json, created_at
-             FROM telemetry_events WHERE project_id = ? AND kind <> 'graph.board.observe.v1' ORDER BY created_at DESC, rowid DESC LIMIT 100",
+             FROM telemetry_events WHERE project_id = ? AND kind NOT IN ('graph.board.observe.v1','graph.board.pending.v1') ORDER BY created_at DESC, rowid DESC LIMIT 100",
         )
         .bind(pid)
         .fetch_all(node.store.pool())
@@ -1279,7 +1279,7 @@ pub async fn load_deck_and_graph(
     } else {
         sqlx::query(
             "SELECT event_id, project_id, kind, severity, peer_fp, detail_json, created_at
-             FROM telemetry_events WHERE kind <> 'graph.board.observe.v1' ORDER BY created_at DESC, rowid DESC LIMIT 100",
+             FROM telemetry_events WHERE kind NOT IN ('graph.board.observe.v1','graph.board.pending.v1') ORDER BY created_at DESC, rowid DESC LIMIT 100",
         )
         .fetch_all(node.store.pool())
         .await

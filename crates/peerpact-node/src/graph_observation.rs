@@ -1,7 +1,8 @@
 //! Explicitly opted-in structural Board observations. Neither an observation nor
 //! its receipt is a Board message or an agent event. The two endpoints attest
 //! separately; a remote receipt is a recipient report, not local delivery proof.
-use std::collections::BTreeMap;
+use peerpact_store::{NewMessage, StoreError};
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use peerpact_crypto::PublicIdentity;
 use peerpact_proto::ErrorCode;
@@ -18,6 +19,9 @@ use crate::{
 };
 
 pub(crate) const KIND: &str = "graph.board.observe.v1";
+pub(crate) const PENDING: &str = "graph.board.pending.v1";
+const MAX_PENDING_GLOBAL: i64 = 4096;
+const DRAIN_BATCH: i64 = 32;
 pub(crate) const MARKER: &str = "graph.observe.alpha.v1";
 const TTL_MS: i64 = 86_400_000;
 const MAX_PEERS: usize = 16;
@@ -136,6 +140,7 @@ pub(crate) async fn install_policy(node: &Node, p: Policy) -> Result<()> {
     if !valid_policy(node, &p) {
         return Err(ErrorCode::ConsentRequired);
     }
+    let _reconcile = node.graph_pending_lock.lock().await;
     let mut tx = node.store.pool().begin().await.map_err(db)?;
     for id in p.share_with.iter().chain(&p.accept_from) {
         if !current_pin(&mut tx, node, &p.project_id, id).await? {
@@ -257,105 +262,324 @@ fn event_id(o: &Observation) -> String {
     )
 }
 
-async fn publish(
+/// Local-only stage. The destination is the exact observer key at consent time;
+/// subsequent policy changes cannot retroactively add an observer.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingObservation {
+    observation: Observation,
+    observer: PublicIdentity,
+}
+
+fn store_code(code: ErrorCode) -> StoreError {
+    StoreError::Protocol(code.into())
+}
+
+async fn stage(
+    tx: &mut Transaction<'_, Sqlite>,
     node: &Node,
-    project: &str,
-    msg: &str,
+    message: &NewMessage<'_>,
     from: PublicIdentity,
     to: PublicIdentity,
     phase: Phase,
-) -> Result<()> {
-    node.kill_switch.guard().map_err(|_| ErrorCode::Killed)?;
-    // Read explicit local policy and verify current project/identity pins before
-    // using the existing durable sealed outbox. Do not flush in an inbound path.
-    let mut tx = node.store.pool().begin().await.map_err(db)?;
-    let Some(p) = policy(&mut tx, node, project).await? else {
-        return Ok(());
+) -> std::result::Result<bool, StoreError> {
+    let project = message.project_id;
+    let Some(p) = policy(tx, node, project).await.map_err(store_code)? else {
+        return Ok(false);
     };
     let own = node.public_identity();
     let other = if own == from { &to } else { &from };
-    if !current_pin(&mut tx, node, project, other).await? {
-        return Ok(());
+    if !current_pin(tx, node, project, other)
+        .await
+        .map_err(store_code)?
+    {
+        return Ok(false);
     }
-    let mut observers = Vec::new();
-    for id in p.share_with {
-        if id != from && id != to && current_pin(&mut tx, node, project, &id).await? {
-            observers.push(id.fingerprint.to_hex());
-        }
-    }
-    tx.commit().await.map_err(db)?;
     let obs = Observation {
         schema: 1,
         project_id: project.into(),
-        edge_id: edge_id(project, msg, &from, &to),
+        edge_id: edge_id(project, message.msg_id, &from, &to),
         from,
         to,
         phase,
-        created_at_ms: peerpact_store::now_ms(),
+        created_at_ms: message.created_at,
     };
-    let frame = PeerFrame::Telemetry {
-        project_id: project.into(),
-        kind: KIND.into(),
-        severity: "info".into(),
-        detail_json: serde_json::to_string(&obs).map_err(db)?,
+    let now = peerpact_store::now_ms();
+    sqlx::query("DELETE FROM telemetry_events WHERE kind=? AND created_at<=?")
+        .bind(PENDING)
+        .bind(now.saturating_sub(TTL_MS))
+        .execute(&mut **tx)
+        .await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM telemetry_events WHERE project_id=? AND kind=?")
+            .bind(project)
+            .bind(PENDING)
+            .fetch_one(&mut **tx)
+            .await?;
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM telemetry_events WHERE kind=?")
+        .bind(PENDING)
+        .fetch_one(&mut **tx)
+        .await?;
+    let mut room = (MAX_ROWS - count).min(MAX_PENDING_GLOBAL - total);
+    let mut staged = false;
+    for id in p.share_with {
+        if id == obs.from
+            || id == obs.to
+            || !current_pin(tx, node, project, &id)
+                .await
+                .map_err(store_code)?
+        {
+            continue;
+        }
+        if room <= 0 {
+            // Saturation is intentionally bounded: do not block normal Board
+            // communication solely because optional observers are backlogged.
+            tracing::warn!(
+                project,
+                "graph pending capacity exhausted; metadata observation omitted"
+            );
+            break;
+        }
+        let pending_id = format!("graph-pending:{}:{}", event_id(&obs), id.signing_key);
+        let detail = serde_json::to_string(&PendingObservation {
+            observation: obs.clone(),
+            observer: id.clone(),
+        })
+        .map_err(|_| store_code(ErrorCode::HashMismatch))?;
+        let rows = sqlx::query("INSERT INTO telemetry_events(event_id,project_id,kind,severity,peer_fp,detail_json,created_at) VALUES(?,?,?,'info',?,?,?) ON CONFLICT(event_id) DO NOTHING")
+            .bind(&pending_id).bind(project).bind(PENDING).bind(id.fingerprint.to_hex()).bind(detail).bind(obs.created_at_ms)
+            .execute(&mut **tx).await?.rows_affected();
+        if rows > 0 {
+            room -= 1;
+            staged = true;
+        }
+    }
+    Ok(staged)
+}
+
+/// Atomic Board insertion helper shared by both legacy and wake-qualified routes.
+/// Only this module's locally authenticated call sites can supply graph intent.
+pub(crate) async fn insert_row(
+    tx: &mut Transaction<'_, Sqlite>,
+    message: &NewMessage<'_>,
+) -> std::result::Result<bool, StoreError> {
+    Ok(sqlx::query("INSERT INTO messages(msg_id,project_id,channel_id,seq,author_fp,kind,body_json,ref_seq,created_at,received_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(msg_id) DO NOTHING")
+        .bind(message.msg_id).bind(message.project_id).bind(message.channel_id).bind(message.seq).bind(message.author_fp)
+        .bind(message.kind).bind(message.body_json).bind(message.ref_seq).bind(message.created_at).bind(peerpact_store::now_ms())
+        .execute(&mut **tx).await?.rows_affected() == 1)
+}
+
+pub(crate) async fn insert_local(
+    node: &Node,
+    message: &NewMessage<'_>,
+    to: Option<&str>,
+    markers: &[BoardMarker],
+) -> std::result::Result<(), StoreError> {
+    let target = to
+        .filter(|_| consent(markers))
+        .and_then(|fp| node.pinned_peer_identity(fp).ok())
+        .filter(|(_, role, scope)| scope == message.project_id && allowed_role(role));
+    let Some((target, _, _)) = target else {
+        return node.store.insert_message(message).await;
     };
-    for peer in observers {
-        // One failed observer cannot fail the underlying Board delivery.
-        let _ = node.enqueue_frame_to(project, &peer, &frame).await;
+    let mut tx = node.store.pool().begin().await?;
+    let inserted = insert_row(&mut tx, message).await?;
+    let staged = if inserted {
+        stage(
+            &mut tx,
+            node,
+            message,
+            node.public_identity(),
+            target,
+            Phase::LocalPersisted,
+        )
+        .await?
+    } else {
+        false
+    };
+    tx.commit().await?;
+    if staged {
+        node.graph_pending.store(true, Ordering::Release);
     }
     Ok(())
 }
 
-pub(crate) async fn local_intent(
-    node: &Node,
-    project: &str,
-    msg: &str,
-    to: Option<&str>,
-    markers: &[BoardMarker],
-) {
-    if !consent(markers) {
-        return;
-    }
-    let Some(fp) = to else {
-        return;
-    };
-    if let Ok((target, _, scope)) = node.pinned_peer_identity(fp) {
-        if scope == project {
-            let _ = publish(
-                node,
-                project,
-                msg,
-                node.public_identity(),
-                target,
-                Phase::LocalPersisted,
-            )
-            .await;
-        }
-    }
+fn inbound_consent(
+    message: &NewMessage<'_>,
+    auth: Option<&AuthenticatedBoard>,
+) -> Option<PublicIdentity> {
+    let auth = auth.filter(|a| {
+        a.project_id == message.project_id
+            && allowed_role(&a.role)
+            && a.identity.fingerprint.to_hex() == message.author_fp
+    })?;
+    // Body markers derive from the authenticated decoded frame; the recovery
+    // record itself carries only structured metadata and exact public keys.
+    let value: serde_json::Value = serde_json::from_str(message.body_json).ok()?;
+    let markers: Vec<BoardMarker> = serde_json::from_value(value.get("markers")?.clone()).ok()?;
+    consent(&markers).then(|| auth.identity.clone())
 }
 
-pub(crate) async fn recipient_receipt(
+pub(crate) async fn stage_inbound(
+    tx: &mut Transaction<'_, Sqlite>,
     node: &Node,
-    project: &str,
-    msg: &str,
-    markers: &[BoardMarker],
+    message: &NewMessage<'_>,
     auth: Option<&AuthenticatedBoard>,
-) {
-    if !consent(markers) {
-        return;
-    }
-    let Some(auth) = auth.filter(|a| a.project_id == project && allowed_role(&a.role)) else {
-        return;
+) -> std::result::Result<bool, StoreError> {
+    let Some(author) = inbound_consent(message, auth) else {
+        return Ok(false);
     };
-    let _ = publish(
+    stage(
+        tx,
         node,
-        project,
-        msg,
-        auth.identity.clone(),
+        message,
+        author,
         node.public_identity(),
         Phase::RecipientPersisted,
     )
-    .await;
+    .await
+}
+
+pub(crate) async fn insert_inbound(
+    node: &Node,
+    message: &NewMessage<'_>,
+    auth: Option<&AuthenticatedBoard>,
+) -> std::result::Result<bool, StoreError> {
+    if inbound_consent(message, auth).is_none() {
+        return node.store.insert_message_if_new(message).await;
+    }
+    let mut tx = node.store.pool().begin().await?;
+    let inserted = insert_row(&mut tx, message).await?;
+    let staged = inserted && stage_inbound(&mut tx, node, message, auth).await?;
+    tx.commit().await?;
+    if staged {
+        node.graph_pending.store(true, Ordering::Release);
+    }
+    Ok(inserted)
+}
+
+async fn approved(node: &Node, pending: &PendingObservation) -> Result<bool> {
+    let obs = &pending.observation;
+    let own = node.public_identity();
+    let other = match obs.phase {
+        Phase::LocalPersisted if obs.from == own => &obs.to,
+        Phase::RecipientPersisted if obs.to == own => &obs.from,
+        _ => return Ok(false),
+    };
+    if !valid_project(&obs.project_id)
+        || obs.created_at_ms <= peerpact_store::now_ms().saturating_sub(TTL_MS)
+    {
+        return Ok(false);
+    }
+    let mut tx = node.store.pool().begin().await.map_err(db)?;
+    let found = if let Some(p) = policy(&mut tx, node, &obs.project_id).await? {
+        p.share_with.contains(&pending.observer)
+            && pending.observer != obs.from
+            && pending.observer != obs.to
+            && current_pin(&mut tx, node, &obs.project_id, other).await?
+            && current_pin(&mut tx, node, &obs.project_id, &pending.observer).await?
+    } else {
+        false
+    };
+    tx.commit().await.map_err(db)?;
+    Ok(found)
+}
+
+/// Drain a bounded batch only from the existing transport flush/retry machinery.
+/// The hint starts true after process restart; no ongoing query when idle.
+/// Delete only after durable queue, so a crash after queue and before deletion
+/// may re-seal, but observer semantic dedup remains authoritative.
+pub(crate) async fn reconcile(node: &Node) {
+    if !node.graph_pending.load(Ordering::Acquire) || node.kill_switch.guard().is_err() {
+        return;
+    }
+    let Ok(_guard) = node.graph_pending_lock.try_lock() else {
+        return;
+    };
+    if !node.graph_pending.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let cursor = node.graph_pending_cursor.load(Ordering::Relaxed);
+    let rows = sqlx::query("SELECT rowid,event_id,detail_json FROM telemetry_events WHERE kind=? AND rowid>? ORDER BY rowid LIMIT ?")
+        .bind(PENDING).bind(cursor).bind(DRAIN_BATCH).fetch_all(node.store.pool()).await;
+    let Ok(rows) = rows else {
+        node.graph_pending.store(true, Ordering::Release);
+        return;
+    };
+    let full = rows.len() == DRAIN_BATCH as usize;
+    let next_cursor = if full {
+        rows.last()
+            .and_then(|r| r.try_get::<i64, _>("rowid").ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    node.graph_pending_cursor
+        .store(next_cursor, Ordering::Relaxed);
+    // Rotating cursor prevents a failed observer from monopolizing a batch.
+    let mut retry = full;
+    for row in rows {
+        let Ok(id) = row.try_get::<String, _>("event_id") else {
+            retry = true;
+            continue;
+        };
+        let pending = row
+            .try_get::<String, _>("detail_json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<PendingObservation>(&s).ok());
+        let remove = if let Some(pending) = pending {
+            match approved(node, &pending).await {
+                Ok(false) => true,
+                Err(_) => false,
+                Ok(true) => {
+                    let obs = pending.observation;
+                    let frame = PeerFrame::Telemetry {
+                        project_id: obs.project_id.clone(),
+                        kind: KIND.into(),
+                        severity: "info".into(),
+                        detail_json: match serde_json::to_string(&obs) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                retry = true;
+                                continue;
+                            }
+                        },
+                    };
+                    node.enqueue_graph_frame_to(&obs.project_id, &pending.observer, &frame)
+                        .await
+                        == Ok(true)
+                }
+            }
+        } else {
+            true
+        };
+        if remove {
+            if sqlx::query("DELETE FROM telemetry_events WHERE event_id=? AND kind=?")
+                .bind(id)
+                .bind(PENDING)
+                .execute(node.store.pool())
+                .await
+                .is_err()
+            {
+                retry = true;
+            }
+        } else {
+            retry = true;
+        }
+    }
+    if !retry && cursor != 0 {
+        retry = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM telemetry_events WHERE kind=?)",
+        )
+        .bind(PENDING)
+        .fetch_one(node.store.pool())
+        .await
+        .unwrap_or(1)
+            != 0;
+    }
+    if retry {
+        node.graph_pending.store(true, Ordering::Release);
+    }
 }
 
 fn observation_valid(node: &Node, o: &Observation, now: i64) -> bool {
@@ -606,6 +830,335 @@ mod tests {
         let res = a.call("peerpact_board_post", &args).await;
         assert_eq!(res["ok"], true, "{res}");
         res["data"]["msg_id"].as_str().unwrap().to_owned()
+    }
+
+    async fn reopen_node(node: Node, path: &std::path::Path) -> Node {
+        let own = Identity::from_secret_bytes(
+            &node.identity().signing_secret_bytes(),
+            &node.identity().static_secret_bytes(),
+        )
+        .unwrap();
+        let sink = node.sink().unwrap();
+        drop(node);
+        let reopened = Node::with_identity(
+            Store::open_with_additive_migrations(&path.join("replica.db"))
+                .await
+                .unwrap(),
+            Ports::default(),
+            own,
+            None,
+            path.join("blobs"),
+        )
+        .unwrap();
+        reopened.set_sink(sink);
+        reopened.restore_persisted_sessions().await.unwrap();
+        reopened
+    }
+
+    async fn pending_count(node: &Node) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM telemetry_events WHERE kind=?")
+            .bind(PENDING)
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap()
+    }
+
+    // Only compiled into the unit-test harness. The parent creates and starts
+    // this synthetic child, waits for the exact committed transaction marker,
+    // then kills only that Child handle. No live daemon or real process is touched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graph_staging_crash_child() {
+        let Some(dir) = std::env::var_os("PEERPACT_GRAPH_SYNTHETIC_CRASH_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let target = std::env::var("PEERPACT_GRAPH_SYNTHETIC_CRASH_TARGET").unwrap();
+        let identity_file = dir.join("synthetic-crash-identity");
+        let raw = std::fs::read(&identity_file).unwrap();
+        assert_eq!(raw.len(), 64);
+        // Ephemeral fixture generated specifically by the parent test.
+        std::fs::remove_file(identity_file).unwrap();
+        let own = Identity::from_secret_bytes(&raw[..32], &raw[32..]).unwrap();
+        let a = Node::with_identity(
+            Store::open_with_additive_migrations(&dir.join("replica.db"))
+                .await
+                .unwrap(),
+            Ports::default(),
+            own,
+            None,
+            dir.join("blobs"),
+        )
+        .unwrap();
+        a.restore_persisted_sessions().await.unwrap();
+        a.ensure_project_and_channel(P, "general").await.unwrap();
+        let channel = format!("{P}:general");
+        let markers = vec![BoardMarker {
+            kind: MARKER.into(),
+            goal_id: None,
+            task_id: None,
+        }];
+        let body = json!({"type":"board","text":"private crash simulation","markers":markers,"to_fp":target}).to_string();
+        insert_local(
+            &a,
+            &NewMessage {
+                msg_id: "synthetic-boundary-message",
+                project_id: P,
+                channel_id: &channel,
+                seq: Some(100),
+                author_fp: &a.device_fp,
+                kind: "board",
+                body_json: &body,
+                ref_seq: None,
+                created_at: peerpact_store::now_ms(),
+            },
+            Some(&target),
+            &markers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending_count(&a).await, 1);
+        assert_eq!(a.store.pending_count().await.unwrap(), 0);
+        std::fs::write(
+            dir.join("synthetic-crash-ready.tmp"),
+            b"board-and-stage-committed; outbox-empty",
+        )
+        .unwrap();
+        std::fs::rename(
+            dir.join("synthetic-crash-ready.tmp"),
+            dir.join("synthetic-crash-ready"),
+        )
+        .unwrap();
+        // Parent must terminate us; timeout protects an accidentally orphaned test.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        panic!("synthetic crash parent did not terminate child");
+    }
+
+    #[cfg(unix)]
+    async fn stage_via_killed_child(a: &Node, path: &std::path::Path, target: &str) {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Child, Command, Stdio};
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _kill = self.0.kill();
+                let _wait = self.0.wait();
+            }
+        }
+        let mut key_bytes = Vec::from(a.identity().signing_secret_bytes());
+        key_bytes.extend_from_slice(&a.identity().static_secret_bytes());
+        std::fs::write(path.join("synthetic-crash-identity"), key_bytes).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "graph_observation::tests::graph_staging_crash_child",
+                "--nocapture",
+            ])
+            .env("PEERPACT_GRAPH_SYNTHETIC_CRASH_DIR", path)
+            .env("PEERPACT_GRAPH_SYNTHETIC_CRASH_TARGET", target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut child = KillOnDrop(child);
+        let marker = path.join("synthetic-crash-ready");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !marker.exists() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "synthetic crash child exited before commit seam"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "synthetic crash child did not reach commit seam"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            b"board-and-stage-committed; outbox-empty"
+        );
+        child.0.kill().unwrap();
+        let status = child.0.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "synthetic child must be SIGKILLed at commit seam"
+        );
+        eprintln!("verified synthetic process SIGKILL after Board + graph intent commit, before telemetry enqueue");
+    }
+
+    #[tokio::test]
+    async fn reporter_restart_recovers_atomic_staging_and_semantic_dedup() {
+        let relay = Relay::new();
+        let ad = tempfile::tempdir().unwrap();
+        let bd = tempfile::tempdir().unwrap();
+        let cd = tempfile::tempdir().unwrap();
+        let a = make(ad.path(), &relay).await;
+        let b = make(bd.path(), &relay).await;
+        let c = make(cd.path(), &relay).await;
+        pair(&a, &b).await;
+        pair(&a, &c).await;
+        pair(&b, &c).await;
+        for endpoint in [&a, &b] {
+            install_policy(
+                endpoint,
+                Policy {
+                    project_id: P.into(),
+                    share_board_edges: true,
+                    share_with: vec![c.public_identity()],
+                    accept_from: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        }
+        install_policy(
+            &c,
+            Policy {
+                project_id: P.into(),
+                share_board_edges: false,
+                share_with: vec![],
+                accept_from: vec![a.public_identity(), b.public_identity()],
+            },
+        )
+        .await
+        .unwrap();
+        let before = c.events.head_seq();
+        let markers = vec![BoardMarker {
+            kind: MARKER.into(),
+            goal_id: None,
+            task_id: None,
+        }];
+        // Exercise the actual local Board transaction used by the posting API;
+        // stop immediately after commit and before any telemetry enqueue or flush.
+        a.ensure_project_and_channel(P, "general").await.unwrap();
+        let channel = format!("{P}:general");
+        let id = "synthetic-boundary-message";
+        let body = json!({"type":"board","text":"private crash simulation","markers":markers,"to_fp":b.device_fp}).to_string();
+        #[cfg(unix)]
+        stage_via_killed_child(&a, ad.path(), &b.device_fp).await;
+        #[cfg(not(unix))]
+        {
+            let message = NewMessage {
+                msg_id: id,
+                project_id: P,
+                channel_id: &channel,
+                seq: Some(100),
+                author_fp: &a.device_fp,
+                kind: "board",
+                body_json: &body,
+                ref_seq: None,
+                created_at: peerpact_store::now_ms(),
+            };
+            insert_local(&a, &message, Some(&b.device_fp), &markers)
+                .await
+                .unwrap();
+        }
+        assert_eq!(pending_count(&a).await, 1);
+        assert_eq!(a.store.pending_count().await.unwrap(), 0);
+        assert!(relay.drain_in(P, &c.device_fp).unwrap().is_empty());
+        let saved: (String, String, i64) = sqlx::query_as(
+            "SELECT event_id,detail_json,created_at FROM telemetry_events WHERE kind=?",
+        )
+        .bind(PENDING)
+        .fetch_one(a.store.pool())
+        .await
+        .unwrap();
+        assert!(!saved.1.contains("private crash simulation"));
+        assert!(!saved.1.contains(id));
+        let a = reopen_node(a, ad.path()).await;
+        // Database persisted Board and pending record; same identity resumed.
+        assert_eq!(pending_count(&a).await, 1);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE msg_id=?")
+            .bind(id)
+            .fetch_one(a.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        a.flush_outbox().await;
+        assert_eq!(pending_count(&a).await, 0);
+        deliver(&relay, &c, 1).await;
+        assert_eq!(visible(&c, P).await.unwrap().len(), 1);
+        assert!(!visible(&c, P).await.unwrap()[0].recipient_reported);
+        let seen = c.ui_events.head_seq();
+        // Model crash after enqueue but before stage deletion: restore identical
+        // pending record, then restart. The observer rejects a fresh seal of the
+        // same semantic event and the projection never advances twice.
+        sqlx::query("INSERT INTO telemetry_events(event_id,project_id,kind,severity,peer_fp,detail_json,created_at) VALUES(?,?,?,'info',?,?,?)")
+            .bind(saved.0).bind(P).bind(PENDING).bind(&c.device_fp).bind(saved.1).bind(saved.2)
+            .execute(a.store.pool()).await.unwrap();
+        let a = reopen_node(a, ad.path()).await;
+        a.flush_outbox().await;
+        deliver(&relay, &c, 1).await;
+        assert_eq!(c.ui_events.head_seq(), seen);
+        assert_eq!(pending_count(&a).await, 0);
+        // Simulate the ordinary Board delivery to B via genuine sealed frame.
+        let board = PeerFrame::Board {
+            project_id: P.into(),
+            channel: "general".into(),
+            msg_id: id.into(),
+            text: "private crash simulation".into(),
+            seq: Some(100),
+            mentions: vec![],
+            tags: vec![],
+            markers: markers.clone(),
+            ref_seq: None,
+            ref_msg_id: None,
+            thread_id: None,
+            wake_target: None,
+            attachments: vec![],
+        };
+        assert!(a.send_frame_to(P, &b.device_fp, &board).await.unwrap());
+        deliver(&relay, &b, 1).await;
+        // B's authenticated inbound Board commit atomically staged its receipt.
+        assert_eq!(pending_count(&b).await, 1);
+        assert_eq!(b.store.pending_count().await.unwrap(), 0);
+        let b = reopen_node(b, bd.path()).await;
+        b.flush_outbox().await;
+        deliver(&relay, &c, 1).await;
+        assert_eq!(pending_count(&b).await, 0);
+        let edges = visible(&c, P).await.unwrap();
+        assert_eq!(edges.len(), 1);
+        assert!(edges[0].recipient_reported);
+        assert_eq!(c.events.head_seq(), before);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE kind='board'")
+            .fetch_one(c.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        // Revocation between stage and enqueue prevents future disclosure.
+        let id2 = "synthetic-revocation-boundary";
+        let message2 = NewMessage {
+            msg_id: id2,
+            project_id: P,
+            channel_id: &channel,
+            seq: Some(101),
+            author_fp: &a.device_fp,
+            kind: "board",
+            body_json: &body,
+            ref_seq: None,
+            created_at: peerpact_store::now_ms(),
+        };
+        insert_local(&a, &message2, Some(&b.device_fp), &markers)
+            .await
+            .unwrap();
+        assert_eq!(pending_count(&a).await, 1);
+        install_policy(
+            &a,
+            Policy {
+                project_id: P.into(),
+                share_board_edges: false,
+                share_with: vec![],
+                accept_from: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        a.flush_outbox().await;
+        assert_eq!(pending_count(&a).await, 0);
+        assert!(relay.drain_in(P, &c.device_fp).unwrap().is_empty());
     }
 
     #[tokio::test]

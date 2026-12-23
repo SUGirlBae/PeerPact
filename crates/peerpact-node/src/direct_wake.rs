@@ -299,7 +299,7 @@ pub(crate) async fn insert_board(
     authenticated: Option<&AuthenticatedBoard>,
 ) -> Result<bool, StoreError> {
     let (Some(target), Some(auth)) = (target, authenticated) else {
-        return node.store.insert_message_if_new(message).await;
+        return crate::graph_observation::insert_inbound(node, message, authenticated).await;
     };
     if !enabled(node)
         || !valid_hex(&target.nonce, 32)
@@ -311,20 +311,19 @@ pub(crate) async fn insert_board(
         || target.static_key != node.public_identity().static_key
         || !role_allowed(&auth.role)
     {
-        return node.store.insert_message_if_new(message).await;
+        return crate::graph_observation::insert_inbound(node, message, authenticated).await;
     }
     // Older v1-only test replicas remain unaffected. Production daemon opens
     // with additive migrations before enabling this profile.
     if node.store.additive_schema_version().await? < 5 {
-        return node.store.insert_message_if_new(message).await;
+        return crate::graph_observation::insert_inbound(node, message, authenticated).await;
     }
     let now = peerpact_store::now_ms();
     let mut tx = node.store.pool().begin().await?;
     // First write acquires the SQLite writer lock before any grant/pin recheck.
-    let inserted=sqlx::query("INSERT INTO messages(msg_id,project_id,channel_id,seq,author_fp,kind,body_json,ref_seq,created_at,received_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(msg_id) DO NOTHING")
-        .bind(message.msg_id).bind(message.project_id).bind(message.channel_id).bind(message.seq).bind(message.author_fp)
-        .bind(message.kind).bind(message.body_json).bind(message.ref_seq).bind(message.created_at).bind(now)
-        .execute(&mut *tx).await?.rows_affected()==1;
+    let inserted = crate::graph_observation::insert_row(&mut tx, message).await?;
+    let staged = inserted
+        && crate::graph_observation::stage_inbound(&mut tx, node, message, authenticated).await?;
     let mut projected = false;
     if inserted && enabled(node) {
         if let Some(grant) = active_grant(&mut tx, node, message.project_id, now).await? {
@@ -351,6 +350,10 @@ pub(crate) async fn insert_board(
         }
     }
     tx.commit().await?;
+    if staged {
+        node.graph_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     if projected {
         node.direct_wake_notify.notify_waiters();
     }

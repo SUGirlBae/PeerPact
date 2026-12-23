@@ -14,7 +14,7 @@ mod relay_pairing;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use peerpact_crypto::session::{
@@ -1049,6 +1049,9 @@ pub struct Node {
     pub(crate) direct_wake_enabled: bool,
     pub(crate) direct_wake_notify: Arc<tokio::sync::Notify>,
     pub(crate) direct_wake_wait_sessions: Arc<Mutex<HashSet<String>>>,
+    pub(crate) graph_pending: Arc<AtomicBool>,
+    pub(crate) graph_pending_cursor: Arc<AtomicI64>,
+    pub(crate) graph_pending_lock: Arc<tokio::sync::Mutex<()>>,
     /// Bounded UI invalidation stream (separate from hook/peer event cursors).
     pub ui_events: UiEventStream,
     /// Content-addressed blobs.
@@ -1172,6 +1175,9 @@ impl Node {
                 == Ok("1"),
             direct_wake_notify: Arc::new(tokio::sync::Notify::new()),
             direct_wake_wait_sessions: Arc::new(Mutex::new(HashSet::new())),
+            graph_pending: Arc::new(AtomicBool::new(true)),
+            graph_pending_cursor: Arc::new(AtomicI64::new(0)),
+            graph_pending_lock: Arc::new(tokio::sync::Mutex::new(())),
             ui_events,
             blobs,
             ports,
@@ -5108,9 +5114,9 @@ impl Node {
             &channel_hash[..16]
         );
 
-        if let Err(err) = self
-            .store
-            .insert_message(&NewMessage {
+        if let Err(err) = crate::graph_observation::insert_local(
+            self,
+            &NewMessage {
                 msg_id: &msg_id,
                 project_id: &project_id,
                 channel_id: &channel_id,
@@ -5120,8 +5126,11 @@ impl Node {
                 body_json: &body,
                 ref_seq,
                 created_at: peerpact_store::now_ms(),
-            })
-            .await
+            },
+            to.as_deref(),
+            &markers,
+        )
+        .await
         {
             return store_error(err);
         }
@@ -5149,9 +5158,6 @@ impl Node {
         {
             return store_error(err);
         }
-
-        crate::graph_observation::local_intent(self, &project_id, &msg_id, to.as_deref(), &markers)
-            .await;
 
         // Seal and queue for every established peer. A failure here is not a tool
         // failure: the message is already durable locally, and the frame stays in the
@@ -11079,7 +11085,7 @@ impl Node {
         use sqlx::Row;
         let rows = sqlx::query(
             "SELECT kind, severity, peer_fp, created_at FROM telemetry_events
-             WHERE kind <> 'graph.board.observe.v1' ORDER BY created_at DESC LIMIT ?",
+             WHERE kind NOT IN ('graph.board.observe.v1','graph.board.pending.v1') ORDER BY created_at DESC LIMIT ?",
         )
         .bind(limit)
         .fetch_all(self.store.pool())
@@ -11447,16 +11453,57 @@ impl Node {
         peer_fp: &str,
         body: &PeerFrame,
     ) -> Result<bool, ErrorCode> {
+        self.enqueue_frame_to_inner(project_id, peer_fp, body, None)
+            .await
+    }
+
+    pub(crate) async fn enqueue_graph_frame_to(
+        &self,
+        project_id: &str,
+        observer: &PublicIdentity,
+        body: &PeerFrame,
+    ) -> Result<bool, ErrorCode> {
+        self.enqueue_frame_to_inner(
+            project_id,
+            &observer.fingerprint.to_hex(),
+            body,
+            Some(observer),
+        )
+        .await
+    }
+
+    async fn enqueue_frame_to_inner(
+        &self,
+        project_id: &str,
+        peer_fp: &str,
+        body: &PeerFrame,
+        expected: Option<&PublicIdentity>,
+    ) -> Result<bool, ErrorCode> {
         let peer_key = peer_fp.trim().to_ascii_lowercase();
         let mut peer_keys = HELD_INBOUND_PEER_LOCKS
             .try_with(|held| held.borrow().clone())
             .unwrap_or_default();
-        let _peer_access = if peer_keys.is_empty() {
+        // Optional graph observations must not stall the normal outbox behind
+        // a busy observer lock. Retry the durable stage in the existing tick.
+        let _peer_access = if peer_keys.is_empty() && expected.is_none() {
             self.peer_mutation_access_async(&peer_key).await
         } else {
             self.peer_mutation_access(&peer_key)
                 .map_err(|_| ErrorCode::RateLimited)?
         };
+        if let Some(observer) = expected {
+            // Exact destination recheck under the same peer lock as sealing.
+            if !self
+                .pinned_peer_identity(peer_fp)
+                .is_ok_and(|(id, role, scope)| {
+                    &id == observer
+                        && scope == project_id
+                        && matches!(role.as_str(), "collaborator" | "owner")
+                })
+            {
+                return Err(ErrorCode::ConsentRequired);
+            }
+        }
         peer_keys.insert(peer_key);
         let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
         HELD_INBOUND_PEER_LOCKS
@@ -11739,7 +11786,9 @@ impl Node {
             return Ok(true);
         }
         if completed_rx.try_recv().is_ok() {
-            if self.kill_switch.guard().is_ok() && self.store.pending_count().await.unwrap_or(0) > 0
+            if self.kill_switch.guard().is_ok()
+                && (self.graph_pending.load(Ordering::Acquire)
+                    || self.store.pending_count().await.unwrap_or(0) > 0)
             {
                 let _flushed = self.flush_outbox().await;
             }
@@ -11767,7 +11816,8 @@ impl Node {
                         tokio::time::timeout(std::time::Duration::from_millis(300), completed_rx)
                             .await;
                     if self.kill_switch.guard().is_ok()
-                        && self.store.pending_count().await.unwrap_or(0) > 0
+                        && (self.graph_pending.load(Ordering::Acquire)
+                            || self.store.pending_count().await.unwrap_or(0) > 0)
                     {
                         let _flushed = self.flush_outbox().await;
                     }
@@ -15344,6 +15394,7 @@ impl Node {
     /// unacked and its `next_attempt_at` is pushed forward, so one dead peer cannot
     /// spin the loop or block the rows behind it.
     pub async fn flush_outbox(&self) -> usize {
+        crate::graph_observation::reconcile(self).await;
         let mut total_sent = 0usize;
         for _ in 0..=(crate::manual_auth::MAX_EXPORT_SALTS + 4) {
             for (proj, peer_fp) in self.pending_reconcile_peers() {
@@ -15495,7 +15546,9 @@ impl Node {
                 return Ok(());
             };
             let _outcome = self.host_pair_complete(&proof).await?;
-            if self.kill_switch.guard().is_ok() && self.store.pending_count().await.unwrap_or(0) > 0
+            if self.kill_switch.guard().is_ok()
+                && (self.graph_pending.load(Ordering::Acquire)
+                    || self.store.pending_count().await.unwrap_or(0) > 0)
             {
                 let _flushed = self.flush_outbox().await;
             }
