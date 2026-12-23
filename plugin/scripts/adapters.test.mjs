@@ -98,6 +98,7 @@ const EXPECTED_51_TOOLS = [
   'peerpact_git_sync',
   'peerpact_auth_export',
   'peerpact_auth_import',
+  'peerpact_artifact_transfer',
 ];
 
 function startMockServer(handler) {
@@ -231,7 +232,7 @@ test('registry_and_all_concrete_adapter_configs_are_structurally_valid', () => {
 test('tools_openai_json_contains_all_51_tools_with_valid_openai_schemas', () => {
   const tools = loadOpenAiTools();
   assert.ok(Array.isArray(tools));
-  assert.equal(tools.length, 51);
+  assert.equal(tools.length, 52);
 
   const names = tools.map((item) => item?.function?.name);
   assert.deepEqual(names, EXPECTED_51_TOOLS);
@@ -271,9 +272,9 @@ test('tools_openai_json_descriptions_match_mcp_rs_tool_summaries_for_all_51_tool
   const summaries = new Map();
   const re = /name:\s*"(peerpact_[a-z0-9_]+)",\s*group:[^\n]*\n\s*summary:\s*"((?:[^"\\]|\\.)*)"/g;
   for (const m of src.matchAll(re)) summaries.set(m[1], JSON.parse(`"${m[2]}"`));
-  assert.equal(summaries.size, 51, 'parsed one ToolSpec summary per tool');
+  assert.equal(summaries.size, 52, 'parsed one ToolSpec summary per tool');
   const tools = loadOpenAiTools();
-  assert.equal(tools.length, 51);
+  assert.equal(tools.length, 52);
   for (const item of tools) {
     assert.equal(item.function.description, summaries.get(item.function.name), `description drift: ${item.function.name}`);
   }
@@ -904,7 +905,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
 
   try {
     const listed = await fetchNodeTools(server.url, { env: { PEERPACT_CONTROL_TOKEN: '' } });
-    assert.equal(listed.tools.length, 51);
+    assert.equal(listed.tools.length, 52);
 
     const callRes = await dispatchOpenAiToolCall(
       { function: { name: 'peerpact_status', arguments: JSON.stringify({ verbose: true }) } },
@@ -916,7 +917,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
 
     const req = framedRequest('review diff');
     const chatPayload = buildDeepSeekChatPayload(req);
-    assert.equal(chatPayload.tools.length, 51);
+    assert.equal(chatPayload.tools.length, 52);
     assert.throws(() => buildDeepSeekChatPayload('unwrapped prompt'), /unwrapped-prompt/);
 
     await assert.rejects(

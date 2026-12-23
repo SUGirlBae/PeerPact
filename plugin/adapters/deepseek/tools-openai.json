@@ -942,5 +942,44 @@
         "additionalProperties": true
       }
     }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "peerpact_artifact_transfer",
+      "description": "Explicit scoped artifact offer, accept, pull, status, list, cancel, materialize or reoffer",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "peer_fp": {
+            "type": "string",
+            "description": "Recipient fingerprint for offer"
+          },
+          "id": {
+            "type": "string",
+            "description": "Transfer ID"
+          },
+          "rel_path": {
+            "type": "string",
+            "description": "Explicit local workspace path"
+          },
+          "args": {
+            "type": "object",
+            "description": "tool-specific extra arguments"
+          }
+        },
+        "required": [
+          "action",
+          "project_id"
+        ],
+        "additionalProperties": true
+      }
+    }
   }
 ]

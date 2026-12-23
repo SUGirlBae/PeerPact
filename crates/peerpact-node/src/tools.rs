@@ -1059,6 +1059,7 @@ pub struct Node {
     pub ui_events: UiEventStream,
     /// Content-addressed blobs.
     pub blobs: BlobStore,
+    pub(crate) artifact_lock: Arc<Mutex<()>>,
     /// Bind addresses.
     pub ports: Ports,
     /// This node's fingerprint.
@@ -1191,6 +1192,7 @@ impl Node {
             graph_pending_lock: Arc::new(tokio::sync::Mutex::new(())),
             ui_events,
             blobs,
+            artifact_lock: Arc::new(Mutex::new(())),
             ports,
             device_fp,
             identity,
@@ -3193,6 +3195,7 @@ impl Node {
             "peerpact_boost_request" => self.boost_request(args).await,
             "peerpact_boost_round" => self.boost_round(args).await,
             "peerpact_boost_conclude" => self.boost_conclude(args).await,
+            "peerpact_artifact_transfer" => crate::artifact_transfer::tool(self, args).await,
             "peerpact_file_send" => self.file_send(args).await,
             "peerpact_file_fetch" => self.file_fetch(args),
             "peerpact_blob_list" => self.blob_list(),
@@ -17430,6 +17433,7 @@ fn frame_flow_meta(
             format!("telemetry ({kind}:{severity})"),
             Vec::new(),
         ),
+        PeerFrame::Artifact { packet, .. } => ("artifact", None, Some(packet.id().to_owned()), "artifact transfer".to_owned(), Vec::new()),
         PeerFrame::Blob {
             hash, size_bytes, ..
         } => (

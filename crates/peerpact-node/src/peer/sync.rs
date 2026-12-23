@@ -302,6 +302,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 apply_telemetry(node, author_fp, project_id, kind, severity, detail_json).await
             }
         }
+        PeerFrame::Artifact { project_id, packet } => crate::artifact_transfer::inbound(node, project_id, packet, wake_auth, enqueue_guard).await,
         PeerFrame::Blob {
             project_id,
             hash,

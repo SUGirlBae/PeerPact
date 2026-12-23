@@ -186,7 +186,7 @@ test('tier1_area3_stdio_bridge_round_trips_against_authenticated_node', async ()
 
     assert.equal(res.responses[1].id, 2);
     const listedTools = res.responses[1].result?.tools || [];
-    assert.equal(listedTools.length, 51);
+    assert.equal(listedTools.length, 52);
     assert.deepEqual(listedTools.map((t) => t.name), [...CANONICAL_51_TOOLS]);
 
     assert.equal(res.responses[2].id, 3);
@@ -577,13 +577,13 @@ test('tier1_area4_tools_openai_json_51_tool_parity_and_m1_args_match_live_node',
     const liveToolsRes = await node.httpJson('GET', '/v1/tools');
     assert.equal(liveToolsRes.status, 200, liveToolsRes.text);
     const liveTools = liveToolsRes.json?.tools || [];
-    assert.equal(liveTools.length, 51);
+    assert.equal(liveTools.length, 52);
     assert.deepEqual(liveTools.map((t) => t.name), [...CANONICAL_51_TOOLS]);
 
     const openAiTools = JSON.parse(
       readFileSync(path.join(PLUGIN_ROOT, 'adapters', 'deepseek', 'tools-openai.json'), 'utf8'),
     );
-    assert.equal(openAiTools.length, 51);
+    assert.equal(openAiTools.length, 52);
     assert.deepEqual(openAiTools.map((t) => t.function?.name), [...CANONICAL_51_TOOLS]);
 
     // Check M1 optional args on peerpact_peer_list and peerpact_status in BOTH live node & tools-openai.json.
