@@ -717,7 +717,7 @@ test('public_installer_recovers_from_interrupted_committing_journal', async () =
   assert.equal(finalState.pendingTransaction, null);
   assert.equal(finalState.lastKnownGood.tag, 'v0.2.0');
   assert.equal(finalState.lastKnownGood.commit, 'a'.repeat(40));
-  assert.equal(finalState.lastKnownGood.platform, isWindows ? 'windows-x86_64' : 'linux-x86_64');
+  assert.equal(finalState.lastKnownGood.platform, hostAsset.replace(/^peerpact-/, '').replace(/\.(?:tar\.gz|zip)$/, ''));
   assert.equal(typeof finalState.lastKnownGood.binaryManifest, 'object');
   assert.equal(typeof finalState.lastKnownGood.pluginManifest, 'object');
 }));

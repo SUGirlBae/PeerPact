@@ -161,7 +161,7 @@ pub struct HandoffCapsuleV2 {
     pub created_at_ms: i64,
     /// Expiry time, milliseconds since the Unix epoch.
     pub expires_at_ms: i64,
-    /// Lowercase hex Ed25519 signature over [`canonical_signing_bytes`].
+    /// Lowercase hex Ed25519 signature over [`HandoffCapsuleV2::canonical_signing_bytes`].
     pub sender_signature_hex: String,
 }
 

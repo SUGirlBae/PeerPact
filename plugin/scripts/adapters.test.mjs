@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -431,7 +431,7 @@ test('mcp_stdio_bridge_forwards_notifications_and_keeps_stdio_silent', async () 
 });
 
 test('mcp_stdio_bridge_auto_starts_default_initialize_once_and_never_custom_ports', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-mcp-autostart-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-mcp-autostart-'));
   const localAppData = path.join(dir, 'local-app-data');
   const executable = process.platform === 'win32'
     ? path.join(localAppData, 'PeerPact', 'bin', 'peerpact-node.exe')
@@ -578,7 +578,7 @@ test('agent_dispatch_builds_commands_and_selects_windows_vs_wsl_bridge', () => {
 });
 
 test('mock_agent_subprocesses_round_trip_all_6_non_antigravity_agents_with_framed_prompts', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-mock-agents-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-mock-agents-'));
   const mockScript = path.join(dir, 'mock-agent.mjs');
   writeFileSync(
     mockScript,
@@ -635,7 +635,7 @@ test('mock_agent_subprocesses_round_trip_all_6_non_antigravity_agents_with_frame
 // ---------------------------------------------------------------------------
 
 test('windows_cmd_and_volta_shims_resolve_safely_without_shell', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-win-shim-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-win-shim-'));
   try {
     // 1. npm `.cmd` wrapper pointing to a real `.js` entrypoint
     const npmBin = path.join(dir, 'npm-bin');
@@ -810,7 +810,7 @@ test('windows_cmd_and_volta_shims_resolve_safely_without_shell', async () => {
 });
 
 test('qoder_installer_targets_settings_json_for_user_and_dot_mcp_json_for_project_non_destructively', () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-qoder-install-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-qoder-install-'));
   try {
     const userConfigDir = path.join(dir, 'user-qoder');
     const projectRoot = path.join(dir, 'workspace');
@@ -987,7 +987,7 @@ test('no_forbidden_tos_literals_in_adapters_or_new_scripts', () => {
 });
 
 test('mcp_stdio_bridge_sends_control_token_and_handles_401_403_cleanly', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-mcp-tok-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-mcp-tok-'));
   writeFileSync(path.join(dir, 'control.token'), 'mcp-disk-token\n', 'utf8');
   let mode = 'ok';
 
@@ -1041,7 +1041,7 @@ test('mcp_stdio_bridge_sends_control_token_and_handles_401_403_cleanly', async (
 });
 
 test('deepseek_adapter_sends_control_token_to_node_rest_only_and_handles_401_403_cleanly', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-ds-tok-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-ds-tok-'));
   writeFileSync(path.join(dir, 'control.token'), 'ds-disk-token\n', 'utf8');
   let rejectStatus = 0;
   let chatTurn = 0;
@@ -1135,7 +1135,7 @@ const { ADAPTER_ORDER, resolvePluginScript, renderHookConfig, listAdapterStatuse
   inspectAdapterStatus, installAdapterConfig, uninstallAdapterConfig } = adapterDispatch;
 
 test('standalone_plugin_path_resolution_and_renderHookConfig_for_all_7_providers', () => {
-  const standaloneDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-standalone-'));
+  const standaloneDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-standalone-'));
   try {
     // Explicit pluginRoot resolves directly under pluginRoot/scripts/...
     const fromPluginRoot = resolvePluginScript('wait-event.mjs', { pluginRoot: standaloneDir });
@@ -1183,7 +1183,7 @@ test('standalone_plugin_path_resolution_and_renderHookConfig_for_all_7_providers
 });
 
 test('install_inspect_and_uninstall_all_7_adapters_in_isolated_temp_home_with_bak_restore', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-home-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-home-'));
   try {
     // Seed pre-existing host configs with user settings that must never be clobbered!
     mkdirSync(path.join(homeDir, '.qoder'), { recursive: true });
@@ -1310,7 +1310,7 @@ test('install_inspect_and_uninstall_all_7_adapters_in_isolated_temp_home_with_ba
 });
 
 test('adapter_uninstall_preserves_restrictive_posix_file_mode', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-private-config-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-private-config-'));
   try {
     const fixtures = [
       ['claude-code', '.claude/settings.json', '{"model":"private-model"}\n'],
@@ -1358,7 +1358,7 @@ test('adapter_uninstall_preserves_restrictive_posix_file_mode', () => {
 });
 
 test('deepseek_upgraded_harness_drains_events_logs_jsonl_and_publishes_auto_handoff', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-ds-upgrade-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-ds-upgrade-'));
   const transcriptDir = path.join(dir, 'deepseek');
   let capturedChatMessages = null;
   let acked = null;
@@ -1534,7 +1534,7 @@ test('hermes_skill_and_deepseek_system_prompt_include_v2_teamwork_swarm_boost_ru
 
 
 test('deepseek_transcripts_are_explicit_opt_in_and_reject_session_path_traversal', async () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-ds-private-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-ds-private-'));
   const server = await startMockServer(() => ({ body: { choices: [{ message: { role: 'assistant', content: 'Local result.' } }] } }));
   const common = { apiKey: 'test-key', env: {}, homeDir, baseUrl: server.url, restBase: server.url, drainPending: false, autoHandoff: false };
   try {
@@ -1557,7 +1557,7 @@ test('deepseek_transcripts_are_explicit_opt_in_and_reject_session_path_traversal
 });
 
 test('adapter_install_propagates_role_group_in_hermes_and_antigravity_configs', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-role-install-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-role-install-'));
   try {
     for (const agent of ['hermes', 'antigravity']) {
       const out = installAdapterConfig(agent, { homeDir, role: 'verifier', group: 'reviewers', env: {} });
@@ -1573,7 +1573,7 @@ test('adapter_install_propagates_role_group_in_hermes_and_antigravity_configs', 
 });
 
 test('adapter_install_refuses_user_owned_plugin_file_conflicts_without_writes', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-agy-preserve-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-agy-preserve-'));
   try {
     const target = path.join(homeDir, '.gemini', 'config', 'plugins', 'peerpact');
     mkdirSync(target, { recursive: true });
@@ -1587,7 +1587,7 @@ test('adapter_install_refuses_user_owned_plugin_file_conflicts_without_writes', 
 
 
 test('adapter_uninstall_restores_preexisting_peerpact_entries_and_keeps_later_user_changes', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-original-config-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-original-config-'));
   try {
     const configPath = path.join(homeDir, '.qoder', 'settings.json');
     mkdirSync(path.dirname(configPath), { recursive: true });
@@ -1629,7 +1629,7 @@ test('deepseek_auto_handoff_is_one_hop_and_never_echoes_received_capsules', asyn
 
 
 test('deepseek_rejects_linked_transcript_and_suppresses_paraphrased_remote_handoff', async () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-linked-log-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-linked-log-'));
   const transcriptDir = path.join(homeDir, 'logs');
   mkdirSync(transcriptDir);
   const victim = path.join(homeDir, 'victim.jsonl');
@@ -1656,7 +1656,7 @@ test('deepseek_rejects_linked_transcript_and_suppresses_paraphrased_remote_hando
 
 
 test('adapter_installs_refuse_unowned_codex_hermes_collisions_and_preserve_modified_agy_hooks', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-collision-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-collision-'));
   try {
     for (const [agent, rel, text] of [
       ['codex', '.codex/config.toml', '[mcp_servers.peerpact]\ncommand = "user-server"\n'],
@@ -1681,7 +1681,7 @@ test('adapter_installs_refuse_unowned_codex_hermes_collisions_and_preserve_modif
 
 
 test('adapter_config_links_reinstall_generations_and_user_hook_deletion_are_preserved', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-config-safe-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-config-safe-'));
   try {
     const configPath = path.join(homeDir, '.qoder', 'settings.json');
     mkdirSync(path.dirname(configPath), { recursive: true });
@@ -1731,7 +1731,7 @@ test('deepseek_http_has_wall_deadline_and_response_byte_limit', async () => {
 
 
 test('adapter_uninstall_retains_mismatching_recovery_backup', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-recovery-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-recovery-'));
   try {
     const configPath = path.join(homeDir, '.qoder', 'settings.json');
     mkdirSync(path.dirname(configPath), { recursive: true });
@@ -1746,7 +1746,7 @@ test('adapter_uninstall_retains_mismatching_recovery_backup', () => {
 });
 
 test('agy_copy_preflight_rejects_dangling_plugin_file_without_mutation', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-dangling-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-dangling-'));
   try {
     const target = path.join(homeDir, '.gemini', 'config', 'plugins', 'peerpact');
     mkdirSync(target, { recursive: true });
@@ -1816,7 +1816,7 @@ test('deepseek_drain_scopes_cursor_by_explicit_session_id', async () => {
 });
 
 test('deepseek_invalid_transcript_session_rejects_before_cursor_mutation', async () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-invalid-session-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-invalid-session-'));
   const requests = [];
   const server = await startMockServer((req) => {
     requests.push(req.url);

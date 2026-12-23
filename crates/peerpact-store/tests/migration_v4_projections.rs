@@ -440,7 +440,8 @@ async fn projection_metadata_rejects_secret_and_absolute_path() {
         "worktree.opened",
         json!({"project_id": "p", "worktree_id": "w"}),
     );
-    secret_meta.metadata = json!({"api_key": "sk-live-abcdefghijklmnop"});
+    secret_meta.metadata =
+        json!({"api_key": concat!("sk", "-", "00000000000000000000000000000000")});
     let err = store
         .append_event_and_project(&secret_meta)
         .await

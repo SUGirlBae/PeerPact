@@ -1520,7 +1520,7 @@ impl Store {
     }
 
     /// Bound `artifact_blobs` retention: delete the oldest unreferenced blobs
-    /// beyond `retain_count`, capped at [`MAX_PRUNE_BLOBS_PER_CALL`] per call so
+    /// beyond `retain_count`, capped at `MAX_PRUNE_BLOBS_PER_CALL` per call so
     /// a single invocation never removes more than the bounded batch.
     ///
     /// The most recent `retain_count` blobs by `created_at` are always retained.

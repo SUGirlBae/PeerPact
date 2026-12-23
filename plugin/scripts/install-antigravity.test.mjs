@@ -160,7 +160,8 @@ test('invalid flags and modes fail before creating any path', () => fixture(({ r
 test('root, system, home, source descendants and source ancestors are rejected', () => fixture(({ root, source, home, cli }) => {
   const before = snapshot(root);
   const system = process.platform === 'win32' ? path.join(path.parse(root).root, 'Windows', 'peerpact-test') : '/etc/peerpact-test';
-  for (const target of [path.parse(root).root, system, home, source, path.join(source, 'nested'), path.dirname(source)]) {
+  const systemTargets = [system, ...(process.platform === 'darwin' ? ['/private/etc/peerpact-test'] : [])];
+  for (const target of [path.parse(root).root, ...systemTargets, home, source, path.join(source, 'nested'), path.dirname(source)]) {
     refuses(cli(['--apply', '--mode', 'copy', '--target', target]), /unsafe|source|root|target/i);
     assert.deepEqual(snapshot(root), before);
   }

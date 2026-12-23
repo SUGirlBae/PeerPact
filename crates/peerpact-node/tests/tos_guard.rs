@@ -284,7 +284,10 @@ fn detects_every_pattern_shape() {
                 "\";"
             ),
         ),
-        ("token.rs", "let t = \"ya29.something\";"),
+        (
+            "token.rs",
+            concat!("let t = \"", "ya", "29.", "fake_fixture_0000", "\";"),
+        ),
         ("beta.rs", "let p = \"/v1beta/models\";"),
         ("v1.rs", "let p = \"/v1/models\";"),
         ("env.rs", "let k = std::env::var(\"GEMINI_API_KEY\");"),
@@ -382,7 +385,10 @@ fn scans_expanded_extensions_special_files_and_nested_docs() {
         ("entrypoint.sh", "export GEMINI_API_KEY=secret\n"),
         ("README.md", "call https://oauth2.google.com/token\n"),
         ("Dockerfile", "ENV GOOGLE_APPLICATION_CREDENTIALS=/tmp/k\n"),
-        (".env.local", "TOKEN=ya29.secret\n"),
+        (
+            ".env.local",
+            concat!("TOKEN=", "ya", "29.", "fake_fixture_0000\n"),
+        ),
         (".gitignore", "/v1beta/models\n"),
         (
             "sub/docs/leak.md",
