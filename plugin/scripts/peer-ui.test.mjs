@@ -105,6 +105,7 @@ function startMockNode(expectedToken = SECRET_TOKEN) {
               killed: state.killed,
               transport_state: 'online',
               project_id: 'proj-1',
+              projects: ['proj-1','proj-2','#13 · peerpact-observe-1223:general','peerpact-observe-1223','legit: space'].map(project_id=>({project_id})),
               local_node: {
                 fingerprint: 'aa11bb22',
                 display_name: 'Local',
@@ -2487,6 +2488,26 @@ test('embedded Board receives project events without Refresh and binds drafts/re
     await frontend.submit('#board-form');
     assert.equal(posted.length,0);
     assert.match(doc.getElementById('toast').textContent,/Select a project/);
+    frontend.setValue('#project-filter','#13 · peerpact-observe-1223:general');
+    await frontend.flush();
+    frontend.setValue('#board-text','bad pasted badge');
+    await frontend.submit('#board-form');
+    assert.equal(posted.length,0);
+    assert.match(doc.getElementById('toast').textContent,/existing Project ID/);
+    assert.ok(Array.from(doc.getElementById('project-filter-options').children).some(o=>o.value==='peerpact-observe-1223'));
+    assert.ok(!Array.from(doc.getElementById('project-filter-options').children).some(o=>o.value.startsWith('#13')));
+    assert.ok(Array.from(doc.getElementById('project-filter-options').children).some(o=>o.value==='legit: space'));
+    frontend.setValue('#project-filter','unknown-project');
+    await frontend.flush();
+    frontend.setValue('#board-text','unknown');
+    await frontend.submit('#board-form');
+    assert.equal(posted.length,0);
+    frontend.setValue('#project-filter','peerpact-observe-1223');
+    await frontend.flush();
+    frontend.setValue('#board-text','correct project');
+    await frontend.submit('#board-form');
+    assert.equal(posted.at(-1).project_id,'peerpact-observe-1223');
+
     frontend.setValue('#project-filter','proj-2');
     await frontend.waitForUi(() => doc.getElementById('board-project').value === 'proj-2' && waits.some(w=>w.project_id==='proj-2'));
     assert.equal(doc.getElementById('board-project').getAttribute('readonly'), '');

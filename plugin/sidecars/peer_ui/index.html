@@ -42,7 +42,8 @@
       <div class="toolbar-row">
         <label class="field-inline">
           <span class="field-label" data-vi="Dự án">Project</span>
-          <input id="project-filter" type="text" class="input sm" placeholder="All projects" autocomplete="off">
+          <input id="project-filter" type="text" class="input sm" placeholder="All projects" autocomplete="off" list="project-filter-options">
+          <datalist id="project-filter-options"></datalist>
         </label>
         <span id="events-summary" class="meta-text">0 pending · 0 dropped</span>
         <label class="toggle" title="Node-controlled automatic context handoff when a worker stops">
@@ -457,7 +458,7 @@
             <div class="form-row">
               <label class="field">
                 <span class="field-label" data-vi="Mã dự án">Project ID</span>
-                <input id="board-project" type="text" class="input" placeholder="Select project" readonly>
+                <input id="board-project" type="text" class="input" placeholder="Select existing project in filter" readonly>
               </label>
               <label class="field">
                 <span class="field-label" data-vi="Kênh">Channel</span>

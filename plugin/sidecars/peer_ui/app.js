@@ -1645,6 +1645,33 @@
     }
   }
 
+  function isBoardProjectId(value) {
+    // Match the daemon's general project-ID rules; only reject the specific
+    // rendered Board badge syntax (#<sequence> · <project>:<channel>), not
+    // legitimate existing names containing spaces or colons.
+    return typeof value === 'string' && value !== '' && value === value.trim()
+      && Array.from(value).length <= 128 && !/[\u0000-\u001f\u007f-\u009f]/.test(value)
+      && !/^#\d+\s*·\s*.+:/.test(value);
+  }
+
+  function knownBoardProjects(deck) {
+    const ids = (Array.isArray(deck?.projects) ? deck.projects : [])
+      .map(entry => entry?.project_id).filter(isBoardProjectId);
+    return new Set(ids);
+  }
+
+  function updateBoardProjectOptions(deck) {
+    const list = $('project-filter-options');
+    if (!list) return;
+    const frag = document.createDocumentFragment();
+    for (const id of knownBoardProjects(deck)) {
+      const option = document.createElement('option');
+      option.value = id;
+      frag.appendChild(option);
+    }
+    list.replaceChildren(frag);
+  }
+
   function syncBoardComposer(projectId) {
     const next = String(projectId || '').trim();
     if (next === uiState.boardComposerProject) return;
@@ -1737,6 +1764,7 @@
   function renderDeck(deck, graphSnapshot = null) {
     const previousProject = currentProjectId();
     uiState.deck = deck;
+    updateBoardProjectOptions(deck);
     syncBoardComposer(uiState.projectFilter.trim());
     applyCapabilities(deck?.capabilities);
     if (!uiState.callsign) setCallsign(deck?.local_node?.role_callsign);
@@ -3678,6 +3706,10 @@
       const projectId = uiState.boardComposerProject;
       if (!projectId || projectId !== currentProjectId() || uiState.loadedProjectRevision !== uiState.projectRevision) {
         showToast(tr('Select a project in the Project filter and wait for it to load.', 'Chọn dự án trong bộ lọc Dự án và chờ tải xong.'));
+        return;
+      }
+      if (!isBoardProjectId(projectId) || !knownBoardProjects(uiState.deck).has(projectId)) {
+        showToast(tr('Choose an existing Project ID from the filter suggestions, not a message badge or channel.', 'Chọn mã dự án có sẵn từ gợi ý bộ lọc, không dán nhãn tin nhắn hoặc kênh.'));
         return;
       }
       const originalDraft = $('board-text').value;
