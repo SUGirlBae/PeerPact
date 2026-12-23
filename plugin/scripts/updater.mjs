@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { copyFileAtomic, writeFileAtomic } from './lib/atomic-write.mjs';
-import { readStreamWithByteCap, shouldRequireAttestation, verifyGhAttestation, verifyReleaseTrust } from './lib/release-trust.mjs';
+import { readStreamWithByteCap, shouldRequireAttestation, verifyGhAttestation, verifyReleaseTrust, verifyExternalCatalog } from './lib/release-trust.mjs';
 import { executeClusterTransaction } from './lib/cluster-transaction.mjs';
 import { evaluateVersionTransition, loadReleaseState, parseSemver } from './lib/release-state.mjs';
 
@@ -975,6 +975,85 @@ async function resolveTagCommit(fetchImpl, { manifestUrl, repo, tag, requestInit
   throw archiveError('release_commit_unresolved', `Annotated tag ${tag} dereference depth exceeded`);
 }
 
+function externalConfig(options = {}) {
+  const env = options.env ?? process.env;
+  const raw = env.PEERPACT_EXTERNAL_UPDATE_MANIFEST_URL;
+  const repo = env.PEERPACT_EXTERNAL_RELEASE_ID;
+  const keyFile = env.PEERPACT_EXTERNAL_RELEASE_PUBKEY_FILE;
+  if (!raw || !repo || !keyFile) throw archiveError('external_source_unconfigured', 'External source requires a locally configured HTTPS catalog, release identity and public key file');
+  let url;
+  try { url = new URL(raw); } catch { throw archiveError('invalid_external_url', 'Invalid external manifest URL'); }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || !url.pathname.endsWith('/manifest.json')) {
+    throw archiveError('invalid_external_url', 'External catalog requires a credential-free HTTPS /manifest.json URL');
+  }
+  const key = fs.readFileSync(keyFile, 'utf8');
+  if (!key.trim() || key.includes('PRIVATE KEY')) throw archiveError('invalid_external_public_key', 'External authority requires only a public key');
+  return { url, repo, key };
+}
+
+export function resolveExternalPluginPaths(options = {}) {
+  const env = options.env ?? process.env;
+  const defaults = resolveDefaultInstallPaths(env);
+  const stateDir = options.stateDir ?? path.join(defaults.binDir,'.peerpact-external-plugin-tx');
+  const releaseStateFile = options.releaseStateFile ?? path.join(stateDir,'release-state.json');
+  return {stateDir,releaseStateFile,baselineReleaseStateFile:defaults.releaseStateFile};
+}
+
+function externalReleaseState(options = {}) {
+  const paths = resolveExternalPluginPaths(options);
+  return loadReleaseState(fs.existsSync(paths.releaseStateFile) ? paths.releaseStateFile : paths.baselineReleaseStateFile);
+}
+
+async function externalFetch(fetchImpl, url, timeoutMs) {
+  const r = await fetchImpl(url.href, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs), headers: { 'User-Agent': 'PeerPact-External-Updater' } });
+  if (!r.ok || r.redirected || (r.url && r.url !== url.href)) throw archiveError('external_fetch_failed', 'External source request failed or redirected');
+  return r;
+}
+
+/** Metadata only, no install. Caller must explicitly invoke Check. */
+export async function checkExternalPluginRelease(options = {}) {
+  const env = options.env ?? process.env;
+  if (env.PEERPACT_UPDATE_SOURCE !== 'external') throw archiveError('external_source_not_enabled', 'External update authority is not enabled');
+  if (['1','true'].includes(env.PEERPACT_UPDATE_OFFLINE)) throw archiveError('update_offline', 'External updates are disabled');
+  const config = externalConfig(options);
+  const state = externalReleaseState(options);
+  const channel = options.channel ?? state.channel;
+  // A trusted installed version is mandatory for anti-rollback.
+  if (!state.installedVersion) throw archiveError('external_baseline_required', 'External plugin updates require an established installation version in local release state');
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const raw = JSON.parse((await readStreamWithByteCap(await externalFetch(fetchImpl, config.url, timeoutMs), {maxBytes: 64 * 1024, timeoutMs})).toString('utf8'));
+  const catalog = verifyExternalCatalog(raw, { repo: config.repo, publicKeyPem: config.key, manifestUrl: config.url.href });
+  const transition = evaluateVersionTransition({ channel, currentVersion: state.installedVersion, nextVersion: catalog.tag });
+  if (!transition.ok) throw archiveError(transition.code, 'External release transition rejected');
+  if (transition.kind === 'same' && (state.installedTag !== catalog.tag || state.installedCommit !== catalog.commit)) {
+    throw archiveError('external_release_replay', 'External release reuses an installed version with a different tag or commit');
+  }
+  return { catalog, config, channel, currentVersion: state.installedVersion, hasUpdate: transition.kind === 'upgrade', timeoutMs };
+}
+
+async function resolveExternalPluginSource(options = {}) {
+  const checked = await checkExternalPluginRelease(options);
+  const {catalog, config, timeoutMs} = checked;
+  if (!checked.hasUpdate) throw archiveError('external_release_replay', 'External plugin release must be strictly newer');
+  if (options.expectedCatalogDigest !== catalog.catalogDigest) throw archiveError('external_catalog_changed', 'Check the external catalog again before applying');
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const base = new URL(`${catalog.tag}/`, config.url);
+  const assetUrl = name => new URL(name, base);
+  const [sums, sig, asset] = await Promise.all([
+    ['SHA256SUMS', 1024*1024], ['SHA256SUMS.sig', 64*1024], ['peerpact-plugin.tar.gz', DEFAULT_MAX_ARCHIVE_BYTES],
+  ].map(async ([name,maxBytes]) => readStreamWithByteCap(await externalFetch(fetchImpl, assetUrl(name), timeoutMs), {maxBytes, timeoutMs})));
+  const trust = verifyReleaseTrust({sumsText:sums.toString('utf8'), sigText:sig.toString('utf8'), asset, assetName:'peerpact-plugin.tar.gz', repo:config.repo, tag:catalog.tag, publicKeyPem:config.key, env:{}});
+  if (trust.sha256sumsSha256 !== catalog.sha256sumsSha256) throw archiveError('external_sums_mismatch', 'Release checksums do not match the signed external catalog');
+  if (Date.now() >= catalog.expiresAtMs) throw archiveError('external_catalog_expired', 'External catalog expired during download');
+  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-external-plugin-'));
+  const cleanup = () => fs.rmSync(stagingRoot, {recursive:true,force:true});
+  try {
+    const sourceDir = extractPluginFromTarGz(asset, stagingRoot, {requireRootPlugin:true,maxArchiveBytes:DEFAULT_MAX_ARCHIVE_BYTES,maxArchiveEntries:DEFAULT_MAX_ARCHIVE_ENTRIES,maxUncompressedBytes:DEFAULT_MAX_UNCOMPRESSED_BYTES,maxCompressionRatio:DEFAULT_MAX_COMPRESSION_RATIO});
+    return {sourceDir,version:catalog.tag,sourceKind:'external',cleanup,expiresAtMs:catalog.expiresAtMs,release:{tag:catalog.tag,version:parseSemver(catalog.tag).version,commit:catalog.commit,digest:trust.assetDigest,attestationRef:null},sha256sumsSha256:trust.sha256sumsSha256};
+  } catch (e) { cleanup(); throw e; }
+}
+
 /**
  * Resolve and stage a remote plugin source into an isolated temporary directory.
  * Queries eligible GitHub Releases (`releases/latest` -> `releases?per_page=10`), verifies
@@ -994,6 +1073,7 @@ async function resolveTagCommit(fetchImpl, { manifestUrl, repo, tag, requestInit
  */
 export async function resolveRemotePluginSource(options = {}) {
   const env = options?.env ?? process.env;
+  if (env.PEERPACT_UPDATE_SOURCE === 'external') return resolveExternalPluginSource(options);
   if (env?.PEERPACT_UPDATE_OFFLINE === '1' || env?.PEERPACT_UPDATE_OFFLINE === 'true') {
     throw new Error('Outbound plugin update staging is disabled (PEERPACT_UPDATE_OFFLINE=1).');
   }
@@ -1186,24 +1266,27 @@ export async function applyRemotePluginUpdate(options = {}) {
     throw archiveError('invalid_update_target', 'targetDir is required for a transactional remote update');
   }
   const targetDir = path.resolve(options.targetDir);
-  const stateDir = path.resolve(options.stateDir ?? defaults.stateDir);
-  const releaseStateFile = options.releaseStateFile
+  const external = env.PEERPACT_UPDATE_SOURCE === 'external';
+  const externalPaths = external ? resolveExternalPluginPaths(options) : null;
+  const stateDir = path.resolve(externalPaths?.stateDir ?? options.stateDir ?? defaults.stateDir);
+  const releaseStateFile = external ? path.resolve(externalPaths.releaseStateFile) : options.releaseStateFile
     ? path.resolve(options.releaseStateFile)
     : options.stateDir
       ? path.resolve(stateDir, 'release-state.json')
       : defaults.releaseStateFile;
-  const priorState = loadReleaseState(releaseStateFile);
+  const priorState = external ? externalReleaseState({...options,releaseStateFile}) : loadReleaseState(releaseStateFile);
   const channel = options.channel ?? priorState.channel;
-  const allowDowngrade = options.allowDowngrade ?? priorState.allowDowngrade;
+  const allowDowngrade = external ? false : options.allowDowngrade ?? priorState.allowDowngrade;
   const staged = await resolveRemotePluginSource({
     ...options,
+    releaseStateFile,
     channel,
     allowDowngrade,
     currentVersion: options.currentVersion ?? priorState.installedVersion,
   });
   let updateResult = null;
   try {
-    const binaryPaths = (options.binaryPaths ?? defaults.binaryPaths).map((file) => path.resolve(file));
+    const binaryPaths = (external ? [] : options.binaryPaths ?? defaults.binaryPaths).map((file) => path.resolve(file));
     const transaction = await executeClusterTransaction({
       stateDir,
       releaseStateFile,
@@ -1215,8 +1298,10 @@ export async function applyRemotePluginUpdate(options = {}) {
       channel,
       allowDowngrade,
       attestationRef: staged.release.attestationRef,
-      applyBinary: options.applyBinary,
-      rollbackBinary: options.rollbackBinary,
+      applyBinary: external ? undefined : options.applyBinary,
+      rollbackBinary: external ? undefined : options.rollbackBinary,
+      requireNewerRelease: external,
+      verifyCandidate: external ? () => { if (Date.now() >= staged.expiresAtMs) throw archiveError('external_catalog_expired', 'External catalog expired before transaction'); } : undefined,
       rollbackPlugin: options.rollbackPlugin,
       applyPlugin: async () => {
         updateResult = applyPluginUpdate({

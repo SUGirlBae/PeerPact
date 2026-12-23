@@ -313,6 +313,35 @@ export function createPeerUiHandler(options) {
   let baselineUi = assetMtimes();
   const baselineSidecar = sidecarMtimes();
   let restartScheduled = false;
+  let externalChecked = null;
+  const externalMode = env.PEERPACT_UPDATE_SOURCE === 'external';
+  function externalStateOptions() {
+    return {env,stateDir:options.externalReleaseStateDir,releaseStateFile:options.externalReleaseStateFile};
+  }
+  async function handleExternalVersion(force) {
+    if (typeof nodeClient.hasValidToken === 'function' && !nodeClient.hasValidToken()) {
+      return jsonReply(401, {ok:false,error:'missing_control_token'});
+    }
+    if (!force) return jsonReply(200, {ok:true,data:externalChecked?.report ?? {
+      source:'external',update_scope:'plugin',has_update:false,release_available:false,offline:false,
+      error:'External plugin release: click Check for update to verify the signed catalog.',
+    }});
+    externalChecked = null;
+    try {
+      const check = options.checkExternalPluginRelease ?? updaterModule?.checkExternalPluginRelease;
+      if (typeof check !== 'function') throw new Error('External updater unavailable');
+      const result = await check(externalStateOptions());
+      const report = {
+        source:'external',update_scope:'plugin',current_version:result.currentVersion,latest_version:result.catalog.tag,
+        has_update:result.hasUpdate,release_available:result.hasUpdate,offline:false,checked_at_ms:Date.now(),
+      };
+      externalChecked = {digest:result.catalog.catalogDigest,report};
+      return jsonReply(200,{ok:true,data:report});
+    } catch (e) {
+      return jsonReply(200,{ok:true,data:{source:'external',update_scope:'plugin',has_update:false,release_available:false,offline:true,
+        checked_at_ms:Date.now(),error:e?.message || 'External catalog verification failed'}});
+    }
+  }
   const sessionIndexCache = new Map();
   const sessionIndexInFlight = new Map();
   const sessionCacheTtlMs = Number.isFinite(Number(options.sessionCacheTtlMs))
@@ -406,6 +435,28 @@ export function createPeerUiHandler(options) {
     const targetDir = (payload.target_dir ?? payload.targetDir)?.trim() || defaultTarget;
     const sourceDir = (payload.source_dir ?? payload.sourceDir)?.trim() || undefined;
     const resolveRemote = options.resolveRemotePluginSource ?? updaterModule?.resolveRemotePluginSource;
+    if (externalMode) {
+      if (!externalChecked?.report.has_update) return jsonReply(409,{ok:false,error:'external_check_required',message:'Verify the signed external catalog using Check for update before Apply'});
+      let staged = null;
+      try {
+        const releaseOpts = {...externalStateOptions(), mode, targetDir, expectedCatalogDigest:externalChecked.digest};
+        if (dryRun) {
+          staged = await resolveRemote(releaseOpts);
+          const result = await runUpdate({mode,dryRun:true,targetDir,sourceDir:staged.sourceDir,env});
+          return jsonReply(200,{ok:true,data:{...result,remote_source:'external',remote_version:staged.version}});
+        }
+        const runRemote = options.applyRemotePluginUpdate ?? updaterModule?.applyRemotePluginUpdate;
+        const defaults = updaterModule?.resolveDefaultInstallPaths?.(env);
+        const result = await runRemote({...releaseOpts,binaryPaths:options.binaryPaths ?? defaults?.binaryPaths,
+          allowedPluginRoots:options.allowedPluginRoots,allowedBinaryRoots:options.allowedBinaryRoots,
+          verifyHealth: options.verifyHealth ?? createDefaultHealthVerifier(nodeClient,targetDir,env)});
+        externalChecked = null;
+        return jsonReply(200,{ok:true,data:{...(result.update ?? result),transaction:result,remote_source:'external',remote_version:result.version}});
+      } catch(e) {
+        externalChecked = null;
+        return jsonReply(502,{ok:false,error:{code:e?.code || 'external_update_failed',message:e?.message || 'External plugin update failed'}});
+      } finally { staged?.cleanup?.(); }
+    }
 
     try {
       const result = await runUpdate({ mode, dryRun, targetDir, sourceDir, env });
@@ -916,6 +967,8 @@ export function createPeerUiHandler(options) {
       }
       return handleNamespaceProxy(upperMethod, pathname, data, query);
     }
+    if (externalMode && pathname === '/api/version' && upperMethod === 'GET') return handleExternalVersion(false);
+    if (externalMode && pathname === '/api/actions/version-check' && upperMethod === 'POST') return handleExternalVersion(true);
     if (Object.hasOwn(GET_ROUTES, pathname)) {
       if (upperMethod !== 'GET') {
         return jsonReply(405, { ok: false, error: 'method_not_allowed' });
