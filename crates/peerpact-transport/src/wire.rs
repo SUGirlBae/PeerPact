@@ -31,12 +31,16 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
+use hyper_util::client::legacy::connect::{proxy::Tunnel, HttpConnector};
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use peerpact_proto::ErrorCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tower_service::Service;
 
 use crate::backoff::{BackoffPolicy, CircuitBreaker, OsJitter};
 use crate::heartbeat::HeartbeatMonitor;
@@ -321,9 +325,108 @@ pub async fn ws_ack(stream: &mut RelayWsStream, watermark: u64) -> Result<(), Er
     RelayHttpWsTransport::ws_ack(stream, watermark).await
 }
 
+// Proxy configuration is captured per transport so WebSocket and HTTP fallback
+// cannot disagree when environment values change mid-session.
+fn proxy_config_error() -> WireError {
+    WireError::BadEndpoint("invalid or unsupported relay proxy configuration".into())
+}
+
+fn relay_origin(url: &reqwest::Url) -> Result<Uri, WireError> {
+    let scheme = match url.scheme() {
+        "https" | "wss" => "https",
+        "http" | "ws" => "http",
+        _ => return Err(proxy_config_error()),
+    };
+    let host = url.host_str().ok_or_else(proxy_config_error)?;
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    Uri::builder()
+        .scheme(scheme)
+        .authority(authority)
+        .path_and_query("/")
+        .build()
+        .map_err(|_| proxy_config_error())
+}
+
+fn relay_proxy(
+    url: &reqwest::Url,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Option<Intercept>, WireError> {
+    let first = |upper: &str, lower: &str| {
+        env(upper)
+            .or_else(|| env(lower))
+            .map(|value| value.into_string().map_err(|_| proxy_config_error()))
+            .transpose()
+    };
+    // Preserve legacy non-HTTP URL construction; it is not a relay WS path.
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+        return Ok(None);
+    }
+    let origin = relay_origin(url)?;
+    let no = first("NO_PROXY", "no_proxy")?.unwrap_or_default();
+    // Use the library's NO_PROXY rules independently of parsing any potentially
+    // invalid proxy URI, since NO_PROXY is an explicit exemption.
+    let exemption = Matcher::builder()
+        .all("http://proxy.invalid:80")
+        .no(no)
+        .build();
+    if exemption.intercept(&origin).is_none() {
+        return Ok(None);
+    }
+    let specific = if origin.scheme_str() == Some("https") {
+        first("HTTPS_PROXY", "https_proxy")?
+    } else {
+        // An HTTP_PROXY request header must not become a CGI environment proxy.
+        if env("REQUEST_METHOD").is_some() && env("HTTP_PROXY").is_some() {
+            return Err(proxy_config_error());
+        }
+        first("HTTP_PROXY", "http_proxy")?
+    };
+    let selected = match specific.filter(|value| !value.is_empty()) {
+        Some(value) => Some(value),
+        None => first("ALL_PROXY", "all_proxy")?.filter(|value| !value.is_empty()),
+    };
+    let Some(raw) = selected else { return Ok(None) };
+    // No plaintext relay proxying: origin signatures and credentials must not
+    // escape to a proxy. HTTPS-to-proxy and SOCKS are not supported here yet.
+    let parsed = reqwest::Url::parse(&raw).map_err(|_| proxy_config_error())?;
+    if origin.scheme_str() != Some("https")
+        || parsed.scheme() != "http"
+        || parsed.host_str().is_none()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(proxy_config_error());
+    }
+    let matcher = Matcher::builder().all(parsed.as_str()).build();
+    matcher
+        .intercept(&origin)
+        .map(Some)
+        .ok_or_else(proxy_config_error)
+}
+
+async fn connect_proxy(proxy: &Intercept, origin: Uri) -> Result<tokio::net::TcpStream, ErrorCode> {
+    let connector = HttpConnector::new();
+    let mut tunnel = Tunnel::new(proxy.uri().clone(), connector);
+    if let Some(auth) = proxy.basic_auth() {
+        tunnel = tunnel.with_auth(auth.clone());
+    }
+    // Tunnel errors are intentionally not logged; proxy responses and URLs are
+    // untrusted and can contain credentials. No retry via a direct socket.
+    tunnel
+        .call(origin)
+        .await
+        .map(|io| io.into_inner())
+        .map_err(|_| ErrorCode::NotPaired)
+}
+
 /// The relay path: submit over HTTP, receive over WebSocket with a drain fallback.
 pub struct RelayHttpWsTransport {
     client: reqwest::Client,
+    proxy: Option<Intercept>,
     base_url: String,
     project_id: String,
     local_fp: String,
@@ -370,11 +473,22 @@ impl RelayHttpWsTransport {
         local_fp: impl Into<String>,
         remote_fp: impl Into<String>,
     ) -> Result<Self, WireError> {
+        Self::new_with_env(base_url, project_id, local_fp, remote_fp, |name| {
+            std::env::var_os(name)
+        })
+    }
+
+    fn new_with_env(
+        base_url: impl Into<String>,
+        project_id: impl Into<String>,
+        local_fp: impl Into<String>,
+        remote_fp: impl Into<String>,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Self, WireError> {
         let base_url = base_url.into();
         let trimmed = base_url.trim_end_matches('/').to_owned();
-        if reqwest::Url::parse(&trimmed).is_err() {
-            return Err(WireError::BadEndpoint(base_url));
-        }
+        let parsed = reqwest::Url::parse(&trimmed)
+            .map_err(|_| WireError::BadEndpoint("invalid relay URL".into()))?;
         let local_fp = local_fp.into();
         let remote_fp = remote_fp.into();
         if local_fp.is_empty() || remote_fp.is_empty() {
@@ -382,13 +496,25 @@ impl RelayHttpWsTransport {
                 "a fingerprint is required on both ends".to_owned(),
             ));
         }
-        let client = reqwest::Client::builder()
+        let proxy = relay_proxy(&parsed, env)?;
+        let mut builder = reqwest::Client::builder()
             .timeout(CONTROL_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Some(selected) = &proxy {
+            let mut http_proxy = reqwest::Proxy::all(selected.uri().to_string())
+                .map_err(|_| proxy_config_error())?;
+            if let Some(auth) = selected.basic_auth() {
+                http_proxy = http_proxy.custom_http_auth(auth.clone());
+            }
+            builder = builder.proxy(http_proxy);
+        }
+        let client = builder
             .build()
-            .map_err(|err| WireError::Io(err.to_string()))?;
+            .map_err(|_| WireError::Io("relay_http_client".into()))?;
         Ok(Self {
             client,
+            proxy,
             base_url: trimmed,
             project_id: project_id.into(),
             local_fp,
@@ -530,6 +656,13 @@ impl RelayHttpWsTransport {
     ///
     /// Returns [`ErrorCode::NotPaired`] when the handshake fails or times out.
     pub async fn connect_ws(&self) -> Result<RelayWsStream, ErrorCode> {
+        self.connect_ws_with_connector(None).await
+    }
+
+    async fn connect_ws_with_connector(
+        &self,
+        tls: Option<tokio_tungstenite::Connector>,
+    ) -> Result<RelayWsStream, ErrorCode> {
         let base_ws = self.ws_url()?;
         let mut url = reqwest::Url::parse(&base_ws).map_err(|_| ErrorCode::VersionUnsupported)?;
         {
@@ -557,10 +690,21 @@ impl RelayHttpWsTransport {
                 .map_err(|_| ErrorCode::VersionUnsupported)?;
             request.headers_mut().insert(AUTHORIZATION, value);
         }
-        let connected = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, None),
-        )
+        let connected = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            if let Some(proxy) = &self.proxy {
+                // CONNECT carries the origin authority only. The signed WebSocket
+                // request and bearer are sent exclusively inside origin TLS.
+                let target = relay_origin(&url).map_err(|_| ErrorCode::NotPaired)?;
+                let socket = connect_proxy(proxy, target).await?;
+                tokio_tungstenite::client_async_tls_with_config(request, socket, None, tls)
+                    .await
+                    .map_err(|_| ErrorCode::NotPaired)
+            } else {
+                tokio_tungstenite::connect_async_tls_with_config(request, None, false, tls)
+                    .await
+                    .map_err(|_| ErrorCode::NotPaired)
+            }
+        })
         .await
         .map_err(|_| ErrorCode::NotPaired)?;
         let (stream, _response) = connected.map_err(|_| ErrorCode::NotPaired)?;
@@ -1381,6 +1525,318 @@ mod hex_bytes {
 mod tests {
     use super::*;
 
+    fn selected_proxy(url: &str, values: &[(&str, &str)]) -> Result<Option<Intercept>, WireError> {
+        relay_proxy(&reqwest::Url::parse(url).unwrap(), |name| {
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).into())
+        })
+    }
+
+    #[test]
+    fn proxy_policy_honors_precedence_exemptions_and_refusals() {
+        let env = [
+            ("HTTPS_PROXY", "http://alice:password@proxy.example:1234"),
+            ("https_proxy", "http://unused.example:1234"),
+            ("ALL_PROXY", "http://fallback.example:2345"),
+            ("NO_PROXY", ".internal.example,127.0.0.0/8,::1"),
+        ];
+        let proxy = selected_proxy("wss://relay.example/path?sig=private", &env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(proxy.uri().host(), Some("proxy.example"));
+        assert_eq!(proxy.basic_auth().unwrap(), "Basic YWxpY2U6cGFzc3dvcmQ=");
+        assert!(proxy.basic_auth().unwrap().is_sensitive());
+        for direct in [
+            "wss://one.internal.example",
+            "ws://127.0.0.1:100",
+            "ws://[::1]:99",
+        ] {
+            assert!(selected_proxy(direct, &env).unwrap().is_none());
+        }
+        assert!(selected_proxy("ws://remote.example", &env).is_err());
+        assert!(selected_proxy(
+            "wss://relay.example",
+            &[("HTTPS_PROXY", "https://proxy.example")]
+        )
+        .is_err());
+        assert!(selected_proxy(
+            "wss://relay.example",
+            &[
+                ("HTTPS_PROXY", "not a proxy"),
+                ("ALL_PROXY", "http://fallback.example")
+            ]
+        )
+        .is_err());
+        assert!(selected_proxy(
+            "wss://relay.example",
+            &[("HTTPS_PROXY", "malformed"), ("NO_PROXY", "*")]
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            selected_proxy(
+                "wss://relay.example",
+                &[("ALL_PROXY", "http://fallback.example")]
+            )
+            .unwrap()
+            .unwrap()
+            .uri()
+            .host(),
+            Some("fallback.example")
+        );
+        assert_eq!(
+            relay_origin(&reqwest::Url::parse("wss://relay.example:1234/path?sig=secret").unwrap())
+                .unwrap()
+                .to_string(),
+            "https://relay.example:1234/"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_connect_proxy_refusal_never_receives_origin_credentials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://alice:password@{}", listener.local_addr().unwrap());
+        let proxy = selected_proxy(
+            "wss://relay.example:4443/private?sig=secret",
+            &[("HTTPS_PROXY", &proxy_url)],
+        )
+        .unwrap()
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(request.len() < 2048);
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert_eq!(request, "CONNECT relay.example:4443 HTTP/1.1\r\nHost: relay.example:4443\r\nProxy-Authorization: Basic YWxpY2U6cGFzc3dvcmQ=\r\n\r\n");
+            socket
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let result = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            connect_proxy(&proxy, Uri::from_static("https://relay.example:4443/")),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(ErrorCode::NotPaired)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_connect_success_still_requires_origin_tls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+        let transport = RelayHttpWsTransport::new_with_env(
+            "https://relay.example:4443",
+            "project-hidden",
+            "aabbccdd",
+            "11223344",
+            |name| (name == "HTTPS_PROXY").then(|| proxy_url.clone().into()),
+        )
+        .unwrap()
+        .with_signing_key([7; 32])
+        .with_bearer_token(Some("test-origin-bearer".to_owned()));
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 2048);
+                head.push(socket.read_u8().await.unwrap());
+            }
+            assert_eq!(
+                head,
+                b"CONNECT relay.example:4443 HTTP/1.1\r\nHost: relay.example:4443\r\n\r\n"
+            );
+            socket
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            // The first bytes after CONNECT are a TLS ClientHello record, not
+            // an HTTP upgrade carrying the signed query or origin bearer.
+            let mut record = [0u8; 5];
+            socket.read_exact(&mut record).await.unwrap();
+            assert_eq!(record[0], 22); // handshake
+            assert_eq!(record[1], 3); // TLS record protocol major version
+                                      // A proxy cannot satisfy origin TLS by returning plaintext.
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        });
+        assert!(matches!(
+            transport.connect_ws().await,
+            Err(ErrorCode::NotPaired)
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_proxy_failure_never_dials_origin_or_changes_http_fallback() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let transport = RelayHttpWsTransport::new_with_env(
+            format!("https://{origin_addr}"),
+            "project-hidden",
+            "aabbccdd",
+            "11223344",
+            |name| (name == "HTTPS_PROXY").then(|| proxy_url.clone().into()),
+        )
+        .unwrap()
+        .with_signing_key([7; 32])
+        .with_bearer_token(Some("test-origin-bearer".to_owned()));
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = proxy.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    assert!(head.len() < 2048);
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                assert!(head.starts_with(&format!("CONNECT {origin_addr} HTTP/1.1\r\n")));
+                assert!(!head.contains("project-hidden"));
+                assert!(!head.contains("test-origin-bearer"));
+                assert!(!head.contains("sig="));
+                socket
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        assert!(transport.connect_ws().await.is_err());
+        assert!(transport.register().await.is_err());
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), origin.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_proxy_wss_verified_tls_frame_ack_and_wrong_origin_refusal() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let ca = CertificateDer::from(include_bytes!("../test-fixtures/wss-proxy/ca.der").to_vec());
+        let cert =
+            CertificateDer::from(include_bytes!("../test-fixtures/wss-proxy/server.der").to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../test-fixtures/wss-proxy/server-test-key.pk8").to_vec(),
+        ));
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        );
+        for (host, trust_ca, succeeds) in [
+            ("relay.example", true, true),
+            ("wrong.example", true, false),
+            ("relay.example", false, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_url = format!("http://alice:password@{}", listener.local_addr().unwrap());
+            let transport = RelayHttpWsTransport::new_with_env(
+                format!("https://{host}:4443"),
+                "project-hidden",
+                "aabbccdd",
+                "11223344",
+                |name| (name == "HTTPS_PROXY").then(|| proxy_url.clone().into()),
+            )
+            .unwrap()
+            .with_signing_key([7; 32])
+            .with_bearer_token(Some("test-origin-bearer".to_owned()));
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config.clone());
+            let task = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    assert!(head.len() < 2048);
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                assert_eq!(String::from_utf8(head).unwrap(), format!("CONNECT {host}:4443 HTTP/1.1\r\nHost: {host}:4443\r\nProxy-Authorization: Basic YWxpY2U6cGFzc3dvcmQ=\r\n\r\n"));
+                socket
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let tls = acceptor.accept(socket).await;
+                if !succeeds {
+                    assert!(tls.is_err());
+                    return;
+                }
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    tls.unwrap(),
+                    |request: &Request, response: Response| {
+                        assert!(!request.headers().contains_key("proxy-authorization"));
+                        assert_eq!(
+                            request.headers().get(AUTHORIZATION).unwrap(),
+                            "Bearer test-origin-bearer"
+                        );
+                        let query = request.uri().query().unwrap();
+                        assert!(query.contains("project_id=project-hidden"));
+                        assert!(query.contains("sig="));
+                        assert!(query.contains("pubkey="));
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                let frame = serde_json::json!({
+                    "project_id":"project-hidden", "peer":"11223344", "watermark":7,
+                    "delivery_seq":7, "ciphertext_len":2, "ciphertext_hash":blake3::hash(b"hi").to_hex().to_string(),
+                    "ciphertext":"6869"
+                });
+                ws.send(WsMessage::Text(frame.to_string())).await.unwrap();
+                let ack = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&ack).unwrap(),
+                    serde_json::json!({"ack_watermark":7})
+                );
+            });
+            let mut roots = rustls::RootCertStore::empty();
+            if trust_ca {
+                roots.add(ca.clone()).unwrap();
+            }
+            let test_tls = Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            );
+            let result = transport
+                .connect_ws_with_connector(Some(tokio_tungstenite::Connector::Rustls(test_tls)))
+                .await;
+            if succeeds {
+                let mut ws = result.unwrap();
+                let frame = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    RelayHttpWsTransport::next_ws_frame(&mut ws),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+                assert_eq!(frame.bytes(), b"hi");
+                assert_eq!(frame.delivery_seq, 7);
+                RelayHttpWsTransport::ws_ack(&mut ws, 7).await.unwrap();
+            } else {
+                assert!(matches!(result, Err(ErrorCode::NotPaired)));
+            }
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     #[test]
     fn a_bad_url_is_refused_at_construction() {
         assert!(matches!(
@@ -1651,7 +2107,9 @@ mod tests {
             ),
         ];
         for (base, expected) in cases {
-            let transport = RelayHttpWsTransport::new(base, "p1", "aabbccdd", "11223344").unwrap();
+            let transport =
+                RelayHttpWsTransport::new_with_env(base, "p1", "aabbccdd", "11223344", |_| None)
+                    .unwrap();
             assert_eq!(transport.ws_url().unwrap(), expected, "base: {base}");
         }
 

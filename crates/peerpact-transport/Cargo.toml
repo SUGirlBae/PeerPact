@@ -19,10 +19,16 @@ tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots", "
 blake3 = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "tokio"] }
+tower-service = "0.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 ed25519-dalek = { workspace = true }
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true

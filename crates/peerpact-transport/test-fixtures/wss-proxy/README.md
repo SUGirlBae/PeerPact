@@ -1,0 +1,1 @@
+Local-only synthetic certificate fixtures (2020–2040) for relay.example. The included leaf private key is intentionally PUBLIC test material, never production credentials. The CA private key was not saved. The CA is injected only into the test-specific rustls config; no OS trust changes.
