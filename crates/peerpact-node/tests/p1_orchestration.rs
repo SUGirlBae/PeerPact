@@ -243,7 +243,8 @@ async fn p1_1_structured_mentions_tags_markers_and_thread_ref_seq_roundtrip() {
 
     // Online collaborator peer (display_name = hex fp, simulating normal SPAKE2 record_peer).
     let (sess_local, _sess_peer) = establish_session_pair(&id_local, &id_peer);
-    node.install_persisted_session(&id_peer.public(), "proj-m1", "collaborator", sess_local);
+    node.install_persisted_session(&id_peer.public(), "proj-m1", "collaborator", sess_local)
+        .await;
     let peer_fp = id_peer.fingerprint().to_hex();
     sqlx::query(
         "INSERT INTO peers
@@ -341,6 +342,7 @@ async fn p1_1_structured_mentions_tags_markers_and_thread_ref_seq_roundtrip() {
                 task_id: Some("t-m1".to_owned()),
             }],
             ref_seq: Some(root_seq),
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -412,6 +414,7 @@ async fn p1_1_structured_mentions_tags_markers_and_thread_ref_seq_roundtrip() {
             tags: vec![],
             markers: vec![],
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -793,6 +796,7 @@ async fn p1_2_board_read_by_seqs_thread_and_scoped_board_search() {
             tags: vec![],
             markers: vec![],
             ref_seq: Some(90),
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -888,6 +892,7 @@ async fn p1_3_wait_mentions_only_ignores_chatter_and_wakes_on_direct_or_role_or_
                     tags: vec![],
                     markers: vec![],
                     ref_seq: None,
+                    ref_msg_id: None,
                     thread_id: None,
                     attachments: Vec::new(),
                 },
@@ -953,6 +958,16 @@ async fn p1_3_wait_mentions_only_ignores_chatter_and_wakes_on_direct_or_role_or_
         "mentions_only inbox must skip chatter, muted channel, and unresolvable mentions: {bodies:?}"
     );
 
+    let polled = node
+        .call(
+            "peerpact_wait",
+            &json!({
+                "project_id": project_id, "mentions_only": true, "timeout_s": 0
+            }),
+        )
+        .await;
+    assert_eq!(polled["data"]["event"]["body"], "ping @all");
+
     // Wait with pre-existing chatter in queue must advance scan_seq and wake on later @kai.
     let before_wait = push_board("m-pre-chatter", "general", "pre-wait chatter")
         .await
@@ -1009,7 +1024,8 @@ async fn p1_3_wait_mentions_only_ignores_chatter_and_wakes_on_direct_or_role_or_
         .expect("insert peer");
         if idx < 3 {
             let (s, _) = establish_session_pair(&id_local_copy, peer_id);
-            node.install_persisted_session(&peer_id.public(), "proj-peer", "collaborator", s);
+            node.install_persisted_session(&peer_id.public(), "proj-peer", "collaborator", s)
+                .await;
         }
     }
     let fp1 = id1.fingerprint().to_hex();
@@ -1405,9 +1421,15 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
     let (sess_a1, _) = establish_session_pair(&id_a, &id_a1);
     let (sess_a2, _) = establish_session_pair(&id_a, &id_a2);
     let (sess_b1, _) = establish_session_pair(&id_a, &id_b1);
-    node_a.install_persisted_session(&id_a1.public(), "proj-a", "collaborator", sess_a1);
-    node_a.install_persisted_session(&id_a2.public(), "proj-a", "collaborator", sess_a2);
-    node_a.install_persisted_session(&id_b1.public(), "proj-b", "collaborator", sess_b1);
+    node_a
+        .install_persisted_session(&id_a1.public(), "proj-a", "collaborator", sess_a1)
+        .await;
+    node_a
+        .install_persisted_session(&id_a2.public(), "proj-a", "collaborator", sess_a2)
+        .await;
+    node_a
+        .install_persisted_session(&id_b1.public(), "proj-b", "collaborator", sess_b1)
+        .await;
 
     let peers_a: HashSet<String> = node_a.established_peers_for("proj-a").into_iter().collect();
     assert_eq!(
@@ -1433,6 +1455,7 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         tags: vec![],
         markers: vec![],
         ref_seq: None,
+        ref_msg_id: None,
         thread_id: None,
         attachments: Vec::new(),
     };
@@ -1455,6 +1478,7 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
         tags: vec![],
         markers: vec![],
         ref_seq: None,
+        ref_msg_id: None,
         thread_id: None,
         attachments: Vec::new(),
     };
@@ -1492,6 +1516,30 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
     assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a1).len(), 0);
     assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a2).len(), 0);
 
+    // Explicit but invalid addressing must never be interpreted as a broadcast.
+    for target in [
+        json!(null),
+        json!("  "),
+        json!([]),
+        json!(true),
+        json!(19),
+        json!({}),
+    ] {
+        for args in [
+            json!({"project_id":"proj-a","text":"private","to":target}),
+            json!({"args":{"project_id":"proj-a","text":"private","to":target}}),
+        ] {
+            let rejected = node_a.call("peerpact_board_post", &args).await;
+            assert_eq!(mcp::error_code(&rejected), Some(ErrorCode::NotPaired));
+        }
+    }
+    assert!(drain_and_ack(&relay, "proj-a", &fp_a1).is_empty());
+    assert!(drain_and_ack(&relay, "proj-a", &fp_a2).is_empty());
+    let history = node_a
+        .call("peerpact_board_read", &json!({"project_id":"proj-a"}))
+        .await;
+    assert_eq!(history["data"]["messages"], json!([]));
+
     // Unicast board_post(to=fp_a1) delivers ONLY to fp_a1.
     let ok_board_unicast = node_a
         .call(
@@ -1511,6 +1559,18 @@ async fn p1_5_send_frame_isolates_by_project_id_and_unicast_to_targets_single_pe
     assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a1).len(), 1);
     assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a2).len(), 0);
     assert_eq!(drain_and_ack(&relay, "proj-b", &fp_b1).len(), 0);
+
+    let nested = node_a
+        .call(
+            "peerpact_board_post",
+            &json!({
+                "args": {"project_id":"proj-a","text":"scoped","to":fp_a2.to_ascii_uppercase()}
+            }),
+        )
+        .await;
+    assert!(mcp::is_ok(&nested));
+    assert!(drain_and_ack(&relay, "proj-a", &fp_a1).is_empty());
+    assert_eq!(drain_and_ack(&relay, "proj-a", &fp_a2).len(), 1);
 
     // Unicast task_propose(unicast=true) requires assigned_to and targets ONLY assignee.
     let bad_task_unicast = node_a
@@ -1943,10 +2003,18 @@ async fn p1_7_swarm_two_node_task_sync_claim_tiebreak_and_distributed_lease() {
 
     let (sa_b, sb_a) = establish_session_pair(&id_a, &id_b);
     let (sa_c, sc_a) = establish_session_pair(&id_a, &id_c);
-    node_a.install_persisted_session(&id_b.public(), "proj-swarm", "collaborator", sa_b);
-    node_b.install_persisted_session(&id_a.public(), "proj-swarm", "collaborator", sb_a);
-    node_a.install_persisted_session(&id_c.public(), "proj-swarm", "collaborator", sa_c);
-    node_c.install_persisted_session(&id_a.public(), "proj-swarm", "collaborator", sc_a);
+    node_a
+        .install_persisted_session(&id_b.public(), "proj-swarm", "collaborator", sa_b)
+        .await;
+    node_b
+        .install_persisted_session(&id_a.public(), "proj-swarm", "collaborator", sb_a)
+        .await;
+    node_a
+        .install_persisted_session(&id_c.public(), "proj-swarm", "collaborator", sa_c)
+        .await;
+    node_c
+        .install_persisted_session(&id_a.public(), "proj-swarm", "collaborator", sc_a)
+        .await;
 
     node_a
         .store
@@ -2531,8 +2599,12 @@ async fn p1_9_boost_preserves_original_question_tracks_rounds_history_and_turn_b
     )));
 
     let (sa_b, sb_a) = establish_session_pair(&id_a, &id_b);
-    node_a.install_persisted_session(&id_b.public(), "proj-boost", "collaborator", sa_b);
-    node_b.install_persisted_session(&id_a.public(), "proj-boost", "collaborator", sb_a);
+    node_a
+        .install_persisted_session(&id_b.public(), "proj-boost", "collaborator", sa_b)
+        .await;
+    node_b
+        .install_persisted_session(&id_a.public(), "proj-boost", "collaborator", sb_a)
+        .await;
 
     let original_question = "Why did reconnect drop state?";
     let req = node_a
@@ -2948,8 +3020,11 @@ async fn p1_10_task_dag_depends_on_cycle_rejection_blocking_and_auto_ready_wakeu
         fp_worker.clone(),
     )));
     let (s_lw, s_wl) = establish_session_pair(&id_lead, &id_worker);
-    lead.install_persisted_session(&id_worker.public(), "proj-dag", "collaborator", s_lw);
-    worker.install_persisted_session(&id_lead.public(), "proj-dag", "collaborator", s_wl);
+    lead.install_persisted_session(&id_worker.public(), "proj-dag", "collaborator", s_lw)
+        .await;
+    worker
+        .install_persisted_session(&id_lead.public(), "proj-dag", "collaborator", s_wl)
+        .await;
 
     // 1. Cycle (A <-> B) and missing dep in workflow_run fail BEFORE any DB write with PathConflict.
     let cycle_err = workflow_run(
@@ -3154,7 +3229,7 @@ async fn p1_10_task_dag_depends_on_cycle_rejection_blocking_and_auto_ready_wakeu
         &worker
             .call(
                 "peerpact_task_submit",
-                &json!({"project_id": "proj-dag", "task_id": step1_id, "evidence": "ok"})
+                &json!({"project_id": "proj-dag", "task_id": step1_id, "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
             )
             .await
     ));
@@ -3795,11 +3870,21 @@ async fn p1_11_maintenance_auto_reclaims_expired_lease_and_handles_quota_exhaust
     let (s_cw, s_wc) = establish_session_pair(&id_coord, &id_worker);
     let (s_cb, _) = establish_session_pair(&id_coord, &id_backup);
     let (s_co, s_oc) = establish_session_pair(&id_coord, &id_obs);
-    coord.install_persisted_session(&id_worker.public(), project_id, "collaborator", s_cw);
-    coord.install_persisted_session(&id_backup.public(), project_id, "collaborator", s_cb);
-    coord.install_persisted_session(&id_obs.public(), project_id, "collaborator", s_co);
-    worker.install_persisted_session(&id_coord.public(), project_id, "collaborator", s_wc);
-    observer.install_persisted_session(&id_coord.public(), project_id, "collaborator", s_oc);
+    coord
+        .install_persisted_session(&id_worker.public(), project_id, "collaborator", s_cw)
+        .await;
+    coord
+        .install_persisted_session(&id_backup.public(), project_id, "collaborator", s_cb)
+        .await;
+    coord
+        .install_persisted_session(&id_obs.public(), project_id, "collaborator", s_co)
+        .await;
+    worker
+        .install_persisted_session(&id_coord.public(), project_id, "collaborator", s_wc)
+        .await;
+    observer
+        .install_persisted_session(&id_coord.public(), project_id, "collaborator", s_oc)
+        .await;
 
     let proposed_q = coord
         .call(
@@ -3979,6 +4064,7 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
         tags: Vec::new(),
         markers: Vec::new(),
         ref_seq: None,
+        ref_msg_id: None,
         thread_id: None,
         attachments: Vec::new(),
     }
@@ -4025,6 +4111,7 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
         tags: Vec::new(),
         markers: Vec::new(),
         ref_seq: None,
+        ref_msg_id: None,
         thread_id: None,
         attachments: Vec::new(),
     };
@@ -4094,6 +4181,7 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
         tags: Vec::new(),
         markers: Vec::new(),
         ref_seq: None,
+        ref_msg_id: None,
         thread_id: None,
         attachments: Vec::new(),
     };
@@ -4121,7 +4209,9 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
     let (node_b, id_b_node, _dir_b) = make_node_with_ws_and_id(None, Ports::default()).await;
     let (mut node_sess_a, node_sess_b) = establish_session_pair(&id_a, &id_b_node);
     let node_snap_a = node_sess_a.snapshot();
-    node_b.install_persisted_session(&id_a.public(), "p1", "collaborator", node_sess_b);
+    node_b
+        .install_persisted_session(&id_a.public(), "p1", "collaborator", node_sess_b)
+        .await;
 
     let unknown_node_frame = seal_raw_payload(
         &mut node_sess_a,
@@ -4152,6 +4242,7 @@ async fn p1_12_unknown_variant_does_not_wedge_recv_counter() {
         tags: Vec::new(),
         markers: Vec::new(),
         ref_seq: None,
+        ref_msg_id: None,
         thread_id: None,
         attachments: Vec::new(),
     };
@@ -4255,7 +4346,7 @@ async fn p1_13_task_transition_rejects_concurrent_conflicting_write() {
         let submit_args = json!({
             "project_id": "proj-a5",
             "task_id": task_id,
-            "evidence": "done"
+            "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}
         });
         let decline_args = json!({
             "project_id": "proj-a5",

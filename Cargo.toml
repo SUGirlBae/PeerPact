@@ -64,7 +64,7 @@ async-trait = "0.1"
 axum = { version = "0.7", features = ["json", "ws"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
 
 # Filesystem

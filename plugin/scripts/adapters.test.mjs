@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -160,7 +160,7 @@ test('plugin_mcp_config_and_hooks_match_contract', () => {
   assert.equal(entry.PreInvocation[0].command, 'node ./scripts/wait-event.mjs --drain');
   assert.equal(
     entry.PreToolUse[0].matcher,
-    'write_to_file|replace_file_content|multi_replace_file_content',
+    'write_file|edit_file|apply_edits|mcp_agy-fast_fast_apply_edits|write_to_file|replace_file_content|multi_replace_file_content',
   );
   assert.equal(entry.PreToolUse[0].hooks[0].command, 'node ./scripts/wait-event.mjs --lease-guard');
   assert.equal(entry.Stop[0].command, 'node ./scripts/wait-event.mjs --stop');
@@ -285,10 +285,13 @@ test('tools_openai_json_descriptions_match_mcp_rs_tool_summaries_for_all_51_tool
 
 test('mcp_stdio_bridge_round_trips_initialize_list_and_call_against_mock_http_server', async () => {
   const seenMethods = [];
+  const seenRpc = [];
   const server = await startMockServer((req, body) => {
     if (req.url === '/mcp' && req.method === 'POST') {
       const rpc = JSON.parse(body);
       seenMethods.push(rpc.method);
+      seenRpc.push(rpc);
+      if (rpc.method === 'notifications/initialized') return { status: 202, body: {} };
       if (rpc.method === 'initialize') {
         return {
           body: {
@@ -306,7 +309,7 @@ test('mcp_stdio_bridge_round_trips_initialize_list_and_call_against_mock_http_se
           body: {
             jsonrpc: '2.0',
             id: rpc.id,
-            result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, data: { name: rpc.params.name } }) }], isError: false },
+            result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, data: { name: rpc.params.name, arguments: rpc.params.arguments } }) }], isError: false },
           },
         };
       }
@@ -339,7 +342,7 @@ test('mcp_stdio_bridge_round_trips_initialize_list_and_call_against_mock_http_se
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`);
-    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'peerpact_status', arguments: {} } })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'peerpact_status', arguments: { verbose: true, nested: { sentinel: [' preserved ', 42] } } } })}\n`);
     input.end();
     await bridge.closed;
 
@@ -349,9 +352,19 @@ test('mcp_stdio_bridge_round_trips_initialize_list_and_call_against_mock_http_se
     assert.equal(lines[0].result.serverInfo.name, 'peerpact');
     assert.equal(lines[1].id, 2);
     assert.equal(lines[1].result.tools[0].name, 'peerpact_status');
-    assert.equal(lines[2].id, 3);
-    assert.equal(lines[2].result.isError, false);
-    assert.deepEqual(seenMethods, ['initialize', 'tools/list', 'tools/call']);
+    assert.deepEqual(lines[2], {
+      jsonrpc: '2.0',
+      id: 3,
+      result: {
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, data: { name: 'peerpact_status', arguments: { verbose: true, nested: { sentinel: [' preserved ', 42] } } } }) }],
+        isError: false,
+      },
+    });
+    assert.deepEqual(seenRpc[3].params, {
+      name: 'peerpact_status',
+      arguments: { verbose: true, nested: { sentinel: [' preserved ', 42] } },
+    });
+    assert.deepEqual(seenMethods, ['initialize', 'notifications/initialized', 'tools/list', 'tools/call']);
 
     // Malformed JSON and unreachable node return clean JSON-RPC errors
     const badJson = await handleJsonRpcLine('{not-json', { url, env: { PEERPACT_CONTROL_TOKEN: '' } });
@@ -366,6 +379,132 @@ test('mcp_stdio_bridge_round_trips_initialize_list_and_call_against_mock_http_se
     assert.match(unreachable.error.message, /unreachable/);
   } finally {
     await server.close();
+  }
+});
+
+test('mcp_stdio_bridge_forwards_notifications_and_keeps_stdio_silent', async () => {
+  const notification = {
+    jsonrpc: '2.0', method: 'notifications/initialized', params: { client: 'sentinel' },
+  };
+  for (const status of [200, 202, 204]) {
+    const calls = [];
+    const error = new PassThrough();
+    let errorText = '';
+    error.on('data', (chunk) => { errorText += String(chunk); });
+    const result = await handleJsonRpcLine(JSON.stringify(notification), {
+      url: 'http://127.0.0.1:65535/mcp',
+      autoStart: false,
+      error,
+      post: async (url, payload) => {
+        calls.push({ url, payload });
+        return { status, body: '' };
+      },
+    });
+    assert.equal(result, null, `HTTP ${status} empty notification must not reply`);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], { url: 'http://127.0.0.1:65535/mcp', payload: notification });
+    assert.equal(errorText, '');
+  }
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const error = new PassThrough();
+  let stdout = '';
+  let stderr = '';
+  output.on('data', (chunk) => { stdout += String(chunk); });
+  error.on('data', (chunk) => { stderr += String(chunk); });
+  const bridge = createStdioBridge({
+    input, output, error,
+    url: 'http://127.0.0.1:65535/mcp',
+    autoStart: false,
+    post: async () => {
+      const err = new Error('connect ECONNREFUSED 127.0.0.1:65535');
+      err.code = 'ECONNREFUSED';
+      throw err;
+    },
+  });
+  input.end(`${JSON.stringify(notification)}\n`);
+  await bridge.closed;
+  assert.equal(stdout, '', 'notification transport errors must never emit stdout');
+  assert.match(stderr, /mcp_stdio_bridge\.notification_error/);
+  assert.match(stderr, /ECONNREFUSED/);
+});
+
+test('mcp_stdio_bridge_auto_starts_default_initialize_once_and_never_custom_ports', async () => {
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-mcp-autostart-'));
+  const localAppData = path.join(dir, 'local-app-data');
+  const executable = process.platform === 'win32'
+    ? path.join(localAppData, 'PeerPact', 'bin', 'peerpact-node.exe')
+    : path.join(dir, '.cargo', 'bin', 'peerpact-node');
+  mkdirSync(path.dirname(executable), { recursive: true });
+  writeFileSync(executable, '');
+  const defaultUrl = 'http://127.0.0.1:8787/mcp';
+  const initialize = JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'initialize', params: { client: 'boot' } });
+  const posts = [];
+  const spawns = [];
+  const readiness = [];
+  const error = new PassThrough();
+  try {
+    const result = await handleJsonRpcLine(initialize, {
+      url: defaultUrl,
+      env: { PEERPACT_CONTROL_TOKEN: '', PATH: '', LOCALAPPDATA: localAppData },
+      homeDir: dir,
+      error,
+      post: async (url, payload) => {
+        posts.push({ url, payload });
+        if (posts.length === 1) {
+          const err = new Error('connect ECONNREFUSED 127.0.0.1:8787');
+          err.code = 'ECONNREFUSED';
+          throw err;
+        }
+        return { status: 200, body: JSON.stringify({ jsonrpc: '2.0', id: 7, result: { ready: true } }) };
+      },
+      waitForReady: async (url, options) => {
+        readiness.push({ url, options });
+        return true;
+      },
+      spawn: (binary, args, options) => {
+        spawns.push({ binary, args, options });
+        return { once() {}, unref() {} };
+      },
+    });
+    assert.deepEqual(result, { jsonrpc: '2.0', id: 7, result: { ready: true } });
+    assert.equal(posts.length, 2, 'initialize retries exactly once');
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].binary, executable);
+    assert.deepEqual(spawns[0].args, ['serve']);
+    assert.equal(spawns[0].options.shell, false);
+    assert.equal(spawns[0].options.detached, true);
+    assert.equal(spawns[0].options.stdio, 'ignore');
+    assert.equal(readiness.length, 1);
+    assert.equal(readiness[0].url, defaultUrl);
+    assert.ok(readiness[0].options.timeoutMs > 0 && readiness[0].options.timeoutMs <= 4_000);
+
+    for (const testCase of [
+      { url: 'http://127.0.0.1:1/mcp', options: {} },
+      { url: defaultUrl, options: { env: { PEERPACT_AUTO_START_NODE: '0' } } },
+      { url: defaultUrl, options: { autoStart: false } },
+    ]) {
+      let calls = 0;
+      const rejected = await handleJsonRpcLine(initialize, {
+        ...testCase.options,
+        url: testCase.url,
+        error,
+        post: async () => {
+          calls += 1;
+          const err = new Error('connect ECONNREFUSED');
+          err.code = 'ECONNREFUSED';
+          throw err;
+        },
+        spawn: () => { throw new Error('auto-start must not spawn'); },
+        waitForReady: async () => { throw new Error('auto-start must not poll'); },
+      });
+      assert.equal(rejected.error.code, -32000);
+      assert.equal(calls, 1, 'disabled/custom auto-start must return the initial error immediately');
+    }
+    assert.equal(spawns.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -439,7 +578,7 @@ test('agent_dispatch_builds_commands_and_selects_windows_vs_wsl_bridge', () => {
 });
 
 test('mock_agent_subprocesses_round_trip_all_6_non_antigravity_agents_with_framed_prompts', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-mock-agents-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-mock-agents-'));
   const mockScript = path.join(dir, 'mock-agent.mjs');
   writeFileSync(
     mockScript,
@@ -496,7 +635,7 @@ test('mock_agent_subprocesses_round_trip_all_6_non_antigravity_agents_with_frame
 // ---------------------------------------------------------------------------
 
 test('windows_cmd_and_volta_shims_resolve_safely_without_shell', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-win-shim-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-win-shim-'));
   try {
     // 1. npm `.cmd` wrapper pointing to a real `.js` entrypoint
     const npmBin = path.join(dir, 'npm-bin');
@@ -671,7 +810,7 @@ test('windows_cmd_and_volta_shims_resolve_safely_without_shell', async () => {
 });
 
 test('qoder_installer_targets_settings_json_for_user_and_dot_mcp_json_for_project_non_destructively', () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-qoder-install-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-qoder-install-'));
   try {
     const userConfigDir = path.join(dir, 'user-qoder');
     const projectRoot = path.join(dir, 'workspace');
@@ -818,30 +957,26 @@ test('no_forbidden_tos_literals_in_adapters_or_new_scripts', () => {
   ].map(([head, tail]) => new RegExp(head + tail));
 
   const files = [
+    path.join(PLUGIN_ROOT, 'plugin.json'),
     path.join(PLUGIN_ROOT, 'mcp_config.json'),
     path.join(PLUGIN_ROOT, 'hooks.json'),
-    path.join(PLUGIN_ROOT, 'scripts/mcp-stdio-bridge.mjs'),
-    path.join(PLUGIN_ROOT, 'scripts/lib/control-token.mjs'),
-    path.join(PLUGIN_ROOT, 'scripts/agent-dispatch.mjs'),
-    path.join(PLUGIN_ROOT, 'scripts/coldstart-daemon.mjs'),
-    path.join(PLUGIN_ROOT, 'scripts/adapters.test.mjs'),
-    path.join(PLUGIN_ROOT, 'adapters/registry.json'),
-    path.join(PLUGIN_ROOT, 'adapters/qoder/mcp.json'),
-    path.join(PLUGIN_ROOT, 'adapters/qoder/hooks.json'),
-    path.join(PLUGIN_ROOT, 'adapters/qoder/adapter.mjs'),
-    path.join(PLUGIN_ROOT, 'adapters/qoder/install.mjs'),
-    path.join(PLUGIN_ROOT, 'adapters/codex/config.toml'),
-    path.join(PLUGIN_ROOT, 'adapters/codex/adapter.mjs'),
-    path.join(PLUGIN_ROOT, 'adapters/claude-code/.mcp.json'),
-    path.join(PLUGIN_ROOT, 'adapters/claude-code/hooks.json'),
-    path.join(PLUGIN_ROOT, 'adapters/claude-code/adapter.mjs'),
-    path.join(PLUGIN_ROOT, 'adapters/qwen-code/settings.json'),
-    path.join(PLUGIN_ROOT, 'adapters/qwen-code/adapter.mjs'),
-    path.join(PLUGIN_ROOT, 'adapters/deepseek/tools-openai.json'),
-    path.join(PLUGIN_ROOT, 'adapters/deepseek/adapter.mjs'),
-    path.join(PLUGIN_ROOT, 'adapters/hermes/mcp_config.json'),
-    path.join(PLUGIN_ROOT, 'adapters/hermes/adapter.mjs'),
   ];
+  const productionExtensions = new Set(['.js', '.mjs', '.json', '.toml']);
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(file);
+      } else if (entry.isFile() && productionExtensions.has(path.extname(entry.name))
+        && !entry.name.endsWith('.test.mjs') && !entry.name.endsWith('.test.js')) {
+        files.push(file);
+      }
+    }
+  };
+  walk(path.join(PLUGIN_ROOT, 'adapters'));
+  walk(path.join(PLUGIN_ROOT, 'scripts'));
+  assert.ok(files.length > 20, 'recursive production-file discovery must not be vacuous');
 
   for (const file of files) {
     const text = readFileSync(file, 'utf8');
@@ -852,7 +987,7 @@ test('no_forbidden_tos_literals_in_adapters_or_new_scripts', () => {
 });
 
 test('mcp_stdio_bridge_sends_control_token_and_handles_401_403_cleanly', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-mcp-tok-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-mcp-tok-'));
   writeFileSync(path.join(dir, 'control.token'), 'mcp-disk-token\n', 'utf8');
   let mode = 'ok';
 
@@ -906,7 +1041,7 @@ test('mcp_stdio_bridge_sends_control_token_and_handles_401_403_cleanly', async (
 });
 
 test('deepseek_adapter_sends_control_token_to_node_rest_only_and_handles_401_403_cleanly', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-ds-tok-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-ds-tok-'));
   writeFileSync(path.join(dir, 'control.token'), 'ds-disk-token\n', 'utf8');
   let rejectStatus = 0;
   let chatTurn = 0;
@@ -966,8 +1101,11 @@ test('deepseek_adapter_sends_control_token_to_node_rest_only_and_handles_401_403
       restBase: server.url,
     });
     assert.equal(loopRes.ok, true);
+    assert.equal(loopRes.tool_calls_executed, 1);
     const chatReqs = server.requests.filter((r) => r.url === '/v1/chat/completions');
     const toolReqs = server.requests.filter((r) => r.url.startsWith('/v1/tools'));
+    assert.equal(chatReqs.length, 2);
+    assert.equal(toolReqs.length, 1);
     assert.ok(chatReqs.every((r) => r.headers.authorization === 'Bearer deepseek-api-key-only'));
     assert.ok(toolReqs.every((r) => r.headers.authorization === 'Bearer ds-disk-token'));
 
@@ -997,7 +1135,7 @@ const { ADAPTER_ORDER, resolvePluginScript, renderHookConfig, listAdapterStatuse
   inspectAdapterStatus, installAdapterConfig, uninstallAdapterConfig } = adapterDispatch;
 
 test('standalone_plugin_path_resolution_and_renderHookConfig_for_all_7_providers', () => {
-  const standaloneDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-standalone-'));
+  const standaloneDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-standalone-'));
   try {
     // Explicit pluginRoot resolves directly under pluginRoot/scripts/...
     const fromPluginRoot = resolvePluginScript('wait-event.mjs', { pluginRoot: standaloneDir });
@@ -1045,7 +1183,7 @@ test('standalone_plugin_path_resolution_and_renderHookConfig_for_all_7_providers
 });
 
 test('install_inspect_and_uninstall_all_7_adapters_in_isolated_temp_home_with_bak_restore', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-home-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-home-'));
   try {
     // Seed pre-existing host configs with user settings that must never be clobbered!
     mkdirSync(path.join(homeDir, '.qoder'), { recursive: true });
@@ -1172,7 +1310,7 @@ test('install_inspect_and_uninstall_all_7_adapters_in_isolated_temp_home_with_ba
 });
 
 test('adapter_uninstall_preserves_restrictive_posix_file_mode', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-private-config-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-private-config-'));
   try {
     const fixtures = [
       ['claude-code', '.claude/settings.json', '{"model":"private-model"}\n'],
@@ -1220,7 +1358,7 @@ test('adapter_uninstall_preserves_restrictive_posix_file_mode', () => {
 });
 
 test('deepseek_upgraded_harness_drains_events_logs_jsonl_and_publishes_auto_handoff', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-ds-upgrade-'));
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-ds-upgrade-'));
   const transcriptDir = path.join(dir, 'deepseek');
   let capturedChatMessages = null;
   let acked = null;
@@ -1396,7 +1534,7 @@ test('hermes_skill_and_deepseek_system_prompt_include_v2_teamwork_swarm_boost_ru
 
 
 test('deepseek_transcripts_are_explicit_opt_in_and_reject_session_path_traversal', async () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-ds-private-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-ds-private-'));
   const server = await startMockServer(() => ({ body: { choices: [{ message: { role: 'assistant', content: 'Local result.' } }] } }));
   const common = { apiKey: 'test-key', env: {}, homeDir, baseUrl: server.url, restBase: server.url, drainPending: false, autoHandoff: false };
   try {
@@ -1419,7 +1557,7 @@ test('deepseek_transcripts_are_explicit_opt_in_and_reject_session_path_traversal
 });
 
 test('adapter_install_propagates_role_group_in_hermes_and_antigravity_configs', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-role-install-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-role-install-'));
   try {
     for (const agent of ['hermes', 'antigravity']) {
       const out = installAdapterConfig(agent, { homeDir, role: 'verifier', group: 'reviewers', env: {} });
@@ -1435,7 +1573,7 @@ test('adapter_install_propagates_role_group_in_hermes_and_antigravity_configs', 
 });
 
 test('adapter_install_refuses_user_owned_plugin_file_conflicts_without_writes', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-agy-preserve-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-agy-preserve-'));
   try {
     const target = path.join(homeDir, '.gemini', 'config', 'plugins', 'peerpact');
     mkdirSync(target, { recursive: true });
@@ -1449,7 +1587,7 @@ test('adapter_install_refuses_user_owned_plugin_file_conflicts_without_writes', 
 
 
 test('adapter_uninstall_restores_preexisting_peerpact_entries_and_keeps_later_user_changes', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-original-config-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-original-config-'));
   try {
     const configPath = path.join(homeDir, '.qoder', 'settings.json');
     mkdirSync(path.dirname(configPath), { recursive: true });
@@ -1491,7 +1629,7 @@ test('deepseek_auto_handoff_is_one_hop_and_never_echoes_received_capsules', asyn
 
 
 test('deepseek_rejects_linked_transcript_and_suppresses_paraphrased_remote_handoff', async () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-linked-log-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-linked-log-'));
   const transcriptDir = path.join(homeDir, 'logs');
   mkdirSync(transcriptDir);
   const victim = path.join(homeDir, 'victim.jsonl');
@@ -1518,7 +1656,7 @@ test('deepseek_rejects_linked_transcript_and_suppresses_paraphrased_remote_hando
 
 
 test('adapter_installs_refuse_unowned_codex_hermes_collisions_and_preserve_modified_agy_hooks', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-collision-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-collision-'));
   try {
     for (const [agent, rel, text] of [
       ['codex', '.codex/config.toml', '[mcp_servers.peerpact]\ncommand = "user-server"\n'],
@@ -1543,7 +1681,7 @@ test('adapter_installs_refuse_unowned_codex_hermes_collisions_and_preserve_modif
 
 
 test('adapter_config_links_reinstall_generations_and_user_hook_deletion_are_preserved', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-config-safe-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-config-safe-'));
   try {
     const configPath = path.join(homeDir, '.qoder', 'settings.json');
     mkdirSync(path.dirname(configPath), { recursive: true });
@@ -1568,7 +1706,9 @@ test('adapter_config_links_reinstall_generations_and_user_hook_deletion_are_pres
 
 test('deepseek_http_has_wall_deadline_and_response_byte_limit', async () => {
   let mode = 'trickle';
+  let requests = 0;
   const server = http.createServer((_req, res) => {
+    requests += 1;
     res.setHeader('content-type', 'application/json');
     if (mode === 'large') { res.end(' '.repeat(1024 * 1024 + 1)); return; }
     const interval = setInterval(() => res.write(' '), 5);
@@ -1581,7 +1721,9 @@ test('deepseek_http_has_wall_deadline_and_response_byte_limit', async () => {
   try {
     const started = Date.now();
     await assert.rejects(() => runDeepSeekLoop(framedRequest('task'), options), /deadline|timeout/i);
+    assert.ok(Date.now() - started >= 20, 'deadline must wait for the delayed request rather than fail fast');
     assert.ok(Date.now() - started < 200, 'continuous bytes must not extend wall deadline');
+    assert.ok(requests > 0, 'the delayed HTTP request must actually be observed');
     mode = 'large';
     await assert.rejects(() => runDeepSeekLoop(framedRequest('task'), { ...options, timeoutMs: 500 }), /size|large|limit/i);
   } finally { await new Promise((resolve) => server.close(resolve)); }
@@ -1589,7 +1731,7 @@ test('deepseek_http_has_wall_deadline_and_response_byte_limit', async () => {
 
 
 test('adapter_uninstall_retains_mismatching_recovery_backup', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-recovery-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-recovery-'));
   try {
     const configPath = path.join(homeDir, '.qoder', 'settings.json');
     mkdirSync(path.dirname(configPath), { recursive: true });
@@ -1604,7 +1746,7 @@ test('adapter_uninstall_retains_mismatching_recovery_backup', () => {
 });
 
 test('agy_copy_preflight_rejects_dangling_plugin_file_without_mutation', () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-dangling-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-dangling-'));
   try {
     const target = path.join(homeDir, '.gemini', 'config', 'plugins', 'peerpact');
     mkdirSync(target, { recursive: true });
@@ -1674,7 +1816,7 @@ test('deepseek_drain_scopes_cursor_by_explicit_session_id', async () => {
 });
 
 test('deepseek_invalid_transcript_session_rejects_before_cursor_mutation', async () => {
-  const homeDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-invalid-session-'));
+  const homeDir = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'peerpact-invalid-session-'));
   const requests = [];
   const server = await startMockServer((req) => {
     requests.push(req.url);

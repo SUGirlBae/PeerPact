@@ -11,6 +11,7 @@ import {
 } from './lib/harness.mjs';
 import {
   completeTask, createFleet, findVisibleSvgWith, getDeck, getGraph, hookEnv,
+  STRUCTURED_TASK_EVIDENCE,
   isAllowResult, openGraphTab, postJson, refreshUntil, startHubTeam,
   visibleText, waitDeckTask, waitEvent, waitPeerTag,
 } from './lib/scenario.mjs';
@@ -59,7 +60,9 @@ function assertFramed(text, marker, author) {
   assert.ok(text.includes('<peer-content '), 'peer text must be framed as untrusted content');
   assert.ok(text.includes(author), 'framed event must name its resolved author');
   const opens = text.split('<peer-content ').length - 1;
-  assert.equal(text.split('</peer-content>').length - 1, opens, 'peer delimiter must not escape its frame');
+  const closes = text.split('</peer-content>').length - 1;
+  assert.equal(opens, 1, 'framed event must contain exactly one opening peer-content delimiter');
+  assert.equal(closes, 1, 'framed event must contain exactly one closing peer-content delimiter');
 }
 
 async function openLiveGraph(fleet, node, names) {
@@ -132,7 +135,7 @@ test('tier4_onboard_tagged_team_dispatch_verify_and_inspect_dashboard', OPTIONS,
     assert.ok(dispatch.data.subtasks.length > 0);
     for (const task of dispatch.data.subtasks) {
       assert.equal(task.assigned_to, rust.deviceFp);
-      await completeTask(lead, rust, PROJECT, task.task_id, 'T4 independently reviewed onboarding evidence');
+      await completeTask(lead, rust, PROJECT, task.task_id, STRUCTURED_TASK_EVIDENCE);
       await waitDeckTask(rust, PROJECT, task.task_id, 'verified');
     }
     // Task announcements may broadcast; targeting controls assignees, not row visibility.
@@ -194,11 +197,11 @@ test('tier4_dag_boost_local_lease_verification_graph_and_replay', OPTIONS, async
     const reviewTask = await ui.waitForUi(() => ui.querySelector(`[data-task-id="${review.data.subtasks[0].task_id}"]`));
     await ui.click(reviewTask);
     assert.ok(visibleText(ui.getById('drawer-body')).includes(review.data.subtasks[0].task_id));
-    await call(worker, 'peerpact_task_submit', { project_id: PROJECT, task_id: first.data.task_id, evidence: 'T4 schema evidence' });
+    await call(worker, 'peerpact_task_submit', { project_id: PROJECT, task_id: first.data.task_id, evidence: STRUCTURED_TASK_EVIDENCE });
     await waitDeckTask(lead, PROJECT, first.data.task_id, 'submitted');
-    await call(lead, 'peerpact_task_verify', { project_id: PROJECT, task_id: first.data.task_id, verdict: 'approve', evidence: 'T4 independent schema review' });
+    await call(lead, 'peerpact_task_verify', { project_id: PROJECT, task_id: first.data.task_id, verdict: 'approve', evidence: STRUCTURED_TASK_EVIDENCE });
     await waitDeckTask(worker, PROJECT, first.data.task_id, 'verified');
-    await completeTask(lead, worker, PROJECT, second.data.task_id, 'T4 dependent implementation evidence');
+    await completeTask(lead, worker, PROJECT, second.data.task_id, STRUCTURED_TASK_EVIDENCE);
     await waitDeckTask(worker, PROJECT, second.data.task_id, 'verified');
     const boost = await call(lead, 'peerpact_boost_request', {
       project_id: PROJECT, question: 'T4 review the completed dependency chain', responder_fp: worker.deviceFp, max_rounds: 2, turn_budget: 4,
@@ -215,7 +218,7 @@ test('tier4_dag_boost_local_lease_verification_graph_and_replay', OPTIONS, async
     await call(lead, 'peerpact_lease_release', { project_id: PROJECT, rel_path: 'src/t4-local.rs' });
     assert.equal((await getDeck(lead, PROJECT)).leases.some((l) => l.rel_path === 'src/t4-local.rs'), false);
     for (const subtask of review.data.subtasks) {
-      await completeTask(lead, worker, PROJECT, subtask.task_id, 'T4 final dependency and boost review evidence');
+      await completeTask(lead, worker, PROJECT, subtask.task_id, STRUCTURED_TASK_EVIDENCE);
       await waitDeckTask(worker, PROJECT, subtask.task_id, 'verified');
     }
     const graph = await getGraph(lead, PROJECT);
@@ -429,14 +432,26 @@ test('tier4_relay_tag_addressed_workflow_board_reply_and_dashboard_replay', OPTI
       mode: 'teamwork', project_id: PROJECT, goal: 'T4 relay expert delivery', peers: ['@tag:relayexpert'], owned_paths: ['src/t4-relay.rs'],
     });
     assert.deepEqual(workflow.data.peers, [expert.deviceFp]);
+    assert.ok(workflow.data.subtasks.length > 0, 'relay teamwork must generate at least one subtask');
+    const generatedTaskIds = workflow.data.subtasks.map((subtask) => subtask.task_id);
     for (const subtask of workflow.data.subtasks) {
       assert.equal(subtask.assigned_to, expert.deviceFp);
-      await completeTask(lead, expert, PROJECT, subtask.task_id, 'T4 relay transport evidence');
+      await completeTask(lead, expert, PROJECT, subtask.task_id, STRUCTURED_TASK_EVIDENCE);
       await waitDeckTask(expert, PROJECT, subtask.task_id, 'verified');
     }
     const graph = await getGraph(lead, PROJECT);
     assert.equal(graph.nodes.find((n) => n.id === expert.deviceFp)?.transport_path, 'relay_ws_http');
     assert.ok(graph.edges.some((e) => e.kind === 'transport' && (e.from === expert.deviceFp || e.to === expert.deviceFp)));
+    for (const taskId of generatedTaskIds) {
+      assert.ok(
+        graph.edges.some((e) => e.kind === 'task_assign' && e.id.startsWith(`task_assign:${taskId}:`)),
+        `missing task_assign edge for ${taskId}`,
+      );
+      assert.ok(
+        graph.edges.some((e) => e.kind === 'task_verify' && e.id.startsWith(`task_verify:${taskId}:`)),
+        `missing task_verify edge for ${taskId}`,
+      );
+    }
     const replyFlow = graph.flows.find((f) => f.kind === 'reply' && f.from_fp === expert.deviceFp
       && f.channel === 'ops' && f.ref_id === reply.data.msg_id);
     assert.ok(replyFlow, 'graph must expose reply routing metadata for the actual posted message');

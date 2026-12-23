@@ -17,8 +17,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    name: CI gates
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   metadata:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -29,14 +36,21 @@ jobs:
         run: |
           set -eu
           TAG="$GITHUB_REF_NAME"
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then TAG="$INPUT_TAG"; fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            TAG="$INPUT_TAG"
+            [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" = "$INPUT_TAG" ] || {
+              echo 'Manual release must dispatch from the same tag being packaged' >&2
+              exit 1
+            }
+          fi
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.platform }}
-    needs: metadata
+    needs: [metadata, ci]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +110,7 @@ jobs:
     name: Plugin and checksums
     needs: [metadata, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -109,6 +124,7 @@ jobs:
           test -z "$(find plugin -type l -print -quit)" || { echo 'Plugin contains a symbolic link' >&2; exit 1; }
           mkdir -p release/assets
           tar --exclude='*.test.mjs' -czf release/assets/peerpact-plugin.tar.gz plugin
+          cp get.sh get.ps1 release/assets/
       - name: Validate installer syntax
         shell: pwsh
         run: |
@@ -129,14 +145,66 @@ jobs:
           pattern: '{linux-*,darwin-*,windows-*}'
           path: release/assets
           merge-multiple: true
+      - name: Validate post-package artifact allowlist
+        working-directory: release/assets
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          expected = {
+              'peerpact-darwin-arm64.tar.gz',
+              'peerpact-darwin-x86_64.tar.gz',
+              'peerpact-linux-aarch64.tar.gz',
+              'peerpact-linux-x86_64.tar.gz',
+              'peerpact-windows-x86_64.zip',
+              'peerpact-plugin.tar.gz',
+              'get.sh',
+              'get.ps1',
+          }
+          entries = list(Path('.').iterdir())
+          actual = {entry.name for entry in entries}
+          if actual != expected or any(not entry.is_file() or entry.is_symlink() for entry in entries):
+              raise SystemExit(f'Post-package allowlist mismatch: {sorted(actual)}')
+          PY
       - name: Generate SHA256SUMS
         working-directory: release/assets
         run: |
           set -eu
           sha256sum peerpact-{darwin-arm64,darwin-x86_64,linux-aarch64,linux-x86_64,plugin}.tar.gz \
-            peerpact-windows-x86_64.zip > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 6
+            peerpact-windows-x86_64.zip get.sh get.ps1 > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 8
           sha256sum -c SHA256SUMS
+      - name: Sign checksum envelope
+        working-directory: release/assets
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          PEERPACT_RELEASE_SIGNING_KEY: ${{ secrets.PEERPACT_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          if [ -z "$PEERPACT_RELEASE_SIGNING_KEY" ]; then
+            echo 'Release tag packaging requires secret PEERPACT_RELEASE_SIGNING_KEY' >&2
+            exit 1
+          fi
+          node <<'NODE'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const sumsText = fs.readFileSync('SHA256SUMS', 'utf8');
+          const key = crypto.createPrivateKey({ key: process.env.PEERPACT_RELEASE_SIGNING_KEY, format: 'pem' });
+          if (key.asymmetricKeyType !== 'ed25519') throw new Error('Release signing key must be Ed25519');
+          const envelope = {
+            schemaVersion: 1,
+            repo: process.env.REPO,
+            tag: process.env.TAG,
+            sha256sumsSha256: crypto.createHash('sha256').update(Buffer.from(sumsText, 'utf8')).digest('hex'),
+            signature: '',
+          };
+          const message = `peerpact-release-v1\nrepo=${envelope.repo}\ntag=${envelope.tag}\nsha256sums=${envelope.sha256sumsSha256}\n${sumsText}`;
+          envelope.signature = crypto.sign(null, Buffer.from(message, 'utf8'), key).toString('base64');
+          if (!crypto.verify(null, Buffer.from(message, 'utf8'), crypto.createPublicKey(key), Buffer.from(envelope.signature, 'base64'))) {
+            throw new Error('New release signature did not verify');
+          }
+          fs.writeFileSync('SHA256SUMS.sig', `${JSON.stringify(envelope, null, 2)}\n`, { flag: 'wx' });
+          NODE
       - uses: actions/upload-artifact@v4
         with:
           name: release-assets
@@ -148,8 +216,11 @@ jobs:
     name: Publish GitHub Release
     needs: [metadata, package]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -162,8 +233,18 @@ jobs:
       - name: Verify release artifacts
         working-directory: release
         run: |
-          test "$(wc -l < SHA256SUMS)" -eq 6
+          test "$(wc -l < SHA256SUMS)" -eq 8
+          test -s SHA256SUMS.sig
           sha256sum -c SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release/*.tar.gz
+            release/*.zip
+            release/SHA256SUMS
+            release/SHA256SUMS.sig
+            release/get.sh
+            release/get.ps1
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.metadata.outputs.tag }}
@@ -175,5 +256,6 @@ jobs:
             release/*.tar.gz
             release/*.zip
             release/SHA256SUMS
-            get.sh
-            get.ps1
+            release/SHA256SUMS.sig
+            release/get.sh
+            release/get.ps1

@@ -204,7 +204,7 @@ Test quét đệ quy từ workspace root, bỏ qua `docs/`, `target/`, `.git/`, 
 fn detects_known_violation() {
     let dir = tempfile::tempdir().expect("tempdir");
     let f = dir.path().join("leak.rs");
-    std::fs::write(&f, "let k = \"AIzaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\";").expect("write");
+    std::fs::write(&f, concat!("let k = \"", "AI", "za", "00000000000000000000000000000000000", "\";")).expect("write");
     assert!(scan_dir(dir.path()).is_err(), "scanner must flag a known violation");
 }
 ```

@@ -215,7 +215,7 @@ async fn auth_guards_and_zero_mutation_on_graph_and_members_tags() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(db_snapshot(&node).await, before);
 
-    // 2. Wrong Bearer token -> 403.
+    // 2. Wrong Bearer token -> 401.
     let (st, val) = http_json(
         app.clone(),
         "POST",
@@ -225,12 +225,12 @@ async fn auth_guards_and_zero_mutation_on_graph_and_members_tags() {
         r#"{"tags":["rust"]}"#,
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(val["error"], "invalid_control_token");
     assert_eq!(db_snapshot(&node).await, before);
 
     let (st, _) = http_json(app.clone(), "GET", "/v1/graph", Some("wrong"), None, "").await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(db_snapshot(&node).await, before);
 
     // 3. Unsupported Content-Type -> 415.
@@ -874,8 +874,12 @@ async fn tag_mentions_and_workflow_goal_targeting() {
             resp.finish().unwrap(),
         )
     };
-    obs_host.install_persisted_session(&id_oj.public(), obs_proj, "observer", sess_oh);
-    obs_joiner.install_persisted_session(&id_oh.public(), obs_proj, "observer", sess_oj);
+    obs_host
+        .install_persisted_session(&id_oj.public(), obs_proj, "observer", sess_oh)
+        .await;
+    obs_joiner
+        .install_persisted_session(&id_oh.public(), obs_proj, "observer", sess_oj)
+        .await;
     obs_joiner
         .update_member_tags(peerpact_node::MemberTagsUpdateParams {
             project_id: Some(obs_proj.into()),
@@ -1010,7 +1014,7 @@ async fn swarm_graph_and_deck_surface_all_12_edge_kinds_groups_flows_stats() {
         &joiner
             .call(
                 "peerpact_task_submit",
-                &json!({"project_id": project_id, "task_id": "t-up", "evidence": "ok"})
+                &json!({"project_id": project_id, "task_id": "t-up", "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
             )
             .await
     ));
@@ -2405,6 +2409,7 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
                 tags: Vec::new(),
                 markers: Vec::new(),
                 ref_seq: None,
+                ref_msg_id: None,
                 thread_id: None,
                 attachments: Vec::new(),
             },
@@ -2664,7 +2669,9 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
         let resp_pub = *resp.public_key();
         (resp.finish().unwrap(), init.finish(&resp_pub).unwrap())
     };
-    host_in.install_persisted_session(&id_peer_in.public(), "proj-in", "collaborator", sess_h);
+    host_in
+        .install_persisted_session(&id_peer_in.public(), "proj-in", "collaborator", sess_h)
+        .await;
     host_in.set_sink(Arc::clone(&counting_sink) as Arc<dyn FrameSink>);
 
     let wf = host_in
@@ -2703,7 +2710,7 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
         &host_in
             .call(
                 "peerpact_task_submit",
-                &json!({"task_id": "t-in-2", "evidence": "done"})
+                &json!({"task_id": "t-in-2", "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
             )
             .await
     ));
@@ -2727,7 +2734,7 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
             task_id: "t-in-2".into(),
             title: String::new(),
             state: "verified".into(),
-            contract_json: String::new(),
+            contract_json: json!({"evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}}).to_string(),
         },
     )
     .unwrap();
@@ -2891,7 +2898,9 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
         let s = init.finish(resp.public_key()).unwrap();
         (s, ())
     };
-    g_node.install_persisted_session(&fake_peer.public(), "proj-gh", "collaborator", s_g1);
+    g_node
+        .install_persisted_session(&fake_peer.public(), "proj-gh", "collaborator", s_g1)
+        .await;
     g_node
         .enqueue_frame_to(
             "proj-gh",
@@ -3474,7 +3483,8 @@ async fn dotted_and_wildcard_project_ids_isolate_goals_and_ambiguous_channel_sub
         let resp_pub = *resp.public_key();
         (resp.finish().unwrap(), init.finish(&resp_pub).unwrap())
     };
-    node.install_persisted_session(&id_worker.public(), "acme", "collaborator", sess_node);
+    node.install_persisted_session(&id_worker.public(), "acme", "collaborator", sess_node)
+        .await;
     let wf = node
         .call(
             "peerpact_workflow_run",
@@ -3517,7 +3527,7 @@ async fn dotted_and_wildcard_project_ids_isolate_goals_and_ambiguous_channel_sub
             task_id: "t-acme-only".into(),
             title: String::new(),
             state: "submitted".into(),
-            contract_json: json!({"evidence": "done"}).to_string(),
+            contract_json: json!({"evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}}).to_string(),
         },
     )
     .unwrap();
@@ -3763,6 +3773,7 @@ async fn single_sided_channel_join_and_legacy_collision_isolate_deck_graph_and_p
             tags: vec![],
             markers: vec![],
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -3832,6 +3843,7 @@ async fn single_sided_channel_join_and_legacy_collision_isolate_deck_graph_and_p
             tags: vec![],
             markers: vec![],
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -4015,6 +4027,7 @@ async fn offline_peer_graph_state_initial_offline_import_and_recovery_transition
 
     // Part B: Restart node_a from disk -> unacked failed outbox row seeds delivery_failed_peers -> stays offline!
     task_a.abort();
+    let _aborted_a = task_a.await;
     drop(node_a);
     let node_a2 = Arc::new(
         Node::with_identity(
@@ -4099,6 +4112,7 @@ async fn offline_peer_graph_state_initial_offline_import_and_recovery_transition
 
     // Part C2: Replace endpoint on node_a2 with dead port -> A posts (marked offline) -> restore port_b & B sends inbound frame -> A marks B online!
     task_b.abort();
+    let _aborted_b = task_b.await;
     let dead_probe_c2 = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let dead_port_c2 = dead_probe_c2.local_addr().unwrap().port();
     drop(dead_probe_c2);

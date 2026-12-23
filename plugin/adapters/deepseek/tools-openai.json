@@ -97,10 +97,10 @@
           "project_id": { "type": "string", "description": "Optional project id filter" },
           "tag": { "type": "string", "description": "Optional normalized lowercase member tag filter" },
           "include_self": { "type": "boolean", "description": "Include top-level self_node metadata when true" },
-          "set_tags": { "type": "array", "description": "Replace member tags for self or target_fp (max 16)" },
+          "set_tags": { "type": "array", "items": { "type": "string" }, "description": "Replace member tags for self or target_fp (max 16)" },
           "target_fp": { "type": "string", "description": "Optional peer fingerprint to annotate locally (defaults to self)" },
-          "add_tags": { "type": "array", "description": "Add member tags for self or target_fp" },
-          "remove_tags": { "type": "array", "description": "Remove member tags for self or target_fp" },
+          "add_tags": { "type": "array", "items": { "type": "string" }, "description": "Add member tags for self or target_fp" },
+          "remove_tags": { "type": "array", "items": { "type": "string" }, "description": "Remove member tags for self or target_fp" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -119,14 +119,14 @@
           "text": { "type": "string", "description": "text (required)" },
           "project_id": { "type": "string", "description": "Project identifier (defaults to \"default\")" },
           "channel": { "type": "string", "description": "Board channel name (defaults to \"general\")" },
-          "mentions": { "type": "array", "description": "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @tag:<tag>, @#<ch>)" },
-          "tags": { "type": "array", "description": "Optional lowercase tags (<=16, [a-z0-9_-]{1,32})" },
-          "markers": { "type": "array", "description": "Optional structured machine-readable markers" },
+          "mentions": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit mention tokens (@all, @fp, @alias, @role:<r>, @tag:<tag>, @#<ch>)" },
+          "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional lowercase tags (<=16, [a-z0-9_-]{1,32})" },
+          "markers": { "type": "array", "items": { "type": ["string", "object"] }, "description": "Optional structured machine-readable markers" },
           "ref_seq": { "type": "integer", "description": "Optional parent message sequence number for reply threading" },
           "thread_id": { "type": "string", "description": "Optional root thread identifier" },
           "to": { "type": "string", "description": "Optional target peer fingerprint for project-scoped unicast" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        , "attachments": {"type": "array", "description": "Optional content-addressed blob attachments (<=64 KiB total inline)"}, "auto_redact": {"type": "boolean", "description": "Automatically redact detected secrets and PII as [REDACTED:<KIND>] instead of failing closed"}},
+        , "attachments": {"type": "array", "items": { "type": "object" }, "description": "Optional content-addressed blob attachments (<=64 KiB total inline)"}, "auto_redact": {"type": "boolean", "description": "Automatically redact detected secrets and PII as [REDACTED:<KIND>] instead of failing closed"}},
         "required": ["text"],
         "additionalProperties": true
       }
@@ -144,7 +144,7 @@
           "channel": { "type": "string", "description": "Board channel name (defaults to \"general\")" },
           "since_seq": { "type": "integer", "description": "Read messages with seq greater than since_seq" },
           "limit": { "type": "integer", "description": "Maximum messages to return (1..500)" },
-          "seqs": { "type": "array", "description": "Optional specific message sequence numbers to read" },
+          "seqs": { "type": "array", "items": { "type": "integer" }, "description": "Optional specific message sequence numbers to read" },
           "thread_id": { "type": "string", "description": "Optional thread root identifier filter" },
           "ref_seq": { "type": "integer", "description": "Optional direct parent sequence number filter" },
           "tag": { "type": "string", "description": "Optional tag filter" },
@@ -227,8 +227,8 @@
           "project_id": { "type": "string", "description": "Optional project id filter" },
           "channel": { "type": "string", "description": "Optional bare channel name filter" },
           "thread_id": { "type": "string", "description": "Optional thread identifier filter" },
-          "tags": { "type": "array", "description": "Optional tag allowlist filter" },
-          "kinds": { "type": "array", "description": "Optional event kind allowlist filter" },
+          "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tag allowlist filter" },
+          "kinds": { "type": "array", "items": { "type": "string" }, "description": "Optional event kind allowlist filter" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -249,8 +249,8 @@
           "project_id": { "type": "string", "description": "Optional project id filter" },
           "channel": { "type": "string", "description": "Optional bare channel name filter" },
           "thread_id": { "type": "string", "description": "Optional thread identifier filter" },
-          "tags": { "type": "array", "description": "Optional tag allowlist filter" },
-          "kinds": { "type": "array", "description": "Optional event kind allowlist filter" },
+          "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tag allowlist filter" },
+          "kinds": { "type": "array", "items": { "type": "string" }, "description": "Optional event kind allowlist filter" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -270,9 +270,9 @@
           "project_id": { "type": "string", "description": "Project identifier" },
           "assigned_to": { "type": "string", "description": "Optional assignee peer fingerprint" },
           "verifier_fp": { "type": "string", "description": "Optional explicit verifier peer fingerprint" },
-          "owned_paths": { "type": "array", "description": "Disjoint workspace relative paths owned by task" },
-          "acceptance": { "type": "array", "description": "Acceptance checks" },
-          "depends_on": { "type": "array", "description": "Optional dependency task IDs that must be verified first" },
+          "owned_paths": { "type": "array", "items": { "type": "string" }, "description": "Disjoint workspace relative paths owned by task" },
+          "acceptance": { "type": "array", "items": { "type": "string" }, "description": "Acceptance checks" },
+          "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Optional dependency task IDs that must be verified first" },
           "unicast": { "type": "boolean", "description": "When true, deliver only to assigned_to within project_id" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         , "role": {"type": "string", "description": "Optional worker role (author, verifier, reviewer, researcher, coordinator)"}, "group": {"type": "string", "description": "Optional sharded pool/group prefix (e.g. worker for worker-1..k)"}},
@@ -310,7 +310,7 @@
           "reason": { "type": "string", "description": "reason (required)" },
           "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        , "findings": {"type": "array", "description": "Optional structured defect or rejection findings"}},
+        , "findings": {"type": "array", "items": { "type": "object" }, "description": "Optional structured defect or rejection findings"}},
         "required": ["task_id", "reason"],
         "additionalProperties": true
       }
@@ -363,7 +363,7 @@
           "task_id": { "type": "string", "description": "task_id (required)" },
           "project_id": { "type": "string", "description": "Project scope (defaults to 'default' or unique match)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        , "verdict": {"type": "string", "description": "Gate verdict: \"approve\" (default -> verified) or \"request_changes\" (-> rejected)"}, "evidence": {"type": "string", "description": "Optional verification evidence summary or #seq reference"}, "findings": {"type": "array", "description": "Optional structured verification or review findings"}},
+        , "verdict": {"type": "string", "description": "Gate verdict: \"approve\" (default -> verified) or \"request_changes\" (-> rejected)"}, "evidence": {"type": "string", "description": "Optional verification evidence summary or #seq reference"}, "findings": {"type": "array", "items": { "type": "object" }, "description": "Optional structured verification or review findings"}},
         "required": ["task_id"],
         "additionalProperties": true
       }
@@ -420,7 +420,7 @@
           "boost_id": { "type": "string", "description": "boost_id (required)" },
           "conclusion": { "type": "string", "description": "Final conclusion summary" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        , "residual_risks": {"type": "array", "description": "Optional residual risk summaries on early or budgeted conclusion"}},
+        , "residual_risks": {"type": "array", "items": { "type": ["string", "object"] }, "description": "Optional residual risk summaries on early or budgeted conclusion"}},
         "required": ["boost_id"],
         "additionalProperties": true
       }
@@ -714,7 +714,7 @@
         "properties": {
           "to": { "type": "string", "description": "Target peer fingerprint (omit for every pinned peer)" },
           "project_id": { "type": "string", "description": "Limit to this project (omit for all matching projects; fallback: default)" },
-          "timeout_ms": { "type": "integer", "description": "Acknowledgement timeout in milliseconds (default 5000)" },
+          "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000, "description": "Acknowledgement timeout in milliseconds (default 5000, range 1..=60000)" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -736,7 +736,7 @@
           "workflow_mode": { "type": "string", "description": "Workflow mode: teamwork, swarm, or boost" },
           "assigned_to": { "type": "string", "description": "Optional target peer fingerprint, alias, or @tag:<tag>" },
           "parent_goal_id": { "type": "string", "description": "Optional parent goal id" },
-          "subtasks": { "type": "array", "description": "Optional array of subtask plans" },
+          "subtasks": { "type": "array", "items": { "type": "object" }, "description": "Optional array of subtask plans" },
           "dispatch": { "type": "boolean", "description": "Broadcast PeerFrame::Goal to paired peers when true" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
@@ -773,14 +773,14 @@
           "mode": { "type": "string", "description": "mode (required)" },
           "goal": { "type": "string", "description": "goal (required)" },
           "project_id": { "type": "string", "description": "Target project id (defaults to \"default\")" },
-          "peers": { "type": "array", "description": "Candidate peer fingerprints, aliases, or @tag:<tag> (defaults to online peers)" },
-          "owned_paths": { "type": "array", "description": "Disjoint workspace-relative paths partitioned across subtasks" },
-          "subtasks": { "type": "array", "description": "Optional explicit subtask plans" },
+          "peers": { "type": "array", "items": { "type": "string" }, "description": "Candidate peer fingerprints, aliases, or @tag:<tag> (defaults to online peers)" },
+          "owned_paths": { "type": "array", "items": { "type": "string" }, "description": "Disjoint workspace-relative paths partitioned across subtasks" },
+          "subtasks": { "type": "array", "items": { "type": "object" }, "description": "Optional explicit subtask plans" },
           "max_rounds": { "type": "integer", "description": "Maximum boost rounds (1..=8)" },
           "turn_budget": { "type": "integer", "description": "Maximum boost turn budget (1..=30)" },
           "channel": { "type": "string", "description": "Board channel for swarm coordination (defaults to \"general\")" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
-        , "roles": {"type": "array", "description": "Optional positional subtask roles (nested role takes precedence)"}, "groups": {"type": "array", "description": "Optional positional subtask groups (nested group takes precedence)"}, "verify_gate": {"type": "boolean", "description": "Advisory workflow-level verification gate policy in overview/brief (default true)"}, "coordinator_role": {"type": "string", "description": "Optional coordinator/lead role label recorded in workflow metadata"}, "sharded_prefix": {"type": "string", "description": "Optional group prefix for sharded worker pools (<prefix>-1..k)"}},
+        , "roles": {"type": "array", "items": { "type": "string" }, "description": "Optional positional subtask roles (nested role takes precedence)"}, "groups": {"type": "array", "items": { "type": "string" }, "description": "Optional positional subtask groups (nested group takes precedence)"}, "verify_gate": {"type": "boolean", "description": "Advisory workflow-level verification gate policy in overview/brief (default true)"}, "coordinator_role": {"type": "string", "description": "Optional coordinator/lead role label recorded in workflow metadata"}, "sharded_prefix": {"type": "string", "description": "Optional group prefix for sharded worker pools (<prefix>-1..k)"}},
         "required": ["mode", "goal"],
         "additionalProperties": true
       }
@@ -811,7 +811,6 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "project_id": { "type": "string", "description": "Optional project id" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
@@ -830,7 +829,7 @@
           "staged": { "type": "boolean", "description": "Diff staged index changes instead of working tree" },
           "base_ref": { "type": "string", "description": "Optional base revision expression" },
           "head_ref": { "type": "string", "description": "Optional head revision expression" },
-          "paths": { "type": "array", "description": "Optional workspace-relative paths to scope diff" },
+          "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace-relative paths to scope diff" },
           "max_bytes": { "type": "integer", "description": "Maximum diff bytes returned" },
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
@@ -867,7 +866,7 @@
         "type": "object",
         "properties": {
           "message": { "type": "string", "description": "message (required)" },
-          "paths": { "type": "array", "description": "Relative paths to stage (defaults to tracked modified files)" },
+          "paths": { "type": "array", "items": { "type": "string" }, "description": "Relative paths to stage (defaults to tracked modified files)" },
           "author_name": { "type": "string", "description": "Optional git user.name override" },
           "author_email": { "type": "string", "description": "Optional git user.email override" },
           "allow_secret_consent": { "type": "boolean", "description": "Explicit consent to stage non-git secret-matched files" },

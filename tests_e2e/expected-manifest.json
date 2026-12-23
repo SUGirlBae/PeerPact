@@ -1,0 +1,141 @@
+{
+  "schemaVersion": 1,
+  "suites": [
+    {
+      "file": "tests_e2e/tier1_backend_graph.test.mjs",
+      "testIds": [
+        "tier1_area1_self_member_tags_set_add_remove_normalize_and_dedupe",
+        "tier1_area1_peer_local_tags_preserve_separation_from_peer_self_tags",
+        "tier1_area1_cross_node_member_tags_sync_and_emit_pending_event",
+        "tier1_area1_peer_list_filtering_mutation_and_status_local_tags",
+        "tier1_area1_tag_mention_resolution_targets_only_matching_peers",
+        "tier1_area2_deck_preserves_baseline_and_adds_enriched_swarm_fields",
+        "tier1_area2_graph_endpoint_returns_complete_graph_snapshot_schema",
+        "tier1_area2_graph_captures_transport_board_task_boost_and_lease_edges",
+        "tier1_area2_board_messages_and_pending_events_resolve_author_name_across_nodes",
+        "tier1_area2_graph_flows_chronological_replay_stream"
+      ]
+    },
+    {
+      "file": "tests_e2e/tier1_plugin_ui_install.test.mjs",
+      "testIds": [
+        "tier1_area3_mcp_config_wires_authenticated_stdio_bridge_not_unauthed_http",
+        "tier1_area3_stdio_bridge_round_trips_against_authenticated_node",
+        "tier1_area3_wait_event_hooks_json_arm_drain_and_stop_lifecycle",
+        "tier1_area3_pretooluse_live_local_lease_self_unleased_release_and_offline",
+        "tier1_area3_pretooluse_antigravity2_current_tools_detect_all_lease_targets",
+        "tier1_area3_coldstart_daemon_once_wakes_on_tag_mention_and_member_tags",
+        "tier1_area3_agent_dispatch_frames_headless_cli_with_worker_blindspot_rules",
+        "tier1_area4_plugin_json_preserves_exact_four_required_keys",
+        "tier1_area4_tools_openai_json_51_tool_parity_and_m1_args_match_live_node",
+        "tier1_area4_modular_core_peerpact_skill_and_references_exist_with_all_51_tools",
+        "tier1_area4_new_harness_skills_exist_with_valid_frontmatter_and_protocols",
+        "tier1_area4_agents_md_and_hermes_skill_align_with_upgraded_harness",
+        "tier1_area5_peerui_proxy_serves_api_state_and_api_graph_from_live_node",
+        "tier1_area5_peerui_member_tags_action_mutates_live_node_and_updates_graph",
+        "tier1_area5_frontend_renders_member_tag_pills_and_tag_editor_controls",
+        "tier1_area5_frontend_graph_tab_comms_view_renders_svg_and_replay_scrubber",
+        "tier1_area5_frontend_graph_tab_org_view_groups_workflows_leases_and_detail_drawer",
+        "tier1_area6_installer_exists_and_defaults_to_dry_run_with_zero_writes",
+        "tier1_area6_installer_apply_symlink_creates_valid_plugin_symlink",
+        "tier1_area6_installer_apply_copy_copies_complete_plugin_assets",
+        "tier1_area6_installer_check_passes_after_symlink_and_copy_installs",
+        "tier1_area6_workspace_binaries_match_manifest_and_optional_installed_parity"
+      ]
+    },
+    {
+      "file": "tests_e2e/tier2_backend_graph.test.mjs",
+      "testIds": [
+        "tier2_area1_rejects_invalid_tag_formats_without_corrupting_existing_tags",
+        "tier2_area1_enforces_max_16_tags_per_project_and_fingerprint",
+        "tier2_area1_auth_and_spoof_boundaries_prevent_unauthorized_or_forged_tag_mutations",
+        "tier2_area1_empty_duplicate_tags_and_idempotent_remove",
+        "tier2_area1_project_isolation_prevents_tag_leakage_across_projects",
+        "tier2_area2_unauthenticated_and_forbidden_host_origin_rejected_on_graph_and_deck",
+        "tier2_area2_unknown_project_id_returns_self_only_graph_with_zero_cross_project_leakage",
+        "tier2_area2_query_parameter_bounds_handle_zero_and_huge_limits",
+        "tier2_area2_offline_peer_updates_graph_online_state_and_outbox_pending",
+        "tier2_area2_flow_event_ring_buffer_bounded_and_chronological_under_burst"
+      ]
+    },
+    {
+      "file": "tests_e2e/tier2_plugin_ui_install.test.mjs",
+      "testIds": [
+        "tier2_area3_stdio_bridge_missing_or_wrong_token_returns_32000_without_leaking_token",
+        "tier2_area3_wait_event_all_modes_fail_open_when_node_is_offline",
+        "tier2_area3_wait_event_stop_returns_empty_when_continuation_active_or_no_priority_events",
+        "tier2_area3_wait_event_malformed_oversized_stdin_and_conversation_cursor_isolation",
+        "tier2_area3_coldstart_suppresses_self_authored_tag_events_and_enforces_rate_limits",
+        "tier2_area4_zero_forbidden_tos_literals_in_plugin_and_tests_e2e",
+        "tier2_area4_agents_md_under_24kb_and_skills_stay_modular",
+        "tier2_area4_zero_legacy_branding_or_nonexistent_peerpact_tool_names",
+        "tier2_area4_markdown_relative_reference_links_in_skills_resolve_on_disk",
+        "tier2_area4_hooks_json_and_mcp_config_json_valid_and_script_paths_exist",
+        "tier2_area5_static_invariants_zero_innerhtml_zero_vscode_vars_preload_order",
+        "tier2_area5_zero_token_leakage_auth_failures_and_non_loopback_rejection",
+        "tier2_area5_can_pause_task_refuses_proposed_state_with_409_against_live_node",
+        "tier2_area5_xss_payloads_in_names_board_channels_are_escaped_via_textcontent",
+        "tier2_area5_empty_and_offline_graph_render_gracefully_without_throwing",
+        "tier2_area6_installer_check_fails_on_missing_or_drifted_target",
+        "tier2_area6_installer_rejects_invalid_mode_without_writing",
+        "tier2_area6_installer_refuses_unsafe_or_conflicting_dir_without_deleting_user_files",
+        "tier2_area6_installer_idempotent_reapply_symlink_and_copy_no_nested_plugin",
+        "tier2_area6_sandbox_installer_leaves_repo_and_real_gemini_untouched"
+      ]
+    },
+    {
+      "file": "tests_e2e/tier2_tunnel_connect_graph_update.test.mjs",
+      "testIds": [
+        "tier2_r1_rebrand_audit_zero_legacy_traces_and_zero_tos_violations",
+        "tier2_r2_cloudflared_quick_and_named_lifecycle_and_token_redaction",
+        "tier2_r2_tailscale_check_funnel_serve_logged_out_and_disable_teardown",
+        "tier2_r2_tunnel_and_new_control_routes_enforce_auth_and_port_boundaries",
+        "tier2_r3_node_ai_profile_sync_extended_graph_deck_and_peerui_swarm_views",
+        "tier2_r4_quick_connect_tunnel_url_injection_ui_import_and_two_node_e2ee_relay",
+        "tier2_r5_version_check_changelog_offline_fallback_and_updates_ui_badge",
+        "tier2_r5_update_apply_incremental_and_clean_reinstall_modes_and_symlink_guard"
+      ]
+    },
+    {
+      "file": "tests_e2e/tier3_pairwise.test.mjs",
+      "testIds": [
+        "tier3_tags_graph_peerui_tag_mutation_round_trip_across_two_live_nodes",
+        "tier3_tag_mention_post_wakes_only_tagged_node_through_stop_hook",
+        "tier3_tag_targeted_workflow_assigns_only_matching_peer_and_graph_agrees",
+        "tier3_member_tag_update_surfaces_as_event_graph_node_tags_and_flow",
+        "tier3_stdio_bridge_peer_list_tag_filter_and_self_tag_mutation_reflect_in_graph",
+        "tier3_coldstart_daemon_wakes_only_the_node_whose_tag_was_mentioned",
+        "tier3_lease_acquire_release_reflected_in_deck_graph_edge_and_node_counters",
+        "tier3_task_dag_lifecycle_drives_graph_edges_counters_and_flows",
+        "tier3_boost_session_conclusion_visible_in_both_decks_graph_edge_and_flows",
+        "tier3_pretooluse_real_two_node_local_leases_self_unleased_release_and_offline",
+        "tier3_relay_routed_pairing_syncs_tags_and_graph_reports_relay_transport_path",
+        "tier3_offline_peer_graph_shows_outbox_then_message_delivered_after_peer_restart",
+        "tier3_kill_switch_blocks_posting_and_is_visible_in_deck_and_peerui_state",
+        "tier3_bridge_authenticated_board_post_wakes_remote_peer_via_stop_hook",
+        "tier3_stop_hook_respects_continuation_active_and_never_redelivers_drained_events",
+        "tier3_pre_invocation_drain_frames_tag_addressed_post_as_untrusted_peer_content_with_author",
+        "tier3_skill_and_rule_tool_references_match_live_tool_catalog",
+        "tier3_swarm_skill_documented_markers_and_tag_syntax_are_honoured_by_live_board",
+        "tier3_agents_rules_are_consistent_with_wired_hooks_and_skills_manifest",
+        "tier3_installer_copy_target_has_resolvable_hook_and_mcp_scripts_and_identical_rules",
+        "tier3_installed_symlink_plugin_hooks_run_against_live_node",
+        "tier3_peerui_renders_hostile_peer_display_name_as_text_not_markup",
+        "tier3_peerui_proxy_with_wrong_control_token_cannot_read_or_mutate_and_never_leaks_tokens",
+        "tier3_peerui_graph_comms_view_shows_live_nodes_and_replay_range_after_activity",
+        "tier3_peerui_graph_org_view_surfaces_workflow_goal_lease_and_team_tag"
+      ]
+    },
+    {
+      "file": "tests_e2e/tier4_workflows.test.mjs",
+      "testIds": [
+        "tier4_onboard_tagged_team_dispatch_verify_and_inspect_dashboard",
+        "tier4_dag_boost_local_lease_verification_graph_and_replay",
+        "tier4_complete_wired_antigravity_hook_lifecycle_delivers_once",
+        "tier4_installed_copy_live_mcp_hooks_docs_and_adapter_parity",
+        "tier4_installed_symlink_live_mcp_hooks_docs_and_adapter_parity",
+        "tier4_relay_tag_addressed_workflow_board_reply_and_dashboard_replay"
+      ]
+    }
+  ]
+}

@@ -501,44 +501,223 @@ impl ManualPeerAuthCard {
     }
 }
 
-fn validate_relay_url(raw: &str) -> Result<(), AuthError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    if trimmed.chars().any(char::is_control) {
+/// Validate an operator-provided relay base. A manual card may name a LAN
+/// relay, but credentials and non-canonical authorities are never accepted.
+pub(crate) fn validate_relay_url(raw: &str) -> Result<(), AuthError> {
+    checked_relay_url(raw).map(|_| ())
+}
+
+fn checked_relay_url(raw: &str) -> Result<reqwest::Url, AuthError> {
+    let invalid = || AuthError::InvalidFormat("invalid HTTP(S) relay URL".to_owned());
+    if raw.chars().any(char::is_control) {
         return Err(AuthError::InvalidFormat(
             "relay_url contains control characters".to_owned(),
         ));
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| AuthError::InvalidFormat(format!("invalid relay_url: {e}")))?;
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.contains('\\')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return Err(invalid());
+    }
+    let parsed = reqwest::Url::parse(raw).map_err(|_| invalid())?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(AuthError::InvalidFormat(
             "relay_url must use http:// or https:// with a valid host".to_owned(),
         ));
     }
-    let authority = trimmed
-        .split("://")
-        .nth(1)
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
-        .unwrap_or("");
+    let (_, rest) = raw.split_once("://").ok_or_else(invalid)?;
+    let authority = rest.split(['/', '?', '#']).next().ok_or_else(invalid)?;
     if !parsed.username().is_empty() || parsed.password().is_some() || authority.contains('@') {
         return Err(AuthError::InvalidFormat(
             "relay_url must not contain userinfo".to_owned(),
         ));
     }
-    if parsed.query().is_some() || trimmed.contains('?') {
+    if parsed.query().is_some() || raw.contains('?') {
         return Err(AuthError::InvalidFormat(
             "relay_url must not contain a query string".to_owned(),
         ));
     }
-    if parsed.fragment().is_some() || trimmed.contains('#') {
+    if parsed.fragment().is_some() || raw.contains('#') {
         return Err(AuthError::InvalidFormat(
             "relay_url must not contain a fragment".to_owned(),
         ));
     }
+    if authority.is_empty()
+        || authority.ends_with(':')
+        || authority.contains('%')
+        || parsed.port() == Some(0)
+    {
+        return Err(invalid());
+    }
+    scan_secrets(raw)?;
+    Ok(parsed)
+}
+
+fn valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Validate a manual TCP route without resolving it or accepting URL syntax.
+pub(crate) fn valid_peer_endpoint(endpoint: &str) -> bool {
+    if endpoint.len() > 260 || scan_secrets(endpoint).is_err() {
+        return false;
+    }
+    if let Ok(addr) = endpoint.parse::<std::net::SocketAddr>() {
+        return addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast();
+    }
+    endpoint.rsplit_once(':').is_some_and(|(host, port)| {
+        valid_hostname(host)
+            && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p != 0)
+    })
+}
+
+/// Require public HTTPS for automatically advertised relay routes. This checks
+/// the normalized authority, not DNS results; never follow redirects.
+///
+/// # Errors
+///
+/// Rejects secrets, local names, IP literals and malformed quick-tunnel hosts.
+pub fn relay_url_invalid(url: &str) -> Result<(), AuthError> {
+    let parsed = checked_relay_url(url)?;
+    let host = parsed.domain().unwrap_or_default();
+    if parsed.scheme() != "https"
+        || !valid_hostname(host)
+        || !host.contains('.')
+        || [
+            ".localhost",
+            ".local",
+            ".internal",
+            ".localdomain",
+            ".lan",
+            ".home.arpa",
+            ".onion",
+        ]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+        || host == "trycloudflare.com"
+        || host
+            .strip_suffix(".trycloudflare.com")
+            .is_some_and(|slug| slug.contains('.'))
+    {
+        return Err(AuthError::InvalidFormat(
+            "expected public HTTPS relay hostname".to_owned(),
+        ));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod relay_url_invalid_tests {
+    use super::*;
+
+    #[test]
+    fn relay_url_invalid_blank_is_err() {
+        assert!(relay_url_invalid("").is_err());
+        assert!(relay_url_invalid("   ").is_err());
+    }
+
+    #[test]
+    fn relay_url_invalid_rejects_malformed_and_private() {
+        assert!(relay_url_invalid("http://example.test").is_err());
+        assert!(relay_url_invalid("https://user@host.test").is_err());
+        assert!(relay_url_invalid("https://host.test?x=1").is_err());
+        assert!(relay_url_invalid("https://localhost").is_err());
+        assert!(relay_url_invalid("https://127.0.0.1").is_err());
+        assert!(relay_url_invalid("https://192.168.1.1").is_err());
+        assert!(relay_url_invalid("https://@host.test").is_err());
+        assert!(relay_url_invalid("not a url").is_err());
+        assert!(relay_url_invalid("https://host.test#frag").is_err());
+        assert!(relay_url_invalid("https://host.test/path").is_ok());
+    }
+
+    #[test]
+    fn relay_url_errors_preserve_the_card_contract_without_echoing_input() {
+        for (raw, expected) in [
+            (
+                "ftp://relay.example",
+                "relay_url must use http:// or https:// with a valid host",
+            ),
+            (
+                "https://user@relay.example",
+                "relay_url must not contain userinfo",
+            ),
+            (
+                "https://relay.example?token",
+                "relay_url must not contain a query string",
+            ),
+            (
+                "https://relay.example#frag",
+                "relay_url must not contain a fragment",
+            ),
+        ] {
+            assert_eq!(
+                validate_relay_url(raw),
+                Err(AuthError::InvalidFormat(expected.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_routes_reject_sensitive_or_ambiguous_hosts() {
+        for host in [
+            "127.1",
+            "127.0.0.2",
+            "169.254.169.254",
+            "172.20.1.1",
+            "100.64.0.1",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "[fd00::1]",
+            "[fe80::1]",
+            "example.localhost.",
+            "example.local",
+            "service.internal",
+            "localhost.",
+            "-bad.trycloudflare.com",
+            "sub.slug.trycloudflare.com",
+            "relay.example:0",
+        ] {
+            assert!(
+                relay_url_invalid(&format!("https://{host}")).is_err(),
+                "{host}"
+            );
+        }
+        for invalid in [
+            "https:relay.example",
+            "https:///relay.example",
+            "https://relay.example\\evil",
+            "https://relay.example/\n",
+            "https://@relay.example",
+            "https://relay.example?",
+            "https://relay.example#",
+        ] {
+            assert!(validate_relay_url(invalid).is_err());
+        }
+        assert!(validate_relay_url("http://127.0.0.1:18789").is_ok());
+    }
+
+    #[test]
+    fn relay_url_invalid_accepts_trycloudflare_slugs() {
+        assert!(relay_url_invalid("https://amber-tiger-42.trycloudflare.com").is_ok());
+        assert!(relay_url_invalid("https://slug.trycloudflare.com/path").is_ok());
+        assert!(relay_url_invalid("https://.trycloudflare.com").is_err());
+        assert!(relay_url_invalid("https://bad slug.trycloudflare.com").is_err());
+    }
 }
 
 /// Options for [`export_peer_auth`].
@@ -1006,8 +1185,9 @@ pub async fn import_peer_auth(
 
     if keep_existing {
         if live_status.is_some() {
-            let _updated =
-                node.update_established_peer_metadata(&peer_pub, &card.project_id, &role);
+            let _updated = node
+                .update_established_peer_metadata(&peer_pub, &card.project_id, &role)
+                .await;
         } else if let Some(persisted) = existing_session {
             if let Some(snap) = persisted.snapshot {
                 let restored = Session::from_snapshot(&snap);
@@ -1023,7 +1203,8 @@ pub async fn import_peer_auth(
                     persisted.probe_rollback.clone(),
                     persisted.rotated_by_reply,
                     &persisted.pending_reseal_snapshots,
-                );
+                )
+                .await;
             }
         }
 
@@ -1101,7 +1282,7 @@ pub async fn import_peer_auth(
                     }
                 }
             }
-            node.prepend_peer_candidates(&peer_fp_hex, candidates);
+            node.prepend_peer_candidates(&peer_fp_hex, candidates).await;
             record_peer_salt_list(
                 node,
                 &format!("auth_seen_peer_salts.{}.{peer_fp_hex}", card.project_id),
@@ -1169,7 +1350,8 @@ pub async fn import_peer_auth(
 
         let session = Session::establish_salted_static(identity, &peer_pub, &effective_salt)
             .map_err(|err| AuthError::Crypto(err.to_string()))?;
-        node.install_persisted_session(&peer_pub, &card.project_id, &role, session);
+        node.install_persisted_session(&peer_pub, &card.project_id, &role, session)
+            .await;
 
         let mut candidates = Vec::with_capacity(selected.fallback_own_salts.len());
         for fallback_own in selected.fallback_own_salts {
@@ -1194,7 +1376,7 @@ pub async fn import_peer_auth(
                 });
             }
         }
-        node.set_peer_candidates(&peer_fp_hex, candidates);
+        node.set_peer_candidates(&peer_fp_hex, candidates).await;
         node.save_peer_session(&peer_fp_hex)
             .await
             .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
@@ -1803,7 +1985,8 @@ async fn upgrade_unstarted_imported_sessions(
                     stored_session.probe_rollback.clone(),
                     stored_session.rotated_by_reply,
                     &stored_session.pending_reseal_snapshots,
-                );
+                )
+                .await;
             }
             let effective_salt =
                 combine_pair_salts(&own_fp, own_salt, &peer_pub.fingerprint, &peer_salt);
@@ -1823,7 +2006,8 @@ async fn upgrade_unstarted_imported_sessions(
                         send_counter: 0,
                     },
                 }],
-            );
+            )
+            .await;
             node.save_peer_session(peer_fp_hex)
                 .await
                 .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
@@ -1833,7 +2017,8 @@ async fn upgrade_unstarted_imported_sessions(
             let effective_salt_hex = hex::encode(&effective_salt);
             let session = Session::establish_salted_static(identity, &peer_pub, &effective_salt)
                 .map_err(|err| AuthError::Crypto(err.to_string()))?;
-            node.install_persisted_session(&peer_pub, project_id, role, session);
+            node.install_persisted_session(&peer_pub, project_id, role, session)
+                .await;
             node.save_peer_session(peer_fp_hex)
                 .await
                 .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;
@@ -1943,7 +2128,8 @@ async fn upgrade_unstarted_imported_sessions(
                 stored_session.probe_rollback.clone(),
                 stored_session.rotated_by_reply,
                 &stored_session.pending_reseal_snapshots,
-            );
+            )
+            .await;
         }
         let mut candidates = Vec::new();
         for unconfirmed_hex in salts {
@@ -1971,7 +2157,7 @@ async fn upgrade_unstarted_imported_sessions(
             }
         }
         if !candidates.is_empty() {
-            node.append_peer_candidates(peer_fp_hex, candidates);
+            node.append_peer_candidates(peer_fp_hex, candidates).await;
             node.save_peer_session(peer_fp_hex)
                 .await
                 .map_err(|err| AuthError::Store(format!("save_peer_session: {err:?}")))?;

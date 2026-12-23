@@ -48,6 +48,18 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for a WebSocket handshake, per spec §5.6.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Minimum adaptive drain poll interval when the WebSocket is down.
+pub const DRAIN_POLL_MIN: Duration = Duration::from_millis(250);
+
+/// Maximum adaptive drain poll interval when the WebSocket is down.
+pub const DRAIN_POLL_MAX: Duration = Duration::from_millis(2_000);
+
+/// How often the client pings an idle relay WebSocket.
+pub const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How long a quiet relay WebSocket may be idle before it is treated as dead.
+pub const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
+
 /// How long one `drain` poll waits before re-asking, when the WebSocket is down.
 pub const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -63,9 +75,66 @@ pub enum WireError {
     /// The relay or peer answered with a non-success status.
     #[error("remote refused: {0}")]
     Refused(String),
+    /// A permanent HTTP refusal on a quick-tunnel endpoint (HTTP 530 / 404).
+    #[error("permanent tunnel dead: {0}")]
+    PermanentTunnelDead(String),
+    /// DNS lookup failure for the endpoint.
+    #[error("dns lookup failure: {0}")]
+    DnsFailure(String),
     /// The remote spoke something this build cannot decode.
     #[error("decode: {0}")]
     Decode(String),
+}
+
+impl WireError {
+    /// A sanitized diagnostic suitable for logs. Never includes arbitrary URLs,
+    /// response bodies, credentials or raw error messages.
+    #[must_use]
+    pub fn diagnostic_code(&self) -> String {
+        match self {
+            Self::BadEndpoint(_) => "bad_endpoint".to_owned(),
+            Self::Decode(_) => "decode".to_owned(),
+            Self::PermanentTunnelDead(_) => "tunnel_dead".to_owned(),
+            Self::DnsFailure(_) => "dns".to_owned(),
+            Self::Refused(message) => {
+                if message == "relay mailbox unavailable" {
+                    return "mailbox_unavailable".to_owned();
+                }
+                if let Some(code) = message
+                    .strip_prefix("status ")
+                    .and_then(|s| s.strip_suffix(" from relay"))
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|n| (100..=599).contains(n))
+                {
+                    return format!("http_{code}");
+                }
+                "remote_refused".to_owned()
+            }
+            Self::Io(message) => match message.as_str() {
+                "relay_http_timeout" | "relay_http_tls" | "relay_http_dns"
+                | "relay_http_connect" | "relay_http_request" => message.clone(),
+                _ => "transport_io".to_owned(),
+            },
+        }
+    }
+
+    /// Whether this error marks the tunnel as permanently dead: HTTP 530 / 404,
+    /// NXDOMAIN or any DNS lookup failure on trycloudflare-like endpoints.
+    ///
+    /// A transient IO error or an unknown mailbox is **not** permanent: frames
+    /// must stay queued and the path retried through the fallback ladder.
+    #[must_use]
+    pub fn is_permanent_tunnel_dead(&self) -> bool {
+        matches!(
+            self,
+            WireError::PermanentTunnelDead(_) | WireError::DnsFailure(_)
+        ) || match self {
+            WireError::Refused(message) => {
+                message.contains("status 530") || message.contains("status 404")
+            }
+            _ => false,
+        }
+    }
 }
 
 impl From<WireError> for ErrorCode {
@@ -75,6 +144,8 @@ impl From<WireError> for ErrorCode {
             // A dead path is not a protocol error: the frame must be queued.
             WireError::Io(_) => Self::NotPaired,
             WireError::Refused(_) => Self::NotPaired,
+            WireError::PermanentTunnelDead(_) => Self::NotPaired,
+            WireError::DnsFailure(_) => Self::NotPaired,
             WireError::Decode(_) => Self::HashMismatch,
         }
     }
@@ -232,6 +303,15 @@ impl InboundFrame {
 pub type RelayWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// One meaningful event observed on a relay WebSocket stream.
+#[derive(Debug)]
+pub enum RelayWsEvent {
+    /// A decoded inbound frame.
+    Frame(InboundFrame),
+    /// Inbound control activity (`Ping`/`Pong`/`Frame`) that counts toward idle.
+    Activity,
+}
+
 /// Send a `{"ack_watermark": <u64>}` frame over an open `/v1/relay/ws` stream.
 ///
 /// # Errors
@@ -297,6 +377,7 @@ impl RelayHttpWsTransport {
         }
         let client = reqwest::Client::builder()
             .timeout(CONTROL_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| WireError::Io(err.to_string()))?;
         Ok(Self {
@@ -405,20 +486,26 @@ impl RelayHttpWsTransport {
             .header("x-peerpact-sig", sig_hex)
     }
 
-    /// Derive the `ws://` push URL for `/v1/relay/ws?peer=<local_fp>`.
-    ///
-    /// Returns [`ErrorCode::VersionUnsupported`] for `https://` / `wss://`
-    /// because the workspace `tokio-tungstenite` dependency omits TLS; callers
-    /// fall back to [`Self::drain`] over `reqwest` (`rustls-tls`) in that case.
+    /// Derive the `ws://` or `wss://` push URL for `/v1/relay/ws?peer=<local_fp>`.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorCode::VersionUnsupported`] when the base URL is not `ws://` or `http://`.
+    /// Returns [`ErrorCode::VersionUnsupported`] when the base URL is not `http://`,
+    /// `ws://`, `https://` or `wss://`.
     pub fn ws_url(&self) -> Result<String, ErrorCode> {
         if let Some(rest) = self.base_url.strip_prefix("http://") {
             return Ok(format!("ws://{rest}/v1/relay/ws?peer={}", self.local_fp));
         }
+        if let Some(rest) = self.base_url.strip_prefix("https://") {
+            return Ok(format!("wss://{rest}/v1/relay/ws?peer={}", self.local_fp));
+        }
         if self.base_url.starts_with("ws://") {
+            return Ok(format!(
+                "{}/v1/relay/ws?peer={}",
+                self.base_url, self.local_fp
+            ));
+        }
+        if self.base_url.starts_with("wss://") {
             return Ok(format!(
                 "{}/v1/relay/ws?peer={}",
                 self.base_url, self.local_fp
@@ -427,13 +514,14 @@ impl RelayHttpWsTransport {
         Err(ErrorCode::VersionUnsupported)
     }
 
-    /// Open a `ws://` push stream to `/v1/relay/ws`.
+    /// Open a `ws://` or `wss://` push stream to `/v1/relay/ws`.
+    ///
+    /// TLS is used only for `wss://` URLs, with certificate verification against
+    /// built-in and OS trust roots. Redirects are disabled so no credentials can leak.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorCode::VersionUnsupported`] when `base_url` requires TLS
-    /// (falling back to HTTPS `drain` via `reqwest`), and [`ErrorCode::NotPaired`]
-    /// when the handshake fails or times out.
+    /// Returns [`ErrorCode::NotPaired`] when the handshake fails or times out.
     pub async fn connect_ws(&self) -> Result<RelayWsStream, ErrorCode> {
         let base_ws = self.ws_url()?;
         let mut url = reqwest::Url::parse(&base_ws).map_err(|_| ErrorCode::VersionUnsupported)?;
@@ -462,10 +550,12 @@ impl RelayHttpWsTransport {
                 .map_err(|_| ErrorCode::VersionUnsupported)?;
             request.headers_mut().insert(AUTHORIZATION, value);
         }
-        let connected =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(request))
-                .await
-                .map_err(|_| ErrorCode::NotPaired)?;
+        let connected = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, None),
+        )
+        .await
+        .map_err(|_| ErrorCode::NotPaired)?;
         let (stream, _response) = connected.map_err(|_| ErrorCode::NotPaired)?;
         Ok(stream)
     }
@@ -514,6 +604,50 @@ impl RelayHttpWsTransport {
         }
     }
 
+    /// Read the next meaningful event from an open `/v1/relay/ws` stream.
+    ///
+    /// A data `Frame` is returned immediately. Any inbound control frame
+    /// (`Ping`/`Pong`) counts as activity for idle detection and is reported as
+    /// [`RelayWsEvent::Activity`]; outbound pings sent by this side do not count.
+    /// Returns `None` when the server closes the socket cleanly.
+    pub async fn next_ws_event(
+        stream: &mut RelayWsStream,
+    ) -> Option<Result<RelayWsEvent, ErrorCode>> {
+        match stream.next().await {
+            Some(Ok(WsMessage::Text(text))) => Some(
+                serde_json::from_str::<InboundFrame>(&text)
+                    .map(RelayWsEvent::Frame)
+                    .map_err(|_| ErrorCode::HashMismatch),
+            ),
+            Some(Ok(WsMessage::Binary(bytes))) => Some(
+                serde_json::from_slice::<InboundFrame>(&bytes)
+                    .map(RelayWsEvent::Frame)
+                    .map_err(|_| ErrorCode::HashMismatch),
+            ),
+            Some(Ok(WsMessage::Ping(payload))) => {
+                let _pong = stream.send(WsMessage::Pong(payload)).await;
+                Some(Ok(RelayWsEvent::Activity))
+            }
+            Some(Ok(WsMessage::Pong(_))) => Some(Ok(RelayWsEvent::Activity)),
+            Some(Ok(WsMessage::Frame(_))) => Some(Ok(RelayWsEvent::Activity)),
+            Some(Ok(WsMessage::Close(_))) | None => None,
+            Some(Err(_)) => Some(Err(ErrorCode::NotPaired)),
+        }
+    }
+
+    /// Send a WebSocket `Ping` over an open `/v1/relay/ws` stream to keep an
+    /// idle connection alive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::NotPaired`] when sending on the WebSocket fails.
+    pub async fn ws_ping(stream: &mut RelayWsStream) -> Result<(), ErrorCode> {
+        stream
+            .send(WsMessage::Ping(Vec::new()))
+            .await
+            .map_err(|_| ErrorCode::NotPaired)
+    }
+
     /// Claim a mailbox for this node in `project_id`.
     ///
     /// # Errors
@@ -540,10 +674,7 @@ impl RelayHttpWsTransport {
             }
         }
         let req = self.apply_bearer(self.client.post(&url).json(&body));
-        let response = req
-            .send()
-            .await
-            .map_err(|err| WireError::Io(err.to_string()))?;
+        let response = req.send().await.map_err(|err| relay_http_error(&err))?;
         let response = expect_success(response).await?;
         if let Ok(value) = response.json::<serde_json::Value>().await {
             if let Some(last) = value
@@ -623,17 +754,59 @@ impl RelayHttpWsTransport {
     /// should stay in the outbox), [`ErrorCode::VersionUnsupported`] when the
     /// breaker is open and no attempt is permitted yet.
     pub async fn submit(&self, ciphertext: &[u8]) -> Result<u64, ErrorCode> {
-        // Serialize watermark allocation with HTTP submission so concurrent callers
-        // never trigger out-of-order 409 Replay on the relay.
-        let _submit_guard = self.sender_gate.submit_lock.lock().await;
+        self.submit_detailed(ciphertext)
+            .await
+            .map_err(ErrorCode::from)
+    }
+
+    /// Submit one sealed frame, returning the transport-level [`WireError`] so
+    /// callers can classify dead tunnels (`is_permanent_tunnel_dead`) without
+    /// losing the breaker/backoff semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireError`] when the path is down (and the frame
+    /// should stay in the outbox), or when the breaker is open and no attempt
+    /// is permitted yet.
+    pub async fn submit_detailed(&self, ciphertext: &[u8]) -> Result<u64, WireError> {
+        self.submit_with_timeout(ciphertext, CONTROL_TIMEOUT).await
+    }
+
+    /// Limit one submit, including waiting for the sender and resynchronising a
+    /// watermark. A caller with another route can reserve time to try it.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::submit_detailed`]. An expired budget is a transient IO
+    /// failure. The sender never reuses a watermark after an ambiguous timeout.
+    pub async fn submit_with_timeout(
+        &self,
+        ciphertext: &[u8],
+        budget: Duration,
+    ) -> Result<u64, WireError> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let _submit_guard = tokio::time::timeout_at(deadline, self.sender_gate.submit_lock.lock())
+            .await
+            .map_err(|_| WireError::Io("relay sender busy".to_owned()))?;
         let at = now_ms();
         let epoch_before = {
             let mut retry = self.retry.lock().await;
             if !retry.allow(at) {
-                return Err(ErrorCode::VersionUnsupported);
+                return Err(WireError::Io("breaker open".to_owned()));
             }
             retry.reset_epoch
         };
+        let result = tokio::time::timeout_at(deadline, self.submit_serialized(ciphertext))
+            .await
+            .unwrap_or_else(|_| Err(WireError::Io("relay submit timed out".to_owned())));
+        let mut retry = self.retry.lock().await;
+        if result.is_ok() || retry.reset_epoch == epoch_before {
+            let _wait = retry.record(result.is_ok(), at);
+        }
+        result
+    }
+
+    async fn submit_serialized(&self, ciphertext: &[u8]) -> Result<u64, WireError> {
         let mut watermark = self.sender_gate.watermark.next();
         let mut outcome = self.submit_once(ciphertext, watermark).await;
         if let Ok(response) = outcome {
@@ -658,28 +831,20 @@ impl RelayHttpWsTransport {
                 outcome = Ok(response);
             }
         }
-        let result = match outcome {
-            Ok(response) => match expect_success_json(response).await {
-                Ok(value) => {
-                    let ack: SubmitAck =
-                        serde_json::from_value(value).map_err(|_| ErrorCode::HashMismatch)?;
-                    if ack.confirms(ciphertext) {
-                        Ok(())
-                    } else {
-                        Err(ErrorCode::HashMismatch)
-                    }
-                }
-                Err(code) => Err(code),
-            },
-            Err(err) => Err(ErrorCode::from(err)),
-        };
-        {
-            let mut retry = self.retry.lock().await;
-            if result.is_ok() || retry.reset_epoch == epoch_before {
-                let _wait = retry.record(result.is_ok(), at);
+        // Preserve the HTTP status until route selection has classified it.
+        let response = expect_success(outcome?).await?;
+        let ack = response.json::<SubmitAck>().await.map_err(|err| {
+            if err.is_timeout() || err.is_body() {
+                WireError::Io("relay response interrupted".to_owned())
+            } else {
+                WireError::Decode("bad ack".to_owned())
             }
+        })?;
+        if ack.confirms(ciphertext) {
+            Ok(watermark)
+        } else {
+            Err(WireError::Decode("ack mismatch".to_owned()))
         }
-        result.map(|()| watermark)
     }
 
     /// Read all unacknowledged frames the relay has queued for `(project_id, local_fp)`.
@@ -1111,10 +1276,57 @@ impl UdpProbe {
     }
 }
 
+/// Classify reqwest errors without preserving untrusted URLs or error messages.
+fn relay_http_error(err: &reqwest::Error) -> WireError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let mut tls = false;
+    let mut dns = false;
+    while let Some(cause) = source {
+        let description = cause.to_string().to_ascii_lowercase();
+        tls |= description.contains("certificate")
+            || description.contains("tls")
+            || description.contains("unknownissuer")
+            || description.contains("unknown issuer");
+        dns |= description.contains("dns")
+            || description.contains("name resolution")
+            || description.contains("failed to lookup address");
+        source = cause.source();
+    }
+    let code = if err.is_timeout() {
+        "relay_http_timeout"
+    } else if tls {
+        "relay_http_tls"
+    } else if dns {
+        "relay_http_dns"
+    } else if err.is_connect() {
+        "relay_http_connect"
+    } else {
+        "relay_http_request"
+    };
+    WireError::Io(code.to_owned())
+}
+
 /// Read one HTTP response, mapping a non-success status to [`WireError::Refused`].
 async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response, WireError> {
     if response.status().is_success() {
         return Ok(response);
+    }
+    // The relay returns a JSON 404 when a peer has not registered yet. A
+    // tunnel provider's missing route is a plain HTTP error. Keep retrying
+    // ambiguous JSON refusals without trusting or logging arbitrary bodies.
+    if response.status() == reqwest::StatusCode::NOT_FOUND
+        && response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+            })
+    {
+        return Err(WireError::Refused("relay mailbox unavailable".to_owned()));
     }
     // The relay's refusal bodies are built from identifiers only; a status code
     // is enough here and avoids putting a body into an error string.
@@ -1219,6 +1431,34 @@ mod tests {
     fn a_good_tcp_endpoint_is_accepted() {
         let transport = DirectTcpTransport::new("127.0.0.1:8788").unwrap();
         assert_eq!(transport.endpoint(), "127.0.0.1:8788");
+    }
+
+    #[test]
+    fn registration_diagnostics_only_emit_allowlisted_values() {
+        assert_eq!(
+            WireError::Io("relay_http_tls".to_owned()).diagnostic_code(),
+            "relay_http_tls"
+        );
+        assert_eq!(
+            WireError::Refused("status 403 from relay".to_owned()).diagnostic_code(),
+            "http_403"
+        );
+        assert_eq!(
+            WireError::Refused("relay mailbox unavailable".to_owned()).diagnostic_code(),
+            "mailbox_unavailable"
+        );
+        assert_eq!(
+            WireError::Io("secret_url_and_token".to_owned()).diagnostic_code(),
+            "transport_io"
+        );
+        assert_eq!(
+            WireError::Refused("status 403 from relay secret".to_owned()).diagnostic_code(),
+            "remote_refused"
+        );
+        assert_eq!(
+            WireError::BadEndpoint("secret_url".to_owned()).diagnostic_code(),
+            "bad_endpoint"
+        );
     }
 
     #[test]
@@ -1377,9 +1617,71 @@ mod tests {
         let https =
             RelayHttpWsTransport::new("https://relay.example", "p1", "aabbccdd", "11223344")
                 .unwrap();
-        assert_eq!(https.ws_url().unwrap_err(), ErrorCode::VersionUnsupported);
+        assert_eq!(
+            https.ws_url().unwrap(),
+            "wss://relay.example/v1/relay/ws?peer=aabbccdd"
+        );
     }
 
+    #[test]
+    fn ws_url_supports_all_four_scheme_mappings() {
+        let cases = [
+            (
+                "http://relay.example",
+                "ws://relay.example/v1/relay/ws?peer=aabbccdd",
+            ),
+            (
+                "ws://relay.example",
+                "ws://relay.example/v1/relay/ws?peer=aabbccdd",
+            ),
+            (
+                "https://relay.example",
+                "wss://relay.example/v1/relay/ws?peer=aabbccdd",
+            ),
+            (
+                "wss://relay.example",
+                "wss://relay.example/v1/relay/ws?peer=aabbccdd",
+            ),
+        ];
+        for (base, expected) in cases {
+            let transport = RelayHttpWsTransport::new(base, "p1", "aabbccdd", "11223344").unwrap();
+            assert_eq!(transport.ws_url().unwrap(), expected, "base: {base}");
+        }
+
+        for bad in ["ftp://relay.example", "relay.example", ""] {
+            if let Ok(transport) = RelayHttpWsTransport::new(bad, "p1", "aabbccdd", "11223344") {
+                assert_eq!(
+                    transport.ws_url().unwrap_err(),
+                    ErrorCode::VersionUnsupported,
+                    "base: {bad}"
+                );
+            } // else: constructor rejected the bad scheme
+        }
+    }
+
+    #[test]
+    fn permanent_tunnel_dead_classifies_status_and_dns() {
+        assert!(WireError::PermanentTunnelDead("x".into()).is_permanent_tunnel_dead());
+        assert!(WireError::DnsFailure("x".into()).is_permanent_tunnel_dead());
+        assert!(WireError::Refused("status 530 from relay".to_owned()).is_permanent_tunnel_dead());
+        assert!(WireError::Refused("status 404 from relay".to_owned()).is_permanent_tunnel_dead());
+        assert!(!WireError::Refused("status 502 from relay".to_owned()).is_permanent_tunnel_dead());
+        assert!(!WireError::Io("eof".into()).is_permanent_tunnel_dead());
+        assert!(!WireError::BadEndpoint("x".into()).is_permanent_tunnel_dead());
+        assert!(!WireError::Decode("x".into()).is_permanent_tunnel_dead());
+    }
+
+    #[test]
+    fn wire_error_from_maps_permanent_dead_to_not_paired() {
+        assert_eq!(
+            ErrorCode::from(WireError::PermanentTunnelDead("x".into())),
+            ErrorCode::NotPaired
+        );
+        assert_eq!(
+            ErrorCode::from(WireError::DnsFailure("x".into())),
+            ErrorCode::NotPaired
+        );
+    }
     #[test]
     fn the_breaker_stops_retrying_after_five_failures() {
         let mut state = RetryState::default();
@@ -1635,6 +1937,44 @@ mod tests {
         assert_eq!(transport.next_watermark(), 7);
         assert_eq!(transport.consecutive_failures().await, 0);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn submit_distinguishes_unknown_mailboxes_from_dead_ingress() {
+        for (status, json, dead) in [
+            ("404 Not Found", true, false),
+            ("404 Not Found", false, true),
+            ("530 Origin Error", false, true),
+            ("502 Bad Gateway", false, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _request = read_http_json_request(&mut stream).await;
+                if json {
+                    write_http_json_response(
+                        &mut stream,
+                        status,
+                        &serde_json::json!({"ok":false, "error":"unknown mailbox bob"}),
+                    )
+                    .await;
+                } else {
+                    let raw = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(raw.as_bytes()).await.unwrap();
+                }
+            });
+            let transport =
+                RelayHttpWsTransport::new(format!("http://{addr}"), "proj", "alice", "bob")
+                    .unwrap();
+            let err = transport.submit_detailed(b"sealed").await.unwrap_err();
+            assert_eq!(err.is_permanent_tunnel_dead(), dead, "{status} json={json}");
+            assert_eq!(ErrorCode::from(err), ErrorCode::NotPaired);
+            assert_eq!(transport.consecutive_failures().await, 1);
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

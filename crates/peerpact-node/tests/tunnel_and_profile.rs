@@ -167,7 +167,7 @@ async fn tunnel_and_profile_routes_enforce_control_guard() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
 
 #[cfg(unix)]
@@ -532,8 +532,12 @@ async fn node_profile_validation_sync_and_extended_graph_deck_contract() {
             resp.finish().unwrap(),
         )
     };
-    node_a.install_persisted_session(&id_b.public(), project_id, "collaborator", sess_a);
-    node_b.install_persisted_session(&id_a.public(), project_id, "collaborator", sess_b);
+    node_a
+        .install_persisted_session(&id_b.public(), project_id, "collaborator", sess_a)
+        .await;
+    node_b
+        .install_persisted_session(&id_a.public(), project_id, "collaborator", sess_b)
+        .await;
     node_a
         .store
         .upsert_project(project_id, project_id, None)
@@ -972,5 +976,68 @@ async fn composite_sink_preserves_default_relay_token_and_skips_cooldown_without
         tcp_attempts.load(Ordering::SeqCst) > first_attempts,
         "second submit without relay fallback must NOT be suppressed by 30s cooldown"
     );
+    tcp_task.abort();
+}
+
+#[tokio::test]
+async fn composite_sink_offline_peer_with_failing_local_ingress_does_not_cooldown_direct_tcp() {
+    use peerpact_node::peer::server::CompositeSink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (node, _id, _dir) = make_node(None, "comp-local-ingress").await;
+
+    // Keep the local-ingress URL active, then release the port so its request
+    // fails with NotPaired just like an offline embedded ingress relay.
+    let ingress_probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ingress probe");
+    let ingress_port = ingress_probe
+        .local_addr()
+        .expect("ingress probe addr")
+        .port();
+    drop(ingress_probe);
+    node.set_tunnel_ingress_port(ingress_port)
+        .expect("set local ingress port");
+
+    let tcp_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = Arc::clone(&tcp_attempts);
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dummy tcp");
+    let tcp_addr = tcp_listener.local_addr().expect("tcp addr");
+    let tcp_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = tcp_listener.accept().await {
+            attempts_clone.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let offline_fp = "0011223344556677";
+    node.direct_sink()
+        .register_endpoint(offline_fp, &tcp_addr.to_string())
+        .expect("register direct endpoint");
+    let composite = CompositeSink::for_node(node.direct_sink(), None, &node);
+
+    let err1 = composite
+        .submit("proj-comp", offline_fp, b"msg-1")
+        .await
+        .expect_err("offline peer and local ingress must fail");
+    assert_eq!(err1, ErrorCode::NotPaired);
+    let first_attempts = tcp_attempts.load(Ordering::SeqCst);
+    assert!(first_attempts >= 1, "first submit must try direct TCP");
+    assert!(!composite
+        .active_cooldowns()
+        .iter()
+        .any(|(_, route, _, _)| { route == "direct_tcp" }));
+
+    let _err2 = composite
+        .submit("proj-comp", offline_fp, b"msg-2")
+        .await
+        .expect_err("still offline");
+    assert!(
+        tcp_attempts.load(Ordering::SeqCst) > first_attempts,
+        "failing local ingress must not suppress the immediate direct retry"
+    );
+
     tcp_task.abort();
 }

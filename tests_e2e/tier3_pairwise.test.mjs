@@ -45,6 +45,7 @@ import {
   openGraphTab,
   postJson,
   refreshUntil,
+  STRUCTURED_TASK_EVIDENCE,
   runWaitEvent,
   startHubTeam,
   visibleText,
@@ -157,7 +158,7 @@ test('tier3_tag_mention_post_wakes_only_tagged_node_through_stop_hook', async ()
 
     const webStop = await runWaitEvent(webDev, stopArgs, stdin('conv-web'));
     assert.equal(webStop.code, 0, webStop.stderr);
-    assert.equal(webStop.json?.decision, undefined, `Untagged node must not be woken: ${webStop.stdout}`);
+    assert.deepEqual(webStop.json, {}, `Untagged node must not be woken: ${webStop.stdout}`);
   } finally {
     await fleet.stopAll();
   }
@@ -429,7 +430,7 @@ test('tier3_task_dag_lifecycle_drives_graph_edges_counters_and_flows', async () 
     assert.equal(mid.nodes.find((n) => n.id === worker.deviceFp).active_tasks_count, 1,
       'one active task must be reflected in the assignee counter');
     await worker.toolCall('peerpact_task_submit', {
-      project_id: 'proj-t3-dag', task_id: t1.data.task_id, evidence: 'step-1-evidence',
+      project_id: 'proj-t3-dag', task_id: t1.data.task_id, evidence: STRUCTURED_TASK_EVIDENCE,
     }, { requireOk: true });
     await waitDeckTask(lead, 'proj-t3-dag', t1.data.task_id, 'submitted');
     await lead.toolCall('peerpact_task_verify', { project_id: 'proj-t3-dag', task_id: t1.data.task_id }, { requireOk: true });
@@ -442,7 +443,7 @@ test('tier3_task_dag_lifecycle_drives_graph_edges_counters_and_flows', async () 
     assert.equal(typeof end.stats.stalled_tasks, 'number');
     assert.equal(end.nodes.find((n) => n.id === worker.deviceFp).active_tasks_count, 0);
     await waitDeckTask(worker, 'proj-t3-dag', t1.data.task_id, 'verified');
-    await completeTask(lead, worker, 'proj-t3-dag', t2.data.task_id, 'step-2-evidence');
+    await completeTask(lead, worker, 'proj-t3-dag', t2.data.task_id, STRUCTURED_TASK_EVIDENCE);
   } finally {
     await fleet.stopAll();
   }
@@ -694,7 +695,7 @@ test('tier3_stop_hook_respects_continuation_active_and_never_redelivers_drained_
     // continuationActive=true must never block the agent, even with an unacked addressed event.
     const active = await runWaitEvent(receiver, stopArgs, stopIn(true, 1));
     assert.equal(active.code, 0, active.stderr);
-    assert.equal(active.json?.decision, undefined, `continuationActive=true must not block: ${active.stdout}`);
+    assert.deepEqual(active.json, {}, `continuationActive=true must not block: ${active.stdout}`);
 
     // PreInvocation drain delivers + acks.
     const drained = await runWaitEvent(receiver, drainArgs, { hookEventName: 'PreInvocation', conversationId: 'conv-x', invocationNum: 2 });
@@ -703,7 +704,8 @@ test('tier3_stop_hook_respects_continuation_active_and_never_redelivers_drained_
 
     // Already-drained event must not wake Stop.
     const afterDrain = await runWaitEvent(receiver, stopArgs, stopIn(false, 3));
-    assert.equal(afterDrain.json?.decision, undefined, `drained event must not re-wake Stop: ${afterDrain.stdout}`);
+    assert.equal(afterDrain.code, 0, afterDrain.stderr);
+    assert.deepEqual(afterDrain.json, {}, `drained event must not re-wake Stop: ${afterDrain.stdout}`);
 
     // A NEW addressed event wakes Stop, carrying only the new text.
     await sender.toolCall('peerpact_board_post', { project_id: 'proj-t3-hooks', channel: 'g', text: `@${receiver.deviceFp} T3_SECOND_MSG` }, { requireOk: true });
@@ -989,10 +991,14 @@ test('tier3_peerui_proxy_with_wrong_control_token_cannot_read_or_mutate_and_neve
     const badUi = await startPeerUiHttpServer({ baseUrl: node.baseUrl, token: wrong });
     fleet.add(() => badUi.close());
     const bad = await getJson(badUi.baseUrl, '/api/state');
-    assert.notEqual(bad.status, 200, `wrong control token must not yield a deck: ${bad.text}`);
-    assert.notEqual(bad.json?.ok, true);
+    assert.equal(bad.status, 401, `wrong control token must be rejected without a deck: ${bad.text}`);
+    assert.equal(bad.json?.ok, false);
+    assert.equal(bad.json?.error, 'invalid_control_token');
+    assert.ok(bad.status < 500, bad.text);
     const mut = await postJson(badUi.baseUrl, '/api/actions/member-tags', { tags: ['sneaky'] });
-    assert.notEqual(mut.status, 200, JSON.stringify(mut.json));
+    assert.equal(mut.status, 401, JSON.stringify(mut.json));
+    assert.equal(mut.json?.ok, false);
+    assert.equal(mut.json?.error, 'invalid_control_token');
 
     const nodeStatus = await node.toolCall('peerpact_status', {}, { requireOk: true });
     assert.deepEqual(nodeStatus.data.local_tags, [], 'rejected PeerUI mutation must not alter node tags');
@@ -1022,11 +1028,21 @@ test('tier3_peerui_graph_comms_view_shows_live_nodes_and_replay_range_after_acti
       { name: 'CommsSpoke', tags: ['worker'] },
     ], { projectId: 'default' });
     const [hub, spoke] = nodes;
-    await hub.toolCall('peerpact_board_post', { project_id: 'default', channel: 'general', text: '@all T3_COMMS_FLOW_1' }, { requireOk: true });
-    await spoke.toolCall('peerpact_board_post', { project_id: 'default', channel: 'general', text: 'T3_COMMS_FLOW_2' }, { requireOk: true });
+    const firstPost = await hub.toolCall('peerpact_board_post', { project_id: 'default', channel: 'general', text: '@all T3_COMMS_FLOW_1' }, { requireOk: true });
+    const secondPost = await spoke.toolCall('peerpact_board_post', { project_id: 'default', channel: 'general', text: 'T3_COMMS_FLOW_2' }, { requireOk: true });
     await waitEvent(hub, 'default', 'T3_COMMS_FLOW_2');
 
     const peerUi = await fleet.peerUi(hub);
+    const graphBefore = await getJson(peerUi.baseUrl, '/api/graph?project_id=default&limit=50');
+    assert.equal(graphBefore.status, 200, graphBefore.text);
+    const seededIds = new Set([firstPost.data.msg_id, secondPost.data.msg_id]);
+    const seededFlows = (graphBefore.json?.data?.flows || []).filter((flow) => seededIds.has(flow.ref_id));
+    assert.ok(seededFlows.length >= 2, `at least two seeded board flows must be observable: ${graphBefore.text}`);
+    assert.deepEqual(
+      [...new Set(seededFlows.map((flow) => flow.ref_id))].sort(),
+      [...seededIds].sort(),
+      `both seeded message IDs must have graph flows: ${graphBefore.text}`,
+    );
     const ui = await fleet.ui(peerUi.baseUrl);
     const panel = await openGraphTab(ui);
 
@@ -1041,7 +1057,7 @@ test('tier3_peerui_graph_comms_view_shows_live_nodes_and_replay_range_after_acti
     const range = panel.querySelectorAll('input[type="range"]').find((el) => /replay|timeline|scrub/i.test(`${el.id} ${el.className} ${el.getAttribute('aria-label') || ''}`));
     assert.ok(range, 'Graph comms view must provide a Timeline Replay Scrubber');
     const maxBefore = Number(range.getAttribute('max') ?? range.max);
-    assert.ok(maxBefore >= 1, `replay scrubber max must reflect >=2 flow events, got ${maxBefore}`);
+    assert.ok(maxBefore >= 2, `replay scrubber max must reflect >=2 flow events, got ${maxBefore}`);
 
     await hub.toolCall('peerpact_board_post', { project_id: 'default', channel: 'general', text: 'T3_COMMS_FLOW_3' }, { requireOk: true });
     await refreshUntil(ui, () => Number(range.getAttribute('max') ?? range.max) > maxBefore, {

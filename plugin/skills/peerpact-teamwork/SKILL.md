@@ -98,7 +98,7 @@ PeerPact's Rust core strictly enforces **`verifier_fp != assignee_fp`**. Before 
 
 | Gate | Focus | Pass Condition | Fail / Rejection Signal |
 |---|---|---|---|
-| **1. Critic** | Spec, interfaces & ToS | Meets every `acceptance` bullet, closed counts (`50`/`12`/`12`/`13`/`4`), and `tos_guard.rs` (`FORBIDDEN`) | Missing requirements, interface mismatch, or literal forbidden patterns |
+| **1. Critic** | Spec, interfaces & ToS | Meets every `acceptance` bullet, closed counts (`51`/`12`/`12`/`13`/`4`), and `tos_guard.rs` (`FORBIDDEN`) | Missing requirements, interface mismatch, or literal forbidden patterns |
 | **2. Challenger** | Edge cases & adversarial inputs | Handles empty/malformed/concurrent inputs, Windows/POSIX C5 path traps, Vietnamese UTF-8 | Crashes, race windows, or untested failure paths |
 | **3. Auditor** | Integrity mode & deterministic checks | Integrity mode honoured; real verbatim test/clippy/BLAKE3 outputs attached; zero skipped/mocked checks | Rationalization signals (`"should work"`, `"pre-existing"`, skipped tests) or missing command proof |
 | **4. Success Auditor** | Final end-to-end tie-out | Coordinator `peerpact_workflow_status` (`subtasks[].assigned_to`, `state`), or on remote auditors `peerpact_goal_list` (`subtasks[].assigned_to`, `state`) / `GET /v1/deck` (`tasks[].assignee_fp`) + `peerpact_board_read` (`peerpact_workflow_status` returns `not_paired` off-coordinator), shows all subtasks `verified`, `peerpact_git_diff` clean, full verify suite green | Unverified claims, unreleased leases, dirty unmerged peer patches, or calling `peerpact_workflow_status` on a remote peer (`not_paired`) |

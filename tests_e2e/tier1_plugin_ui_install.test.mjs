@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import http from 'node:http';
 import {
   existsSync,
   lstatSync,
@@ -109,7 +110,10 @@ function getPreToolUseArgsFromHooks() {
       ? true
       : (() => {
           const re = new RegExp(`^(?:${matcher})$`);
-          return ['write_to_file', 'replace_file_content', 'multi_replace_file_content'].every((t) => re.test(t));
+          return [
+            'write_file', 'edit_file', 'apply_edits', 'mcp_agy-fast_fast_apply_edits',
+            'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+          ].every((t) => re.test(t));
         })();
     if (matchesFileTools) {
       const candidate = group.hooks.find(
@@ -324,7 +328,10 @@ test('tier1_area3_pretooluse_live_local_lease_self_unleased_release_and_offline'
       assert.equal(result.code, 0, result.stderr);
       assert.ok((result.json && Object.keys(result.json).length === 0) || result.json?.decision === 'allow', result.stdout);
     };
-    for (const toolName of ['write_to_file', 'replace_file_content', 'multi_replace_file_content']) {
+    for (const toolName of [
+      'write_file', 'edit_file', 'apply_edits',
+      'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+    ]) {
       await assertAllowed('src/self-owned.rs', toolName, `self-${toolName}`);
       await assertAllowed('src/free.rs', toolName, `free-${toolName}`);
     }
@@ -339,6 +346,101 @@ test('tier1_area3_pretooluse_live_local_lease_self_unleased_release_and_offline'
   } finally {
     if (peer) await peer.stop();
     if (node) await node.stop();
+  }
+});
+
+test('tier1_area3_pretooluse_antigravity2_current_tools_detect_all_lease_targets', async () => {
+  const preToolArgs = getPreToolUseArgsFromHooks();
+  const tmpRoot = createTempDir('peerpact-e2e-agy2-guard-');
+  const token = 'agy2-guard-token';
+  const holderFp = 'peer-holder-fp';
+  const requests = [];
+  const deck = {
+    ok: true,
+    data: {
+      device_fp: 'local-editor-fp',
+      local_node: { workspace_root: tmpRoot },
+      peers: [{ fingerprint: holderFp, display_name: 'Remote Holder' }],
+      leases: [{ project_id: 'default', rel_path: 'src/self-owned.rs', holder_fp: holderFp }],
+    },
+  };
+  // Public v1 APIs cannot replicate remote leases. This authenticated deck fixture
+  // isolates the host-schema boundary; the shipped hook still runs as a subprocess.
+  const server = http.createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url, authorization: req.headers.authorization });
+    const authorized = req.headers.authorization === `Bearer ${token}`;
+    res.writeHead(authorized ? 200 : 403, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(authorized ? deck : { ok: false, error: 'forbidden' }));
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const env = buildIsolatedEnv(tmpRoot, {
+      PEERPACT_HOST: '127.0.0.1',
+      PEERPACT_PORT_MCP: String(address.port),
+      PEERPACT_CONTROL_TOKEN: token,
+      PEERPACT_PROJECT_ID: 'default',
+    });
+    const tools = [
+      {
+        name: 'write_file',
+        input: (rel) => ({ Path: path.join(tmpRoot, rel), Content: 'updated' }),
+      },
+      {
+        name: 'edit_file',
+        input: (rel) => ({ Path: path.join(tmpRoot, rel), Target: 'old', Replacement: 'new' }),
+      },
+      {
+        name: 'apply_edits',
+        input: (rel) => ({
+          cwd: tmpRoot,
+          edits: [
+            { path: 'src/free-first.rs', Target: 'old', Replacement: 'new' },
+            { path: rel, Target: 'old', Replacement: 'new' },
+          ],
+        }),
+      },
+    ];
+    for (const tool of tools) {
+      const conflict = await runHookScript('wait-event.mjs', preToolArgs, {
+        env,
+        stdin: {
+          hookEventName: 'PreToolUse',
+          conversationId: `agy2-conflict-${tool.name}`,
+          tool_name: tool.name,
+          tool_input: tool.input('src/self-owned.rs'),
+          cwd: tmpRoot,
+          workspacePaths: [tmpRoot],
+        },
+      });
+      assert.equal(conflict.code, 0, conflict.stderr);
+      assert.equal(conflict.json?.decision, 'ask', `${tool.name} missed remote lease: ${conflict.stdout}`);
+      assert.match(conflict.json?.reason || '', /src\/self-owned\.rs/);
+
+      const allowed = await runHookScript('wait-event.mjs', preToolArgs, {
+        env,
+        stdin: {
+          hookEventName: 'PreToolUse',
+          conversationId: `agy2-free-${tool.name}`,
+          tool_name: tool.name,
+          tool_input: tool.input('src/free.rs'),
+          cwd: tmpRoot,
+          workspacePaths: [tmpRoot],
+        },
+      });
+      assert.equal(allowed.code, 0, allowed.stderr);
+      assert.deepEqual(allowed.json, {}, `${tool.name} false-conflicted on a free path: ${allowed.stdout}`);
+    }
+    assert.equal(requests.length, 6);
+    assert.ok(requests.every((r) => r.method === 'GET' && r.url.startsWith('/v1/deck')));
+    assert.ok(requests.every((r) => r.authorization === `Bearer ${token}`));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeTempDir(tmpRoot);
   }
 });
 
@@ -900,24 +1002,36 @@ test('tier1_area5_frontend_graph_tab_comms_view_renders_svg_and_replay_scrubber'
       }
     }
     assert.ok(allToggle, 'Graph comms view missing visible @all filter toggle');
+    const commsCanvas = ui.getById('graph-comms-canvas');
+    assert.ok(commsCanvas, 'Graph comms canvas missing');
+    const canvasSignature = () => [
+      commsCanvas.textContent || '',
+      ...commsCanvas.querySelectorAll('svg').map((svg) => svg.textContent || ''),
+      String(commsCanvas.querySelectorAll('line, path, circle, rect, g').length),
+    ].join('|');
+    const beforeAllFilter = canvasSignature();
     await ui.click(allToggle);
+    await ui.waitForUi(() => allToggle.checked === false && canvasSignature() !== beforeAllFilter, {
+      message: '@all filter did not change the rendered communications graph',
+    });
 
-    const visibleRanges = graphPanel.querySelectorAll('input[type="range"]').filter((el) => isElementVisible(el, graphPanel));
-    const rangeMeta = (el) => splitCamelTokens([
-      el.id,
-      el.className,
-      el.getAttribute('name') || el.name || '',
-      el.getAttribute('aria-label') || '',
-      el.getAttribute('title') || '',
-      getControlLabelText(el, graphPanel),
-    ].join(' '));
-    const REPLAY_RANGE_RE = /replay|timeline|scrubber|flow|step/i;
-    const NON_REPLAY_RANGE_RE = /\b(?:zoom|scale|speed|opacity|alpha|font|spacing|distance|gap|radius|size|width|height|padding|margin|charge|gravity|repulsion|force|layout|pan|rotate|stroke|thickness)\b/i;
-    const scrubber = visibleRanges.find((el) => REPLAY_RANGE_RE.test(rangeMeta(el)))
-      || visibleRanges.find((el) => !NON_REPLAY_RANGE_RE.test(rangeMeta(el)));
-    assert.ok(scrubber, 'Graph comms view missing visible Timeline Replay Scrubber (input[type="range"])');
+    const scrubber = ui.getById('replay-scrubber');
+    const replayPosition = ui.getById('replay-position');
+    const replayCaption = ui.getById('replay-caption');
+    assert.ok(scrubber && isElementVisible(scrubber, graphPanel), 'Graph comms view missing visible #replay-scrubber');
+    assert.ok(replayPosition && replayCaption, 'Replay position/caption missing');
+    const beforeReplay = {
+      position: replayPosition.textContent,
+      caption: replayCaption.textContent,
+      canvas: canvasSignature(),
+    };
     ui.setValue(scrubber, '0');
     await ui.flush();
+    await ui.waitForUi(() => replayPosition.textContent !== beforeReplay.position
+      && replayCaption.textContent !== beforeReplay.caption
+      && canvasSignature() !== beforeReplay.canvas, {
+      message: 'Replay scrubber did not change the visible frame, position, and caption',
+    });
     assert.deepEqual(ui.getErrors(), []);
   } finally {
     if (ui) ui.dispose();
@@ -989,10 +1103,28 @@ test('tier1_area5_frontend_graph_tab_org_view_groups_workflows_leases_and_detail
       if (isElementVisible(graphPanel)) walk(graphPanel);
       return parts.join('');
     };
-    await ui.waitForUi(() => {
-      const txt = visibleGraphText();
-      return txt.includes('team:core') || txt.includes('Org view workflow goal') || txt.includes('src/org.rs');
-    }, { message: 'Org view did not render tag/workflow/lease groupings' });
+    try {
+      await ui.waitForUi(() => visibleGraphText().includes('team:core'), {
+        message: 'Org team grouping did not render team:core',
+      });
+      const workflowToggle = graphPanel.querySelectorAll('[data-group]')
+        .find((el) => el.getAttribute('data-group') === 'workflow' && isElementVisible(el, graphPanel));
+      assert.ok(workflowToggle, 'Org view missing visible Workflow grouping toggle');
+      await ui.click(workflowToggle);
+      await ui.waitForUi(() => {
+        const txt = visibleGraphText();
+        return txt.includes('Org view workflow goal') && txt.includes('src/org.rs');
+      }, { message: 'Org workflow grouping did not render both goal and lease path' });
+      const teamToggle = graphPanel.querySelectorAll('[data-group]')
+        .find((el) => el.getAttribute('data-group') === 'team' && isElementVisible(el, graphPanel));
+      assert.ok(teamToggle, 'Org view missing visible Team grouping toggle');
+      await ui.click(teamToggle);
+      await ui.waitForUi(() => visibleGraphText().includes('team:core'), {
+        message: 'Org team grouping did not restore peer cards for drawer inspection',
+      });
+    } catch (err) {
+      throw new Error(`${err.message}\nVisible Org text:\n${visibleGraphText()}`);
+    }
 
     const STRICT_DRAWER_SELECTOR = 'aside, [role="dialog"], [id*="drawer"], [id*="inspector"], [class*="drawer"], [class*="inspector"]';
     const EXPLICIT_DRAWER_SELECTOR = '[id*="detail"], [id*="drawer"], [id*="inspector"], [class*="detail"], [class*="drawer"], [class*="inspector"], aside, [role="dialog"]';
@@ -2608,7 +2740,7 @@ test('tier1_area6_installer_check_passes_after_symlink_and_copy_installs', async
   }
 });
 
-test('tier1_area6_live_devbox_binaries_exist_and_match_workspace_builds', async () => {
+test('tier1_area6_workspace_binaries_match_manifest_and_optional_installed_parity', async (t) => {
   const wsNode = resolveNodeBinary();
   const wsRelay = resolveRelayBinary();
   assert.ok(existsSync(wsNode), `Resolved node binary is missing: ${wsNode}`);
@@ -2627,19 +2759,27 @@ test('tier1_area6_live_devbox_binaries_exist_and_match_workspace_builds', async 
   assert.equal(wsRelayVer.stdout.trim(), expectedRelayVersion);
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const installedDirs = [...new Set([path.join(os.homedir(), '.local', 'bin'), '/home/antigravity/.local/bin'])];
-  for (const dir of installedDirs) {
+  const presentInstallDirs = installedDirs.filter((dir) => {
     const localNode = path.join(dir, `peerpact-node${suffix}`);
     const localRelay = path.join(dir, `peerpact-relay${suffix}`);
-    if (!existsSync(localNode) && !existsSync(localRelay)) continue;
-    assert.ok(existsSync(localNode), `Installed node binary is missing: ${localNode}`);
-    assert.ok(existsSync(localRelay), `Installed relay binary is missing: ${localRelay}`);
-    const [localNodeVer, localRelayVer] = await Promise.all([
-      execFileAsync(localNode, ['--version'], { shell: false }),
-      execFileAsync(localRelay, ['--version'], { shell: false }),
-    ]);
-    assert.equal(localNodeVer.stdout.trim(), expectedNodeVersion);
-    assert.equal(localRelayVer.stdout.trim(), expectedRelayVersion);
-    assert.equal(realpathSync(localNode), realpathSync(wsNode), 'Installed node must point to the resolved workspace binary');
-    assert.equal(realpathSync(localRelay), realpathSync(wsRelay), 'Installed relay must point to the resolved workspace binary');
-  }
+    return existsSync(localNode) || existsSync(localRelay);
+  });
+  await t.test('optional installed-devbox realpath and version parity', {
+    skip: presentInstallDirs.length === 0 ? 'No installed devbox node/relay pair is present on this host' : false,
+  }, async () => {
+    for (const dir of presentInstallDirs) {
+      const localNode = path.join(dir, `peerpact-node${suffix}`);
+      const localRelay = path.join(dir, `peerpact-relay${suffix}`);
+      assert.ok(existsSync(localNode), `Installed node binary is missing: ${localNode}`);
+      assert.ok(existsSync(localRelay), `Installed relay binary is missing: ${localRelay}`);
+      const [localNodeVer, localRelayVer] = await Promise.all([
+        execFileAsync(localNode, ['--version'], { shell: false }),
+        execFileAsync(localRelay, ['--version'], { shell: false }),
+      ]);
+      assert.equal(localNodeVer.stdout.trim(), expectedNodeVersion);
+      assert.equal(localRelayVer.stdout.trim(), expectedRelayVersion);
+      assert.equal(realpathSync(localNode), realpathSync(wsNode), 'Installed node must point to the resolved workspace binary');
+      assert.equal(realpathSync(localRelay), realpathSync(wsRelay), 'Installed relay must point to the resolved workspace binary');
+    }
+  });
 });

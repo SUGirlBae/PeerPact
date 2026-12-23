@@ -29,12 +29,16 @@
 //!   relay listeners ([`peer::server`]).
 
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
 pub mod blob;
+pub mod checkpoint;
+pub mod control_ws;
 pub mod egress_guard;
 pub mod events;
 pub mod git_collab;
 pub mod graph;
+pub mod handoff_capsule;
 pub mod identity;
 pub mod killswitch;
 pub mod manual_auth;
@@ -44,22 +48,35 @@ pub mod mesh;
 pub mod node_profile;
 pub mod ops_log;
 pub mod peer;
+pub mod process_lease;
+pub mod provider_bridge;
 pub mod rate_limit;
 pub mod server;
 pub mod tools;
 pub mod tunnel;
 pub mod version_check;
 pub mod workflow;
+pub mod worktree_lease;
 
 pub use blob::BlobStore;
+pub use checkpoint::{
+    CaptureResult, CheckpointCapture, CheckpointDiff, CheckpointPhase, CheckpointRecord,
+    CheckpointStatus, DiffHunk, DiffLine, NumstatEntry, RestoreResult, CHECKPOINT_DIFF_PAGE_MAX,
+    CHECKPOINT_REF_NAMESPACE,
+};
 pub use egress_guard::{inspect_and_redact, EgressMode, EgressOutcome, EgressViolation};
-pub use events::{Event, EventQueue, EVENT_QUEUE_CAPACITY};
+pub use events::{
+    Event, EventQueue, UiEvent, UiEventStream, EVENT_QUEUE_CAPACITY, UI_EVENT_QUEUE_CAPACITY,
+};
 pub use git_collab::{
     apply_inbound_git_sync, git_branch, git_commit, git_diff, git_harness_create_worktree,
-    git_harness_list_worktrees, git_harness_review_or_integrate, git_status, git_sync,
-    validate_harness_worktree_path, GitBranchAction, GitBranchOpts, GitBranchResult, GitCommitOpts,
-    GitCommitResult, GitDiff, GitDiffOpts, GitHarnessIntegrateResult, GitHarnessWorktreeInfo,
-    GitStatus, GitSyncApplyResult, GitSyncMode, GitSyncOpts, GitSyncResult, InboundGitSync,
+    git_harness_integrate_validated, git_harness_list_worktrees, git_harness_review_or_integrate,
+    git_harness_review_proposal, git_status, git_sync, validate_harness_worktree_path,
+    CheckpointSummary, CommittedDiff, CommittedFile, Evidence, GitBranchAction, GitBranchOpts,
+    GitBranchResult, GitCommitOpts, GitCommitResult, GitDiff, GitDiffOpts,
+    GitHarnessIntegrateResult, GitHarnessWorktreeInfo, GitStatus, GitSyncApplyResult, GitSyncMode,
+    GitSyncOpts, GitSyncResult, InboundGitSync, IntegrateError, ReviewHunk, ReviewLine,
+    ReviewProposal, WorkingTreeDiff, WorkingTreeFile,
 };
 pub use graph::{
     build_graph_snapshot, load_deck_and_graph, DeckSnapshot, FlowEvent, GraphChannelGroup,
@@ -68,6 +85,12 @@ pub use graph::{
     GraphPlanSubtask, GraphPlanSummary, GraphProjectSummary, GraphRoleGroup, GraphSnapshot,
     GraphStats, GraphTagGroup, GraphTunnelSummary, LocalNodeInfo, DEFAULT_FLOW_LIMIT,
     FLOW_RING_CAPACITY, MAX_FLOW_LIMIT,
+};
+pub use handoff_capsule::{
+    advance_capsule_receipt_state, build_capsule_peer_frame, evaluate_receiver_decision,
+    extract_capsule_from_peer_frame, receive_handoff_capsule, scan_capsule_forbidden_content,
+    seal_capsule_frame, sign_handoff_capsule, verify_handoff_capsule, CapsuleError,
+    CapsuleReceiptState, ReceiveCapsuleOutcome, ReceiverDecision, HANDOFF_CAPSULE_V2_MIME,
 };
 pub use identity::{
     identity_path, load_or_create as load_or_create_identity, DEVICE_FP_KEY, IDENTITY_FILE,
@@ -113,4 +136,8 @@ pub use workflow::{
     GoalCreateParams, GoalRecord, LeaseSummary, MaintenanceReport, ResidualRisk, StallDiagnostic,
     SubtaskPlan, WorkflowAttentionItem, WorkflowError, WorkflowOverview, WorkflowPhase,
     WorkflowRunParams, WorkflowStatus,
+};
+pub use worktree_lease::{
+    LeaseRegistry, LeaseState, ProvisionResult, RenewResult, WorktreeLease,
+    DEFAULT_LEASE_TTL_SECONDS,
 };

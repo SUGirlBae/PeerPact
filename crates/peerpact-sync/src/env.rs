@@ -26,6 +26,7 @@
 //! [`BootstrapError::PlanHashMismatch`].
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -54,6 +55,17 @@ pub const TOOL_ORDER: [&str; 4] = ["rust", "node", "python", "go"];
 
 /// The domain separator mixed into every plan hash.
 const PLAN_HASH_DOMAIN: &[u8] = b"peerpact-env-plan\x1fv1\x1e";
+
+fn no_window_command<S: AsRef<OsStr>>(program: S) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
 
 // ---------------------------------------------------------------------------
 // Manifest
@@ -1083,7 +1095,7 @@ impl ToolProbe for OsToolProbe {
         if binary.trim().is_empty() || binary.contains(|c: char| c.is_whitespace()) {
             return None;
         }
-        let output = Command::new(binary)
+        let output = no_window_command(binary)
             .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1114,7 +1126,7 @@ impl ToolProbe for OsToolProbe {
             OsFamily::MacOs => "brew",
             OsFamily::Windows => "winget",
         };
-        let output = Command::new(program)
+        let output = no_window_command(program)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1959,11 +1971,11 @@ impl CommandRunner for OsCommandRunner {
             };
         };
         let mut command = if requires_elevation && self.elevation == ElevationMode::Sudo {
-            let mut elevated = Command::new("sudo");
+            let mut elevated = no_window_command("sudo");
             elevated.arg(program).args(args);
             elevated
         } else {
-            let mut direct = Command::new(program);
+            let mut direct = no_window_command(program);
             direct.args(args);
             direct
         };

@@ -58,6 +58,8 @@ const controlAuthHeaders = shared?.controlAuthHeaders ?? fallbackControlAuthHead
 
 export const DEFAULT_MCP_PORT = 8787;
 export const DEFAULT_TIMEOUT_MS = 5_000;
+export const MAX_NODE_RESPONSE_BYTES = 4 * 1024 * 1024;
+export const MAX_EVENT_LONG_POLL_TIMEOUT_S = 240;
 
 const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -78,9 +80,28 @@ export function resolveMcpPort(value) {
 export function mapPeerUiProxyPath(value) {
   if (typeof value !== 'string' || !value.startsWith('/api/')) return null;
   const pathOnly = value.split(/[?#]/, 1)[0];
+  const suffix = value.slice(pathOnly.length);
+  if (suffix) {
+    if (/(?:^|[?#&])(?:control\.token|token|authorization)(?:=|&|#|$)/i.test(suffix)) return null;
+    try {
+      const queryText = suffix.startsWith('?') ? suffix.slice(1).split('#', 1)[0] : '';
+      for (const key of new URLSearchParams(queryText).keys()) {
+        if (/^(?:control\.token|token|authorization)$/i.test(key)) return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  const exact = {
+    '/api/provider/state': '/v1/provider/state',
+    '/api/provider/observe-only': '/v1/provider/observe-only',
+    '/api/handoff/v2/prepare': '/v1/handoff/v2/prepare',
+    '/api/handoff/v2/receive': '/v1/handoff/v2/receive',
+  }[pathOnly];
+  if (exact) return `${exact}${suffix}`;
   const match = /^\/api\/(ops|mesh|sessions|harness)\/([A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*)$/.exec(pathOnly);
   if (!match) return null;
-  return `/v1/${match[1]}/${match[2]}${value.slice(pathOnly.length)}`;
+  return `/v1/${match[1]}/${match[2]}${suffix}`;
 }
 
 function parseBaseTarget(options = {}, env = process.env) {
@@ -109,6 +130,23 @@ function parseBaseTarget(options = {}, env = process.env) {
 
 function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : '';
+}
+
+function redactSecretValues(value, secret) {
+  if (!secret || value === null || value === undefined) return value;
+  if (typeof value === 'string') return value.split(secret).join('[redacted]');
+  if (Array.isArray(value)) return value.map((item) => redactSecretValues(item, secret));
+  if (typeof value !== 'object') return value;
+  const output = {};
+  for (const [key, item] of Object.entries(value)) {
+    Object.defineProperty(output, key, {
+      value: redactSecretValues(item, secret),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return output;
 }
 
 function buildMissingTokenResult() {
@@ -151,9 +189,18 @@ export function createNodeClient(options = {}) {
     ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
   };
 
-  function getAuthHeaders() {
+  function currentControlToken() {
     const resolved = resolveControlToken(tokenOptions);
-    if (typeof resolved !== 'string' || resolved.trim() === '') {
+    return typeof resolved === 'string' && resolved.trim() !== '' ? resolved.trim() : null;
+  }
+
+  function redactResponse(value) {
+    return redactSecretValues(value, currentControlToken());
+  }
+
+  function getAuthHeaders() {
+    const resolved = currentControlToken();
+    if (!resolved) {
       return null;
     }
     const headers = controlAuthHeaders({ ...tokenOptions, token: resolved });
@@ -164,7 +211,7 @@ export function createNodeClient(options = {}) {
     return headers;
   }
 
-  function requestJson(method, path, bodyObj = undefined, reqTimeoutMs = undefined) {
+  function requestJson(method, path, bodyObj = undefined, reqTimeoutMs = undefined, requestOptions = {}) {
     const authHeaders = getAuthHeaders();
     if (!authHeaders) {
       return Promise.resolve(buildMissingTokenResult());
@@ -206,55 +253,125 @@ export function createNodeClient(options = {}) {
         },
         (res) => {
           let raw = '';
+          let receivedBytes = 0;
           res.setEncoding('utf8');
           res.on('data', (chunk) => {
+            receivedBytes += Buffer.byteLength(chunk, 'utf8');
+            if (receivedBytes > MAX_NODE_RESPONSE_BYTES) {
+              req.destroy();
+              done({
+                ok: false,
+                status: 502,
+                data: null,
+                error: 'response_too_large',
+                body: { ok: false, error: 'response_too_large' },
+              });
+              return;
+            }
             raw += chunk;
           });
           res.on('error', (err) => {
             done({
               ok: false,
               status: 502,
-              body: { ok: false, error: 'node_io_error', message: err.message },
+              body: redactResponse({ ok: false, error: 'node_io_error', message: err.message }),
             });
           });
           res.on('end', () => {
             const status = res.statusCode || 502;
+            const success = status >= 200 && status < 300;
+            if (success && !raw.trim()) {
+              done({
+                ok: false,
+                status: 502,
+                data: null,
+                error: 'empty_response',
+                body: { ok: false, error: 'empty_response' },
+              });
+              return;
+            }
             let parsed;
             try {
               parsed = raw.trim() ? JSON.parse(raw) : {};
+              if (success && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
+                throw new TypeError('JSON response must be an object');
+              }
             } catch {
               done({
                 ok: false,
-                status: status >= 400 ? status : 502,
-                body: { ok: false, error: 'invalid_node_json' },
+                status: success ? 502 : status,
+                data: null,
+                error: 'invalid_json',
+                body: { ok: false, error: 'invalid_json' },
               });
               return;
             }
+            if (success && Object.keys(parsed).length === 0) {
+              done({
+                ok: false,
+                status: 502,
+                data: null,
+                error: 'empty_response',
+                body: { ok: false, error: 'empty_response' },
+              });
+              return;
+            }
+            if (success && parsed.ok !== true && parsed.ok !== false && requestOptions?.allowBareEnvelope !== true) {
+              done({
+                ok: false,
+                status: 502,
+                data: null,
+                error: 'invalid_json',
+                body: { ok: false, error: 'invalid_json' },
+              });
+              return;
+            }
+            if (success && requestOptions?.allowBareEnvelope === true && parsed.ok !== true && parsed.ok !== false) {
+              parsed = { ok: true, ...parsed };
+            }
             if (status === 401 || status === 403) {
+              const safeBody = parsed && typeof parsed === 'object'
+                ? redactResponse({ ok: false, ...parsed })
+                : { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' };
               done({
                 ok: false,
                 status,
-                body: parsed && typeof parsed === 'object'
-                  ? { ok: false, ...parsed }
-                  : { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' },
+                body: safeBody,
               });
               return;
             }
-            const ok = status >= 200 && status < 300 && parsed?.ok !== false;
+            const ok = success && parsed?.ok === true;
+            const safeParsed = redactResponse(parsed);
             const data = ok
-              ? (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, 'data') ? parsed.data : parsed)
+              ? (safeParsed && typeof safeParsed === 'object' && Object.hasOwn(safeParsed, 'data') ? safeParsed.data : safeParsed)
               : null;
-            const error = ok ? null : (parsed?.error ?? null);
+            const error = ok ? null : (safeParsed?.error ?? null);
             done({
               ok,
               status,
-              body: parsed,
+              body: safeParsed,
               data,
               error,
             });
           });
         },
       );
+
+      const signal = requestOptions?.signal;
+      const onAbort = () => {
+        try { req.destroy(); } catch { /* already destroyed */ }
+        done({ ok: false, status: 499, aborted: true, body: { ok: false, error: 'aborted' } });
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+        req.on('close', () => {
+          try { signal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
+        });
+      }
 
       req.setTimeout(effectiveTimeoutMs, () => {
         req.destroy();
@@ -269,7 +386,7 @@ export function createNodeClient(options = {}) {
         done({
           ok: false,
           status: 502,
-          body: { ok: false, error: 'node_unreachable', message: err.message },
+          body: redactResponse({ ok: false, error: 'node_unreachable', message: err.message }),
         });
       });
 
@@ -288,6 +405,42 @@ export function createNodeClient(options = {}) {
       if (!safeRoute) return Promise.resolve({ ok: false, status: 404, body: { ok: false, error: 'not_found' } });
       const body = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
       return requestJson(method, safeRoute, method.toUpperCase() === 'POST' ? body : undefined);
+    },
+    /** Read provider bridge state through the daemon-only route. */
+    getProviderState() {
+      return requestJson('GET', '/v1/provider/state');
+    },
+    /** Set observe-only explicitly; non-boolean values fail before network I/O. */
+    setProviderObserveOnly(enabled) {
+      if (typeof enabled !== 'boolean') {
+        return Promise.resolve({ ok: false, status: 400, body: { ok: false, error: 'invalid_enabled' } });
+      }
+      return requestJson('POST', '/v1/provider/observe-only', { enabled });
+    },
+    /** Sign a handoff capsule using the daemon's local identity. */
+    prepareHandoffV2(capsule) {
+      if (!capsule || typeof capsule !== 'object' || Array.isArray(capsule)) {
+        return Promise.resolve({ ok: false, status: 400, body: { ok: false, error: 'invalid_capsule' } });
+      }
+      return requestJson('POST', '/v1/handoff/v2/prepare', capsule);
+    },
+    /** Verify/receive a capsule; policy and capability flags remain fail-closed when omitted. */
+    receiveHandoffV2(request) {
+      if (!request || typeof request !== 'object' || Array.isArray(request)
+        || !request.capsule || typeof request.capsule !== 'object' || Array.isArray(request.capsule)) {
+        return Promise.resolve({ ok: false, status: 400, body: { ok: false, error: 'invalid_capsule' } });
+      }
+      const body = { capsule: request.capsule };
+      for (const key of ['sender_public_identity', 'sender_public_key_hex']) {
+        if (request[key] !== undefined) body[key] = request[key];
+      }
+      for (const key of ['policy_allowed', 'capability_supported']) {
+        if (request[key] !== undefined) {
+          if (typeof request[key] !== 'boolean') return Promise.resolve({ ok: false, status: 400, body: { ok: false, error: `invalid_${key}` } });
+          body[key] = request[key];
+        }
+      }
+      return requestJson('POST', '/v1/handoff/v2/receive', body);
     },
     /**
      * Fetch the consolidated control-deck state from `GET /v1/deck`.
@@ -559,8 +712,139 @@ export function createNodeClient(options = {}) {
     },
 
     /** Fetch persisted node probe status from `GET /v1/probe/status`. */
-    probeStatus() {
-      return requestJson('GET', '/v1/probe/status');
+    probeStatus(projectId) {
+      const pid = nonEmptyString(projectId);
+      const query = pid ? `?project_id=${encodeURIComponent(pid)}` : '';
+      return requestJson('GET', `/v1/probe/status${query}`);
+    },
+
+    /**
+     * Fetch connectivity diagnostics report from `GET /v1/connection/report`.
+     *
+     * @param {{ project_id?: string }} [params]
+     */
+    connectionReport(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const pid = nonEmptyString(params?.project_id);
+      const query = pid ? `?project_id=${encodeURIComponent(pid)}` : '';
+      return requestJson('GET', `/v1/connection/report${query}`);
+    },
+
+    /**
+     * Trigger a peer reconnect via `POST /v1/peers/:fp/reconnect`.
+     *
+     * @param {{
+     *   fp?: string,
+     *   peer_fp?: string,
+     *   project_id?: string,
+     *   timeout_ms?: number
+     * }} [params]
+     */
+    reconnectPeer(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const rawFp = nonEmptyString(params?.fp ?? params?.peer_fp).toLowerCase();
+      if (!/^[0-9a-f]{8}$/.test(rawFp)) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: 'peer fingerprint must be 8 hex characters' },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      const body = {};
+      if (Object.hasOwn(params ?? {}, 'project_id') && params.project_id !== undefined) {
+        if (typeof params.project_id !== 'string' || !params.project_id.trim() || /[\p{Cc}]/u.test(params.project_id)) {
+          return Promise.resolve({
+            ok: false,
+            status: 400,
+            body: { ok: false, error: 'invalid_request', message: 'project_id must be a non-empty string' },
+            data: null,
+            error: 'invalid_request',
+          });
+        }
+        body.project_id = params.project_id.trim();
+      }
+      let effectiveTimeoutMs = 5000;
+      if (Object.hasOwn(params ?? {}, 'timeout_ms') && params.timeout_ms !== undefined) {
+        if (typeof params.timeout_ms !== 'number' || !Number.isInteger(params.timeout_ms)
+          || params.timeout_ms < 1 || params.timeout_ms > 60_000) {
+          return Promise.resolve({
+            ok: false,
+            status: 400,
+            body: { ok: false, error: 'invalid_request', message: 'timeout_ms must be an integer between 1 and 60000' },
+            data: null,
+            error: 'invalid_request',
+          });
+        }
+        body.timeout_ms = params.timeout_ms;
+        effectiveTimeoutMs = params.timeout_ms;
+      }
+      return requestJson(
+        'POST',
+        `/v1/peers/${encodeURIComponent(rawFp)}/reconnect`,
+        body,
+        Math.max(15_000, effectiveTimeoutMs + 5_000),
+      );
+    },
+
+    /**
+     * Update a peer's route via `POST /v1/peers/:fp/route`.
+     *
+     * `endpoint`/`relay_url`: absent = unchanged, null = clear, non-empty string = set.
+     * Empty string or non-string/non-null values are rejected (no ambiguous clear).
+     *
+     * @param {{
+     *   fp?: string,
+     *   peer_fp?: string,
+     *   endpoint?: string | null,
+     *   relay_url?: string | null
+     * }} [params]
+     */
+    updatePeerRoute(params = {}) {
+      if (!hasValidTokenPresent()) return Promise.resolve(buildMissingTokenResult());
+      const rawFp = nonEmptyString(params?.fp ?? params?.peer_fp).toLowerCase();
+      if (!/^[0-9a-f]{8}$/.test(rawFp)) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: 'peer fingerprint must be 8 hex characters' },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      const body = {};
+      for (const field of ['endpoint', 'relay_url']) {
+        if (!Object.hasOwn(params ?? {}, field) || params[field] === undefined) continue;
+        const val = params[field];
+        if (val === null) {
+          body[field] = null;
+        } else if (typeof val === 'string' && val.trim() !== '') {
+          body[field] = val.trim();
+        } else {
+          return Promise.resolve({
+            ok: false,
+            status: 400,
+            body: {
+              ok: false,
+              error: 'invalid_request',
+              message: `${field} must be a non-empty string or explicit null to clear`,
+            },
+            data: null,
+            error: 'invalid_request',
+          });
+        }
+      }
+      if (Object.keys(body).length === 0) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'invalid_request', message: 'at least one of endpoint or relay_url is required' },
+          data: null,
+          error: 'invalid_request',
+        });
+      }
+      return requestJson('POST', `/v1/peers/${encodeURIComponent(rawFp)}/route`, body);
     },
 
     /** Send a diagnostic probe through `POST /v1/probe`. */
@@ -769,6 +1053,48 @@ export function createNodeClient(options = {}) {
     /** Request a single-use browser launch URL, never a permanent credential. */
     createUiLaunchTicket() {
       return requestJson('POST', '/v1/ui/ticket', {});
+    },
+
+    /** Request a single-use, short-TTL `ui-events` WebSocket ticket from Node only. */
+    createUiEventsTicket() {
+      return requestJson('POST', '/v1/ui/events-ticket', {});
+    },
+
+    /**
+     * Long-poll the local UI invalidation stream (`GET /v1/events/next?audience=ui`).
+     *
+     * Never exposes the control credential. Accepts both `{ok:true,...}` and raw
+     * event payloads from the daemon.
+     */
+    fetchEventsNext(params = {}, requestOptions = {}) {
+      const query = new URLSearchParams();
+      query.set('audience', 'ui');
+      const since = Number(params?.since);
+      query.set('since', Number.isFinite(since) && since >= 0 ? String(Math.floor(since)) : '0');
+      const rawTimeout = Number(params?.timeout);
+      const timeoutSec = Number.isFinite(rawTimeout) && rawTimeout >= 1
+        ? Math.min(Math.floor(rawTimeout), MAX_EVENT_LONG_POLL_TIMEOUT_S)
+        : MAX_EVENT_LONG_POLL_TIMEOUT_S;
+      query.set('timeout', String(timeoutSec));
+      const pid = nonEmptyString(params?.project_id);
+      if (pid) query.set('project_id', pid);
+      const reqTimeoutMs = (timeoutSec + 10) * 1000;
+      return requestJson('GET', `/v1/events/next?${query.toString()}`, undefined, reqTimeoutMs, { ...requestOptions, allowBareEnvelope: true });
+    },
+
+    /** Drain retained UI invalidations after `since` (`GET /v1/events/pending?audience=ui`). */
+    fetchEventsPending(params = {}, requestOptions = {}) {
+      const query = new URLSearchParams();
+      query.set('audience', 'ui');
+      const since = Number(params?.since);
+      query.set('since', Number.isFinite(since) && since >= 0 ? String(Math.floor(since)) : '0');
+      const limit = Number(params?.limit);
+      if (Number.isFinite(limit) && limit >= 1) {
+        query.set('limit', String(Math.min(Math.floor(limit), 128)));
+      }
+      const pid = nonEmptyString(params?.project_id);
+      if (pid) query.set('project_id', pid);
+      return requestJson('GET', `/v1/events/pending?${query.toString()}`, undefined, undefined, { ...requestOptions, allowBareEnvelope: true });
     },
 
     /** Fetch cached version & changelog info from `GET /v1/version`. */

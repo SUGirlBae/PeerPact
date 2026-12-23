@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -16,6 +17,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -67,6 +69,34 @@ function collectFilesRecursive(rootDir) {
   return out;
 }
 
+function snapshotTree(root) {
+  const hashFile = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
+  const visit = (target) => {
+    let info;
+    try {
+      info = lstatSync(target);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return { exists: false };
+      throw err;
+    }
+    if (info.isSymbolicLink()) {
+      return { exists: true, type: 'symlink', mode: info.mode & 0o7777, target: readlinkSync(target) };
+    }
+    if (info.isFile()) {
+      return { exists: true, type: 'file', mode: info.mode & 0o7777, size: info.size, sha256: hashFile(target) };
+    }
+    if (!info.isDirectory()) return { exists: true, type: 'other', mode: info.mode & 0o7777 };
+    const entries = {};
+    const children = readdirSync(target, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const child of children) {
+      entries[child.name] = visit(path.join(target, child.name));
+    }
+    return { exists: true, type: 'directory', mode: info.mode & 0o7777, entries };
+  };
+  return visit(root);
+}
+
 function getPreToolUseArgsFromHooks() {
   const hooksPath = path.join(PLUGIN_ROOT, 'hooks.json');
   const hooks = JSON.parse(readFileSync(hooksPath, 'utf8'));
@@ -83,7 +113,10 @@ function getPreToolUseArgsFromHooks() {
       ? true
       : (() => {
           const re = new RegExp(`^(?:${matcher})$`);
-          return ['write_to_file', 'replace_file_content', 'multi_replace_file_content'].every((t) => re.test(t));
+          return [
+            'write_file', 'edit_file', 'apply_edits', 'mcp_agy-fast_fast_apply_edits',
+            'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+          ].every((t) => re.test(t));
         })();
     if (matchesFileTools) {
       const candidate = group.hooks.find(
@@ -688,11 +721,14 @@ test('tier2_area4_hooks_json_and_mcp_config_json_valid_and_script_paths_exist', 
       ? true
       : (() => {
           const re = new RegExp(`^(?:${matcher})$`);
-          return ['write_to_file', 'replace_file_content', 'multi_replace_file_content'].every((t) => re.test(t));
+          return [
+            'write_file', 'edit_file', 'apply_edits', 'mcp_agy-fast_fast_apply_edits',
+            'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+          ].every((t) => re.test(t));
         })();
     if (matchesEdit) coversEditTools = true;
   }
-  assert.equal(coversEditTools, true, 'PreToolUse grouped matchers must cover write_to_file, replace_file_content, multi_replace_file_content');
+  assert.equal(coversEditTools, true, 'PreToolUse grouped matchers must cover current Antigravity and legacy file-edit tools');
 
   const server = mcpCfg.mcpServers?.peerpact;
   assert.ok(server && Array.isArray(server.args));
@@ -1042,19 +1078,15 @@ test('tier2_area6_installer_idempotent_reapply_symlink_and_copy_no_nested_plugin
 test('tier2_area6_sandbox_installer_leaves_repo_and_real_gemini_untouched', async () => {
   const installerPath = path.join(PLUGIN_ROOT, 'scripts', 'install-antigravity.mjs');
   assert.ok(existsSync(installerPath), `Missing installer script: ${installerPath}`);
-  const realGeminiPlugin = '/home/antigravity/.gemini/config/plugins/peerpact';
-  const beforeGemini = existsSync(realGeminiPlugin)
-    ? {
-        exists: true,
-        isSym: lstatSync(realGeminiPlugin).isSymbolicLink(),
-        target: lstatSync(realGeminiPlugin).isSymbolicLink() ? readlinkSync(realGeminiPlugin) : null,
-      }
-    : { exists: false };
-
-  const { stdout: gitBefore } = await execFileAsync('git', ['status', '--porcelain', '--', 'plugin/'], {
-    cwd: REPO_ROOT,
-    shell: false,
-  });
+  const watchedPaths = {
+    repoPlugin: PLUGIN_ROOT,
+    repoData: path.join(REPO_ROOT, 'data'),
+    realGeminiPlugin: path.join(os.homedir(), '.gemini', 'config', 'plugins', 'peerpact'),
+  };
+  const snapshotWatchedPaths = () => Object.fromEntries(
+    Object.entries(watchedPaths).map(([name, root]) => [name, snapshotTree(root)]),
+  );
+  const before = snapshotWatchedPaths();
 
   const tmpRoot = createTempDir('peerpact-e2e-inst-hygiene-');
   const env = buildIsolatedEnv(tmpRoot);
@@ -1074,20 +1106,11 @@ test('tier2_area6_sandbox_installer_leaves_repo_and_real_gemini_untouched', asyn
     assertInstallerLoaded(installerPath, checkRes);
     assert.equal(checkRes.code, 0, `Installer --check failed: ${checkRes.stderr}`);
 
-    const { stdout: gitAfter } = await execFileAsync('git', ['status', '--porcelain', '--', 'plugin/'], {
-      cwd: REPO_ROOT,
-      shell: false,
-    });
-    assert.equal(gitAfter, gitBefore, 'Installer in temp sandbox must not modify repo plugin/ tree');
-
-    const afterGemini = existsSync(realGeminiPlugin)
-      ? {
-          exists: true,
-          isSym: lstatSync(realGeminiPlugin).isSymbolicLink(),
-          target: lstatSync(realGeminiPlugin).isSymbolicLink() ? readlinkSync(realGeminiPlugin) : null,
-        }
-      : { exists: false };
-    assert.deepEqual(afterGemini, beforeGemini, 'Installer with --target sandbox must leave real ~/.gemini untouched');
+    assert.deepEqual(
+      snapshotWatchedPaths(),
+      before,
+      'Sandbox installer must not modify repo plugin/, repo data/, or the real home plugin tree',
+    );
   } finally {
     removeTempDir(tmpRoot);
   }

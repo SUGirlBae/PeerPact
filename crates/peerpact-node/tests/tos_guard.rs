@@ -89,11 +89,10 @@ fn workspace_root() -> PathBuf {
         .unwrap_or(manifest)
 }
 
-/// Whether `path` is this test file, which must contain the patterns.
-fn is_the_guard_itself(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| name == "tos_guard.rs")
+/// Whether `path` is the one root-relative guard file, which must contain the patterns.
+fn is_the_guard_itself(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root)
+        .map(|relative| relative == Path::new("crates/peerpact-node/tests/tos_guard.rs"))
         .unwrap_or(false)
 }
 
@@ -144,17 +143,14 @@ fn line_matches(line: &str, needle: &str, is_regex: bool) -> bool {
         // A tiny hand-rolled matcher for the two regex shapes the spec uses, so
         // the guard has no dependency that could itself drift.
         match needle {
-            "AIza[0-9A-Za-z_-]{35}" => match line.find("AIza") {
-                Some(index) => {
-                    let tail = &line[index + 4..];
-                    let count = tail
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                        .count();
-                    count >= 35
-                }
-                None => false,
-            },
+            "AIza[0-9A-Za-z_-]{35}" => line.match_indices("AIza").any(|(index, _)| {
+                let tail = &line[index + 4..];
+                let count = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .count();
+                count >= 35
+            }),
             r"ya29\." => line.contains("ya29."),
             _ => false,
         }
@@ -179,22 +175,22 @@ pub fn scan_dir(root: &Path) -> Result<Vec<Violation>, String> {
         .filter_entry(|entry| !is_skipped_dir(entry, root));
 
     for entry in walk {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        let entry = entry.map_err(|err| {
+            let path = err.path().unwrap_or(root);
+            format!("failed to walk {}: {err}", path.display())
+        })?;
         let path = entry.path();
 
         if path.is_dir() {
             continue;
         }
 
-        if !is_scanned_file(path) || is_the_guard_itself(path) {
+        if !is_scanned_file(path) || is_the_guard_itself(path, root) {
             continue;
         }
 
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed to read {} as UTF-8: {err}", path.display()))?;
         scanned += 1;
 
         for (index, line) in text.lines().enumerate() {
@@ -252,6 +248,21 @@ fn detects_known_violation() {
 }
 
 #[test]
+fn detects_a_later_api_key_after_an_invalid_prefix_on_the_same_line() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let api_key = format!("AIza{}", "A".repeat(35));
+    std::fs::write(
+        dir.path().join("multi.rs"),
+        format!("let keys = (\"AIza!\", \"{api_key}\", \"{api_key}\");\n"),
+    )
+    .expect("write");
+
+    let report = scan_dir(dir.path()).expect_err("a later valid key must not be hidden");
+    assert!(report.contains("multi.rs"), "report was: {report}");
+    assert!(report.contains("AIza"), "report was: {report}");
+}
+
+#[test]
 fn detects_every_pattern_shape() {
     let cases: [(&str, &str); 9] = [
         ("host.rs", "let u = \"https://oauth2.google.com/token\";"),
@@ -265,9 +276,18 @@ fn detects_every_pattern_shape() {
         ),
         (
             "key.rs",
-            "let k = \"AIzaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\";",
+            concat!(
+                "let k = \"",
+                "AI",
+                "za",
+                "00000000000000000000000000000000000",
+                "\";"
+            ),
         ),
-        ("token.rs", "let t = \"ya29.something\";"),
+        (
+            "token.rs",
+            concat!("let t = \"", "ya", "29.", "fake_fixture_0000", "\";"),
+        ),
         ("beta.rs", "let p = \"/v1beta/models\";"),
         ("v1.rs", "let p = \"/v1/models\";"),
         ("env.rs", "let k = std::env::var(\"GEMINI_API_KEY\");"),
@@ -314,6 +334,39 @@ fn docs_and_the_guard_itself_are_exempt() {
 }
 
 #[test]
+fn only_the_exact_root_relative_guard_is_exempt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let guard = dir.path().join("crates/peerpact-node/tests/tos_guard.rs");
+    std::fs::create_dir_all(guard.parent().expect("guard parent")).expect("guard dir");
+    std::fs::write(&guard, "generativelanguage.googleapis.com\n").expect("write guard");
+    std::fs::write(dir.path().join("clean.rs"), "fn main() {}\n").expect("write clean");
+    assert!(scan_dir(dir.path()).is_ok());
+
+    let nested = dir.path().join("nested/tos_guard.rs");
+    std::fs::create_dir_all(nested.parent().expect("nested parent")).expect("nested dir");
+    std::fs::write(&nested, "generativelanguage.googleapis.com\n").expect("write nested");
+    let report = scan_dir(dir.path()).expect_err("a nested basename twin must be scanned");
+    assert!(
+        report.replace('\\', "/").contains("nested/tos_guard.rs"),
+        "report was: {report}"
+    );
+}
+
+#[test]
+fn walk_and_utf8_errors_are_path_qualified_failures() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("missing");
+    let walk_report = scan_dir(&missing).expect_err("a failed walk must not look clean");
+    assert!(walk_report.contains("failed to walk"), "{walk_report}");
+    assert!(walk_report.contains("missing"), "{walk_report}");
+
+    std::fs::write(dir.path().join("bad.rs"), [0xff, 0xfe, 0xfd]).expect("write invalid UTF-8");
+    let read_report = scan_dir(dir.path()).expect_err("invalid UTF-8 must not be skipped");
+    assert!(read_report.contains("bad.rs"), "{read_report}");
+    assert!(read_report.contains("as UTF-8"), "{read_report}");
+}
+
+#[test]
 fn unscanned_binary_extensions_are_ignored() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
@@ -332,7 +385,10 @@ fn scans_expanded_extensions_special_files_and_nested_docs() {
         ("entrypoint.sh", "export GEMINI_API_KEY=secret\n"),
         ("README.md", "call https://oauth2.google.com/token\n"),
         ("Dockerfile", "ENV GOOGLE_APPLICATION_CREDENTIALS=/tmp/k\n"),
-        (".env.local", "TOKEN=ya29.secret\n"),
+        (
+            ".env.local",
+            concat!("TOKEN=", "ya", "29.", "fake_fixture_0000\n"),
+        ),
         (".gitignore", "/v1beta/models\n"),
         (
             "sub/docs/leak.md",
@@ -386,7 +442,7 @@ fn an_empty_tree_is_not_a_pass() {
 }
 
 #[test]
-fn the_scanner_actually_reads_the_repository() {
+fn the_scanner_actually_reads_the_repository() -> Result<(), String> {
     let root = workspace_root();
     // A directory scan of the real tree must see more than a handful of files; if
     // it does not, the guard is pointed at the wrong place.
@@ -396,7 +452,10 @@ fn the_scanner_actually_reads_the_repository() {
         .into_iter()
         .filter_entry(|entry| !is_skipped_dir(entry, &root));
     for entry in walk {
-        let Ok(entry) = entry else { continue };
+        let entry = entry.map_err(|err| {
+            let path = err.path().unwrap_or(&root);
+            format!("failed to walk {}: {err}", path.display())
+        })?;
         if entry.file_type().is_file() && is_scanned_file(entry.path()) {
             count += 1;
         }
@@ -406,4 +465,5 @@ fn the_scanner_actually_reads_the_repository() {
         "only {count} scannable files found under {}",
         root.display()
     );
+    Ok(())
 }

@@ -13,11 +13,12 @@
 //! is a thin wrapper over the same [`Node`] the MCP surface drives, so a shell and
 //! an agent cannot disagree about what a command does.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use peerpact_node::identity;
@@ -27,6 +28,8 @@ use peerpact_node::tools::{Node, Ports};
 use peerpact_node::workflow;
 use peerpact_store::Store;
 use serde_json::{json, Value};
+
+mod cli_message;
 
 /// The PeerPact node: one process, three surfaces.
 #[derive(Debug, Parser)]
@@ -68,8 +71,8 @@ enum Command {
     Serve,
     /// Run a newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
     McpStdio {
-        /// Optional HTTP MCP endpoint URL (e.g. `http://127.0.0.1:8787/mcp`) to forward to.
-        #[arg(long)]
+        /// Use the running loopback daemon (default: --mcp-port), optionally at a loopback URL.
+        #[arg(long, num_args = 0..=1, default_missing_value = "local", value_name = "URL")]
         connect: Option<String>,
     },
     /// Write an identity to the data directory and report its fingerprint.
@@ -109,6 +112,115 @@ enum Command {
         /// What to do.
         #[command(subcommand)]
         action: AuthCommand,
+    },
+    /// Send to one agent, wait for an event or read the durable board on the running daemon.
+    Message(cli_message::Message),
+    /// Peer tunnel management via the running loopback daemon.
+    Tunnel {
+        /// What to do.
+        #[command(subcommand)]
+        action: TunnelCommand,
+    },
+    /// Peer connectivity diagnostics and route control against the running daemon.
+    Connect {
+        /// What to do.
+        #[command(subcommand)]
+        action: ConnectCommand,
+    },
+    /// Print the peer list from the running daemon (project-scoped).
+    Peers {
+        /// Filter by project id.
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Probe peer reachability through the running daemon.
+    Probe {
+        /// Target peer fingerprint (8 hex); omit for every pinned peer.
+        #[arg(long, value_parser = parse_peer)]
+        to: Option<String>,
+        /// Filter by project id.
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Acknowledgement timeout in ms (1..=60000, default 5000).
+        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+        timeout_ms: u64,
+    },
+}
+
+/// What to do.
+#[derive(Debug, Subcommand)]
+enum TunnelCommand {
+    /// Print tunnel status (cached unless --refresh forces a fresh probe).
+    Status {
+        /// Force a fresh local/public probe instead of the 10s cache.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Enable Cloudflare Tunnel (`quick` default, `named` via daemon/env token).
+    Enable {
+        /// Tunnel mode (`quick` or `named`, default `quick`).
+        #[arg(long, default_value = "quick", value_parser = ["quick", "named"])]
+        mode: String,
+        /// Static HTTPS URL override (named mode requires a URL and a saved or daemon token).
+        #[arg(long)]
+        static_url: Option<String>,
+        /// Enable background watchdog auto-restart.
+        #[arg(long)]
+        auto_restart: bool,
+    },
+    /// Stop publishing and disable automatic restore until enabled again.
+    Disable,
+    /// Inspect Tailscale CLI/daemon login and funnel state.
+    TailscaleCheck,
+    /// Enable Tailscale funnel or serve targeting loopback ingress.
+    TailscaleEnable {
+        /// Publish mode (`funnel` or `serve`, default `funnel`).
+        #[arg(long, default_value = "funnel", value_parser = ["funnel", "serve"])]
+        mode: String,
+        /// Enable background watchdog auto-restart.
+        #[arg(long)]
+        auto_restart: bool,
+    },
+}
+
+/// Peer connectivity diagnostics and route control.
+#[derive(Debug, Subcommand)]
+enum ConnectCommand {
+    /// Diagnose connection state: report, routes, peers, outbox.
+    Doctor {
+        /// Limit to this project id (omit to inspect all projects).
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Reconnect to a peer and probe reachability.
+    Reconnect {
+        /// Target peer fingerprint (8 hex).
+        #[arg(long, value_parser = parse_peer)]
+        peer: String,
+        /// Limit to this project id.
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Acknowledgement timeout in ms (default 5000).
+        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+        timeout_ms: u64,
+    },
+    /// Set/clear a peer endpoint or relay_url route (at least one change).
+    SetRoute {
+        /// Target peer fingerprint (8 hex).
+        #[arg(long, value_parser = parse_peer)]
+        peer: String,
+        /// Endpoint host:port to set; use --clear-endpoint to clear.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Clear the configured endpoint (mutually exclusive with --endpoint).
+        #[arg(long, conflicts_with = "endpoint")]
+        clear_endpoint: bool,
+        /// Relay URL to set (https://, trycloudflare.com slugs allowed).
+        #[arg(long)]
+        relay_url: Option<String>,
+        /// Clear the configured relay URL (mutually exclusive with --relay-url).
+        #[arg(long, conflicts_with = "relay_url")]
+        clear_relay_url: bool,
     },
 }
 
@@ -312,8 +424,12 @@ enum AuthCommand {
     },
     /// Verify and import a manual peer auth card.
     Import {
-        /// Input card file path.
-        #[arg(long = "in")]
+        /// Input card file path, or - to read a signed card from stdin.
+        #[arg(
+            long = "in",
+            conflicts_with = "content",
+            required_unless_present = "content"
+        )]
         in_path: Option<PathBuf>,
         /// Inline card content.
         #[arg(long)]
@@ -328,6 +444,73 @@ enum AuthCommand {
         #[arg(long)]
         accept_pair: bool,
     },
+}
+
+fn stdin_text(max_bytes: u64) -> Result<String, Box<dyn std::error::Error>> {
+    let mut text = String::new();
+    std::io::stdin()
+        .lock()
+        .take(max_bytes + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > max_bytes {
+        return Err("stdin exceeds the size limit".into());
+    }
+    Ok(text)
+}
+
+impl AuthCommand {
+    // Resolve file arguments in the caller's directory. A daemon started by the
+    // plugin may have a different working directory from this terminal.
+    fn tool_args(&self) -> Result<(&'static str, Value), Box<dyn std::error::Error>> {
+        let path = |p: &PathBuf| -> std::io::Result<PathBuf> {
+            if p.as_os_str().is_empty() || p.is_absolute() {
+                Ok(p.clone())
+            } else {
+                Ok(std::env::current_dir()?.join(p))
+            }
+        };
+        Ok(match self {
+            Self::Export {
+                format,
+                out,
+                project_id,
+                display_name,
+                github_username,
+                endpoint,
+                relay_url,
+                include_pair_code,
+                ttl_secs,
+            } => (
+                "peerpact_auth_export",
+                json!({
+                    "format": format, "path": out.as_ref().map(path).transpose()?,
+                    "project_id": project_id, "display_name": display_name,
+                    "github_username": github_username, "endpoint": endpoint,
+                    "relay_url": relay_url, "include_pair_code": include_pair_code,
+                    "ttl_secs": ttl_secs,
+                }),
+            ),
+            Self::Import {
+                in_path,
+                content,
+                format,
+                role,
+                accept_pair,
+            } => {
+                let mut args = json!({
+                    "format": format, "role": role, "accept_pair": accept_pair,
+                });
+                match in_path {
+                    Some(p) if p == Path::new("-") => {
+                        args["content"] = json!(stdin_text(128 * 1024)?)
+                    }
+                    Some(p) => args["path"] = json!(path(p)?),
+                    None => args["content"] = json!(content),
+                }
+                ("peerpact_auth_import", args)
+            }
+        })
+    }
 }
 
 /// The pairing subcommands.
@@ -350,6 +533,9 @@ enum PairCommand {
         /// The project this pairing is for.
         #[arg(long, default_value = "default")]
         project_id: String,
+        /// Serialized pairing response JSON for round 2.
+        #[arg(long)]
+        response: Option<String>,
     },
 }
 
@@ -413,9 +599,99 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     let ports = ports(&cli);
     let data_dir = resolve_data_dir(cli.data_dir.as_deref());
     let json_output = cli.json;
+    let command = cli.command.unwrap_or(Command::Serve);
+    // Live commands must not open a second store or create an identity. Once
+    // configured, only a connection refusal may select the local implementation.
+    let fallback = match &command {
+        Command::McpStdio { connect: Some(url) } => {
+            // A forwarding agent must share the daemon's live sessions, event
+            // queue and identity. It never needs to open a second replica.
+            let url = mcp_connect_url(url, ports.mcp)?;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(250))
+                .build()?;
+            run_mcp_stdio(StdioTarget::Daemon {
+                client,
+                url,
+                token: resolve_control_token(&data_dir),
+            })
+            .await?;
+            return Ok(true);
+        }
+        Command::Status => Some(("peerpact_status", json!({}))),
+        Command::Auth { action } => Some(action.tool_args()?),
+        Command::Message(message) => {
+            let (tool, args, timeout) = message.request()?;
+            let result = daemon_http(
+                ports.mcp,
+                resolve_control_token(&data_dir).as_deref(),
+                &format!("/v1/tools/{tool}"),
+                Some(&args),
+                None,
+                timeout,
+            )
+            .await?
+            .ok_or("message requires a running peerpact-node serve")?;
+            return print_control_result(&result, json_output);
+        }
+        Command::Peers { project_id } => {
+            Some(("peerpact_peer_list", project_args(project_id.as_deref())?))
+        }
+        Command::Probe {
+            to,
+            project_id,
+            timeout_ms,
+        } => {
+            let mut args = project_args(project_id.as_deref())?;
+            if let Some(fp) = to {
+                args["to"] = json!(fp);
+            }
+            args["timeout_ms"] = json!(timeout_ms);
+            Some(("peerpact_probe", args))
+        }
+        Command::Pair {
+            action: PairCommand::Create { project_id, role },
+        } => Some((
+            "peerpact_pair_create",
+            json!({"project_id":project_id,"role":role}),
+        )),
+        Command::Pair {
+            action:
+                PairCommand::Join {
+                    code,
+                    project_id,
+                    response,
+                },
+        } => {
+            let mut args = json!({"code":code,"project_id":project_id});
+            if let Some(response) = response {
+                args["response"] = json!(response);
+            }
+            Some(("peerpact_pair_join", args))
+        }
+        Command::Connect { action } => {
+            return run_connect(&data_dir, &ports, action, json_output).await
+        }
+        Command::Tunnel { action } => {
+            return run_tunnel(&data_dir, &ports, action, json_output).await
+        }
+        _ => None,
+    };
+    if let Some((tool, args)) = &fallback {
+        let explicit_port =
+            cli.mcp_port.is_some() || std::env::var_os("PEERPACT_PORT_MCP").is_some();
+        if let Some(result) =
+            daemon_or_offline(&data_dir, &ports, explicit_port, tool, args).await?
+        {
+            return print_control_result(&result, json_output);
+        }
+    }
     std::fs::create_dir_all(&data_dir)?;
 
-    let store = Store::open(&data_dir.join("replica.db")).await?;
+    let store = Store::open_with_additive_migrations(&data_dir.join("replica.db")).await?;
     // The identity is loaded from disk, not regenerated: a node that minted a fresh
     // fingerprint on every boot would invalidate every peer's pin and every signature
     // it ever published.
@@ -461,7 +737,7 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     let requested_tunnel_ingress_port =
         resolve_requested_tunnel_ingress_port(cli.tunnel_ingress_port)?;
 
-    match cli.command.unwrap_or(Command::Serve) {
+    match command {
         Command::Serve => {
             serve(
                 node,
@@ -473,17 +749,25 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             .await?;
             Ok(true)
         }
-        Command::McpStdio { connect } => {
-            run_mcp_stdio(node, connect.as_deref(), &data_dir).await?;
+        Command::McpStdio { .. } => {
+            let state = local_mcp_state(node).await;
+            run_mcp_stdio(StdioTarget::Local(state)).await?;
             Ok(true)
         }
         Command::Init { name } => {
             run_init(&node, name.as_deref(), json_output).await?;
             Ok(true)
         }
-        Command::Status => run_status(&node, json_output).await,
-        Command::Pair { action } => {
-            run_pair_command(&node, &ports, &data_dir, action, json_output).await
+        Command::Status => run_offline_status(&node, json_output).await,
+        Command::Auth { .. }
+        | Command::Pair { .. }
+        | Command::Peers { .. }
+        | Command::Probe { .. } => {
+            let (tool, args) = fallback.ok_or("missing offline tool")?;
+            run_tool(&node, tool, &args, json_output).await
+        }
+        Command::Tunnel { .. } | Command::Connect { .. } | Command::Message(_) => {
+            Err("running daemon required".into())
         }
         Command::Goal { action } => match action {
             GoalCommand::Create {
@@ -665,58 +949,6 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 .await
             }
         },
-        Command::Auth { action } => match action {
-            AuthCommand::Export {
-                format,
-                out,
-                project_id,
-                display_name,
-                github_username,
-                endpoint,
-                relay_url,
-                include_pair_code,
-                ttl_secs,
-            } => {
-                run_tool(
-                    &node,
-                    "peerpact_auth_export",
-                    &json!({
-                        "format": format,
-                        "path": out.map(|p| p.display().to_string()),
-                        "project_id": project_id,
-                        "display_name": display_name,
-                        "github_username": github_username,
-                        "endpoint": endpoint,
-                        "relay_url": relay_url,
-                        "include_pair_code": include_pair_code,
-                        "ttl_secs": ttl_secs,
-                    }),
-                    json_output,
-                )
-                .await
-            }
-            AuthCommand::Import {
-                in_path,
-                content,
-                format,
-                role,
-                accept_pair,
-            } => {
-                run_tool(
-                    &node,
-                    "peerpact_auth_import",
-                    &json!({
-                        "path": in_path.map(|p| p.display().to_string()),
-                        "content": content,
-                        "format": format,
-                        "role": role,
-                        "accept_pair": accept_pair,
-                    }),
-                    json_output,
-                )
-                .await
-            }
-        },
     }
 }
 
@@ -782,7 +1014,8 @@ async fn serve(
     }
     let control_token = resolve_or_create_control_token(data_dir)?;
     let shared = Arc::new(node);
-    let state = ApiState::with_control_token(Arc::clone(&shared), Some(control_token));
+    let state = ApiState::with_required_control_token(Arc::clone(&shared), control_token)
+        .map_err(std::io::Error::other)?;
     let control_addr = loopback(ports.mcp, "PEERPACT_PORT_MCP")?;
     let metrics_addr = loopback(ports.metrics, "PEERPACT_PORT_METRICS")?;
 
@@ -796,6 +1029,7 @@ async fn serve(
         require_peer_auth: true,
         bearer_token: peerpact_node::peer::server::tunnel_ingress_token(),
     });
+    let ingress_mailboxes = ingress_relay.clone();
     let mut tunnel_ingress = tokio::spawn(async move {
         axum::serve(
             ingress_listener,
@@ -806,13 +1040,33 @@ async fn serve(
 
     // The peer listener and the relay client are best-effort by design: a taken port
     // is the documented `OfflineOutbox` transition, not a reason to refuse to start.
-    let peer = peerpact_node::peer::server::spawn(Arc::clone(&shared)).await;
+    let peer = peerpact_node::peer::server::spawn_with_ingress(
+        Arc::clone(&shared),
+        Some(ingress_mailboxes),
+    )
+    .await;
     shared.set_listening(peer.listener_bound);
+
+    // Register the watcher before restoration so the first assigned URL is
+    // delivered even if the announcer task is scheduled after startup.
+    let tunnel = shared.tunnel_manager();
+    let mut url_rx = tunnel.subscribe_url_changes();
+    let announce_node = Arc::clone(&shared);
+    let tunnel_announcer = tokio::spawn(async move {
+        while url_rx.changed().await.is_ok() {
+            let next_url = url_rx.borrow_and_update().clone();
+            if let Some(url) = next_url {
+                if !announce_node.kill_switch.is_engaged() {
+                    announce_node.announce_tunnel_url(&url).await;
+                }
+            }
+        }
+    });
 
     tracing::info!(
         device_fp = %device_fp,
-        control = %control_addr,
-        metrics = %metrics_addr,
+        control_port = ports.mcp,
+        metrics_port = ports.metrics,
         peer_port = ports.peer,
         tunnel_ingress_port = resolved_ingress_port,
         transport = %shared
@@ -848,13 +1102,36 @@ async fn serve(
 
     let watchdog_node = Arc::clone(&shared);
     let tunnel_watchdog = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(
+        let mut killed = watchdog_node.kill_switch.subscribe();
+        let mut interval = tokio::time::interval(Duration::from_millis(
             peerpact_node::tunnel::TUNNEL_WATCHDOG_INTERVAL_MS,
         ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
-            interval.tick().await;
-            watchdog_node.tunnel_manager().watchdog_tick().await;
+            if watchdog_node.kill_switch.is_engaged() {
+                tunnel.disable_runtime_only().await;
+            } else if let Some(Err(err)) = tunnel.restore_from_config().await {
+                tracing::warn!(code = err.code().as_str(), "tunnel auto-restore failed");
+            }
+            loop {
+                tokio::select! {
+                    changed = killed.changed() => {
+                        if changed.is_err() { return; }
+                        break;
+                    }
+                    _ = tunnel.wait_for_rotation() => {
+                        if !watchdog_node.kill_switch.is_engaged() {
+                            tunnel.status(true).await;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if !watchdog_node.kill_switch.is_engaged() {
+                            tunnel.watchdog_tick().await;
+                        }
+                    }
+                }
+            }
         }
     });
 
@@ -879,12 +1156,13 @@ async fn serve(
         }
     }
 
-    let _stopped = shared.tunnel_manager().disable().await;
-    tunnel_watchdog.abort();
-    tunnel_ingress.abort();
-    maintenance.abort();
     control.abort();
     metrics.abort();
+    tunnel_announcer.abort();
+    maintenance.abort();
+    shared.tunnel_manager().shutdown().await;
+    tunnel_watchdog.abort();
+    tunnel_ingress.abort();
     for handle in peer_tasks {
         handle.abort();
     }
@@ -922,51 +1200,42 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+enum StdioTarget {
+    Local(ApiState),
+    Daemon {
+        client: reqwest::Client,
+        url: reqwest::Url,
+        token: Option<String>,
+    },
+}
+
+async fn local_mcp_state(node: Node) -> ApiState {
+    if let Err(code) = node.restore_persisted_sessions().await {
+        tracing::warn!(code = code.as_str(), "mcp-stdio failed to restore sessions");
+    }
+    let direct_sink = node.direct_sink();
+    if let Err(code) = node.register_persisted_endpoints(&direct_sink).await {
+        tracing::warn!(
+            code = code.as_str(),
+            "mcp-stdio failed to restore endpoints"
+        );
+    }
+    if let Err(code) = node.restore_event_cursor().await {
+        tracing::warn!(code = code.as_str(), "mcp-stdio failed to restore cursor");
+    }
+    if node.sink().is_none() {
+        node.set_sink(direct_sink);
+    }
+    ApiState::new(Arc::new(node))
+}
+
 /// Serve newline-delimited JSON-RPC 2.0 MCP messages on stdin/stdout.
-async fn run_mcp_stdio(
-    node: Node,
-    connect: Option<&str>,
-    data_dir: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let connect_url = connect.map(normalise_mcp_connect_url);
-    let control_token = if connect_url.is_some() {
-        resolve_control_token(data_dir)
-    } else {
-        None
-    };
-    let client = if connect_url.is_some() {
-        Some(reqwest::Client::new())
-    } else {
-        None
-    };
-
-    let state = if connect_url.is_none() {
-        if let Err(code) = node.restore_persisted_sessions().await {
-            tracing::warn!(code = code.as_str(), "mcp-stdio failed to restore sessions");
-        }
-        let direct_sink = node.direct_sink();
-        if let Err(code) = node.register_persisted_endpoints(&direct_sink).await {
-            tracing::warn!(
-                code = code.as_str(),
-                "mcp-stdio failed to restore endpoints"
-            );
-        }
-        if let Err(code) = node.restore_event_cursor().await {
-            tracing::warn!(code = code.as_str(), "mcp-stdio failed to restore cursor");
-        }
-        if node.sink().is_none() {
-            node.set_sink(direct_sink);
-        }
-        Some(ApiState::new(Arc::new(node)))
-    } else {
-        None
-    };
-
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<String>>();
+async fn run_mcp_stdio(target: StdioTarget) -> Result<(), Box<dyn std::error::Error>> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<String>>(32);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
-            if tx.send(line).is_err() {
+            if tx.blocking_send(line).is_err() {
                 break;
             }
         }
@@ -1007,32 +1276,29 @@ async fn run_mcp_stdio(
             .unwrap_or_default();
         let is_notification = request.get("id").is_none() || method.starts_with("notifications/");
 
-        let response = if let (Some(url), Some(http)) = (connect_url.as_deref(), client.as_ref()) {
-            let mut req = http
-                .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json");
-            if let Some(token) = control_token.as_deref() {
-                req = req.bearer_auth(token);
-            }
-            match req.json(&request).send().await {
-                Ok(resp) => match resp.json::<Value>().await {
-                    Ok(val) => val,
-                    Err(err) => json!({
+        let response = match &target {
+            StdioTarget::Local(state) => dispatch(state, &request).await,
+            StdioTarget::Daemon { client, url, token } => {
+                let mut req = client.post(url.clone()).json(&request);
+                if let Some(token) = token {
+                    req = req.bearer_auth(token);
+                }
+                let rpc_error = |message: &str| {
+                    json!({
                         "jsonrpc": "2.0",
                         "id": request.get("id").cloned().unwrap_or(Value::Null),
-                        "error": {"code": -32603, "message": format!("upstream decode error: {err}")},
-                    }),
-                },
-                Err(err) => json!({
-                    "jsonrpc": "2.0",
-                    "id": request.get("id").cloned().unwrap_or(Value::Null),
-                    "error": {"code": -32603, "message": format!("upstream connect error: {err}")},
-                }),
+                        "error": {"code": -32603, "message": message},
+                    })
+                };
+                match req.send().await {
+                    Ok(_) if request.get("id").is_none() => continue,
+                    Ok(resp) if resp.status().is_success() => read_control_json(resp)
+                        .await
+                        .unwrap_or_else(|_| rpc_error("invalid daemon reply")),
+                    Ok(resp) => rpc_error(&format!("daemon returned HTTP {}", resp.status())),
+                    Err(_) => rpc_error("could not reach the loopback daemon"),
+                }
             }
-        } else if let Some(ref api_state) = state {
-            dispatch(api_state, &request).await
-        } else {
-            unreachable!()
         };
 
         if is_notification && request.get("id").is_none() {
@@ -1053,13 +1319,26 @@ fn write_stdout_json(value: &Value) -> std::io::Result<()> {
     stdout.flush()
 }
 
-fn normalise_mcp_connect_url(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.ends_with("/mcp") {
-        trimmed.to_owned()
+fn mcp_connect_url(raw: &str, port: u16) -> Result<reqwest::Url, &'static str> {
+    const INVALID: &str = "expected a loopback MCP URL without credentials, query or fragment";
+    let mut url = if raw == "local" {
+        reqwest::Url::parse(&format!("http://127.0.0.1:{port}/mcp"))
     } else {
-        format!("{trimmed}/mcp")
+        reqwest::Url::parse(raw.trim())
     }
+    .map_err(|_| INVALID)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path().trim_end_matches('/'), "" | "/mcp")
+    {
+        return Err(INVALID);
+    }
+    url.set_path("/mcp");
+    Ok(url)
 }
 
 /// Write (or re-write) the identity file and report what it holds.
@@ -1096,60 +1375,277 @@ async fn collect_status(node: &Node) -> Value {
     status
 }
 
-/// Print `peerpact_status` as JSON and report whether it succeeded.
-async fn run_status(node: &Node, pretty: bool) -> Result<bool, Box<dyn std::error::Error>> {
+async fn run_offline_status(node: &Node, pretty: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let status = collect_status(node).await;
-    emit_json(&status, pretty)?;
-    Ok(mcp::is_ok(&status))
-}
-
-/// Forward `pair create` / `pair join` to a running `serve` control surface,
-/// falling back to the local offline `Store` only when the loopback socket
-/// refuses connection. HTTP auth/protocol errors are never swallowed.
-async fn run_pair_command(
-    node: &Node,
-    ports: &Ports,
-    data_dir: &Path,
-    action: PairCommand,
-    json_output: bool,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let (tool, args) = match action {
-        PairCommand::Create { project_id, role } => (
-            "peerpact_pair_create",
-            json!({"project_id": project_id, "role": role}),
-        ),
-        PairCommand::Join { code, project_id } => (
-            "peerpact_pair_join",
-            json!({"code": code, "project_id": project_id}),
-        ),
-    };
-    let url = format!("http://127.0.0.1:{}/v1/tools/{tool}", ports.mcp);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-    let mut req = client
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
-    if let Some(token) = resolve_control_token(data_dir) {
-        req = req.bearer_auth(token);
-    }
-    match req.json(&args).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                return Err(format!("control server returned HTTP {status}: {body}").into());
-            }
-            let val: Value = serde_json::from_str(&body)?;
-            emit_json(&val, json_output)?;
-            Ok(mcp::is_ok(&val))
-        }
-        Err(err) if err.is_connect() => run_tool(node, tool, &args, json_output).await,
-        Err(err) => Err(err.into()),
-    }
+    print_control_result(&status, pretty)
 }
 
 const CONTROL_TOKEN_FILE: &str = "control.token";
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const TUNNEL_ENABLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn parse_peer(raw: &str) -> Result<String, &'static str> {
+    peerpact_crypto::Fingerprint::parse(raw)
+        .map(|fp| fp.to_hex())
+        .map_err(|_| "expected an eight-hex-digit peer fingerprint")
+}
+
+fn probe_deadline(timeout_ms: u64) -> Duration {
+    Duration::from_millis((timeout_ms.clamp(1, 60_000) + 5_000).max(15_000))
+}
+
+fn project_args(project_id: Option<&str>) -> Result<Value, &'static str> {
+    let mut args = json!({});
+    if let Some(id) = project_id {
+        if id.is_empty()
+            || id.trim() != id
+            || id.chars().count() > 128
+            || id.contains(char::is_control)
+        {
+            return Err("invalid project_id");
+        }
+        args["project_id"] = json!(id);
+    }
+    Ok(args)
+}
+
+fn print_control_result(result: &Value, pretty: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    emit_json(result, pretty)?;
+    Ok(mcp::is_ok(result))
+}
+
+/// None means no connection was made. HTTP refusals, timeouts and malformed
+/// replies are errors, never invitations to dispatch a second local operation.
+async fn daemon_http(
+    port: u16,
+    token: Option<&str>,
+    path: &str,
+    payload: Option<&Value>,
+    project_id: Option<&str>,
+    timeout: Duration,
+) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        // Windows may take just over two seconds to report a refused loopback
+        // connection. Let that refusal arrive before the connect deadline; a
+        // genuine timeout must still never trigger a second, offline operation.
+        .connect_timeout(timeout.min(Duration::from_secs(5)))
+        .timeout(timeout)
+        .build()
+        .map_err(|_| "control client setup failed")?;
+    let mut request = match payload {
+        Some(body) => client.post(&url).json(body),
+        None => client.get(&url),
+    };
+    if let Some(project) = project_id {
+        request = request.query(&[("project_id", project)]);
+    }
+    if let Some(secret) = token {
+        request = request.bearer_auth(secret);
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => return Err("control request timed out".into()),
+        Err(error) if error.is_connect() => return Ok(None),
+        Err(_) => return Err("control request failed".into()),
+    };
+    if !response.status().is_success() {
+        return Err(format!("control server returned HTTP {}", response.status()).into());
+    }
+    let value = read_control_json(response).await?;
+    if !value["ok"].is_boolean() {
+        return Err("missing control result".into());
+    }
+    Ok(Some(value))
+}
+
+async fn read_control_json(mut response: reqwest::Response) -> Result<Value, &'static str> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "control response failed")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > 8 * 1024 * 1024 {
+            return Err("oversized control response");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "invalid control response")
+}
+
+// Serve writes a control token before binding. With neither a configured port
+// nor credentials in this data directory the default port could belong to an
+// unrelated node. An unreadable token is *not* evidence of an offline node.
+fn has_control_target(data_dir: &Path, explicit_port: bool, token: Option<&str>) -> bool {
+    explicit_port
+        || token.is_some()
+        || !matches!(control_token_path(data_dir).try_exists(), Ok(false))
+}
+
+async fn daemon_or_offline(
+    data_dir: &Path,
+    ports: &Ports,
+    explicit_port: bool,
+    tool: &str,
+    args: &Value,
+) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    let token = resolve_control_token(data_dir);
+    if !has_control_target(data_dir, explicit_port, token.as_deref()) {
+        return Ok(None);
+    }
+    let timeout = args["timeout_ms"]
+        .as_u64()
+        .map_or(CONTROL_TIMEOUT, probe_deadline);
+    daemon_http(
+        ports.mcp,
+        token.as_deref(),
+        &format!("/v1/tools/{tool}"),
+        Some(args),
+        None,
+        timeout,
+    )
+    .await
+}
+
+fn route_patch(
+    endpoint: Option<&str>,
+    clear_endpoint: bool,
+    relay_url: Option<&str>,
+    clear_relay_url: bool,
+) -> Result<Value, &'static str> {
+    let mut patch = serde_json::Map::new();
+    for (key, value, clear) in [
+        ("endpoint", endpoint, clear_endpoint),
+        ("relay_url", relay_url, clear_relay_url),
+    ] {
+        match (value, clear) {
+            (None, false) => continue,
+            (Some(_), true) => return Err("cannot set and clear the same route"),
+            (Some(text), false) if text.trim().is_empty() => {
+                return Err("empty route; use the clear flag")
+            }
+            _ => {
+                patch.insert(key.to_owned(), json!(value));
+            }
+        }
+    }
+    if patch.is_empty() {
+        return Err("specify at least one route to set or clear");
+    }
+    Ok(Value::Object(patch))
+}
+
+async fn run_connect(
+    data_dir: &Path,
+    ports: &Ports,
+    action: &ConnectCommand,
+    pretty: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let (path, body, project, timeout) = match action {
+        ConnectCommand::Doctor { project_id } => (
+            "/v1/connection/report".to_owned(),
+            None,
+            project_id.as_deref(),
+            CONTROL_TIMEOUT,
+        ),
+        ConnectCommand::Reconnect {
+            peer,
+            project_id,
+            timeout_ms,
+        } => {
+            let mut payload = project_args(project_id.as_deref())?;
+            payload["timeout_ms"] = json!(timeout_ms);
+            (
+                format!("/v1/peers/{peer}/reconnect"),
+                Some(payload),
+                None,
+                probe_deadline(*timeout_ms),
+            )
+        }
+        ConnectCommand::SetRoute {
+            peer,
+            endpoint,
+            clear_endpoint,
+            relay_url,
+            clear_relay_url,
+        } => {
+            let patch = route_patch(
+                endpoint.as_deref(),
+                *clear_endpoint,
+                relay_url.as_deref(),
+                *clear_relay_url,
+            )?;
+            (
+                format!("/v1/peers/{peer}/route"),
+                Some(patch),
+                None,
+                CONTROL_TIMEOUT,
+            )
+        }
+    };
+    let result = daemon_http(
+        ports.mcp,
+        resolve_control_token(data_dir).as_deref(),
+        &path,
+        body.as_ref(),
+        project,
+        timeout,
+    )
+    .await?
+    .ok_or("running daemon required")?;
+    print_control_result(&result, pretty)
+}
+
+async fn run_tunnel(
+    data_dir: &Path,
+    ports: &Ports,
+    action: &TunnelCommand,
+    pretty: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let (path, body, timeout) = match action {
+        TunnelCommand::Status { refresh } => (
+            if *refresh {
+                "/v1/tunnel/status?refresh=true"
+            } else {
+                "/v1/tunnel/status"
+            },
+            None,
+            CONTROL_TIMEOUT,
+        ),
+        TunnelCommand::Enable {
+            mode,
+            static_url,
+            auto_restart,
+        } => {
+            let mut payload = json!({"mode":mode,"auto_restart":auto_restart});
+            if let Some(url) = static_url {
+                payload["static_url"] = json!(url);
+            }
+            ("/v1/tunnel/enable", Some(payload), TUNNEL_ENABLE_TIMEOUT)
+        }
+        TunnelCommand::Disable => ("/v1/tunnel/disable", Some(json!({})), CONTROL_TIMEOUT),
+        TunnelCommand::TailscaleCheck => ("/v1/tunnel/tailscale-check", None, CONTROL_TIMEOUT),
+        TunnelCommand::TailscaleEnable { mode, auto_restart } => (
+            "/v1/tunnel/tailscale-enable",
+            Some(json!({"tailscale_mode":mode,"auto_restart":auto_restart})),
+            TUNNEL_ENABLE_TIMEOUT,
+        ),
+    };
+    let result = daemon_http(
+        ports.mcp,
+        resolve_control_token(data_dir).as_deref(),
+        path,
+        body.as_ref(),
+        None,
+        timeout,
+    )
+    .await?
+    .ok_or("running daemon required")?;
+    print_control_result(&result, pretty)
+}
 
 fn control_token_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CONTROL_TOKEN_FILE)
@@ -1409,6 +1905,128 @@ mod tests {
     }
 
     #[test]
+    fn route_flags_distinguish_omitted_values_and_explicit_clears() {
+        assert_eq!(
+            route_patch(Some("peer:8788"), false, None, false).unwrap(),
+            json!({"endpoint":"peer:8788"})
+        );
+        assert_eq!(
+            route_patch(None, false, None, true).unwrap(),
+            json!({"relay_url":null})
+        );
+        assert_eq!(
+            route_patch(None, true, None, true).unwrap(),
+            json!({"endpoint":null,"relay_url":null})
+        );
+        assert!(route_patch(None, false, None, false).is_err());
+        assert!(route_patch(Some(""), false, None, false).is_err());
+        assert!(route_patch(Some("peer:8788"), true, None, false).is_err());
+        assert!(route_patch(None, false, Some("https://relay.example"), true).is_err());
+    }
+
+    #[test]
+    fn connection_commands_validate_fingerprints_and_timeout_bounds() {
+        for args in [
+            "connect doctor",
+            "connect doctor --project-id alpha",
+            "peers",
+            "probe",
+            "probe --to deadBEEF --timeout-ms 1",
+            "connect reconnect --peer deAdbeef --timeout-ms 60000",
+            "connect set-route --peer deadbeef --clear-endpoint --clear-relay-url",
+            "tunnel status --refresh",
+            "tunnel enable --auto-restart",
+            "tunnel disable",
+            "tunnel tailscale-check",
+            "tunnel tailscale-enable --mode serve",
+        ] {
+            let argv = std::iter::once("peerpact-node").chain(args.split_whitespace());
+            assert!(Cli::try_parse_from(argv).is_ok(), "{args}");
+        }
+        for args in [
+            "connect reconnect --peer deadbeef --timeout-ms 60001",
+            "probe --timeout-ms 0",
+            "connect set-route --peer abc --clear-endpoint",
+            "probe --to invalid!",
+            "connect set-route --peer deadbeef --endpoint peer:8788 --clear-endpoint",
+            "connect set-route --peer deadbeef --relay-url relay --clear-relay-url",
+        ] {
+            let argv = std::iter::once("peerpact-node").chain(args.split_whitespace());
+            assert!(Cli::try_parse_from(argv).is_err(), "{args}");
+        }
+        assert_eq!(probe_deadline(1), Duration::from_secs(15));
+        assert_eq!(probe_deadline(60_000), Duration::from_secs(65));
+    }
+
+    #[test]
+    fn implicit_control_target_is_scoped_to_the_selected_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_control_target(dir.path(), false, None));
+        assert!(has_control_target(dir.path(), true, None));
+        assert!(has_control_target(dir.path(), false, Some("test")));
+        // An existing but empty token file must not silently select offline mode.
+        std::fs::write(control_token_path(dir.path()), "").unwrap();
+        assert!(has_control_target(dir.path(), false, None));
+    }
+
+    #[tokio::test]
+    async fn live_control_uses_post_and_never_falls_back_on_http_errors() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/v1/tools/peerpact_status",
+                post(|| async { Json(mcp::ok(json!({"live": true}))) }),
+            )
+            .route(
+                "/v1/tools/peerpact_peer_list",
+                post(|| async { (StatusCode::UNAUTHORIZED, "private error text") }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let status = daemon_http(
+            port,
+            Some("test"),
+            "/v1/tools/peerpact_status",
+            Some(&json!({})),
+            None,
+            CONTROL_TIMEOUT,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status["data"]["live"], true);
+        let error = daemon_http(
+            port,
+            Some("test"),
+            "/v1/tools/peerpact_peer_list",
+            Some(&json!({})),
+            None,
+            CONTROL_TIMEOUT,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("401"));
+        assert!(!error.contains("private error text"));
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert!(daemon_http(
+            port,
+            Some("test"),
+            "/v1/tools/peerpact_status",
+            Some(&json!({})),
+            None,
+            CONTROL_TIMEOUT
+        )
+        .await
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
     fn pair_create_defaults_to_an_observer() {
         let cli = Cli::try_parse_from(["peerpact-node", "pair", "create"]).expect("pair create");
         match cli.command {
@@ -1430,7 +2048,10 @@ mod tests {
             .expect("pair join");
         match cli.command {
             Some(Command::Pair {
-                action: PairCommand::Join { code, project_id },
+                action:
+                    PairCommand::Join {
+                        code, project_id, ..
+                    },
             }) => {
                 assert_eq!(code, "K7M2QX");
                 assert_eq!(project_id, "default");
@@ -1673,7 +2294,7 @@ mod tests {
         assert_eq!(status["data"]["dropped_events"], 2);
         assert!(mcp::is_ok(&status));
 
-        let ok = run_status(&node, true).await.expect("run_status");
+        let ok = run_offline_status(&node, true).await.expect("run_status");
         assert!(ok);
 
         let failed = run_tool(&node, "peerpact_pair_join", &json!({"code": "BAD"}), true)

@@ -8,7 +8,7 @@ import { installAdapterConfig, uninstallAdapterConfig, renderHostConfig } from '
 import { applyInstallPlan, buildInstallPlan } from '../adapters/qoder/install.mjs';
 
 function sandbox(fn) {
-  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-installer-atomic-'));
+  const homeDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'peerpact-installer-atomic-'));
   try { return fn(homeDir); } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
 }
 function seed(filePath, text) {

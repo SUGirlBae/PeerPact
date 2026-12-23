@@ -73,7 +73,7 @@ Tasks progress through a strict directed graph across 9 valid states (`peer::syn
 |---|---|---|
 | `SessionStart` | `--arm` primes the session, loads cross-provider capsules and an optional workflow digest | Framed injection or `{}`; digest deadline 500 ms, `PEERPACT_SESSION_DIGEST=off` disables deck digest |
 | `PreInvocation` | `--drain`, stdin conversation/session identity scopes cursor and delivery lock | `{"injectSteps":[{"systemMessage":{"systemMessage":"<peer-content ...>"}}]}` if events exist |
-| `PreToolUse` | Matcher `write_to_file\|replace_file_content\|multi_replace_file_content` -> `--lease-guard` | Checks authenticated `/v1/deck` using cwd/workspace roots; advisory `ask` or configured `deny`; manual lease acquisition stays mandatory |
+| `PreToolUse` | Matcher `write_file\|edit_file\|apply_edits\|mcp_agy-fast_fast_apply_edits\|write_to_file\|replace_file_content\|multi_replace_file_content` -> `--lease-guard` | Checks every targeted path against authenticated `/v1/deck` using cwd/workspace roots; advisory `ask` or configured `deny`; manual lease acquisition stays mandatory |
 | `Stop` | `--stop`, unread addressed/priority events only, shared local delivery floor | Exactly `{}` or `{"decision":"continue","reason":"<peer-content ...>"}` when not already continuing |
 
 ### Zero-Idle Agent Pattern
@@ -91,9 +91,9 @@ Tasks progress through a strict directed graph across 9 valid states (`peer::syn
 |---|---|
 | **Tasks** *(live)* | Live task cards, state badges (`proposed`..`verified`), **Pause** (`blocked`) / **Resume** (`active`) buttons (`canPauseTask` refuses `proposed` with HTTP `409`), `depends_on` visibility |
 | **Workflow** *(live)* | Topological workflow DAG list (`orderNodesByDag`), goal progress, and **Run Workflow** launch form (`teamwork`/`swarm`/`boost`, `project_id`, `goal`, `owned_paths`, `channel`) |
-| **Peers & Leases** *(live; tag editor `[planned / M4]`)* | Paired Peer cards and active `file_leases` table (live); Local Machine card + structured tag pills + interactive tag editor (`POST /api/actions/member-tags` -> live M1 `POST /v1/members/tags`) `[planned / M4]` |
-| **Board** *(live)* | Channel posts, quick `board_post` form, and local `audit_tail` stream (enriched `author_name`/`tags`/`markers`/`thread_id` display `[planned / M4]`) |
-| **Graph** *(`[planned / M4]` over live M1 `GET /v1/graph`)* | Two switchable Swarm-style views fed by live M1 `GET /v1/graph` & `GET /v1/deck`: **(1) `comms` Network & Comms SVG** (local+peer nodes, member tags, `direct_tcp`/`relay_ws_http`/`offline_outbox` transport links, directional mention/task/boost/git edges, `@all` toggle, live activity pulse, and **Timeline Replay Scrubber**); **(2) `org` Organization & Workflow Hive** (clusters by team/tag/channel/goal with `depends_on` & lease edges, progress indicators, and click-to-inspect detail drawer) |
+| **Peers & Leases** *(live)* | Paired Peer cards and active `file_leases` table; Local Machine card with structured tag pills and interactive tag editor (`POST /api/actions/member-tags` -> live `POST /v1/members/tags`) |
+| **Board** *(live)* | Channel posts, quick `board_post` form, local `audit_tail` stream, and enriched `author_name`/`tags`/`markers`/`thread_id` display |
+| **Graph** *(live over `GET /v1/graph`)* | Two switchable Swarm-style views fed by live `GET /v1/graph` & `GET /v1/deck`: **(1) `comms` Network & Comms SVG** (local+peer nodes, member tags, `direct_tcp`/`relay_ws_http`/`offline_outbox` transport links, directional mention/task/boost/git edges, `@all` toggle, live activity pulse, and **Timeline Replay Scrubber**); **(2) `org` Organization & Workflow Hive** (clusters by team/tag/channel/goal with `depends_on` & lease edges, progress indicators, and click-to-inspect detail drawer) |
 
 ---
 

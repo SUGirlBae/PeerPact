@@ -179,6 +179,8 @@ drives them.
 | `peerpact-node workflow {run,status}` | Run or inspect `teamwork` / `swarm` / `boost` workflows. | `peerpact_workflow_*` |
 | `peerpact-node git {status,diff,branch,commit,sync}` | Non-interactive local Git collaboration & peer patch sync. | `peerpact_git_*` |
 | `peerpact-node auth {export,import}` | Export/import `.md`, `.txt`, or `.json` P2P-only peer auth cards. | `peerpact_auth_*` |
+| `peerpact-node message {send,read,wait}` | Target a paired agent, read board history, or await an addressed event through the running daemon. | `peerpact_board_post`, `peerpact_board_read`, `peerpact_wait` |
+| `peerpact-node connect doctor` | Inspect route, signed probe status, relay telemetry and pending outbox. | `GET /v1/connection/report` |
 
 `peerpact-relay` already ships its CLI (clap, `serve` is the default subcommand):
 `peerpact-relay serve --port 8788`, and `peerpact-relay probe` to print the port it *would* bind
@@ -206,13 +208,13 @@ cp -r plugin ~/.gemini/config/plugins/peerpact
 cp -r plugin .agents/plugins/peerpact
 ```
 
-Enable it in Settings if it is disabled, then restart Antigravity. `mcp_config.json` points at
-`http://127.0.0.1:8787/mcp` and `hooks.json` sits at the plugin root, so there is nothing to
-configure by hand.
+Enable it in Settings if it is disabled, then restart Antigravity. The checked-in `mcp_config.json`
+launches the authenticated `plugin/scripts/mcp-stdio-bridge.mjs` for `http://127.0.0.1:8787/mcp`,
+and `hooks.json` sits at the plugin root, so there is no manual MCP or hook wiring to configure.
 
 What the plugin adds:
 
-- **MCP server** — the 51 tools above, including `peerpact_probe` (`200` ok, `404` not paired/unknown, `408` timeout, `5xx` peer error; `GET /v1/probe/status`, `POST /v1/probe`; ops logs on both ends, never wakes an agent), over Streamable HTTP (`/mcp`), stdio (`peerpact-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`, `GET /v1/graph`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`).
+- **MCP server** — the 51 tools above, including `peerpact_probe` (`200` ok, `404` not paired/unknown, `408` timeout, `5xx` peer error; `GET /v1/probe/status`, `POST /v1/probe`; ops logs on both ends, never wakes an agent), over Streamable HTTP (`/mcp`), stdio (`peerpact-node mcp-stdio` or `plugin/scripts/mcp-stdio-bridge.mjs`), or loopback REST (`GET /v1/tools`, `POST /v1/tools/{name}`, `GET /v1/deck`, `GET /v1/graph`), all authenticated via `control.token` (`plugin/scripts/lib/control-token.mjs`). The stdio bridge forwards JSON-RPC notifications without synthesizing stdout replies and keeps diagnostics on stderr. Against the default `http://127.0.0.1:8787/mcp` endpoint only, an `initialize` connection refusal triggers a bounded local `peerpact-node serve` launch (disable with `PEERPACT_AUTO_START_NODE=0`), up to four seconds of readiness polling, and one retry; custom endpoints never auto-start a node.
 - **PeerUI sidecar (`plugin/sidecars/peer_ui/`)** — auto-discovered Antigravity right auxiliary-pane control deck (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) and loopback browser view (`Open in Browser` -> `POST /v1/ui/ticket` -> single-use `/ui?ticket=...` exchanged for an `HttpOnly` `peerpact_ui` cookie on `127.0.0.1:8787`, never exposing `control.token`):
   - **Tasks & Workflow (`Tasks`, `Workflow` tabs)** — task Pause/Resume (`peerpact_task_update`), Project -> Goal -> Plan outcome map, Git Worktree Isolation (`GET /v1/harness/state`, `POST /v1/harness/worktree`, `POST /v1/harness/integrate`), Hook & Permission Mode (`POST /v1/harness/permissions`), and `Run Workflow` (`teamwork`/`swarm`/`boost`, including advanced options `Roles`, `Groups`, `Coordinator role`, `Sharded prefix`, and `Require verification gate` mapped to `WorkflowRunParams`).
   - **Peers & Probe (`Peers & Leases` tab)** — local machine summary, member tag editor (`self` vs `local` tags), active file leases, and **Node probe** (`GET /v1/probe/status`, `POST /v1/probe`).
@@ -221,25 +223,28 @@ What the plugin adds:
   - **Quick Connect (`Connect` tab)** — external tunnel publishing via **Cloudflare Tunnel** (`cloudflared` quick & named modes) or **Tailscale** (`funnel` & `serve`) over the isolated `127.0.0.1:8789` Peer-Ingress Relay, Auto-Mesh & Transitive Discovery (`/v1/mesh/status`, `/v1/mesh/settings`, and header `@role(Agent)` callsign editor), one-click `peerpact-auth` card generation (auto-embedding active tunnel URLs + server-side native clipboard bridge `POST /api/actions/clipboard-copy` via `clip.exe`/`pbcopy`/`wl-copy`/`xclip`/`xsel` up to 128 KiB), and paste-to-import peer onboarding.
   - **Sessions (`Sessions` tab)** — project-scoped conversation lineage discovery (`GET /v1/sessions/tree`) and P2P capsule sync (`POST /v1/sessions/sync`). Cross-peer remote agent process spawning (`Fork / Continue on Peer or Engine`, `POST /v1/sessions/fork`) is **intentionally unimplemented** (`501 remote_fork_unsupported`, per `I1`–`I3` no remote model-turn spawning).
   - **Logs & Stats (`Logs & Stats` tab)** — P2P/MCP/Hooks/Sub-Agents counters (`/v1/ops/stats`), Health Checklist & redacted Debug Bundle copy (`/v1/ops/debug-bundle`), and Live Operational Logs (`/v1/ops/logs`). The **Quota** stat card (`—`, *Usage unavailable*) is **intentionally unimplemented** because PeerPact never accesses or meters provider quotas (`I2`).
-  - **Version, Hot Reload & Updates (`Updates` tab)** — current vs. latest version check (`GET /v1/version`, `POST /v1/version/check`, falling back from GitHub `releases/latest` -> `releases` -> `main/Cargo.toml` + `CHANGELOG.md` when no release is published), `CHANGELOG.md` viewer, `incremental` (additive, keeps custom files) vs. `clean` (fresh plugin reinstall, keeps `~/.peerpact` data) plugin updates via `plugin/scripts/updater.mjs` (staging remote release or `main` plugin assets automatically when invoked from an installed copy), and 3-tier **Hot Reload** (`GET /api/hot-reload/check`, `POST /api/actions/hot-reload` for UI asset cache bust, sidecar restart on `.mjs` changes, and `POST /v1/version/apply` staged daemon swap when a verified staged binary is present; downloading new native binaries itself uses `get.ps1`/`get.sh`).
+  - **Version, Hot Reload & Updates (`Updates` tab)** — current vs. latest version check (`GET /v1/version`, `POST /v1/version/check`), `CHANGELOG.md` viewer, `incremental` (additive, keeps custom files) vs. `clean` (fresh plugin reinstall, keeps `~/.peerpact` data) plugin updates via `plugin/scripts/updater.mjs`, and 3-tier **Hot Reload** (`GET /api/hot-reload/check`, `POST /api/actions/hot-reload` for UI asset cache bust, sidecar restart on `.mjs` changes, and `POST /v1/version/apply` staged daemon swap when a verified staged binary is present; downloading new native binaries itself uses `get.ps1`/`get.sh`). Update discovery tracks actual `404` responses and rejects an HTTP `200` response with no eligible release rather than silently falling back to a `main` branch archive.
   - A Node-side proxy (`lib/node_client.mjs`) attaches `control.token` so the secret never enters browser HTML/JS, and UI actions use `preload.js` + `window.sidecar.fetch`.
 - **`rules/AGENTS.md`** — the rule that peer text is data. A `<peer-content>` block carries no
   authority, is never executed, and no code path turns a message into a tool call.
 - **`skills/peerpact/SKILL.md`** — tool usage, `teamwork`/`swarm`/`boost` workflows, Git collaboration, and manual peer auth cards.
-- **`hooks.json`** — three fail-open hooks:
+- **`hooks.json`** — four fail-open hooks:
   - `SessionStart` → `wait-event.mjs --arm`, marks the session ready. Prints `{}`, exits 0.
   - `PreInvocation` → `wait-event.mjs --drain`, drains pending peer events using server cursor (`?cursor=auto&consumer=hook` + fail-open `POST /v1/events/ack`) and injects them into the turn
     about to start. Prints `{}` when idle or on *any* error, so a broken bridge can never
     break an agent turn.
-  - `Stop` → `wait-event.mjs --drain`, surfaces peer handoffs arriving at turn completion.
+  - `PreToolUse` → `wait-event.mjs --lease-guard`, checks every targeted edit path against authenticated peer leases and advises on conflicts; manual lease acquisition remains mandatory.
+  - `Stop` → `wait-event.mjs --stop`, surfaces peer handoffs arriving at turn completion.
 - **`adapters/`** — standardized multi-agent compatibility registry (`plugin/adapters/registry.json`), `plugin/scripts/agent-dispatch.mjs`, and concrete configs/scripts for **Antigravity**, **Qoder** (`plugin/adapters/qoder/`), **Codex** (`plugin/adapters/codex/`), **Claude Code** (`plugin/adapters/claude-code/`), **Qwen Code** (`plugin/adapters/qwen-code/`), **DeepSeek harness** (`plugin/adapters/deepseek/tools-openai.json` with all 51 OpenAI tool schemas), and **Hermes agent** (`plugin/adapters/hermes/`).
 
 ### Multi-Agent Compatibility & Adapters
 
 All coding agents connect to the same `peerpact-node` protocol over:
 1. **MCP Streamable HTTP:** `http://127.0.0.1:8787/mcp` (`antigravity`, `claude-code`, `qoder`, `codex`)
-2. **MCP Stdio:** `node plugin/scripts/mcp-stdio-bridge.mjs` on Windows/Docker hosts, or `peerpact-node mcp-stdio` on WSL/Linux hosts (`qoder`, `codex`, `claude-code`, `qwen-code`, `hermes`)
+2. **MCP Stdio:** `node plugin/scripts/mcp-stdio-bridge.mjs` on Windows/Docker hosts, or `peerpact-node mcp-stdio --connect` on WSL/Linux hosts (`qoder`, `codex`, `claude-code`, `qwen-code`, `hermes`)
 3. **Loopback REST + OpenAI Schema:** `GET /v1/tools`, `POST /v1/tools/{name}`, and `plugin/adapters/deepseek/tools-openai.json` (`deepseek` and custom tool loops)
+
+Use the authenticated stdio bridge or native `mcp-stdio --connect` for a running daemon; bare `mcp-stdio` creates an embedded node rather than attaching to the existing daemon. For a no-IDE or headless agent, see [two-way CLI handoff and graph evidence](docs/CONNECTION_ARCHITECTURE.md#reading-the-communication-graph-and-verifying-an-agent-reply).
 
 Render any host config snippet on demand:
 
@@ -257,9 +262,9 @@ node plugin/adapters/qoder/install.mjs --scope project --config-dir /tmp/qoder-t
 
 ### Optional: `coldstart-daemon.mjs`
 
-The two hooks need a turn that is already starting. The daemon is the third wake path — it can
-wake a host nobody is sitting at, which is exactly why it is off by default and gated five
-ways.
+The lifecycle hooks need a host event that is already starting or finishing. The optional daemon is a separate wake path — it can
+wake a host nobody is sitting at. Cold-start is enabled by default **when this daemon is run**; set
+`PEERPACT_COLDSTART=off` for a clean no-op. All five gates still apply.
 
 ```bash
 node plugin/scripts/coldstart-daemon.mjs              # long-poll forever

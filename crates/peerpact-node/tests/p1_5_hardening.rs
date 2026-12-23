@@ -449,7 +449,7 @@ async fn p1_5_loopback_control_token_enforces_auth_with_zero_db_mutation() {
             "empty Bearer mutated state on {method} {uri}"
         );
 
-        // 3. Wrong token -> 403.
+        // 3. Wrong token -> 401.
         let mut builder_wrong = Request::builder()
             .method(*method)
             .uri(*uri)
@@ -465,7 +465,7 @@ async fn p1_5_loopback_control_token_enforces_auth_with_zero_db_mutation() {
             .unwrap();
         assert_eq!(
             resp_wrong.status(),
-            StatusCode::FORBIDDEN,
+            StatusCode::UNAUTHORIZED,
             "wrong token on {method} {uri}"
         );
         assert_eq!(
@@ -1076,7 +1076,7 @@ async fn p1_5_record_peer_display_name_non_clobber_and_verifier_fp_sticky() {
                 title: String::new(),
                 state: next_state.into(),
                 contract_json: if next_state == "submitted" {
-                    r#"{"evidence":"ok"}"#.into()
+                    r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into()
                 } else {
                     String::new()
                 },
@@ -1100,7 +1100,7 @@ async fn p1_5_record_peer_display_name_non_clobber_and_verifier_fp_sticky() {
             task_id: "t-sticky".into(),
             title: String::new(),
             state: "verified".into(),
-            contract_json: String::new(),
+            contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
         },
     )
     .await

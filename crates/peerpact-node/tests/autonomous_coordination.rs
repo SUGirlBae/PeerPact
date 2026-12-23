@@ -226,7 +226,7 @@ async fn teamwork_autonomous_division_handoff_and_completion_across_two_nodes() 
                 "peerpact_task_submit",
                 &json!({
                     "task_id": task_id,
-                    "evidence": format!("blake3:deadbeef{idx} cargo test ok"),
+                    "evidence": format!("sha256:{} cargo test ok passed", "d".repeat(64)),
                 }),
             )
             .await;
@@ -778,7 +778,7 @@ async fn worker_task_accept_renews_lease_and_submit_propagates_evidence_without_
     assert!(renewed_lease.expires_at > initial_lease.expires_at);
 
     // Worker submits with evidence -> host receives it via relay and populates SubtaskPlan.evidence!
-    let evidence_text = "blake3:cafe9999 cargo test worker_unit ok";
+    let evidence_text = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test worker_unit passed";
     let submit_res = worker
         .call(
             "peerpact_task_submit",

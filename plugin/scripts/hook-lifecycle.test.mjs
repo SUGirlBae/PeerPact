@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { formatEventForFrame, normalizeHookInput, parseArgs, render, renderForHost, request, run } from './wait-event.mjs';
+import { leaseTargetPath, leaseTargetPaths } from './lib/lease-guard.mjs';
 
-async function fixture(t, { events = [], deck = {}, messages = [], ackFails = false, deckDelayMs = 0, boardFails = false, onBoard = null, deckTrickle = false, pendingDelayMs = 0 } = {}) {
+async function fixture(t, { events = [], deck = {}, messages = [], ackFails = false, deckDelayMs = 0, boardFails = false, onBoard = null, deckTrickle = false, pendingDelayMs = 0, pendingStatus = 0, pendingReset = false } = {}) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'peerpact-hook-lifecycle-'));
   const cursors = new Map();
   const requests = [];
@@ -15,16 +16,27 @@ async function fixture(t, { events = [], deck = {}, messages = [], ackFails = fa
     for await (const chunk of req) raw += chunk;
     const url = new URL(req.url, 'http://127.0.0.1');
     const body = raw ? JSON.parse(raw) : {};
-    requests.push({ path: url.pathname, query: url.searchParams, body, authorization: req.headers.authorization });
+    const record = { path: url.pathname, query: url.searchParams, body, authorization: req.headers.authorization };
+    requests.push(record);
     if (req.headers.authorization !== 'Bearer fixture-control') {
       res.writeHead(401).end('{}');
       return;
     }
     let result = {};
     if (url.pathname === '/v1/events/pending') {
+      if (pendingReset) { req.socket.destroy(); return; }
+      if (pendingStatus > 0) { res.writeHead(pendingStatus).end('{}'); return; }
       const floor = url.searchParams.has('since') ? Number(url.searchParams.get('since')) : (cursors.get(url.searchParams.get('consumer')) ?? 0);
       result = { events: events.filter((e) => e.seq > floor && (url.searchParams.get('mentions_only') !== 'true' || e.addressed === true)).slice(0, Number(url.searchParams.get('limit')) || events.length) };
-      if (pendingDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, pendingDelayMs));
+      const pendingPage = requests.filter((entry) => entry.path === '/v1/events/pending').length;
+      const delayMs = typeof pendingDelayMs === 'function' ? pendingDelayMs(pendingPage) : pendingDelayMs;
+      if (delayMs > 0) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, delayMs);
+          res.once('close', () => { clearTimeout(timer); resolve(); });
+        });
+      }
+      record.completed = !res.destroyed;
     } else if (url.pathname === '/v1/events/ack') {
       if (ackFails) { res.writeHead(503).end('{}'); return; }
       cursors.set(body.consumer, body.seq);
@@ -98,6 +110,29 @@ test('Stop ignores ambient events until priority arrives without losing earlier 
   assert.match(out.reason, /priority/);
 });
 
+test('lease target extraction covers current aliases, every edit, and cwd', () => {
+  const cwd = path.resolve(os.tmpdir(), 'peerpact-lease-targets');
+  const edits = leaseTargetPaths({ name: 'apply_edits', args: {
+    cwd,
+    edits: [{ path: 'src/first.mjs' }, { Path: 'src/second.mjs' }, null, { path: '  ' }],
+  } });
+  assert.deepEqual(edits, [path.join(cwd, 'src', 'first.mjs'), path.join(cwd, 'src', 'second.mjs')]);
+  assert.equal(leaseTargetPath({ name: 'apply_edits', args: { cwd, edits: [{ path: 'src/first.mjs' }] } }), edits[0]);
+  assert.deepEqual(
+    leaseTargetPaths({ name: 'mcp_agy-fast_fast_apply_edits', args: { cwd, edits: [{ path: 'src/third.mjs' }] } }),
+    [path.join(cwd, 'src', 'third.mjs')],
+  );
+  for (const [key, expected] of [
+    ['Path', 'a'], ['path', 'b'], ['filePath', 'c'], ['TargetFile', 'd'],
+    ['target_file', 'e'], ['AbsolutePath', 'f'], ['file_path', 'g'],
+  ]) {
+    assert.deepEqual(leaseTargetPaths({ name: 'write_file', args: { [key]: ` ${expected} ` } }), [expected]);
+  }
+  assert.deepEqual(leaseTargetPaths({ name: 'write_file', args: { Path: 'one', path: 'two' } }), ['one', 'two']);
+  assert.deepEqual(leaseTargetPaths({ name: 'read_file', args: { Path: 'not-guarded' } }), []);
+  assert.deepEqual(leaseTargetPaths(null), []);
+});
+
 test('guard authenticates and enforces the peer-held lease matrix for every edit tool', async (t) => {
   const root = path.resolve(os.tmpdir(), 'peerpact-workspace');
   const f = await fixture(t, { deck: {
@@ -108,11 +143,20 @@ test('guard authenticates and enforces the peer-held lease matrix for every edit
     ],
     peers: [{ fingerprint: 'peer', display_name: 'Other peer' }],
   } });
-  for (const name of ['write_to_file', 'replace_file_content', 'multi_replace_file_content']) {
+  const cases = [
+    ['write_file', (file) => ({ Path: path.join(root, file) })],
+    ['edit_file', (file) => ({ filePath: path.join(root, file) })],
+    ['apply_edits', (file) => ({ cwd: root, edits: [{ path: 'src/unleased.rs' }, { path: file }] })],
+    ['mcp_agy-fast_fast_apply_edits', (file) => ({ cwd: root, edits: [{ path: 'src/unleased.rs' }, { path: file }] })],
+    ['write_to_file', (file) => ({ TargetFile: path.join(root, file) })],
+    ['replace_file_content', (file) => ({ target_file: path.join(root, file) })],
+    ['multi_replace_file_content', (file) => ({ path: path.join(root, file) })],
+  ];
+  for (const [name, argsFor] of cases) {
     const guard = (file, mode = '') => run(parseArgs(['--guard']), {
       ...f.target,
       env: { ...f.target.env, PEERPACT_LEASE_GUARD: mode },
-      hookInput: { toolCall: { name, args: { TargetFile: path.join(root, file) } } },
+      hookInput: { toolCall: { name, args: argsFor(file) } },
     });
     const ask = await guard('src/held.rs');
     assert.equal(ask.decision, 'ask', name);
@@ -126,8 +170,25 @@ test('guard authenticates and enforces the peer-held lease matrix for every edit
     assert.deepEqual(await guard('src/own.rs'), {}, `${name}: self lease allows`);
     assert.deepEqual(await guard('src/unleased.rs'), {}, `${name}: unleased file allows`);
   }
-  assert.equal(f.requests.length, 12);
+  assert.equal(f.requests.length, 28);
   assert.ok(f.requests.every((req) => req.path === '/v1/deck' && req.authorization === 'Bearer fixture-control'));
+});
+
+test('guard resolves Windows drive-rooted edit paths against cwd', async (t) => {
+  const f = await fixture(t, { deck: {
+    device_fp: 'self',
+    local_node: { workspace_root: 'C:\\repo' },
+    leases: [{ rel_path: 'src/held.rs', holder_fp: 'peer', expires_at: Date.now() + 60_000 }],
+    peers: [{ fingerprint: 'peer', display_name: 'Other peer' }],
+  } });
+  const result = await run(parseArgs(['--guard']), {
+    ...f.target,
+    hookInput: { toolCall: { name: 'apply_edits', args: {
+      cwd: 'C:\\repo', edits: [{ path: '\\repo\\src\\held.rs' }],
+    } } },
+  });
+  assert.equal(result.decision, 'ask');
+  assert.match(result.reason, /src\/held.rs/);
 });
 
 test('SessionStart injects bounded active workflow digest and can disable it', async (t) => {
@@ -210,7 +271,10 @@ test('SessionStart deck digest times out at 500ms and board failure is independe
   const slow = await fixture(t, { deckDelayMs: 2_000 });
   const start = performance.now();
   assert.deepEqual(await run(parseArgs(['--arm']), slow.target), {});
-  assert.ok(performance.now() - start < 1_500, 'hung digest must not exhaust the hook budget');
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed >= 400, 'digest deadline must actually wait for the delayed deck response');
+  assert.ok(elapsed < 1_500, 'hung digest must not exhaust the hook budget');
+  assert.ok(slow.requests.some((request) => request.path === '/v1/deck'), 'delayed deck request must be observed');
   const isolated = await fixture(t, { boardFails: true, deck: { goals: [{ goal_id: 'g-ok', state: 'active', title: 'Still inject digest' }] } });
   assert.match(textOf(await run(parseArgs(['--arm']), isolated.target)), /Still inject digest/);
 });
@@ -255,7 +319,10 @@ test('SessionStart deadline bounds a continuously trickling response', async (t)
   const f = await fixture(t, { deckTrickle: true });
   const start = performance.now();
   assert.deepEqual(await run(parseArgs(['--arm']), f.target), {});
-  assert.ok(performance.now() - start < 1_500, 'continuous response bytes must not extend 500ms digest deadline');
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed >= 400, 'trickling deck deadline must not fail fast');
+  assert.ok(elapsed < 1_500, 'continuous response bytes must not extend 500ms digest deadline');
+  assert.ok(f.requests.some((request) => request.path === '/v1/deck'), 'trickling deck request must be observed');
 });
 
 test('structured peer body cannot promote its author identity or trust', () => {
@@ -272,14 +339,39 @@ test('hook HTTP responses reject oversized payloads before accumulating them', a
 });
 
 
+test('SessionStart first history page transport or auth failure never seeds without an ACK', async (t) => {
+  for (const [label, failure] of [['reset', { pendingReset: true }], ['auth', { pendingStatus: 401 }]]) {
+    const conversationId = `first-page-${label}`;
+    const f = await fixture(t, { ...failure, events: [{ seq: 1, text: 'must remain pending' }] });
+    assert.deepEqual(await run(parseArgs(['--arm']), { ...f.target, hookInput: { conversationId } }), {});
+    assert.equal(f.requests.filter((request) => request.path === '/v1/events/pending').length, 1);
+    assert.equal(f.requests.some((request) => request.path === '/v1/events/ack'), false, `${label}: no head ACK`);
+    assert.equal(existsSync(path.join(f.target.stateDir, `peerpact-hook-${conversationId}.json`)), false,
+      `${label}: failed first page must not write seeded_at`);
+  }
+});
+
 test('SessionStart historical cursor seeding has one bounded elapsed deadline', async (t) => {
   const f = await fixture(t, {
     events: Array.from({ length: 4096 }, (_, index) => ({ seq: index + 1, text: 'historical' })),
-    pendingDelayMs: 50,
+    pendingDelayMs: (page) => (page <= 2 ? 40 : 1000),
   });
   const started = Date.now();
   await run(parseArgs(['--arm']), { ...f.target, hookInput: { conversationId: 'bounded-seed' } });
-  assert.ok(Date.now() - started < 1200, 'history paging must not multiply request timeouts');
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 100, 'history seeding must perform real delayed pagination');
+  assert.ok(elapsed < 1200, 'history paging must not multiply request timeouts');
+  const pages = f.requests.filter((request) => request.path === '/v1/events/pending');
+  assert.ok(pages.length > 1, 'historical seeding must fetch multiple pages');
+  assert.deepEqual(pages.map((request) => Number(request.query.get('since'))),
+    pages.map((_, index) => index * 128), 'each page advances to the previous head');
+  const completedPages = pages.filter((page) => page.completed === true);
+  assert.ok(pages.length > completedPages.length, 'a later page is interrupted by the shared deadline');
+  assert.ok(completedPages.length > 1, 'multiple pages complete before the bounded deadline');
+  const ack = f.requests.find((request) => request.path === '/v1/events/ack');
+  assert.deepEqual(ack.body, { seq: completedPages.length * 128, consumer: 'hook:bounded-seed' });
+  const state = JSON.parse(readFileSync(path.join(f.target.stateDir, 'peerpact-hook-bounded-seed.json'), 'utf8'));
+  assert.ok(Number.isFinite(state.seeded_at), 'successful pagination and head ACK persist the seeded marker');
 });
 
 

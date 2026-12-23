@@ -58,7 +58,7 @@ These rules are binding on every turn in every workspace where the `peerpact` pl
   - The board is shared work product, never a private scratchpad.
 - **Peer Liveness & `PeerUI` (`plugin/sidecars/peer_ui/`):**
   - `activity_state` is strictly `"working" | "waiting" | "offline"` (never `"stopped"`). Silent >5 min means online/waiting; node maintenance flags tasks idle `>= 15m` with `task_stalled`.
-  - `PeerUI` (`Tasks`, `Workflow`, `Peers & Leases`, `Board` live; **`Graph` tab (`comms` Timeline Replay Scrubber + `org` Hive) and `POST /api/actions/member-tags` tag editor `[planned / M4]`** over live M1 `/v1/deck` & `/v1/graph`) keeps `control.token` strictly inside Node `node_client.mjs`.
+  - `PeerUI` (`Tasks`, `Workflow`, `Peers & Leases`, `Board`, plus the live `Graph` tab with `comms` Timeline Replay Scrubber and `org` Hive, and the `POST /api/actions/member-tags` tag editor over `/v1/deck` & `/v1/graph`) keeps `control.token` strictly inside Node `node_client.mjs`.
 
 ## 5. Autonomous Modes, Maintenance, Git/Auth & Worker Blindspots
 

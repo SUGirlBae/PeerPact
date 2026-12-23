@@ -114,6 +114,10 @@ pub enum PeerFrame {
         /// Parent sequence number this message replies to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ref_seq: Option<i64>,
+        /// Stable parent id. Local sequence numbers can diverge across peers.
+        /// Omitted by older senders, which use only `ref_seq` and `thread_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ref_msg_id: Option<String>,
         /// Root thread identifier.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_id: Option<String>,
@@ -690,6 +694,7 @@ mod tests {
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         }

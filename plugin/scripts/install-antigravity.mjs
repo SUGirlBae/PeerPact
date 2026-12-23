@@ -69,6 +69,8 @@ function validateTarget(target) {
   const systemDirs = process.platform === 'win32'
     ? ['Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', '$Recycle.Bin', 'System Volume Information'].map((dir) => path.join(root, dir))
     : ['/bin', '/sbin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/proc', '/sys', '/usr', '/var'];
+  // macOS resolves /etc to /private/etc before protected-target validation.
+  if (process.platform === 'darwin') systemDirs.push('/private/etc');
   if (samePath(resolved, root) || within(resolved, home) || containers.some((dir) => samePath(dir, resolved)) || systemDirs.some((dir) => within(dir, resolved))) {
     throw new Error(`Unsafe root/system/home target: ${target}`);
   }

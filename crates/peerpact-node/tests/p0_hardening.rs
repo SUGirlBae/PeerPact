@@ -387,7 +387,9 @@ async fn p0_3_kill_switch_blocks_inbound_frame_and_tcp_accept() {
     let (mut sess_sender, sess_recv) = establish_session_pair(&sender_id, &recv_id);
     let snap_sender = sess_sender.snapshot();
 
-    receiver.install_persisted_session(&sender_id.public(), "p1", "collaborator", sess_recv);
+    receiver
+        .install_persisted_session(&sender_id.public(), "p1", "collaborator", sess_recv)
+        .await;
 
     let peer_task = serve_peer(Arc::clone(&receiver))
         .await
@@ -499,7 +501,9 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
     // 1. PeerRole::Observer on proj-a: non-Hello frames -> ConsentRequired, Hello -> Ok.
     let obs_id = Identity::generate();
     let (mut sess_obs, sess_recv_obs) = establish_session_pair(&obs_id, &recv_id);
-    receiver.install_persisted_session(&obs_id.public(), "proj-a", "observer", sess_recv_obs);
+    receiver
+        .install_persisted_session(&obs_id.public(), "proj-a", "observer", sess_recv_obs)
+        .await;
 
     let obs_denied_frames = [
         PeerFrame::Board {
@@ -512,6 +516,7 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -538,14 +543,14 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             task_id: "obs-t2".into(),
             title: String::new(),
             state: "submitted".into(),
-            contract_json: r#"{"evidence":"x"}"#.into(),
+            contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
         },
         PeerFrame::Task {
             project_id: "proj-a".into(),
             task_id: "obs-t3".into(),
             title: String::new(),
             state: "verified".into(),
-            contract_json: String::new(),
+            contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
         },
         PeerFrame::Goal {
             project_id: "proj-a".into(),
@@ -611,7 +616,9 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
     // 2. Collaborator bound to proj-a attempting cross-project hijacks -> NotPaired, no proj-b row.
     let col_a_id = Identity::generate();
     let (mut sess_a, sess_recv_a) = establish_session_pair(&col_a_id, &recv_id);
-    receiver.install_persisted_session(&col_a_id.public(), "proj-a", "collaborator", sess_recv_a);
+    receiver
+        .install_persisted_session(&col_a_id.public(), "proj-a", "collaborator", sess_recv_a)
+        .await;
 
     let hijack_header_body = seal_frame(
         &mut sess_a,
@@ -630,6 +637,7 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -660,6 +668,7 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -709,7 +718,9 @@ async fn p0_4_observer_denied_and_project_mismatch_rejected() {
     // 3. Duplicate task_id / boost_id collision across proj-a and proj-b -> NotPaired, original intact.
     let col_b_id = Identity::generate();
     let (mut sess_b, sess_recv_b) = establish_session_pair(&col_b_id, &recv_id);
-    receiver.install_persisted_session(&col_b_id.public(), "proj-b", "collaborator", sess_recv_b);
+    receiver
+        .install_persisted_session(&col_b_id.public(), "proj-b", "collaborator", sess_recv_b)
+        .await;
 
     let task_a = seal_frame(
         &mut sess_a,
@@ -873,7 +884,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
                 task_id: "t-flow".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -910,7 +921,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
             task_id: "t-flow".into(),
             title: String::new(),
             state: "submitted".into(),
-            contract_json: r#"{"evidence":"done"}"#.into(),
+            contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
         },
     )
     .await
@@ -926,7 +937,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
                 task_id: "t-flow".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -951,7 +962,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
         &node
             .call(
                 "peerpact_task_submit",
-                &json!({"task_id": t_self, "evidence": "ok"})
+                &json!({"task_id": t_self, "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
             )
             .await
     ));
@@ -998,7 +1009,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
             task_id: "t-unassigned".into(),
             title: String::new(),
             state: "submitted".into(),
-            contract_json: r#"{"evidence":"x"}"#.into(),
+            contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
         },
     )
     .await
@@ -1012,7 +1023,7 @@ async fn p0_5_task_transitions_verifier_and_goal_spoof_guards() {
                 task_id: "t-unassigned".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -1179,8 +1190,12 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
     let (mut sess_a, sess_ra) = establish_session_pair(&peer_a, &recv_id);
     let (mut sess_b, sess_rb) = establish_session_pair(&peer_b, &recv_id);
 
-    receiver.install_persisted_session(&peer_a.public(), "p1", "collaborator", sess_ra);
-    receiver.install_persisted_session(&peer_b.public(), "p1", "collaborator", sess_rb);
+    receiver
+        .install_persisted_session(&peer_a.public(), "p1", "collaborator", sess_ra)
+        .await;
+    receiver
+        .install_persisted_session(&peer_b.public(), "p1", "collaborator", sess_rb)
+        .await;
 
     // 1. 30 inbound Board posts from peer A succeed; 31st returns RateLimited; peer B succeeds.
     let bucket_start = peerpact_store::now_ms().div_euclid(60_000);
@@ -1202,6 +1217,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                 tags: Vec::new(),
                 markers: Vec::new(),
                 ref_seq: None,
+                ref_msg_id: None,
                 thread_id: None,
                 attachments: Vec::new(),
             },
@@ -1227,6 +1243,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -1242,12 +1259,9 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             );
             let retry_peer = Identity::generate();
             let (mut sess_retry, sess_r_retry) = establish_session_pair(&retry_peer, &recv_id);
-            receiver.install_persisted_session(
-                &retry_peer.public(),
-                "p1",
-                "collaborator",
-                sess_r_retry,
-            );
+            receiver
+                .install_persisted_session(&retry_peer.public(), "p1", "collaborator", sess_r_retry)
+                .await;
             for i in 0..MSG_PER_MIN_PER_PEER {
                 let frame = seal_frame(
                     &mut sess_retry,
@@ -1266,6 +1280,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                         tags: Vec::new(),
                         markers: Vec::new(),
                         ref_seq: None,
+                        ref_msg_id: None,
                         thread_id: None,
                         attachments: Vec::new(),
                     },
@@ -1290,6 +1305,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
                     tags: Vec::new(),
                     markers: Vec::new(),
                     ref_seq: None,
+                    ref_msg_id: None,
                     thread_id: None,
                     attachments: Vec::new(),
                 },
@@ -1319,6 +1335,7 @@ async fn p0_7_per_peer_rate_limit_and_dropped_events_counter() {
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },
@@ -1819,6 +1836,7 @@ async fn p0_10_offline_50_messages_flush_without_duplicates() {
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },

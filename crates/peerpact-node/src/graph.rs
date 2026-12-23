@@ -557,6 +557,9 @@ fn default_tunnel_status() -> crate::tunnel::TunnelStatus {
         checked_at_ms: None,
         auto_restart: false,
         last_error: None,
+        public_probe_status: None,
+        public_probe_latency_ms: None,
+        local_probe_ok: None,
     }
 }
 

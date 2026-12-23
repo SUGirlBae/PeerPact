@@ -110,6 +110,86 @@
             <button id="worktree-review-btn" type="button" class="primary-btn" data-vi="Xem xét và tích hợp">Review &amp; Integrate</button>
           </div>
           <div id="worktree-review-result" class="card-body"></div>
+
+          <!-- M2 Structured Review UI: Files / Checkpoints / Evidence tabs -->
+          <div id="m2-review-tabs" class="hidden" role="tablist" aria-label="M2 review sections">
+            <button type="button" role="tab" id="m2-tab-files" class="m2-tab active" data-tab="files" aria-selected="true">
+              <span>Files</span> <span id="m2-count-files" class="m2-tab-count">0</span>
+            </button>
+            <button type="button" role="tab" id="m2-tab-checkpoints" class="m2-tab" data-tab="checkpoints" aria-selected="false">
+              <span>Checkpoints</span> <span id="m2-count-checkpoints" class="m2-tab-count">0</span>
+            </button>
+            <button type="button" role="tab" id="m2-tab-evidence" class="m2-tab" data-tab="evidence" aria-selected="false">
+              <span>Evidence</span> <span id="m2-count-evidence" class="m2-tab-count">0</span>
+            </button>
+          </div>
+
+          <div id="m2-tabpanel-files" class="m2-tabpanel active" role="tabpanel" aria-labelledby="m2-tab-files">
+            <div class="m2-committed-section">
+              <h3 class="m2-section-title">Committed</h3>
+              <div id="m2-committed-files" class="m2-file-list"></div>
+            </div>
+            <div class="m2-working-tree-section">
+              <h3 class="m2-section-title">Working Tree</h3>
+              <div id="m2-working-tree-files" class="m2-file-list"></div>
+            </div>
+            <div id="m2-pagination" class="m2-pagination"></div>
+          </div>
+
+          <div id="m2-tabpanel-checkpoints" class="m2-tabpanel hidden" role="tabpanel" aria-labelledby="m2-tab-checkpoints">
+            <div id="m2-checkpoints-list" class="m2-checkpoint-list"></div>
+            <div class="m2-card-actions">
+              <button type="button" id="m2-checkpoint-capture-btn" class="ghost-btn sm">Capture Manual Checkpoint</button>
+              <button type="button" id="m2-checkpoint-restore-btn" class="ghost-btn sm">Restore to Temp</button>
+            </div>
+          </div>
+
+          <div id="m2-tabpanel-evidence" class="m2-tabpanel hidden" role="tabpanel" aria-labelledby="m2-tab-evidence">
+            <div id="m2-evidence-list" class="m2-evidence-list"></div>
+          </div>
+
+          <!-- M2 Inline Confirmation Panel -->
+          <div id="m2-confirm-panel" class="m2-confirm-panel hidden" role="dialog" aria-modal="true" aria-labelledby="m2-confirm-title">
+            <div class="m2-confirm-head">
+              <h3 id="m2-confirm-title" class="m2-confirm-title">Confirm Integration</h3>
+              <button type="button" id="m2-confirm-close" class="ghost-btn sm" aria-label="Close confirmation panel">×</button>
+            </div>
+            <div class="m2-confirm-fields">
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Branch</label>
+                <span id="m2-confirm-branch" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Base</label>
+                <span id="m2-confirm-base" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Expected Head SHA</label>
+                <span id="m2-confirm-head-sha" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Expected Diff SHA256</label>
+                <span id="m2-confirm-diff-sha" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Expected Destination Head</label>
+                <span id="m2-confirm-dest-head" class="m2-field-value mono">—</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Strategy</label>
+                <span id="m2-confirm-strategy" class="m2-field-value">merge</span>
+              </div>
+              <div class="m2-confirm-field">
+                <label class="m2-field-label">Dirty</label>
+                <span id="m2-confirm-dirty" class="m2-field-value">No</span>
+              </div>
+            </div>
+            <div class="m2-card-actions">
+              <button type="button" id="m2-confirm-cancel" class="ghost-btn sm">Cancel</button>
+              <button type="button" id="m2-confirm-integrate" class="primary-btn">Integrate</button>
+            </div>
+            <div id="m2-confirm-error" class="banner error hidden" role="alert"></div>
+          </div>
         </article>
         <article class="panel" id="hook-permission-card">
           <div class="card-head"><h2 class="section-title" data-vi="Hook và chế độ phân quyền">Hook &amp; Permission Mode</h2><span id="permission-status-pill" class="badge">auto</span></div>
@@ -190,6 +270,64 @@
           <div class="logs-table-wrap">
             <table class="logs-table"><thead><tr><th scope="col" data-vi="Nút">Peer</th><th scope="col" data-vi="Mã trạng thái">Status</th><th scope="col" data-vi="Chi tiết">Detail</th><th scope="col" data-vi="Độ trễ">Latency</th></tr></thead><tbody id="probe-table-body"></tbody></table>
           </div>
+        </article>
+
+        <article class="panel" id="connection-diag-card">
+          <div class="card-head">
+            <h2 class="section-title" data-vi="Chẩn đoán kết nối">Connection Diagnostics</h2>
+            <span id="diag-status-pill" class="badge">—</span>
+          </div>
+          <div class="form-row">
+            <label class="field"><span class="field-label" data-vi="Nút">Peer</span><select id="diag-peer" class="input" aria-label="Target peer for diagnostics"><option value="" data-vi="Chọn nút để thao tác">Select peer for actions</option></select></label>
+            <button id="diag-refresh-btn" type="button" class="primary-btn sm" data-vi="Làm mới">Refresh</button>
+          </div>
+          <div id="diag-summary" class="card-body" role="status" aria-live="polite"></div>
+          <div class="logs-table-wrap">
+            <table class="logs-table">
+              <thead><tr>
+                <th scope="col" data-vi="Nút">Peer</th>
+                <th scope="col" data-vi="Đường đi">Route</th>
+                <th scope="col" data-vi="Kiểm tra">Last Probe</th>
+                <th scope="col" data-vi="Chi tiết">Detail</th>
+                <th scope="col" data-vi="Độ trễ">RTT</th>
+                <th scope="col" data-vi="Hàng đợi / Trạng thái">Pending / State</th>
+              </tr></thead>
+              <tbody id="diag-table-body"></tbody>
+            </table>
+          </div>
+          <div class="card-actions">
+            <button id="diag-reconnect-btn" type="button" class="primary-btn sm" data-vi="Kết nối lại">Reconnect</button>
+            <button id="diag-repair-btn" type="button" class="ghost-btn sm" aria-expanded="false" aria-controls="diag-repair-form" data-vi="Sửa đường đi">Repair Route</button>
+            <span id="diag-action-msg" class="meta-text" role="status" aria-live="polite"></span>
+          </div>
+          <div id="diag-error" class="banner warning hidden" role="alert"></div>
+          <form id="diag-repair-form" class="form-grid hidden" aria-label="Repair peer route">
+            <p class="hint" data-vi="Để trống để giữ nguyên. Chỉ đánh dấu Xóa khi muốn gửi null tường minh.">Leave blank to keep unchanged. Check an explicit Clear box to remove a saved route.</p>
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label" data-vi="Điểm cuối (host:port)">Endpoint (host:port)</span>
+                <input id="diag-endpoint" type="text" class="input mono" placeholder="host:port (blank = unchanged)" autocomplete="off">
+              </label>
+              <label class="toggle">
+                <input id="diag-clear-endpoint" type="checkbox">
+                <span data-vi="Xóa điểm cuối (null)">Clear endpoint</span>
+              </label>
+            </div>
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label" data-vi="URL nút trung gian">Relay URL</span>
+                <input id="diag-relay-url" type="text" inputmode="url" class="input mono" placeholder="https://... (blank = unchanged)" autocomplete="off">
+              </label>
+              <label class="toggle">
+                <input id="diag-clear-relay" type="checkbox">
+                <span data-vi="Xóa URL trung gian (null)">Clear relay URL</span>
+              </label>
+            </div>
+            <div class="card-actions">
+              <button id="diag-apply-route-btn" type="submit" class="primary-btn sm" data-vi="Áp dụng">Apply Route</button>
+              <button id="diag-cancel-route-btn" type="button" class="ghost-btn sm" data-vi="Hủy">Cancel</button>
+            </div>
+          </form>
         </article>
 
         <h2 class="section-title" data-vi="Quyền giữ tệp đang hoạt động">Active File Leases</h2>
@@ -542,6 +680,72 @@
           </div>
           <div class="card-actions"><button id="session-fork-btn" type="button" class="primary-btn" data-vi="Tách / Tiếp tục trên nút hoặc công cụ khác">Fork / Continue on Peer or Engine</button></div>
           <div id="session-fork-result" class="card-body"></div>
+        </article>
+
+        <article class="panel" id="provider-bridge-card">
+          <div class="card-head">
+            <h2 class="section-title" data-vi="Cầu nối nhà cung cấp cục bộ">Local Provider Bridge</h2>
+            <span class="badge" data-vi="Dữ liệu từ daemon">Daemon data</span>
+          </div>
+          <div class="card-meta" aria-live="polite">
+            <span id="provider-bridge-observe-badge" class="badge" data-vi="observe_only: chưa biết">observe_only: unknown</span>
+            <span id="provider-bridge-policy-badge" class="badge" data-vi="policy_generation: chưa biết">policy_generation: unknown</span>
+            <span id="provider-bridge-kill-badge" class="badge" data-vi="kill_switch_engaged: chưa biết">kill_switch_engaged: unknown</span>
+          </div>
+          <div class="card-actions">
+            <button id="provider-bridge-refresh-btn" type="button" class="ghost-btn" data-vi="Làm mới trạng thái cầu nối">Refresh Bridge State</button>
+            <button id="provider-bridge-observe-toggle-btn" type="button" class="primary-btn" data-vi="Bật hoặc tắt chế độ chỉ quan sát">Toggle Observe-Only</button>
+          </div>
+          <div id="provider-bridge-error" class="banner warning hidden" role="alert"></div>
+          <div id="provider-bridge-observe-confirm" class="confirm-box hidden" role="dialog" aria-modal="true" aria-labelledby="provider-bridge-observe-confirm-text">
+            <p id="provider-bridge-observe-confirm-text" data-vi="Xác nhận thay đổi chế độ chỉ quan sát. Yêu cầu sẽ được gửi đến daemon sau khi bạn xác nhận.">Confirm the Observe-Only change. The request is sent to the daemon only after you confirm.</p>
+            <div class="card-actions">
+              <button id="provider-bridge-observe-confirm-cancel" type="button" class="ghost-btn" data-vi="Hủy thay đổi">Cancel Change</button>
+              <button id="provider-bridge-observe-confirm-submit" type="button" class="primary-btn" data-vi="Xác nhận thay đổi">Confirm Change</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel" id="handoff-v2-card">
+          <div class="card-head">
+            <h2 class="section-title" data-vi="Gói bàn giao phiên bản 2">Handoff Capsule v2</h2>
+            <span class="badge warning" data-vi="Dữ liệu, không phải chỉ thị">DATA-only</span>
+          </div>
+          <form id="handoff-v2-prepare-form" class="form-grid">
+            <h3 class="section-title" data-vi="Chuẩn bị và ký">Prepare / Sign</h3>
+            <div class="form-row">
+              <label class="field"><span class="field-label" data-vi="Mã gói">Capsule ID</span><input id="handoff-v2-capsule-id" class="input mono" required maxlength="256" autocomplete="off"></label>
+              <label class="field"><span class="field-label" data-vi="Mã phiên nhóm">Team session ID</span><input id="handoff-v2-team-session-id" class="input mono" required maxlength="256" autocomplete="off"></label>
+              <label class="field"><span class="field-label" data-vi="Mã nhiệm vụ">Task ID</span><input id="handoff-v2-task-id" class="input mono" required maxlength="256" autocomplete="off"></label>
+            </div>
+            <div class="form-row">
+              <label class="field"><span class="field-label" data-vi="Tác nhân nguồn">Source teammate</span><input id="handoff-v2-source-teammate" class="input" required maxlength="256" autocomplete="off"></label>
+              <label class="field"><span class="field-label" data-vi="Tham chiếu phiên cục bộ">Local session ref</span><input id="handoff-v2-local-session-ref" class="input mono" required maxlength="256" autocomplete="off"></label>
+              <label class="field"><span class="field-label" data-vi="Ý định đích">Destination intent</span><select id="handoff-v2-destination-intent" class="input"><option value="create_with_handoff" data-vi="Tạo với bàn giao">create_with_handoff</option><option value="restart_and_resume_local" data-vi="Khởi động lại và tiếp tục cục bộ">restart_and_resume_local</option><option value="reuse_local" data-vi="Dùng lại cục bộ">reuse_local</option><option value="observe_only" data-vi="Chỉ quan sát">observe_only</option></select></label>
+            </div>
+            <label class="field"><span class="field-label" data-vi="Tóm tắt giới hạn">Bounded summary (max 4096 chars)</span><textarea id="handoff-v2-summary" class="input textarea" rows="3" maxlength="4096" required></textarea></label>
+            <label class="field"><span class="field-label" data-vi="Ghi chú thiếu sót">Omission note</span><textarea id="handoff-v2-omission-note" class="input textarea" rows="2" maxlength="4096" required></textarea></label>
+            <div class="card-actions"><button id="handoff-v2-prepare-btn" type="submit" class="primary-btn" data-vi="Chuẩn bị và ký gói">Prepare &amp; Sign Capsule</button></div>
+            <label class="field"><span class="field-label" data-vi="JSON gói đã ký, chỉ đọc">Signed capsule JSON (read-only)</span><textarea id="handoff-v2-capsule-json" class="input textarea mono" rows="8" readonly placeholder="The daemon-signed capsule appears here."></textarea></label>
+            <div class="card-actions"><button id="handoff-v2-copy-btn" type="button" class="ghost-btn" disabled data-vi="Sao chép JSON gói">Copy Capsule JSON</button></div>
+          </form>
+
+          <form id="handoff-v2-receive-form" class="form-grid">
+            <h3 class="section-title" data-vi="Tiếp nhận và xác minh">Receive / Verify</h3>
+            <label class="field"><span class="field-label" data-vi="Dán JSON gói (chỉ dữ liệu)">Paste capsule JSON (DATA only)</span><textarea id="handoff-v2-receive-json" class="input textarea mono" rows="8" required></textarea></label>
+            <div class="form-row">
+              <label class="toggle"><input id="handoff-v2-policy-allowed" type="checkbox"><span data-vi="Chính sách cho phép (mặc định tắt)">policy_allowed (off by default)</span></label>
+              <label class="toggle"><input id="handoff-v2-capability-supported" type="checkbox"><span data-vi="Năng lực được hỗ trợ (mặc định tắt)">capability_supported (off by default)</span></label>
+            </div>
+            <div class="card-actions"><button id="handoff-v2-receive-btn" type="submit" class="primary-btn" data-vi="Tiếp nhận và xác minh gói">Receive &amp; Verify Capsule</button></div>
+            <div id="handoff-v2-result" class="card-body" aria-live="polite">
+              <div class="card-meta"><span class="field-label" data-vi="Quyết định (chỉ dữ liệu)">Decision (DATA only)</span><span id="handoff-v2-decision" class="mono">—</span></div>
+              <div class="card-meta"><span class="field-label" data-vi="Trạng thái biên nhận (chỉ dữ liệu)">Receipt state (DATA only)</span><span id="handoff-v2-receipt-state" class="mono">—</span></div>
+              <div class="card-meta"><span class="field-label" data-vi="Trùng lặp (chỉ dữ liệu)">Duplicate flag (DATA only)</span><span id="handoff-v2-duplicate" class="mono">—</span></div>
+              <div class="card-meta"><span class="field-label" data-vi="Báo cáo thiếu sót (chỉ dữ liệu)">Omission report (DATA only)</span><span id="handoff-v2-omission-report" class="mono">—</span></div>
+            </div>
+            <div id="handoff-v2-error" class="banner warning hidden" role="alert"></div>
+          </form>
         </article>
       </section>
 

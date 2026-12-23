@@ -227,7 +227,9 @@ async fn task_verify_verdicts_findings_clearance_and_goal_recompute() -> TestRes
     let _ = deliver_all_from_relay(&worker, &relay, PROJECT_ID).await?;
 
     // Worker accepts and submits both tasks with initial evidence.
-    for (tid, ev) in [(&task_a, "cargo test a v1"), (&task_b, "cargo test b v1")] {
+    let initial_evidence =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test passed";
+    for (tid, ev) in [(&task_a, initial_evidence), (&task_b, initial_evidence)] {
         let acc = worker
             .call("peerpact_task_accept", &json!({"task_id": tid}))
             .await;
@@ -272,7 +274,7 @@ async fn task_verify_verdicts_findings_clearance_and_goal_recompute() -> TestRes
             &json!({
                 "task_id": task_a,
                 "verdict": "request_changes",
-                "evidence": "missing edge test #12",
+                "evidence": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test passed",
                 "findings": [{"severity": "high", "message": "cover empty input"}]
             }),
         )
@@ -291,8 +293,14 @@ async fn task_verify_verdicts_findings_clearance_and_goal_recompute() -> TestRes
     assert_eq!(db_state_a, "rejected");
     let parsed_a: Value = serde_json::from_str(&db_contract_a)?;
     assert_eq!(parsed_a["gate_verdict"], "request_changes");
-    assert_eq!(parsed_a["verifier_evidence"], "missing edge test #12");
-    assert_eq!(parsed_a["evidence"], "missing edge test #12");
+    assert_eq!(
+        parsed_a["verifier_evidence"],
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test passed"
+    );
+    assert_eq!(
+        parsed_a["evidence"],
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test passed"
+    );
     assert_eq!(parsed_a["findings"].as_array().map(Vec::len), Some(1));
 
     let blocked_wf = workflow_status(&lead, &wf_id, Some(PROJECT_ID)).await?;
@@ -319,7 +327,7 @@ async fn task_verify_verdicts_findings_clearance_and_goal_recompute() -> TestRes
     let resubmit_a = worker
         .call(
             "peerpact_task_submit",
-            &json!({"task_id": task_a, "evidence": "cargo test a v2"}),
+            &json!({"task_id": task_a, "evidence": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test passed"}),
         )
         .await;
     assert!(mcp::is_ok(&resubmit_a), "resubmit failed: {resubmit_a}");
@@ -332,7 +340,7 @@ async fn task_verify_verdicts_findings_clearance_and_goal_recompute() -> TestRes
             &json!({
                 "task_id": task_a,
                 "verdict": "approve",
-                "evidence": "verified a v2 #15"
+                "evidence": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test passed"
             }),
         )
         .await;
@@ -347,21 +355,24 @@ async fn task_verify_verdicts_findings_clearance_and_goal_recompute() -> TestRes
     let cleared_contract: Value = serde_json::from_str(&cleared_contract_str)?;
     assert_eq!(cleared_contract["gate_verdict"], "approve");
     assert_eq!(cleared_contract["findings"], json!([]));
-    assert_eq!(cleared_contract["evidence"], "verified a v2 #15");
+    assert_eq!(
+        cleared_contract["evidence"],
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test passed"
+    );
 
     // Intermediate workflow status must move back from blocked -> active, and refresh subtask evidence.
     let mid_wf = workflow_status(&lead, &wf_id, Some(PROJECT_ID)).await?;
     assert_eq!(mid_wf.state, "active");
     assert_eq!(
         mid_wf.subtasks[0].evidence.as_deref(),
-        Some("verified a v2 #15")
+        Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test passed")
     );
 
     // Verify task_b -> goal & workflow transition to completed.
     let approve_b = lead
         .call(
             "peerpact_task_verify",
-            &json!({"task_id": task_b, "verdict": "approve", "evidence": "verified b v1"}),
+            &json!({"task_id": task_b, "verdict": "approve", "evidence": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cargo test passed"}),
         )
         .await;
     assert!(mcp::is_ok(&approve_b), "approve b failed: {approve_b}");
@@ -1201,7 +1212,7 @@ async fn regression_task_verify_rejects_non_string_verdict() -> TestResult {
         &worker
             .call(
                 "peerpact_task_submit",
-                &json!({"task_id": task_id, "evidence": "cargo test ok"})
+                &json!({"task_id": task_id, "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}})
             )
             .await
     ));
