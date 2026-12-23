@@ -57,8 +57,8 @@ pub mod node_profile;
 pub mod ops_log;
 pub mod peer;
 pub mod process_lease;
-pub mod provider_bridge;
 pub mod project_transport_policy;
+pub mod provider_bridge;
 pub mod rate_limit;
 /// Explicit owner-sponsored discovery snapshots.
 pub mod roster;

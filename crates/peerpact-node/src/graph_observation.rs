@@ -210,7 +210,12 @@ pub(crate) async fn prepare_markers(
             .ok()
             .flatten()
             .is_some_and(|p| p.share_board_edges && !p.share_with.is_empty());
-        let _ = tx.rollback().await;
+        if tx.rollback().await.is_err() {
+            // Optional metadata emission must not proceed on a failed policy
+            // transaction, and diagnostics must not contain project or policy data.
+            tracing::warn!("graph policy transaction cleanup failed; metadata omitted");
+            return;
+        }
         enabled
     };
     if automatic {

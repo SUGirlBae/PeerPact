@@ -122,12 +122,18 @@ impl ArchiveOptions {
                 self.archive_retention_days.unwrap_or(7),
                 self.archive_max_frames.unwrap_or(1024),
                 self.archive_max_bytes.unwrap_or(2 * 1024 * 1024),
-            ).map(Some),
+            )
+            .map(Some),
             None if !self.confirm_project_archive
                 && self.archive_retention_days.is_none()
                 && self.archive_max_frames.is_none()
-                && self.archive_max_bytes.is_none() => Ok(None),
-            _ => Err(invalid("opaque archive requires explicit project and consent")),
+                && self.archive_max_bytes.is_none() =>
+            {
+                Ok(None)
+            }
+            _ => Err(invalid(
+                "opaque archive requires explicit project and consent",
+            )),
         }
     }
 }
@@ -147,17 +153,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let raw_token = std::env::var("PEERPACT_RELAY_TOKEN").ok();
             let archive_policy = archive.policy()?;
             let archive_enabled = archive_policy.is_some();
-            let (addr, relay) = open_private_server(
-                bind, port, &state_dir, raw_token.as_deref(), archive_policy
-            )?;
+            let (addr, relay) =
+                open_private_server(bind, port, &state_dir, raw_token.as_deref(), archive_policy)?;
             (addr, relay, "private_durable_server", archive_enabled)
         }
-        Some(Command::ArchiveExport { state_dir, project_id, grant_file, output }) => {
+        Some(Command::ArchiveExport {
+            state_dir,
+            project_id,
+            grant_file,
+            output,
+        }) => {
             if cli.port.is_some() {
                 return Err(invalid("archive export has no network port").into());
             }
             let records = export_local_opaque_transport_archive(
-                &state_dir, &project_id, &grant_file, &output
+                &state_dir,
+                &project_id,
+                &grant_file,
+                &output,
             )?;
             tracing::info!(records, "opaque transport archive exported");
             return Ok(());
@@ -288,7 +301,10 @@ fn open_private_server(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let auth = RelayAuthConfig { require_peer_auth: true, bearer_token: Some(bearer) };
+    let auth = RelayAuthConfig {
+        require_peer_auth: true,
+        bearer_token: Some(bearer),
+    };
     let relay = match archive_policy {
         Some(policy) => Relay::with_persistence_and_opaque_archive(auth, state_dir, policy)?,
         None => Relay::with_persistence(auth, state_dir)?,
@@ -462,22 +478,43 @@ mod tests {
     #[test]
     fn archive_requires_explicit_project_and_confirmation() {
         assert!(Cli::try_parse_from([
-            "peerpact-relay", "server", "--state-dir", "/private/relay",
-            "--archive-project", "project-a"
-        ]).is_err());
+            "peerpact-relay",
+            "server",
+            "--state-dir",
+            "/private/relay",
+            "--archive-project",
+            "project-a"
+        ])
+        .is_err());
         assert!(Cli::try_parse_from([
-            "peerpact-relay", "server", "--state-dir", "/private/relay",
+            "peerpact-relay",
+            "server",
+            "--state-dir",
+            "/private/relay",
             "--confirm-project-archive"
-        ]).is_err());
+        ])
+        .is_err());
         assert!(Cli::try_parse_from([
-            "peerpact-relay", "server", "--state-dir", "/private/relay",
-            "--archive-max-frames", "10"
-        ]).is_err());
+            "peerpact-relay",
+            "server",
+            "--state-dir",
+            "/private/relay",
+            "--archive-max-frames",
+            "10"
+        ])
+        .is_err());
         let args = Cli::try_parse_from([
-            "peerpact-relay", "server", "--state-dir", "/private/relay",
-            "--archive-project", "project-a", "--confirm-project-archive",
-            "--archive-max-frames", "10"
-        ]).unwrap();
+            "peerpact-relay",
+            "server",
+            "--state-dir",
+            "/private/relay",
+            "--archive-project",
+            "project-a",
+            "--confirm-project-archive",
+            "--archive-max-frames",
+            "10",
+        ])
+        .unwrap();
         match args.command {
             Some(Command::Server { archive, .. }) => {
                 assert_eq!(archive.policy().unwrap().unwrap().project_id(), "project-a");

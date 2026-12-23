@@ -155,6 +155,43 @@ async fn lease_stale_epoch_is_refused_on_release() {
 }
 
 #[tokio::test]
+async fn lost_physical_lock_refuses_renew_and_release_then_quarantines() {
+    let repo = init_repo();
+    let (store, _data) = make_store().await;
+    let reg = registry(&store, repo.path()).await;
+    let result = reg
+        .provision("proj-1", "feature/lost-lock", "worktrees/lost-lock", None)
+        .await
+        .expect("provision");
+    let lease = result.lease;
+    // Model the post-compensation failure state without scheduling a racy
+    // external process between Git's unlock/remove/lock calls.
+    raw_git(repo.path(), &["worktree", "unlock", &lease.abs_path]);
+    let renew = reg
+        .renew(&lease.worktree_id, lease.lease_epoch)
+        .await
+        .expect_err("lost lock refused");
+    assert_eq!(renew.code, ErrorCode::LeaseHeld);
+    let release = reg
+        .release(&lease.worktree_id, lease.lease_epoch)
+        .await
+        .expect_err("lost lock refused");
+    assert_eq!(release.code, ErrorCode::LeaseHeld);
+    assert!(Path::new(&lease.abs_path).exists());
+    let quarantined = reg.reconcile().await.expect("reconcile");
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(
+        quarantined[0].state,
+        peerpact_node::worktree_lease::LeaseState::Quarantined
+    );
+    assert_eq!(
+        reg.list_leases().await.unwrap()[0].state,
+        peerpact_node::worktree_lease::LeaseState::Quarantined
+    );
+    assert!(Path::new(&lease.abs_path).exists());
+}
+
+#[tokio::test]
 async fn lease_renew_bumps_epoch() {
     let repo = init_repo();
     let (store, _data) = make_store().await;

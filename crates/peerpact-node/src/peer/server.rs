@@ -841,13 +841,26 @@ impl CompositeSink {
         relay: &RelayHttpSink,
     ) -> bool {
         let project = policy.project_id();
-        policy.require_path(project, policy.revision(), crate::project_transport_policy::ResolvedPath::Relay { local_base: relay.base_url() }).is_ok()
+        policy
+            .require_path(
+                project,
+                policy.revision(),
+                crate::project_transport_policy::ResolvedPath::Relay {
+                    local_base: relay.base_url(),
+                },
+            )
+            .is_ok()
             && relay.signing_key.is_some()
             && (relay.bearer_token.is_some() || relay.managed_bearer.is_some())
-            && relay.project_scope.as_deref().is_none_or(|scope| scope == project)
+            && relay
+                .project_scope
+                .as_deref()
+                .is_none_or(|scope| scope == project)
             && hosted_alias(relay.base_url()).is_none_or(|alias| {
                 relay.signing_key.is_some_and(|secret| {
-                    let pin = ed25519_dalek::SigningKey::from_bytes(&secret).verifying_key().to_bytes();
+                    let pin = ed25519_dalek::SigningKey::from_bytes(&secret)
+                        .verifying_key()
+                        .to_bytes();
                     alias.path() == format!("/n/{}", crate::route_set::hosted_node_alias(&pin))
                 })
             })
@@ -865,39 +878,78 @@ impl CompositeSink {
     ) -> Result<SubmitReceipt, ErrorCode> {
         use crate::project_transport_policy::ResolvedPath;
         let project = policy.project_id();
-        let allowed = |path| policy.require_path(project, policy.revision(), path).is_ok();
-        let exact_relay = self.default_relay.as_ref().filter(|relay| {
-            Self::explicit_relay_matches(policy, relay)
-        });
+        let allowed = |path| {
+            policy
+                .require_path(project, policy.revision(), path)
+                .is_ok()
+        };
+        let exact_relay = self
+            .default_relay
+            .as_ref()
+            .filter(|relay| Self::explicit_relay_matches(policy, relay));
         let direct_allowed = if allowed(ResolvedPath::Direct) {
             match self.store.as_ref() {
-                Some(store) => crate::project_transport_policy::direct_peer_pin_safe(store, project, to).await,
+                Some(store) => {
+                    crate::project_transport_policy::direct_peer_pin_safe(store, project, to).await
+                }
                 None => false,
             }
-        } else { false };
+        } else {
+            false
+        };
         if direct_allowed {
             let scoped = if let (Some(store), Some(secret)) = (&self.store, self.signing_key) {
-                let own = ed25519_dalek::SigningKey::from_bytes(&secret).verifying_key().to_bytes();
-                crate::route_set::scoped_dispatch_plan(store, project, to, &own, peerpact_store::now_ms()).await?
-                    .map(|mut plan| {
-                        plan.routes.retain(|r| matches!(r, crate::route_set::RouteCandidate::Direct { .. }));
-                        (own, plan)
-                    })
-            } else { None };
+                let own = ed25519_dalek::SigningKey::from_bytes(&secret)
+                    .verifying_key()
+                    .to_bytes();
+                crate::route_set::scoped_dispatch_plan(
+                    store,
+                    project,
+                    to,
+                    &own,
+                    peerpact_store::now_ms(),
+                )
+                .await?
+                .map(|mut plan| {
+                    plan.routes
+                        .retain(|r| matches!(r, crate::route_set::RouteCandidate::Direct { .. }));
+                    (own, plan)
+                })
+            } else {
+                None
+            };
             if let Some((own, plan)) = scoped {
-                return self.submit_scoped_routes(project, to, frame, &own, plan, exact_relay).await;
+                return self
+                    .submit_scoped_routes(project, to, frame, &own, plan, exact_relay)
+                    .await;
             }
             let cooldown_key = format!("explicit:{}:{}", hex::encode(project.as_bytes()), to);
             if exact_relay.is_none() || !self.path_in_cooldown("direct_tcp", &cooldown_key) {
-                match self.direct.submit_direct(to, frame, exact_relay.is_some()).await {
+                match self
+                    .direct
+                    .submit_direct(to, frame, exact_relay.is_some())
+                    .await
+                {
                     Ok(receipt) => return Ok(receipt),
-                    Err(code @ (ErrorCode::Killed | ErrorCode::HashMismatch | ErrorCode::PeerRevoked)) => return Err(code),
+                    Err(
+                        code @ (ErrorCode::Killed
+                        | ErrorCode::HashMismatch
+                        | ErrorCode::PeerRevoked),
+                    ) => return Err(code),
                     Err(code) if exact_relay.is_none() => return Err(code),
                     Err(code) => {
                         let relay = exact_relay.ok_or(ErrorCode::NotPaired)?;
-                        let result = relay.submit_with_wire_error(project, to, frame, false).await.map_err(|(code, _)| code);
+                        let result = relay
+                            .submit_with_wire_error(project, to, frame, false)
+                            .await
+                            .map_err(|(code, _)| code);
                         if result.is_ok() {
-                            self.record_path_cooldown_with_detail("direct_tcp", &cooldown_key, code.as_str(), self.cooldown);
+                            self.record_path_cooldown_with_detail(
+                                "direct_tcp",
+                                &cooldown_key,
+                                code.as_str(),
+                                self.cooldown,
+                            );
                         }
                         return result;
                     }
@@ -905,7 +957,10 @@ impl CompositeSink {
             }
         }
         let relay = exact_relay.ok_or(ErrorCode::NotPaired)?;
-        relay.submit_with_wire_error(project, to, frame, false).await.map_err(|(code, _)| code)
+        relay
+            .submit_with_wire_error(project, to, frame, false)
+            .await
+            .map_err(|(code, _)| code)
     }
 
     async fn submit_scoped_routes(
@@ -1032,10 +1087,18 @@ impl CompositeSink {
             }
         }
         if let Some(relay) = explicit_fallback {
-            let result = relay.submit_with_wire_error(project, to, frame, false).await.map_err(|(code, _)| code);
+            let result = relay
+                .submit_with_wire_error(project, to, frame, false)
+                .await
+                .map_err(|(code, _)| code);
             if result.is_ok() {
                 for (failure_key, code) in failed {
-                    self.record_path_cooldown_with_detail("signed", &failure_key, code.as_str(), self.cooldown);
+                    self.record_path_cooldown_with_detail(
+                        "signed",
+                        &failure_key,
+                        code.as_str(),
+                        self.cooldown,
+                    );
                 }
             }
             return result;
@@ -1235,8 +1298,13 @@ impl FrameSink for CompositeSink {
     ) -> Result<(), ErrorCode> {
         let relay = self.default_relay.as_ref().ok_or(ErrorCode::NotPaired)?;
         if let Some(store) = &self.store {
-            if let Some(policy) = crate::project_transport_policy::load_runtime(store, project_id).await.map_err(|_| ErrorCode::NotPaired)? {
-                if !Self::explicit_relay_matches(&policy, relay) { return Err(ErrorCode::NotPaired); }
+            if let Some(policy) = crate::project_transport_policy::load_runtime(store, project_id)
+                .await
+                .map_err(|_| ErrorCode::NotPaired)?
+            {
+                if !Self::explicit_relay_matches(&policy, relay) {
+                    return Err(ErrorCode::NotPaired);
+                }
             }
         }
         relay.submit(project_id, to, frame).await
@@ -1256,7 +1324,9 @@ impl FrameSink for CompositeSink {
     ) -> Result<SubmitReceipt, ErrorCode> {
         if let Some(store) = &self.store {
             if let Some(policy) = crate::project_transport_policy::load_runtime(store, project_id)
-                .await.map_err(|_| ErrorCode::NotPaired)? {
+                .await
+                .map_err(|_| ErrorCode::NotPaired)?
+            {
                 return self.submit_explicit_policy(&policy, to, frame).await;
             }
         }
@@ -1782,11 +1852,14 @@ pub async fn spawn_with_ingress(node: SharedNode, ingress: Option<Relay>) -> Pee
 
     let mut default_relay = None;
     let requested_renewal = managed_renewal_requested();
-    let mut base = relay_url().filter(|url| !hosted_ws_only() || hosted_configuration(url).is_some());
+    let mut base =
+        relay_url().filter(|url| !hosted_ws_only() || hosted_configuration(url).is_some());
     if hosted_ws_only() {
         if let Some(url) = &base {
             if let Some(project) = hosted_configuration(url) {
-                if !relay_task_allowed(&node, &project, url, "shared_relay").await { base = None; }
+                if !relay_task_allowed(&node, &project, url, "shared_relay").await {
+                    base = None;
+                }
             }
         }
     }
@@ -2034,10 +2107,16 @@ async fn handle_connection(node: SharedNode, mut stream: tokio::net::TcpStream) 
         }
 
         let outcome = if crate::project_transport_policy::direct_peer_allowed(
-            &node.store, &frame.header.project_id, &frame.header.sender
-        ).await {
+            &node.store,
+            &frame.header.project_id,
+            &frame.header.sender,
+        )
+        .await
+        {
             node.handle_inbound_frame(&frame).await
-        } else { Err(ErrorCode::NotPaired) };
+        } else {
+            Err(ErrorCode::NotPaired)
+        };
         let ok = outcome.is_ok();
         let ack = match &outcome {
             Ok(outcome) => format!(
@@ -2122,21 +2201,35 @@ async fn relay_task_allowed(node: &SharedNode, project: &str, base: &str, route:
     use crate::project_transport_policy::{load_runtime, ResolvedPath};
     match load_runtime(&node.store, project).await {
         Ok(None) => true,
-        Ok(Some(policy)) => route == "shared_relay" &&
-            policy.require_path(project, policy.revision(), ResolvedPath::Relay { local_base: base }).is_ok()
-            && hosted_alias(base).is_none_or(|alias| {
-                let pin = ed25519_dalek::SigningKey::from_bytes(&node.signing_secret_bytes()).verifying_key().to_bytes();
-                alias.path() == format!("/n/{}", crate::route_set::hosted_node_alias(&pin))
-            }),
+        Ok(Some(policy)) => {
+            route == "shared_relay"
+                && policy
+                    .require_path(
+                        project,
+                        policy.revision(),
+                        ResolvedPath::Relay { local_base: base },
+                    )
+                    .is_ok()
+                && hosted_alias(base).is_none_or(|alias| {
+                    let pin = ed25519_dalek::SigningKey::from_bytes(&node.signing_secret_bytes())
+                        .verifying_key()
+                        .to_bytes();
+                    alias.path() == format!("/n/{}", crate::route_set::hosted_node_alias(&pin))
+                })
+        }
         Err(_) => false,
     }
 }
 
 async fn relay_receive_allowed(node: &SharedNode, transport: &RelayHttpWsTransport) -> bool {
     crate::project_transport_policy::path_allowed(
-        &node.store, transport.configured_project_id(),
-        crate::project_transport_policy::ResolvedPath::Relay { local_base: transport.base_url() },
-    ).await
+        &node.store,
+        transport.configured_project_id(),
+        crate::project_transport_policy::ResolvedPath::Relay {
+            local_base: transport.base_url(),
+        },
+    )
+    .await
 }
 
 async fn apply_relay_inbound(
@@ -2148,8 +2241,18 @@ async fn apply_relay_inbound(
         return RelayInboundOutcome::TransientError;
     }
     if inbound.project_id != transport.configured_project_id()
-        && (!matches!(crate::project_transport_policy::load_runtime(&node.store, &inbound.project_id).await, Ok(None))
-            || !matches!(crate::project_transport_policy::load_runtime(&node.store, transport.configured_project_id()).await, Ok(None))) {
+        && (!matches!(
+            crate::project_transport_policy::load_runtime(&node.store, &inbound.project_id).await,
+            Ok(None)
+        ) || !matches!(
+            crate::project_transport_policy::load_runtime(
+                &node.store,
+                transport.configured_project_id()
+            )
+            .await,
+            Ok(None)
+        ))
+    {
         return RelayInboundOutcome::PermanentReject;
     }
     transport.note_activity().await;
@@ -2157,13 +2260,29 @@ async fn apply_relay_inbound(
     // Never let an authorized mailbox carry a message into an explicitly
     // differently scoped local project. Decode only routing fields here;
     // authentication/cipher state transitions still occur in the normal layer.
-    let claimed_project = serde_json::from_slice::<serde_json::Value>(bytes).ok()
-        .and_then(|v| v.get("header").and_then(|h| h.get("project_id"))
-            .or_else(|| v.get("project_id")).and_then(|p| p.as_str()).map(str::to_owned));
+    let claimed_project = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("header")
+                .and_then(|h| h.get("project_id"))
+                .or_else(|| v.get("project_id"))
+                .and_then(|p| p.as_str())
+                .map(str::to_owned)
+        });
     if let Some(claimed) = claimed_project {
         if claimed != transport.configured_project_id()
-            && (!matches!(crate::project_transport_policy::load_runtime(&node.store, &claimed).await, Ok(None))
-                || !matches!(crate::project_transport_policy::load_runtime(&node.store, transport.configured_project_id()).await, Ok(None))) {
+            && (!matches!(
+                crate::project_transport_policy::load_runtime(&node.store, &claimed).await,
+                Ok(None)
+            ) || !matches!(
+                crate::project_transport_policy::load_runtime(
+                    &node.store,
+                    transport.configured_project_id()
+                )
+                .await,
+                Ok(None)
+            ))
+        {
             return RelayInboundOutcome::PermanentReject;
         }
     }
@@ -2198,7 +2317,10 @@ async fn apply_relay_inbound(
                 )
             }
         },
-        Err(_) => match node.observe_relay_bytes_scoped(bytes, transport.configured_project_id()).await {
+        Err(_) => match node
+            .observe_relay_bytes_scoped(bytes, transport.configured_project_id())
+            .await
+        {
             // observe_relay_bytes also accepts ignored/unknown inputs. Preserve
             // queue resolution, but never claim local application persistence.
             Ok(()) => (
@@ -2280,7 +2402,9 @@ async fn apply_relay_ws_inbound(
 ) -> Result<RelayInboundOutcome, ErrorCode> {
     let outcome = apply_relay_inbound(node, transport, inbound).await;
     if outcome.is_resolved() && inbound.delivery_seq > 0 {
-        if !relay_receive_allowed(node, transport).await { return Ok(RelayInboundOutcome::TransientError); }
+        if !relay_receive_allowed(node, transport).await {
+            return Ok(RelayInboundOutcome::TransientError);
+        }
         RelayHttpWsTransport::ws_ack(stream, inbound.delivery_seq).await?;
     }
     Ok(outcome)
@@ -2417,9 +2541,17 @@ async fn serve_hosted_ws_only(
     renewal: Option<HostedRenewal>,
 ) {
     let route = "shared_relay";
-    if !relay_task_allowed(&node, &project_id, &base_url, route).await { return; }
-    if !matches!(crate::project_transport_policy::load_runtime(&node.store, &project_id).await, Ok(None))
-        && renewal.is_none() && relay_token().is_none() { return; }
+    if !relay_task_allowed(&node, &project_id, &base_url, route).await {
+        return;
+    }
+    if !matches!(
+        crate::project_transport_policy::load_runtime(&node.store, &project_id).await,
+        Ok(None)
+    ) && renewal.is_none()
+        && relay_token().is_none()
+    {
+        return;
+    }
     let transport = match RelayHttpWsTransport::new(
         normalise_relay_url(&base_url),
         project_id.clone(),
@@ -2444,7 +2576,9 @@ async fn serve_hosted_ws_only(
     };
     let (mut failures, mut frames, mut consecutive) = (0_u64, 0_u64, 0_u32);
     loop {
-        if !relay_task_allowed(&node, &project_id, &base_url, route).await { return; }
+        if !relay_task_allowed(&node, &project_id, &base_url, route).await {
+            return;
+        }
         if node.kill_switch.is_engaged() {
             node.set_transport_state(TransportState::OfflineOutbox);
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -2467,7 +2601,9 @@ async fn serve_hosted_ws_only(
             let mut idle = connected + WS_IDLE_TIMEOUT;
             let mut ping = connected + WS_KEEPALIVE_INTERVAL;
             loop {
-                if !relay_receive_allowed(&node, &transport).await { return; }
+                if !relay_receive_allowed(&node, &transport).await {
+                    return;
+                }
                 if node.kill_switch.is_engaged() {
                     break;
                 }
@@ -2577,9 +2713,16 @@ async fn serve_project_relay_inbox_inner(
     peer_fp: Option<String>,
     poll_only: bool,
 ) {
-    if !relay_task_allowed(&node, &project_id, &base_url, route).await { return; }
-    if !matches!(crate::project_transport_policy::load_runtime(&node.store, &project_id).await, Ok(None))
-        && bearer_token.as_deref().is_none_or(|token| token.is_empty()) { return; }
+    if !relay_task_allowed(&node, &project_id, &base_url, route).await {
+        return;
+    }
+    if !matches!(
+        crate::project_transport_policy::load_runtime(&node.store, &project_id).await,
+        Ok(None)
+    ) && bearer_token.as_deref().is_none_or(|token| token.is_empty())
+    {
+        return;
+    }
     let normalised = normalise_relay_url(&base_url);
     let transport = match RelayHttpWsTransport::new(
         normalised,
@@ -2714,7 +2857,9 @@ async fn serve_project_relay_inbox_inner(
                         drain_interval = DRAIN_POLL_MIN;
                         let ack_seq = drain_relay_inbound(&node, &transport, &frames).await;
                         if let Some(seq) = ack_seq {
-                            if !relay_receive_allowed(&node, &transport).await { return; }
+                            if !relay_receive_allowed(&node, &transport).await {
+                                return;
+                            }
                             let _acked = transport.ack(seq).await;
                         }
                         node.record_relay_telemetry(
@@ -2767,7 +2912,9 @@ async fn serve_project_relay_inbox_inner(
     }
 
     loop {
-        if !relay_task_allowed(&node, &project_id, &base_url, route).await { return; }
+        if !relay_task_allowed(&node, &project_id, &base_url, route).await {
+            return;
+        }
         if node.kill_switch.is_engaged() {
             if ws_stream.take().is_some() {
                 tracing::info!(project = %project_id, "kill switch engaged; closing relay websocket");
@@ -2891,8 +3038,10 @@ async fn serve_project_relay_inbox_inner(
                         Ok(frames) => {
                             let ack_seq = drain_relay_inbound(&node, &transport, &frames).await;
                             if let Some(seq) = ack_seq {
-                                if !relay_receive_allowed(&node, &transport).await { return; }
-                            let _acked = transport.ack(seq).await;
+                                if !relay_receive_allowed(&node, &transport).await {
+                                    return;
+                                }
+                                let _acked = transport.ack(seq).await;
                             }
                             node.record_relay_telemetry(
                                 &project_id,
@@ -3086,7 +3235,9 @@ async fn serve_project_relay_inbox_inner(
                 let resolution = drain_relay_batch(&node, &transport, &frames).await;
                 let mut ack_failed = false;
                 if let Some(seq) = resolution.ack_seq {
-                    if !relay_receive_allowed(&node, &transport).await { return; }
+                    if !relay_receive_allowed(&node, &transport).await {
+                        return;
+                    }
                     if let Err(code) = transport.ack(seq).await {
                         ack_failed = true;
                         tracing::debug!(project = %project_id, route, code = code.as_str(),
@@ -3186,7 +3337,10 @@ pub async fn serve_dynamic_tunnel_and_peer_relays(node: SharedNode) {
         drop(notify_rx.borrow_and_update());
         let mut projects = Vec::new();
         for project in node.active_relay_projects() {
-            if matches!(crate::project_transport_policy::load_runtime(&node.store, &project).await, Ok(None)) {
+            if matches!(
+                crate::project_transport_policy::load_runtime(&node.store, &project).await,
+                Ok(None)
+            ) {
                 projects.push(project);
             }
         }
@@ -3269,7 +3423,10 @@ pub async fn serve_dynamic_tunnel_and_peer_relays(node: SharedNode) {
 
         let keys: Vec<_> = desired.keys().cloned().collect();
         for (url, project) in keys {
-            if !matches!(crate::project_transport_policy::load_runtime(&node.store, &project).await, Ok(None)) {
+            if !matches!(
+                crate::project_transport_policy::load_runtime(&node.store, &project).await,
+                Ok(None)
+            ) {
                 desired.remove(&(url, project));
             }
         }
@@ -4855,7 +5012,7 @@ mod tests {
     // server outage, so the test catches forbidden silent fallback.
     #[tokio::test]
     async fn explicit_project_modes_send_receive_and_preserve_pending_across_outage() {
-        use crate::project_transport_policy::{DeploymentMode, replace_after_local_confirmation};
+        use crate::project_transport_policy::{replace_after_local_confirmation, DeploymentMode};
         use peerpact_crypto::session::{InitiatorHandshake, ResponderHandshake};
         use peerpact_crypto::Identity;
         use peerpact_store::Store;
@@ -4872,16 +5029,18 @@ mod tests {
         let relay_url = format!("http://{relay_addr}");
         drop(relay_listener); // approved endpoint deliberately unavailable
         let wrong_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let wrong_url = format!("http://{}",wrong_listener.local_addr().unwrap());
+        let wrong_url = format!("http://{}", wrong_listener.local_addr().unwrap());
         let wrong_hits = Arc::new(AtomicUsize::new(0));
         let wrong_hits_server = Arc::clone(&wrong_hits);
         let wrong_app = axum::Router::new().fallback(move || {
             let hits = Arc::clone(&wrong_hits_server);
-            async move { hits.fetch_add(1, Ordering::Relaxed); axum::http::StatusCode::BAD_REQUEST }
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                axum::http::StatusCode::BAD_REQUEST
+            }
         });
-        let wrong_server = tokio::spawn(async move {
-            axum::serve(wrong_listener, wrong_app).await
-        });
+        let wrong_server =
+            tokio::spawn(async move { axum::serve(wrong_listener, wrong_app).await });
 
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
@@ -4890,165 +5049,371 @@ mod tests {
         let pub_a = id_a.public();
         let pub_b = id_b.public();
         let init = InitiatorHandshake::start(&id_a, &id_b.fingerprint());
-        let response = ResponderHandshake::answer(&id_b, &id_a.fingerprint(), init.public_key()).unwrap();
+        let response =
+            ResponderHandshake::answer(&id_b, &id_a.fingerprint(), init.public_key()).unwrap();
         let session_a = init.finish(response.public_key()).unwrap();
         let session_b = response.finish().unwrap();
-        let a = Arc::new(crate::Node::with_identity(
-            Store::open(&dir_a.path().join("replica.db")).await.unwrap(),
-            crate::tools::Ports::default(), id_a, None, dir_a.path().join("blobs")
-        ).unwrap());
-        let b = Arc::new(crate::Node::with_identity(
-            Store::open(&dir_b.path().join("replica.db")).await.unwrap(),
-            crate::tools::Ports::default(), id_b, None, dir_b.path().join("blobs")
-        ).unwrap());
-        a.install_persisted_session(&pub_b, project, "collaborator", session_a).await;
-        b.install_persisted_session(&pub_a, project, "collaborator", session_b).await;
-        for (n,peer) in [(&a,&pub_b),(&b,&pub_a)] {
-            n.store.upsert_project(project,project,None).await.unwrap();
-            let fp=peer.fingerprint.to_hex();
+        let a = Arc::new(
+            crate::Node::with_identity(
+                Store::open(&dir_a.path().join("replica.db")).await.unwrap(),
+                crate::tools::Ports::default(),
+                id_a,
+                None,
+                dir_a.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let b = Arc::new(
+            crate::Node::with_identity(
+                Store::open(&dir_b.path().join("replica.db")).await.unwrap(),
+                crate::tools::Ports::default(),
+                id_b,
+                None,
+                dir_b.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        a.install_persisted_session(&pub_b, project, "collaborator", session_a)
+            .await;
+        b.install_persisted_session(&pub_a, project, "collaborator", session_b)
+            .await;
+        for (n, peer) in [(&a, &pub_b), (&b, &pub_a)] {
+            n.store
+                .upsert_project(project, project, None)
+                .await
+                .unwrap();
+            let fp = peer.fingerprint.to_hex();
             sqlx::query("INSERT INTO peers(project_id,fingerprint,display_name,os_arch,role,pubkey,paired_at,trust_state) VALUES(?,?,?,'synthetic','collaborator',?,?,'pinned')")
                 .bind(project).bind(&fp).bind(&fp).bind(hex::decode(&peer.signing_key).unwrap()).bind(peerpact_store::now_ms())
                 .execute(n.store.pool()).await.unwrap();
-            replace_after_local_confirmation(&n.store, project, None, DeploymentMode::P2pOnly).await.unwrap();
+            replace_after_local_confirmation(&n.store, project, None, DeploymentMode::P2pOnly)
+                .await
+                .unwrap();
         }
 
         let direct_hits = Arc::new(AtomicUsize::new(0));
-        async fn listen(node: SharedNode, hits: Arc<AtomicUsize>) -> (String,tokio::task::JoinHandle<()>) {
+        async fn listen(
+            node: SharedNode,
+            hits: Arc<AtomicUsize>,
+        ) -> (String, tokio::task::JoinHandle<()>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = listener.local_addr().unwrap().to_string();
             let task = tokio::spawn(async move {
-                while let Ok((stream,_))=listener.accept().await {
-                    hits.fetch_add(1,Ordering::Relaxed);
-                    tokio::spawn(handle_connection(Arc::clone(&node),stream));
+                while let Ok((stream, _)) = listener.accept().await {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(handle_connection(Arc::clone(&node), stream));
                 }
             });
-            (endpoint,task)
+            (endpoint, task)
         }
-        let (endpoint_a, direct_a) = listen(Arc::clone(&a),Arc::clone(&direct_hits)).await;
-        let (endpoint_b, direct_b) = listen(Arc::clone(&b),Arc::clone(&direct_hits)).await;
+        let (endpoint_a, direct_a) = listen(Arc::clone(&a), Arc::clone(&direct_hits)).await;
+        let (endpoint_b, direct_b) = listen(Arc::clone(&b), Arc::clone(&direct_hits)).await;
         let direct_sink_a = a.direct_sink();
         let direct_sink_b = b.direct_sink();
-        direct_sink_a.register_endpoint(&b.device_fp,&endpoint_b).unwrap();
-        direct_sink_b.register_endpoint(&a.device_fp,&endpoint_a).unwrap();
-        for (n, direct) in [(&a,direct_sink_a),(&b,direct_sink_b)] {
-            let sender = RelayHttpSink::new(relay_url.clone(),project,n.device_fp.clone()).unwrap()
-                .with_bearer_token(Some(bearer.clone())).with_signing_key(n.signing_secret_bytes());
-            n.set_sink(Arc::new(CompositeSink::for_node(direct,Some(sender),n)));
+        direct_sink_a
+            .register_endpoint(&b.device_fp, &endpoint_b)
+            .unwrap();
+        direct_sink_b
+            .register_endpoint(&a.device_fp, &endpoint_a)
+            .unwrap();
+        for (n, direct) in [(&a, direct_sink_a), (&b, direct_sink_b)] {
+            let sender = RelayHttpSink::new(relay_url.clone(), project, n.device_fp.clone())
+                .unwrap()
+                .with_bearer_token(Some(bearer.clone()))
+                .with_signing_key(n.signing_secret_bytes());
+            n.set_sink(Arc::new(CompositeSink::for_node(direct, Some(sender), n)));
         }
         async fn count(node: &SharedNode, project: &str, marker: &str) -> i64 {
-            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE project_id=? AND body_json LIKE ?")
-                .bind(project).bind(format!("%{marker}%")).fetch_one(node.store.pool()).await.unwrap()
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM messages WHERE project_id=? AND body_json LIKE ?",
+            )
+            .bind(project)
+            .bind(format!("%{marker}%"))
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap()
         }
         async fn wait_marker(node: &SharedNode, project: &str, marker: &str) {
-            tokio::time::timeout(std::time::Duration::from_secs(12),async {
+            tokio::time::timeout(std::time::Duration::from_secs(12), async {
                 loop {
-                    if count(node,project,marker).await == 1 { break; }
+                    if count(node, project, marker).await == 1 {
+                        break;
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
         }
 
         // A second conflicting full pin under the same short identifier must
         // not cause even one attempted TCP connection.
-        a.store.upsert_project("collision-fixture","collision-fixture",None).await.unwrap();
+        a.store
+            .upsert_project("collision-fixture", "collision-fixture", None)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO peers(project_id,fingerprint,display_name,os_arch,role,pubkey,paired_at,trust_state) VALUES('collision-fixture',?,?,'synthetic','collaborator',?,0,'pinned')")
             .bind(&b.device_fp).bind(&b.device_fp).bind(hex::decode(&pub_a.signing_key).unwrap())
             .execute(a.store.pool()).await.unwrap();
-        assert!(matches!(a.sink().unwrap().submit(project,&b.device_fp,b"synthetic-collision-fixture").await,Err(ErrorCode::NotPaired)));
-        assert_eq!(direct_hits.load(Ordering::Relaxed),0);
-        sqlx::query("DELETE FROM peers WHERE project_id='collision-fixture'").execute(a.store.pool()).await.unwrap();
+        assert!(matches!(
+            a.sink()
+                .unwrap()
+                .submit(project, &b.device_fp, b"synthetic-collision-fixture")
+                .await,
+            Err(ErrorCode::NotPaired)
+        ));
+        assert_eq!(direct_hits.load(Ordering::Relaxed), 0);
+        sqlx::query("DELETE FROM peers WHERE project_id='collision-fixture'")
+            .execute(a.store.pool())
+            .await
+            .unwrap();
 
         // Explicit direct-only: even an alternate shared relay receive task
         // must return before registration or polling.
-        tokio::time::timeout(std::time::Duration::from_secs(2),serve_project_relay_inbox_inner(
-            Arc::clone(&b), wrong_url.clone(),project.into(),Some(bearer.clone()),true,"shared_relay",None,false
-        )).await.unwrap();
-        let _posted_a = a.call("peerpact_board_post",&serde_json::json!({"project_id":project,"text":"p2p-proof-marker"})).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            serve_project_relay_inbox_inner(
+                Arc::clone(&b),
+                wrong_url.clone(),
+                project.into(),
+                Some(bearer.clone()),
+                true,
+                "shared_relay",
+                None,
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        let _posted_a = a
+            .call(
+                "peerpact_board_post",
+                &serde_json::json!({"project_id":project,"text":"p2p-proof-marker"}),
+            )
+            .await;
         wait_marker(&b, project, "p2p-proof-marker").await;
-        let probe = a.call("peerpact_probe",&serde_json::json!({"project_id":project,"to":b.device_fp,"timeout_ms":3000})).await;
-        assert_eq!(probe["data"]["probes"][0]["status"],200);
-        assert_eq!(wrong_hits.load(Ordering::Relaxed),0);
-        assert!(!relay.is_registered_in(project,&b.device_fp));
-        assert!(direct_hits.load(Ordering::Relaxed)>0);
+        let probe = a
+            .call(
+                "peerpact_probe",
+                &serde_json::json!({"project_id":project,"to":b.device_fp,"timeout_ms":3000}),
+            )
+            .await;
+        assert_eq!(probe["data"]["probes"][0]["status"], 200);
+        assert_eq!(wrong_hits.load(Ordering::Relaxed), 0);
+        assert!(!relay.is_registered_in(project, &b.device_fp));
+        assert!(direct_hits.load(Ordering::Relaxed) > 0);
 
         // Receiver switches first; a valid direct-only peer must not be
         // allowed to mutate its receive cipher or Board through TCP.
-        replace_after_local_confirmation(&b.store,project,Some(1),DeploymentMode::ServerOnly{server_base:relay_url.clone()}).await.unwrap();
-        let _posted_a = a.call("peerpact_board_post",&serde_json::json!({"project_id":project,"text":"direct-ingress-denied-proof"})).await;
-        assert_eq!(count(&b,project,"direct-ingress-denied-proof").await,0);
-        assert!(a.store.pending_count().await.unwrap()>0);
+        replace_after_local_confirmation(
+            &b.store,
+            project,
+            Some(1),
+            DeploymentMode::ServerOnly {
+                server_base: relay_url.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let _posted_a = a
+            .call(
+                "peerpact_board_post",
+                &serde_json::json!({"project_id":project,"text":"direct-ingress-denied-proof"}),
+            )
+            .await;
+        assert_eq!(count(&b, project, "direct-ingress-denied-proof").await, 0);
+        assert!(a.store.pending_count().await.unwrap() > 0);
 
         // Switch sender while no new operation is in flight. Register fresh
         // direct socket transports as traps (old connection cannot mask a
         // forbidden new attempt). The selected server is still unavailable.
-        replace_after_local_confirmation(&a.store,project,Some(1),DeploymentMode::ServerOnly{server_base:relay_url.clone()}).await.unwrap();
-        a.direct_sink().register_endpoint(&b.device_fp,&endpoint_b).unwrap();
-        b.direct_sink().register_endpoint(&a.device_fp,&endpoint_a).unwrap();
+        replace_after_local_confirmation(
+            &a.store,
+            project,
+            Some(1),
+            DeploymentMode::ServerOnly {
+                server_base: relay_url.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        a.direct_sink()
+            .register_endpoint(&b.device_fp, &endpoint_b)
+            .unwrap();
+        b.direct_sink()
+            .register_endpoint(&a.device_fp, &endpoint_a)
+            .unwrap();
         let accepted_direct = direct_hits.load(Ordering::Relaxed);
-        tokio::time::timeout(std::time::Duration::from_secs(2),serve_project_relay_inbox_inner(
-            Arc::clone(&b),wrong_url.clone(),project.into(),Some(bearer.clone()),true,"shared_relay",None,false
-        )).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2),serve_project_relay_inbox_inner(
-            Arc::clone(&b),relay_url.clone(),project.into(),Some(bearer.clone()),false,"peer_relay",None,false
-        )).await.unwrap();
-        let _posted_a = a.call("peerpact_board_post",&serde_json::json!({"project_id":project,"text":"server-outage-proof"})).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            serve_project_relay_inbox_inner(
+                Arc::clone(&b),
+                wrong_url.clone(),
+                project.into(),
+                Some(bearer.clone()),
+                true,
+                "shared_relay",
+                None,
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            serve_project_relay_inbox_inner(
+                Arc::clone(&b),
+                relay_url.clone(),
+                project.into(),
+                Some(bearer.clone()),
+                false,
+                "peer_relay",
+                None,
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        let _posted_a = a
+            .call(
+                "peerpact_board_post",
+                &serde_json::json!({"project_id":project,"text":"server-outage-proof"}),
+            )
+            .await;
         assert!(a.store.pending_count().await.unwrap() > 0);
-        assert_eq!(count(&b,project,"server-outage-proof").await,0);
-        assert_eq!(direct_hits.load(Ordering::Relaxed),accepted_direct);
-        assert_eq!(wrong_hits.load(Ordering::Relaxed),0);
+        assert_eq!(count(&b, project, "server-outage-proof").await, 0);
+        assert_eq!(direct_hits.load(Ordering::Relaxed), accepted_direct);
+        assert_eq!(wrong_hits.load(Ordering::Relaxed), 0);
 
         // Restore exact approved server. Authentic mailbox registration and
         // receiver ACK settle the queued sealed bytes once.
         let listener = tokio::net::TcpListener::bind(relay_addr).await.unwrap();
         let relay_app = peerpact_relay::relay_router(relay.clone());
-        let relay_server = tokio::spawn(async move { axum::serve(listener,relay_app).await });
-        let inbox_a = tokio::spawn(serve_project_relay_inbox_inner(Arc::clone(&a),relay_url.clone(),project.into(),Some(bearer.clone()),true,"shared_relay",None,false));
-        let inbox_b = tokio::spawn(serve_project_relay_inbox_inner(Arc::clone(&b),relay_url.clone(),project.into(),Some(bearer.clone()),true,"shared_relay",None,false));
-        tokio::time::timeout(std::time::Duration::from_secs(6),async {
-            while !relay.is_registered_in(project,&a.device_fp) || !relay.is_registered_in(project,&b.device_fp) {
+        let relay_server = tokio::spawn(async move { axum::serve(listener, relay_app).await });
+        let inbox_a = tokio::spawn(serve_project_relay_inbox_inner(
+            Arc::clone(&a),
+            relay_url.clone(),
+            project.into(),
+            Some(bearer.clone()),
+            true,
+            "shared_relay",
+            None,
+            false,
+        ));
+        let inbox_b = tokio::spawn(serve_project_relay_inbox_inner(
+            Arc::clone(&b),
+            relay_url.clone(),
+            project.into(),
+            Some(bearer.clone()),
+            true,
+            "shared_relay",
+            None,
+            false,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            while !relay.is_registered_in(project, &a.device_fp)
+                || !relay.is_registered_in(project, &b.device_fp)
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             }
-        }).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(15),async {
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 let _flushed = a.flush_outbox().await;
-                if count(&b,project,"server-outage-proof").await==1 { break; }
+                if count(&b, project, "server-outage-proof").await == 1 {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-        }).await.unwrap();
-        let _posted_b = b.call("peerpact_board_post",&serde_json::json!({"project_id":project,"text":"server-reverse-proof"})).await;
-        wait_marker(&a,project,"server-reverse-proof").await;
-        let probe = a.call("peerpact_probe",&serde_json::json!({"project_id":project,"to":b.device_fp,"timeout_ms":5000})).await;
-        assert_eq!(probe["data"]["probes"][0]["status"],200);
-        tokio::time::timeout(std::time::Duration::from_secs(8),async {
-            while relay.delivered_watermark(project,&b.device_fp)==0 || relay.delivered_watermark(project,&a.device_fp)==0 {
+        })
+        .await
+        .unwrap();
+        let _posted_b = b
+            .call(
+                "peerpact_board_post",
+                &serde_json::json!({"project_id":project,"text":"server-reverse-proof"}),
+            )
+            .await;
+        wait_marker(&a, project, "server-reverse-proof").await;
+        let probe = a
+            .call(
+                "peerpact_probe",
+                &serde_json::json!({"project_id":project,"to":b.device_fp,"timeout_ms":5000}),
+            )
+            .await;
+        assert_eq!(probe["data"]["probes"][0]["status"], 200);
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while relay.delivered_watermark(project, &b.device_fp) == 0
+                || relay.delivered_watermark(project, &a.device_fp) == 0
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             }
-        }).await.unwrap();
-        assert_eq!(count(&b,project,"server-outage-proof").await,1);
-        assert_eq!(count(&b,project,"direct-ingress-denied-proof").await,1);
-        assert_eq!(direct_hits.load(Ordering::Relaxed),accepted_direct);
-        assert_eq!(wrong_hits.load(Ordering::Relaxed),0);
+        })
+        .await
+        .unwrap();
+        assert_eq!(count(&b, project, "server-outage-proof").await, 1);
+        assert_eq!(count(&b, project, "direct-ingress-denied-proof").await, 1);
+        assert_eq!(direct_hits.load(Ordering::Relaxed), accepted_direct);
+        assert_eq!(wrong_hits.load(Ordering::Relaxed), 0);
         inbox_a.abort();
         inbox_b.abort();
         let _joined_a = inbox_a.await;
         let _joined_b = inbox_b.await;
-        for n in [&a,&b] {
-            replace_after_local_confirmation(&n.store,project,Some(2),DeploymentMode::Hybrid{server_base:relay_url.clone()}).await.unwrap();
+        for n in [&a, &b] {
+            replace_after_local_confirmation(
+                &n.store,
+                project,
+                Some(2),
+                DeploymentMode::Hybrid {
+                    server_base: relay_url.clone(),
+                },
+            )
+            .await
+            .unwrap();
         }
-        let delivered_before_hybrid=relay.delivered_watermark(project,&b.device_fp);
-        let _posted_a = a.call("peerpact_board_post",&serde_json::json!({"project_id":project,"text":"hybrid-direct-proof"})).await;
-        wait_marker(&b,project,"hybrid-direct-proof").await;
-        assert_eq!(relay.delivered_watermark(project,&b.device_fp),delivered_before_hybrid);
+        let delivered_before_hybrid = relay.delivered_watermark(project, &b.device_fp);
+        let _posted_a = a
+            .call(
+                "peerpact_board_post",
+                &serde_json::json!({"project_id":project,"text":"hybrid-direct-proof"}),
+            )
+            .await;
+        wait_marker(&b, project, "hybrid-direct-proof").await;
+        assert_eq!(
+            relay.delivered_watermark(project, &b.device_fp),
+            delivered_before_hybrid
+        );
         let dead_endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead_endpoint.local_addr().unwrap().to_string();
         drop(dead_endpoint);
-        a.direct_sink().register_endpoint(&b.device_fp,&dead_addr).unwrap();
-        let inbox_b = tokio::spawn(serve_project_relay_inbox_inner(Arc::clone(&b),relay_url.clone(),project.into(),Some(bearer.clone()),true,"shared_relay",None,false));
-        let _posted_a = a.call("peerpact_board_post",&serde_json::json!({"project_id":project,"text":"hybrid-approved-fallback-proof"})).await;
-        wait_marker(&b,project,"hybrid-approved-fallback-proof").await;
-        assert_eq!(wrong_hits.load(Ordering::Relaxed),0);
-        inbox_b.abort(); relay_server.abort(); direct_a.abort(); direct_b.abort(); wrong_server.abort();
+        a.direct_sink()
+            .register_endpoint(&b.device_fp, &dead_addr)
+            .unwrap();
+        let inbox_b = tokio::spawn(serve_project_relay_inbox_inner(
+            Arc::clone(&b),
+            relay_url.clone(),
+            project.into(),
+            Some(bearer.clone()),
+            true,
+            "shared_relay",
+            None,
+            false,
+        ));
+        let _posted_a = a
+            .call(
+                "peerpact_board_post",
+                &serde_json::json!({"project_id":project,"text":"hybrid-approved-fallback-proof"}),
+            )
+            .await;
+        wait_marker(&b, project, "hybrid-approved-fallback-proof").await;
+        assert_eq!(wrong_hits.load(Ordering::Relaxed), 0);
+        inbox_b.abort();
+        relay_server.abort();
+        direct_a.abort();
+        direct_b.abort();
+        wrong_server.abort();
     }
 
     #[tokio::test]

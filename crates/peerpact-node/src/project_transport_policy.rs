@@ -308,10 +308,16 @@ pub(crate) async fn load_runtime(
     project_id: &str,
 ) -> Result<Option<ProjectTransportPolicy>, PolicyError> {
     let key = record_key(project_id)?;
-    let raw = store.get_local(&key).await.map_err(|_| PolicyError::Storage)?;
+    let raw = store
+        .get_local(&key)
+        .await
+        .map_err(|_| PolicyError::Storage)?;
     #[cfg(not(unix))]
-    if raw.is_some() { return Err(PolicyError::Storage); }
-    raw.map(|record| parse_stored(&record, project_id)).transpose()
+    if raw.is_some() {
+        return Err(PolicyError::Storage);
+    }
+    raw.map(|record| parse_stored(&record, project_id))
+        .transpose()
 }
 
 /// List explicit local project keys for startup isolation of the embedded
@@ -320,26 +326,33 @@ pub(crate) async fn load_runtime(
 /// # Errors
 /// Storage unavailable or malformed project policy key.
 #[doc(hidden)]
-pub async fn explicit_project_keys(store: &Store) -> Result<std::collections::HashSet<String>, PolicyError> {
+pub async fn explicit_project_keys(
+    store: &Store,
+) -> Result<std::collections::HashSet<String>, PolicyError> {
     let keys: Vec<String> = sqlx::query_scalar("SELECT k FROM local_device WHERE k LIKE ?")
-        .bind(format!("{PREFIX}%")).fetch_all(store.pool()).await.map_err(|_| PolicyError::Storage)?;
-    keys.into_iter().map(|key| {
-        let suffix = key.strip_prefix(PREFIX).ok_or(PolicyError::Corrupt)?;
-        let bytes = hex::decode(suffix).map_err(|_| PolicyError::Corrupt)?;
-        let project = String::from_utf8(bytes).map_err(|_| PolicyError::Corrupt)?;
-        if record_key(&project)? != key { return Err(PolicyError::Corrupt); }
-        Ok(project)
-    }).collect()
+        .bind(format!("{PREFIX}%"))
+        .fetch_all(store.pool())
+        .await
+        .map_err(|_| PolicyError::Storage)?;
+    keys.into_iter()
+        .map(|key| {
+            let suffix = key.strip_prefix(PREFIX).ok_or(PolicyError::Corrupt)?;
+            let bytes = hex::decode(suffix).map_err(|_| PolicyError::Corrupt)?;
+            let project = String::from_utf8(bytes).map_err(|_| PolicyError::Corrupt)?;
+            if record_key(&project)? != key {
+                return Err(PolicyError::Corrupt);
+            }
+            Ok(project)
+        })
+        .collect()
 }
 
-pub(crate) async fn path_allowed(
-    store: &Store,
-    project: &str,
-    path: ResolvedPath<'_>,
-) -> bool {
+pub(crate) async fn path_allowed(store: &Store, project: &str, path: ResolvedPath<'_>) -> bool {
     match load_runtime(store, project).await {
         Ok(None) => true,
-        Ok(Some(policy)) => policy.require_path(project, policy.revision(), path).is_ok(),
+        Ok(Some(policy)) => policy
+            .require_path(project, policy.revision(), path)
+            .is_ok(),
         Err(_) => false,
     }
 }
@@ -358,21 +371,32 @@ pub(crate) async fn direct_peer_pin_safe(store: &Store, project: &str, peer: &st
     let Ok(rows) = sqlx::query_as::<_, (String, Vec<u8>)>(
         "SELECT project_id,pubkey FROM peers WHERE LOWER(fingerprint)=? AND trust_state='pinned' LIMIT 65"
     ).bind(&canonical).fetch_all(store.pool()).await else { return false; };
-    if rows.len()>64 { return false; }
-    let Some((_, expected)) = rows.iter().find(|(scope,_)| scope == project) else { return false; };
-    let Ok(full): Result<[u8;32],_> = expected.as_slice().try_into() else { return false; };
-    if ed25519_dalek::VerifyingKey::from_bytes(&full).is_err()
-        || peerpact_crypto::fingerprint_of(&full).to_hex() != canonical {
+    if rows.len() > 64 {
         return false;
     }
-    rows.iter().all(|(_,pin)| pin == expected)
+    let Some((_, expected)) = rows.iter().find(|(scope, _)| scope == project) else {
+        return false;
+    };
+    let Ok(full): Result<[u8; 32], _> = expected.as_slice().try_into() else {
+        return false;
+    };
+    if ed25519_dalek::VerifyingKey::from_bytes(&full).is_err()
+        || peerpact_crypto::fingerprint_of(&full).to_hex() != canonical
+    {
+        return false;
+    }
+    rows.iter().all(|(_, pin)| pin == expected)
 }
 
 pub(crate) async fn direct_peer_allowed(store: &Store, project: &str, peer: &str) -> bool {
-    match load_runtime(store,project).await {
+    match load_runtime(store, project).await {
         Ok(None) => true,
-        Ok(Some(policy)) => policy.require_path(project,policy.revision(),ResolvedPath::Direct).is_ok()
-            && direct_peer_pin_safe(store,project,peer).await,
+        Ok(Some(policy)) => {
+            policy
+                .require_path(project, policy.revision(), ResolvedPath::Direct)
+                .is_ok()
+                && direct_peer_pin_safe(store, project, peer).await
+        }
         Err(_) => false,
     }
 }
@@ -568,22 +592,38 @@ mod tests {
         let identity = peerpact_crypto::Identity::generate().public();
         let other = peerpact_crypto::Identity::generate().public();
         let fp = identity.fingerprint.to_hex();
-        for project in ["p1","p2"] {
-            store.upsert_project(project,project,None).await.unwrap();
+        for project in ["p1", "p2"] {
+            store.upsert_project(project, project, None).await.unwrap();
             sqlx::query("INSERT INTO peers(project_id,fingerprint,display_name,os_arch,role,pubkey,paired_at,trust_state) VALUES(?,?,?,'test','collaborator',?,0,'pinned')")
                 .bind(project).bind(&fp).bind(&fp).bind(hex::decode(&identity.signing_key).unwrap()).execute(store.pool()).await.unwrap();
         }
-        assert!(direct_peer_pin_safe(&store,"p1",&fp).await);
-        assert!(!direct_peer_pin_safe(&store,"missing",&fp).await);
+        assert!(direct_peer_pin_safe(&store, "p1", &fp).await);
+        assert!(!direct_peer_pin_safe(&store, "missing", &fp).await);
         sqlx::query("UPDATE peers SET pubkey=? WHERE project_id='p2' AND fingerprint=?")
-            .bind(hex::decode(&other.signing_key).unwrap()).bind(&fp).execute(store.pool()).await.unwrap();
-        assert!(!direct_peer_pin_safe(&store,"p1",&fp).await);
-        sqlx::query("UPDATE peers SET trust_state='revoked' WHERE project_id='p2' AND fingerprint=?")
-            .bind(&fp).execute(store.pool()).await.unwrap();
-        assert!(direct_peer_pin_safe(&store,"p1",&fp).await);
+            .bind(hex::decode(&other.signing_key).unwrap())
+            .bind(&fp)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!direct_peer_pin_safe(&store, "p1", &fp).await);
+        sqlx::query(
+            "UPDATE peers SET trust_state='revoked' WHERE project_id='p2' AND fingerprint=?",
+        )
+        .bind(&fp)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(direct_peer_pin_safe(&store, "p1", &fp).await);
         sqlx::query("UPDATE peers SET pubkey=? WHERE project_id='p1' AND fingerprint=?")
-            .bind(hex::decode(&other.signing_key).unwrap()).bind(&fp).execute(store.pool()).await.unwrap();
-        assert!(!direct_peer_pin_safe(&store,"p1",&fp).await, "exact scope key must itself match fingerprint");
+            .bind(hex::decode(&other.signing_key).unwrap())
+            .bind(&fp)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            !direct_peer_pin_safe(&store, "p1", &fp).await,
+            "exact scope key must itself match fingerprint"
+        );
     }
 
     #[tokio::test]

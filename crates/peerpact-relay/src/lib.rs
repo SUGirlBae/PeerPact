@@ -444,7 +444,12 @@ impl Relay {
         directory: &std::path::Path,
         archive_policy: Option<ArchivePolicy>,
     ) -> std::io::Result<Self> {
-        if archive_policy.is_some() && config.bearer_token.as_deref().is_none_or(|token| token.trim().is_empty()) {
+        if archive_policy.is_some()
+            && config
+                .bearer_token
+                .as_deref()
+                .is_none_or(|token| token.trim().is_empty())
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "opaque archive requires transport bearer admission",
@@ -468,15 +473,20 @@ impl Relay {
                     store.save(&state).map_err(std::io::Error::other)?;
                 }
                 (Some(journal), Some(policy)) if journal.policy == policy => {
-                    if let Some(pruned) = journal.plan_prune(now_ms()).map_err(std::io::Error::other)? {
+                    if let Some(pruned) = journal
+                        .plan_prune(now_ms())
+                        .map_err(std::io::Error::other)?
+                    {
                         state.archive = Some(pruned);
                         store.save(&state).map_err(std::io::Error::other)?;
                     }
                 }
-                _ => return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "persisted opaque archive policy differs; refusing implicit reset",
-                )),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "persisted opaque archive policy differs; refusing implicit reset",
+                    ))
+                }
             }
             let mut relay = Self::with_auth(config);
             relay.inner = Arc::new(Mutex::new(state));
@@ -506,7 +516,10 @@ impl Relay {
     }
 
     fn prune_archive_at(&self, now: u64) -> Result<(), RelayError> {
-        let mut inner = self.inner.lock().map_err(|_| RelayError::StorageUnavailable)?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| RelayError::StorageUnavailable)?;
         self.check_storage()?;
         let Some(archive) = &inner.archive else {
             return Ok(());
@@ -682,7 +695,8 @@ impl Relay {
             return Err(RelayError::MailboxFull(to.to_owned()));
         }
 
-        let delivery_seq = peerpact_relay_core::next_delivery_sequence(mailbox.next_delivery_seq).ok_or(RelayError::StorageFull)?;
+        let delivery_seq = peerpact_relay_core::next_delivery_sequence(mailbox.next_delivery_seq)
+            .ok_or(RelayError::StorageFull)?;
         let forwarded = Forwarded::new(
             project_id.to_owned(),
             from.to_owned(),
@@ -698,7 +712,9 @@ impl Relay {
         // relay bearer alone nor a peer's arbitrary project claim opts in.
         // Calculate the entire mutation before advancing any counters; if
         // retention capacity or the clock refuses, nothing has been written.
-        let archive_update = if let Some(journal) = inner.archive.as_ref()
+        let archive_update = if let Some(journal) = inner
+            .archive
+            .as_ref()
             .filter(|journal| journal.policy.project_id() == project_id)
         {
             if !inner.pinned_pubkeys.contains_key(&sender_key)
@@ -798,7 +814,9 @@ impl Relay {
             return Err(RelayError::UnknownMailbox(peer.to_owned()));
         };
         let current = inner.delivered_watermarks.get(&key).copied().unwrap_or(0);
-        let updated = peerpact_relay_core::acknowledged(current, mailbox.next_delivery_seq, watermark).ok_or(RelayError::FutureAck)?;
+        let updated =
+            peerpact_relay_core::acknowledged(current, mailbox.next_delivery_seq, watermark)
+                .ok_or(RelayError::FutureAck)?;
         if updated == current {
             return Ok(current);
         }
@@ -917,7 +935,10 @@ pub fn export_local_opaque_transport_archive(
     #[cfg(not(unix))]
     {
         let _unused = (state_dir, project, grant_file, output);
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "durable archive unsupported on this platform"))
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "durable archive unsupported on this platform",
+        ))
     }
 }
 
@@ -1074,8 +1095,15 @@ fn verify_peer_signature(
     expected_fp: &str,
     message: &str,
 ) -> Result<[u8; 32], Refusal> {
-    peerpact_relay_core::verify_peer_signature(pubkey_hex, ts_ms, sig_hex, expected_fp, message, now_ms())
-        .map_err(|message| refusal(StatusCode::FORBIDDEN, message))
+    peerpact_relay_core::verify_peer_signature(
+        pubkey_hex,
+        ts_ms,
+        sig_hex,
+        expected_fp,
+        message,
+        now_ms(),
+    )
+    .map_err(|message| refusal(StatusCode::FORBIDDEN, message))
 }
 
 struct PeerAuthCreds<'a> {
@@ -1159,7 +1187,9 @@ async fn register_handler(
     State(relay): State<Relay>,
     Json(request): Json<RegisterRequest>,
 ) -> impl IntoResponse {
-    if let Err(err) = relay.check_project(&request.project_id) { return relay_refusal(&err); }
+    if let Err(err) = relay.check_project(&request.project_id) {
+        return relay_refusal(&err);
+    }
     if relay.auth.require_peer_auth {
         let Some(pubkey_hex) = request
             .pubkey_hex
@@ -1300,7 +1330,13 @@ async fn submit_handler(
             return relay_refusal(&err);
         }
         let ciphertext_hash = peerpact_relay_core::ciphertext_hash(&request.ciphertext);
-        let msg = peerpact_relay_core::submit_message(&request.project_id, &request.from, &request.to, request.watermark, &ciphertext_hash);
+        let msg = peerpact_relay_core::submit_message(
+            &request.project_id,
+            &request.from,
+            &request.to,
+            request.watermark,
+            &ciphertext_hash,
+        );
         let pk_bytes = match verify_peer_signature(pubkey_hex, ts_ms, sig_hex, &request.from, &msg)
         {
             Ok(pk) => pk,
@@ -1447,7 +1483,9 @@ async fn ws_handler(
     Query(query): Query<WsQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if let Err(err) = relay.check_project(&query.project_id) { return relay_refusal(&err).into_response(); }
+    if let Err(err) = relay.check_project(&query.project_id) {
+        return relay_refusal(&err).into_response();
+    }
     if relay.auth.require_peer_auth {
         let pubkey_hex = headers
             .get("x-peerpact-pubkey")
@@ -1644,15 +1682,30 @@ mod hex_bytes {
 mod tests {
     #[test]
     fn embedded_relay_refuses_explicit_project_and_keeps_legacy() {
-        let relay = Relay::new().with_disabled_projects(HashSet::from(["explicit-project".to_owned()]));
-        assert!(matches!(relay.register_in("explicit-project","alice"),Err(RelayError::ProjectDenied)));
-        assert!(matches!(relay.submit("explicit-project","alice","bob",1,b"sealed"),Err(RelayError::ProjectDenied)));
-        assert!(matches!(relay.drain_in("explicit-project","bob"),Err(RelayError::ProjectDenied)));
-        assert!(matches!(relay.ack_in("explicit-project","bob",1),Err(RelayError::ProjectDenied)));
-        assert!(relay.register_in("legacy-project","alice").is_ok());
-        assert!(relay.register_in("legacy-project","bob").is_ok());
-        assert!(relay.submit("legacy-project","alice","bob",1,b"sealed").is_ok());
-        assert_eq!(relay.drain_in("legacy-project","bob").unwrap().len(),1);
+        let relay =
+            Relay::new().with_disabled_projects(HashSet::from(["explicit-project".to_owned()]));
+        assert!(matches!(
+            relay.register_in("explicit-project", "alice"),
+            Err(RelayError::ProjectDenied)
+        ));
+        assert!(matches!(
+            relay.submit("explicit-project", "alice", "bob", 1, b"sealed"),
+            Err(RelayError::ProjectDenied)
+        ));
+        assert!(matches!(
+            relay.drain_in("explicit-project", "bob"),
+            Err(RelayError::ProjectDenied)
+        ));
+        assert!(matches!(
+            relay.ack_in("explicit-project", "bob", 1),
+            Err(RelayError::ProjectDenied)
+        ));
+        assert!(relay.register_in("legacy-project", "alice").is_ok());
+        assert!(relay.register_in("legacy-project", "bob").is_ok());
+        assert!(relay
+            .submit("legacy-project", "alice", "bob", 1, b"sealed")
+            .is_ok());
+        assert_eq!(relay.drain_in("legacy-project", "bob").unwrap().len(), 1);
     }
 
     use super::*;

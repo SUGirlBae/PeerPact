@@ -1923,7 +1923,10 @@ impl Node {
         let mut queued = 0usize;
         let sessions = self.established_sessions_summary();
         for (peer_fp, project_id) in sessions {
-            if !matches!(crate::project_transport_policy::load_runtime(&self.store, &project_id).await, Ok(None)) {
+            if !matches!(
+                crate::project_transport_policy::load_runtime(&self.store, &project_id).await,
+                Ok(None)
+            ) {
                 continue;
             }
             let Ok(voucher) = crate::mesh::MeshPeerVoucher::create_signed(
@@ -5007,7 +5010,10 @@ impl Node {
             // Explicit managed wake requires this sender to opt into the
             // trusted-wake profile as well as ordinary conversation authority.
             if wake_target.is_some() && !crate::direct_wake::enabled(self) {
-                return mcp::err(ErrorCode::ConsentRequired, "managed direct wake is disabled");
+                return mcp::err(
+                    ErrorCode::ConsentRequired,
+                    "managed direct wake is disabled",
+                );
             }
             if ref_seq.is_some()
                 && (parent_thread.is_none()
@@ -15779,16 +15785,35 @@ impl Node {
     // not remote JSON or a default project. Old unconfigured projects keep
     // their wire behavior; explicit modes never use cross-project pairing.
     pub(crate) async fn observe_relay_bytes_scoped(
-        &self, bytes: &[u8], relay_project: &str
+        &self,
+        bytes: &[u8],
+        relay_project: &str,
     ) -> Result<(), ErrorCode> {
         if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
             if value.get("signature").is_some() && value.get("project_id").is_none() {
-                let pending = self.peer.state.lock().map_err(|_| ErrorCode::NotPaired)?
-                    .pending.as_ref().map(|p| p.project_id.clone());
+                let pending = self
+                    .peer
+                    .state
+                    .lock()
+                    .map_err(|_| ErrorCode::NotPaired)?
+                    .pending
+                    .as_ref()
+                    .map(|p| p.project_id.clone());
                 if let Some(project) = pending {
-                    if project != relay_project &&
-                        (!matches!(crate::project_transport_policy::load_runtime(&self.store, &project).await, Ok(None))
-                        || !matches!(crate::project_transport_policy::load_runtime(&self.store, relay_project).await, Ok(None))) {
+                    if project != relay_project
+                        && (!matches!(
+                            crate::project_transport_policy::load_runtime(&self.store, &project)
+                                .await,
+                            Ok(None)
+                        ) || !matches!(
+                            crate::project_transport_policy::load_runtime(
+                                &self.store,
+                                relay_project
+                            )
+                            .await,
+                            Ok(None)
+                        ))
+                    {
                         return Err(ErrorCode::HashMismatch);
                     }
                 }

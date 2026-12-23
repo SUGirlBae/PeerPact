@@ -2130,7 +2130,12 @@ async fn signed_shared_conversation_two_nodes_durable_isolated_board() {
     let (b, bdir) = make_node("Catalog B", 0).await;
     let (observer, odir) = make_node("Catalog observer", 0).await;
     let (metadata, mdir) = make_node("Graph observer", 0).await;
-    for (node, dir) in [(&a, &adir), (&b, &bdir), (&observer, &odir), (&metadata, &mdir)] {
+    for (node, dir) in [
+        (&a, &adir),
+        (&b, &bdir),
+        (&observer, &odir),
+        (&metadata, &mdir),
+    ] {
         node.store.apply_additive_migrations().await.unwrap();
         for p in [project, "another-project"] {
             assert_eq!(
@@ -2169,8 +2174,12 @@ async fn signed_shared_conversation_two_nodes_durable_isolated_board() {
     // graph metadata visibility; the managed conversation remains private.
     for n in [&a, &b] {
         let opening = open_bound_auth(&metadata, opts()).await.unwrap();
-        let reply = reply_bound_auth(n, &opening, opts(), "collaborator").await.unwrap();
-        import_bound_reply(&metadata, &reply, project, "collaborator").await.unwrap();
+        let reply = reply_bound_auth(n, &opening, opts(), "collaborator")
+            .await
+            .unwrap();
+        import_bound_reply(&metadata, &reply, project, "collaborator")
+            .await
+            .unwrap();
     }
     let relay = Relay::new();
     for n in [&a, &b, &observer, &metadata] {
@@ -2191,8 +2200,18 @@ async fn signed_shared_conversation_two_nodes_durable_isolated_board() {
     for app in [ar.clone(), br.clone()] {
         let policy = json!({"project_id":project,"share_board_edges":true,
             "share_with":[metadata.public_identity()],"accept_from":[]});
-        assert_eq!(http_req(app, "POST", "/v1/graph/observation-policy", Some(token),
-            Some(&policy.to_string())).await.0, StatusCode::OK);
+        assert_eq!(
+            http_req(
+                app,
+                "POST",
+                "/v1/graph/observation-policy",
+                Some(token),
+                Some(&policy.to_string())
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
     }
     async fn post(app: Router, token: &str, body: Value) -> (StatusCode, Value) {
         http_req(
@@ -2278,10 +2297,15 @@ async fn signed_shared_conversation_two_nodes_durable_isolated_board() {
     assert_eq!(received.body, "shared conversation first");
     let stored: String = sqlx::query_scalar("SELECT body_json FROM messages WHERE msg_id=?")
         .bind(send["data"]["msg_id"].as_str().unwrap())
-        .fetch_one(b.store.pool()).await.unwrap();
+        .fetch_one(b.store.pool())
+        .await
+        .unwrap();
     assert!(!stored.contains("graph.observe.alpha.v1"));
     b.flush_outbox().await;
-    assert!(relay.drain_in(project, &metadata.device_fp).unwrap().is_empty());
+    assert!(relay
+        .drain_in(project, &metadata.device_fp)
+        .unwrap()
+        .is_empty());
     relay
         .ack_in(project, &b.device_fp, frames[0].delivery_seq)
         .unwrap();
@@ -2360,22 +2384,42 @@ async fn signed_shared_conversation_two_nodes_durable_isolated_board() {
     // composer. The receiver still stores the Board without that graph marker
     // and must not emit a third-party receipt.
     let marked = peerpact_node::peer::frame::PeerFrame::Board {
-        project_id: project.into(), channel: "general".into(),
-        msg_id: "managed-marker-injection".into(), text: "private fixture".into(),
-        seq: Some(998), mentions: vec![], tags: vec![],
+        project_id: project.into(),
+        channel: "general".into(),
+        msg_id: "managed-marker-injection".into(),
+        text: "private fixture".into(),
+        seq: Some(998),
+        mentions: vec![],
+        tags: vec![],
         markers: vec![peerpact_node::peer::frame::BoardMarker {
-            kind: "graph.observe.alpha.v1".into(), goal_id: None, task_id: None,
+            kind: "graph.observe.alpha.v1".into(),
+            goal_id: None,
+            task_id: None,
         }],
-        ref_seq: None, ref_msg_id: None, thread_id: Some(conv.into()),
-        wake_target: None, attachments: vec![],
+        ref_seq: None,
+        ref_msg_id: None,
+        thread_id: Some(conv.into()),
+        wake_target: None,
+        attachments: vec![],
     };
     let sealed = a.seal_for(project, &b.device_fp, &marked).unwrap().unwrap();
-    assert!(b.handle_inbound_frame(&sealed).await.unwrap().event.is_some());
+    assert!(b
+        .handle_inbound_frame(&sealed)
+        .await
+        .unwrap()
+        .event
+        .is_some());
     let stored: String = sqlx::query_scalar("SELECT body_json FROM messages WHERE msg_id=?")
-        .bind("managed-marker-injection").fetch_one(b.store.pool()).await.unwrap();
+        .bind("managed-marker-injection")
+        .fetch_one(b.store.pool())
+        .await
+        .unwrap();
     assert!(!stored.contains("graph.observe.alpha.v1"));
     b.flush_outbox().await;
-    assert!(relay.drain_in(project, &metadata.device_fp).unwrap().is_empty());
+    assert!(relay
+        .drain_in(project, &metadata.device_fp)
+        .unwrap()
+        .is_empty());
     // A pinned legacy/malicious sender cannot bypass the receiver-side membership check.
     let unknown = peerpact_node::peer::frame::PeerFrame::Board {
         project_id: project.into(),

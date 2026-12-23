@@ -226,6 +226,20 @@ impl LeaseRegistry {
                 "worktree moved or belongs to a different repository",
             ));
         }
+        // The durable claim is not sufficient if the physical Git lock was
+        // lost (including failed compensation followed by a store failure).
+        invalidate_git_read_cache(Some(&self.root));
+        let locked = crate::git_collab::git_harness_list_worktrees(&self.root)?
+            .iter()
+            .any(|wt| {
+                wt.locked && Path::new(&wt.abs_path).canonicalize().ok().as_deref() == Some(path)
+            });
+        if !locked {
+            return Err(ProtoError::new(
+                ErrorCode::LeaseHeld,
+                "worktree Git lock is not verified; quarantine or reconcile before continuing",
+            ));
+        }
         Ok(())
     }
 
@@ -683,13 +697,35 @@ impl LeaseRegistry {
         let remove_out = run_git(&self.root, &["worktree", "remove", abs_path]);
         if !remove_out.as_ref().is_ok_and(|o| o.status_ok) {
             let reason = format!("peerpact lease {}", lease.worktree_id);
-            let _ = run_git(
+            let relocked = run_git(
                 &self.root,
                 &["worktree", "lock", "--reason", &reason, abs_path],
-            );
+            )
+            .is_ok_and(|out| out.status_ok);
+            invalidate_git_read_cache(Some(&self.root));
+            if relocked {
+                return Err(ProtoError::new(
+                    ErrorCode::PathConflict,
+                    "git worktree remove refused; worktree retained and relocked",
+                ));
+            }
+            // Do not claim that the retained worktree is protected by Git.
+            // Quarantine the durable lease; neither release nor renew may
+            // accept it. If storage also fails, check_live still verifies the
+            // physical lock before any subsequent release/renew action.
+            lease.state = LeaseState::Quarantined;
+            lease.updated_at = Self::now_ms();
+            self.persist_lease_kv(&lease).await.map_err(|_| ProtoError::new(
+                ErrorCode::HashMismatch,
+                "worktree removal and relock failed; quarantine persistence failed; inspect manually",
+            ))?;
+            self.update_worktree_projection(&lease).await.map_err(|_| ProtoError::new(
+                ErrorCode::HashMismatch,
+                "worktree removal and relock failed; lease quarantined but projection update failed",
+            ))?;
             return Err(ProtoError::new(
-                ErrorCode::PathConflict,
-                "git worktree remove refused; worktree retained",
+                ErrorCode::LeaseHeld,
+                "worktree removal and relock failed; lease quarantined; inspect manually",
             ));
         }
         lease.state = LeaseState::Released;
@@ -766,6 +802,7 @@ impl LeaseRegistry {
     ///
     /// Returns [`ProtoError`] on Git or store failure.
     pub async fn reconcile(&self) -> Result<Vec<WorktreeLease>, ProtoError> {
+        invalidate_git_read_cache(Some(&self.root));
         let worktrees = crate::git_collab::git_harness_list_worktrees(&self.root)?;
         let now = Self::now_ms();
         let mut changed = Vec::new();
@@ -782,7 +819,11 @@ impl LeaseRegistry {
             if lease.state != LeaseState::Claimed {
                 continue;
             }
-            let still_live = live.iter().any(|wt| wt.abs_path == lease.abs_path);
+            let still_live = live.iter().any(|wt| {
+                wt.locked
+                    && Path::new(&wt.abs_path).canonicalize().ok().as_deref()
+                        == Some(Path::new(&lease.abs_path))
+            });
             let expired = lease.lease_expires_at < now;
             if !still_live || expired {
                 lease.state = LeaseState::Quarantined;
