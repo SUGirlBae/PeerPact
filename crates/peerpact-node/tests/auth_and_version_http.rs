@@ -1102,6 +1102,9 @@ async fn version_apply_fails_closed_when_activity_store_is_closed() {
 #[tokio::test]
 async fn ops_mesh_harness_and_sessions_http_routes() {
     let (node, dir) = make_node("RoutesNode", 0).await;
+    // The production node applies additive schema migrations before serving
+    // routes; worktree events need the migrated local_domain_events table.
+    node.store.apply_additive_migrations().await.unwrap();
     let tok = "ctrl-tok-routes";
     let app = control_router(ApiState::with_control_token(
         Arc::clone(&node),
@@ -1430,6 +1433,18 @@ async fn ops_mesh_harness_and_sessions_http_routes() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Strict lease rejects mutation before path validation. Restore standard
+    // permissions before independently testing traversal rejection.
+    let (st, standard) = http_req(
+        app.clone(),
+        "POST",
+        "/v1/harness/permissions",
+        Some(tok),
+        Some(r#"{"project_id":"proj-h","mode":"accept_edits","hooks_enabled":false}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "restore standard: {standard}");
 
     let (st, _) = http_req(
         app.clone(),
