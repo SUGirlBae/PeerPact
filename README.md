@@ -186,6 +186,23 @@ drives them.
 `peerpact-relay serve --port 8788`, and `peerpact-relay probe` to print the port it *would* bind
 without binding it.
 
+For an opt-in durable standalone relay on a supported Unix local filesystem, set
+`PEERPACT_RELAY_STATE_DIR` to a dedicated private directory (mode `0700`; its parent
+must already exist and be controlled by the relay operator). Use the same directory after
+restart, preferably a persistent local volume; do not share it with another relay or
+delete its lock file. This writes only opaque submitted frame bytes, routing counters,
+mailboxes and pinned **public** keys; the bearer token and diagnostic log are not stored.
+Before returning success, the relay atomically replaces and syncs the checksummed state.
+At the 64 MiB state or per-mailbox cap, submits are refused (HTTP 429), not evicted;
+acknowledging delivered frames releases space. A failed storage write disables forwarding
+and returns HTTP 503 until restart, and corrupt/missing existing state fails startup rather
+than creating an empty mailbox. Inspect and recover the state directory offline; never
+delete it as an automatic recovery step. This is a bounded single-writer snapshot, not
+a high-throughput database or multi-instance HA store. Embedded ingress relays and
+standalone relays without the variable retain the legacy volatile behavior. Windows
+persistence is not supported by this mode.
+
+
 Identity is per-device and generated once: an Ed25519 keypair whose BLAKE3 fingerprint is
 rendered as **8 lowercase hex characters** (the first 4 bytes). That fingerprint is what
 `<peer-content>` carries, what the board keys peers by, and what the relay routes on. A
@@ -310,6 +327,7 @@ No variables, no action: if Antigravity is not running, the daemon polls and doe
 | `PEERPACT_RECLAIM_EXPIRED_LEASES` | empty | Truthy value triggers immediate `maintenance_tick` reclaim of active tasks on expired leases |
 | `PEERPACT_CONTROL_TOKEN` | empty | Override Bearer token for `127.0.0.1:8787` (otherwise auto-generated in `<data_dir>/control.token`) |
 | `PEERPACT_RELAY_TOKEN` | empty | Optional shared Bearer token enforced by `peerpact-relay` and sent by `peerpact-node` |
+| `PEERPACT_RELAY_STATE_DIR` | unset (volatile) | Opt-in private Unix local-disk directory for standalone durable relay state |
 | `PEERPACT_PORT_TUNNEL_INGRESS` | `8789` | Loopback port for the embedded Peer-Ingress Relay (`0` = ephemeral; auto-falls back if `8789` is busy) |
 | `PEERPACT_TUNNEL_INGRESS_TOKEN` | empty | Optional shared Bearer token on the embedded Peer-Ingress Relay (decoupled from `PEERPACT_RELAY_TOKEN`) |
 | `PEERPACT_CLOUDFLARED_TOKEN` | empty | Cloudflare named-tunnel token fallback (passed to `cloudflared` via `TUNNEL_TOKEN` env) |

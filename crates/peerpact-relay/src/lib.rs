@@ -38,6 +38,9 @@
 
 pub mod watermark;
 
+#[cfg(unix)]
+mod durable;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -113,6 +116,15 @@ pub enum RelayError {
     /// The registered recipient cannot accept more unacknowledged frames yet.
     #[error("mailbox is full for {0}")]
     MailboxFull(String),
+    /// A durable relay has reached its configured snapshot capacity.
+    #[error("durable relay storage is full")]
+    StorageFull,
+    /// Durable state could not be committed safely.
+    #[error("durable relay storage unavailable")]
+    StorageUnavailable,
+    /// An ACK cannot acknowledge a delivery sequence not yet assigned.
+    #[error("acknowledgement is above the highest assigned delivery sequence")]
+    FutureAck,
 }
 
 /// One forwarded frame, as the relay sees it.
@@ -303,13 +315,13 @@ impl LogRecord {
 }
 
 /// A mailbox: the queue a peer reads from inside one project scope.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Mailbox {
     frames: Vec<Forwarded>,
     next_delivery_seq: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct RelayInner {
     watermarks: HashMap<(String, String), u64>,
     mailboxes: HashMap<(String, String), Mailbox>,
@@ -333,6 +345,8 @@ impl RelayInner {
 pub struct Relay {
     inner: Arc<Mutex<RelayInner>>,
     auth: RelayAuthConfig,
+    #[cfg(unix)]
+    durable: Option<Arc<durable::DurableStore>>,
     /// Publishes `(project_id, recipient)` of a mailbox that just received a frame,
     /// so open WebSockets for that project and peer can push immediately.
     notify: broadcast::Sender<(String, String)>,
@@ -361,8 +375,81 @@ impl Relay {
         Self {
             inner: Arc::new(Mutex::new(RelayInner::default())),
             auth: config,
+            #[cfg(unix)]
+            durable: None,
             notify: broadcast::channel(256).0,
         }
+    }
+
+    /// Open an explicitly configured private directory for durable relay state.
+    ///
+    /// The state is exclusively locked across relay processes. The relay must
+    /// require peer proof-of-possession; the bearer token is never written.
+    /// Existing invalid state is refused rather than silently reset.
+    ///
+    /// # Errors
+    /// Returns an IO error if persistence is unsupported, unsafe, corrupt or locked.
+    pub fn with_persistence(
+        config: RelayAuthConfig,
+        directory: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        if !config.require_peer_auth {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "durable relay requires peer authentication",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let (store, state) = durable::DurableStore::open(directory)?;
+            let mut relay = Self::with_auth(config);
+            relay.inner = Arc::new(Mutex::new(state));
+            relay.durable = Some(Arc::new(store));
+            Ok(relay)
+        }
+        #[cfg(not(unix))]
+        {
+            let _directory = directory;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "durable relay state is not supported on this platform",
+            ))
+        }
+    }
+
+    fn check_storage(&self) -> Result<(), RelayError> {
+        #[cfg(unix)]
+        if let Some(store) = &self.durable {
+            store.check()?;
+        }
+        Ok(())
+    }
+
+    fn before_mutation(&self, inner: &RelayInner) -> Option<RelayInner> {
+        #[cfg(unix)]
+        if self.durable.is_some() {
+            return Some(inner.clone());
+        }
+        let _inner = inner;
+        None
+    }
+
+    fn commit_mutation(
+        &self,
+        inner: &mut RelayInner,
+        previous: Option<RelayInner>,
+    ) -> Result<(), RelayError> {
+        #[cfg(unix)]
+        if let Some(store) = &self.durable {
+            if let Err(err) = store.save(inner) {
+                if let Some(previous) = previous {
+                    *inner = previous;
+                }
+                return Err(err);
+            }
+        }
+        let _unused = (inner, previous);
+        Ok(())
     }
 
     /// Authentication policy active on this relay.
@@ -387,11 +474,14 @@ impl Relay {
         let Ok(mut inner) = self.inner.lock() else {
             return Err(RelayError::BadIdentifier("relay lock poisoned".to_owned()));
         };
-        inner
-            .mailboxes
-            .entry((project_id.to_owned(), peer.to_owned()))
-            .or_default();
-        Ok(())
+        self.check_storage()?;
+        let key = (project_id.to_owned(), peer.to_owned());
+        if inner.mailboxes.contains_key(&key) {
+            return Ok(());
+        }
+        let previous = self.before_mutation(&inner);
+        inner.mailboxes.entry(key).or_default();
+        self.commit_mutation(&mut inner, previous)
     }
 
     /// Register a mailbox for `peer` in the `"default"` project scope.
@@ -447,6 +537,7 @@ impl Relay {
             return Err(RelayError::BadIdentifier("relay lock poisoned".to_owned()));
         };
 
+        self.check_storage()?;
         let last = inner.watermarks.get(&sender_key).copied().unwrap_or(0);
         if watermark <= last {
             inner.log(LogRecord {
@@ -464,7 +555,7 @@ impl Relay {
             });
         }
 
-        let Some(mailbox) = inner.mailboxes.get_mut(&mailbox_key) else {
+        let Some(mailbox) = inner.mailboxes.get(&mailbox_key) else {
             inner.log(LogRecord {
                 event: "unknown".to_owned(),
                 peer: Some(from.to_owned()),
@@ -487,8 +578,16 @@ impl Relay {
             return Err(RelayError::MailboxFull(to.to_owned()));
         }
 
-        mailbox.next_delivery_seq = mailbox.next_delivery_seq.saturating_add(1);
-        let delivery_seq = mailbox.next_delivery_seq;
+        let delivery_seq = mailbox
+            .next_delivery_seq
+            .checked_add(1)
+            .ok_or(RelayError::StorageFull)?;
+        let previous = self.before_mutation(&inner);
+        let mailbox = inner
+            .mailboxes
+            .get_mut(&mailbox_key)
+            .ok_or(RelayError::StorageUnavailable)?;
+        mailbox.next_delivery_seq = delivery_seq;
 
         let forwarded = Forwarded::new(
             project_id.to_owned(),
@@ -500,6 +599,7 @@ impl Relay {
         .with_delivery_seq(delivery_seq);
         mailbox.frames.push(forwarded.clone());
         inner.watermarks.insert(sender_key, watermark);
+        self.commit_mutation(&mut inner, previous)?;
         inner.log(LogRecord {
             event: "accept".to_owned(),
             peer: Some(from.to_owned()),
@@ -530,6 +630,7 @@ impl Relay {
         let Ok(inner) = self.inner.lock() else {
             return Err(RelayError::BadIdentifier("relay lock poisoned".to_owned()));
         };
+        self.check_storage()?;
         let key = (project_id.to_owned(), peer.to_owned());
         let Some(mailbox) = inner.mailboxes.get(&key) else {
             return Err(RelayError::UnknownMailbox(peer.to_owned()));
@@ -566,15 +667,24 @@ impl Relay {
             return Err(RelayError::BadIdentifier("relay lock poisoned".to_owned()));
         };
         let key = (project_id.to_owned(), peer.to_owned());
-        if !inner.mailboxes.contains_key(&key) {
+        self.check_storage()?;
+        let Some(mailbox) = inner.mailboxes.get(&key) else {
             return Err(RelayError::UnknownMailbox(peer.to_owned()));
+        };
+        if watermark > mailbox.next_delivery_seq {
+            return Err(RelayError::FutureAck);
         }
         let current = inner.delivered_watermarks.get(&key).copied().unwrap_or(0);
         let updated = current.max(watermark);
+        if updated == current {
+            return Ok(current);
+        }
+        let previous = self.before_mutation(&inner);
         inner.delivered_watermarks.insert(key.clone(), updated);
         if let Some(mailbox) = inner.mailboxes.get_mut(&key) {
             mailbox.frames.retain(|frame| frame.delivery_seq > updated);
         }
+        self.commit_mutation(&mut inner, previous)?;
         Ok(updated)
     }
 
@@ -695,17 +805,25 @@ async fn health_handler_only() -> impl IntoResponse {
 }
 
 async fn health_handler(State(relay): State<Relay>) -> impl IntoResponse {
+    let status = if relay.check_storage().is_ok() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     let (log_lines, registered) = relay
         .inner
         .lock()
         .map(|inner| (inner.log.len(), inner.mailboxes.len()))
         .unwrap_or((0, 0));
-    Json(serde_json::json!({
-        "status": "ok",
-        "role": "relay",
-        "mailboxes": registered,
-        "log_lines": log_lines,
-    }))
+    (
+        status,
+        Json(serde_json::json!({
+            "status": if status.is_success() { "ok" } else { "degraded" },
+            "role": "relay",
+            "mailboxes": registered,
+            "log_lines": log_lines,
+        })),
+    )
 }
 
 type Refusal = (StatusCode, Json<serde_json::Value>);
@@ -728,7 +846,9 @@ fn relay_refusal(err: &RelayError) -> Refusal {
         RelayError::Empty => StatusCode::BAD_REQUEST,
         RelayError::BadIdentifier(_) => StatusCode::BAD_REQUEST,
         RelayError::UnknownMailbox(_) => StatusCode::NOT_FOUND,
-        RelayError::MailboxFull(_) => StatusCode::TOO_MANY_REQUESTS,
+        RelayError::MailboxFull(_) | RelayError::StorageFull => StatusCode::TOO_MANY_REQUESTS,
+        RelayError::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        RelayError::FutureAck => StatusCode::BAD_REQUEST,
     };
     let message = err.to_string();
     match err {
@@ -959,7 +1079,12 @@ async fn register_handler(
         let Ok(mut inner) = relay.inner.lock() else {
             return refusal(StatusCode::INTERNAL_SERVER_ERROR, "relay lock poisoned");
         };
+        if let Err(err) = relay.check_storage() {
+            return relay_refusal(&err);
+        }
         let key = (request.project_id.clone(), request.peer.clone());
+        let previous = relay.before_mutation(&inner);
+        let mut changed = false;
         if let Some(pinned) = inner.pinned_pubkeys.get(&key) {
             if pinned.ct_eq(&pk_bytes).unwrap_u8() == 0 {
                 return refusal(
@@ -969,8 +1094,17 @@ async fn register_handler(
             }
         } else {
             inner.pinned_pubkeys.insert(key.clone(), pk_bytes);
+            changed = true;
         }
-        inner.mailboxes.entry(key.clone()).or_default();
+        if !inner.mailboxes.contains_key(&key) {
+            inner.mailboxes.entry(key.clone()).or_default();
+            changed = true;
+        }
+        if changed {
+            if let Err(err) = relay.commit_mutation(&mut inner, previous) {
+                return relay_refusal(&err);
+            }
+        }
         let last_watermark = inner.watermarks.get(&key).copied().unwrap_or(0);
         return (
             StatusCode::OK,
@@ -1310,7 +1444,10 @@ async fn ws_loop(relay: Relay, project_id: String, peer: String, mut socket: Web
                     Some(Err(_)) => return,
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(ack) = serde_json::from_str::<WsAckMessage>(&text) {
-                            let _acked = relay.ack_in(&project_id, &peer, ack.ack_watermark);
+                            if relay.ack_in(&project_id, &peer, ack.ack_watermark).is_err() {
+                                // Do not imply an ACK was durable if storage failed.
+                                return;
+                            }
                         }
                     }
                     Some(Ok(_)) => {}
@@ -1335,7 +1472,7 @@ async fn push_frames(
     socket: &mut WebSocket,
 ) -> bool {
     let Ok(frames) = relay.drain_in(project_id, peer) else {
-        return true;
+        return relay.check_storage().is_ok();
     };
     for frame in frames {
         if frame.delivery_seq <= *last_pushed_seq {

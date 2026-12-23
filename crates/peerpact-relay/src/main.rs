@@ -73,14 +73,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => resolve_port(cli.port),
     };
 
+    let auth = RelayAuthConfig {
+        require_peer_auth: true,
+        bearer_token: resolve_bearer_token(),
+    };
+    let relay = if let Some(directory) = std::env::var_os("PEERPACT_RELAY_STATE_DIR") {
+        if directory.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PEERPACT_RELAY_STATE_DIR is empty",
+            )
+            .into());
+        }
+        Relay::with_persistence(auth, std::path::Path::new(&directory))?
+    } else {
+        Relay::with_auth(auth)
+    };
     let addr: SocketAddr = format!("0.0.0.0:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, role = "relay", "peerpact-relay listening");
 
-    let relay = Relay::with_auth(RelayAuthConfig {
-        require_peer_auth: true,
-        bearer_token: resolve_bearer_token(),
-    });
     axum::serve(listener, relay_router(relay)).await?;
     Ok(())
 }

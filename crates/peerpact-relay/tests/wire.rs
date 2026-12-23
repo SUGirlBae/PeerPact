@@ -872,3 +872,110 @@ fn json_peer(peer: &str) -> serde_json::Value {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn durable_relay_retains_signed_pins_mailbox_ack_and_replay_across_restart() {
+    let root = tempfile::tempdir().expect("private test directory");
+    let dir = root.path().join("relay");
+    let auth = RelayAuthConfig {
+        require_peer_auth: true,
+        bearer_token: None,
+    };
+    let alice_sk = SigningKey::from_bytes(&[23u8; 32]);
+    let bob_sk = SigningKey::from_bytes(&[24u8; 32]);
+    let alice = fp_of(&alice_sk);
+    let bob = fp_of(&bob_sk);
+    let relay = Relay::with_persistence(auth.clone(), &dir).expect("new durable relay");
+    for (peer, sk) in [(&alice, &alice_sk), (&bob, &bob_sk)] {
+        let ts = now_ms();
+        let (pk, sig) = sign_msg(sk, &format!("peerpact-relay-register-v1:p1:{peer}:{ts}"));
+        let (status, _) = post_json(
+            &relay,
+            "/v1/relay/register",
+            serde_json::json!({
+                "project_id": "p1", "peer": peer, "pubkey_hex": pk, "ts_ms": ts, "sig_hex": sig,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let requests: Vec<_> = (1..=2)
+        .map(|watermark| {
+            let ct = vec![0xde, 0xad, watermark as u8];
+            let digest = blake3::hash(&ct).to_hex();
+            let ts = now_ms();
+            let (pk, sig) = sign_msg(
+                &alice_sk,
+                &format!("peerpact-relay-submit-v1:p1:{alice}:{bob}:{watermark}:{digest}"),
+            );
+            serde_json::json!({"project_id":"p1","from":alice,"to":bob,
+            "watermark":watermark,"ciphertext":hex(&ct),"pubkey_hex":pk,"ts_ms":ts,"sig_hex":sig})
+        })
+        .collect();
+    for request in &requests {
+        let (status, _) = post_json(&relay, "/v1/relay/submit", request.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    drop(relay);
+
+    let relay = Relay::with_persistence(auth.clone(), &dir).expect("restart");
+    // Same signed sender cannot replay previously accepted envelope.
+    let (status, _) = post_json(&relay, "/v1/relay/submit", requests[0].clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let ts = now_ms();
+    let (bob_pk, drain_sig) = sign_msg(&bob_sk, &format!("peerpact-relay-drain-v1:p1:{bob}:{ts}"));
+    // No re-registration: existing pinned public key must survive.
+    let (status, body) = send_req(
+        &relay,
+        Request::builder()
+            .uri(format!("/v1/relay/drain?project_id=p1&peer={bob}"))
+            .header("x-peerpact-pubkey", &bob_pk)
+            .header("x-peerpact-ts", ts.to_string())
+            .header("x-peerpact-sig", drain_sig)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body).expect("drain json");
+    assert_eq!(body["count"], 2);
+    assert_eq!(body["frames"][0]["delivery_seq"], 1);
+    assert_eq!(body["frames"][1]["delivery_seq"], 2);
+    for (watermark, expected) in [(999, StatusCode::BAD_REQUEST), (1, StatusCode::OK)] {
+        let (_, sig) = sign_msg(
+            &bob_sk,
+            &format!("peerpact-relay-ack-v1:p1:{bob}:{ts}:{watermark}"),
+        );
+        let (status, _) = send_req(
+            &relay,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/relay/ack")
+                .header("content-type", "application/json")
+                .header("x-peerpact-pubkey", &bob_pk)
+                .header("x-peerpact-ts", ts.to_string())
+                .header("x-peerpact-sig", sig)
+                .body(Body::from(
+                    serde_json::json!({"project_id":"p1","peer":bob,"watermark":watermark})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
+    drop(relay);
+
+    let relay = Relay::with_persistence(auth, &dir).expect("second restart");
+    assert_eq!(relay.delivered_watermark("p1", &bob), 1);
+    let frames = relay.drain_in("p1", &bob).expect("unacknowledged frames");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].delivery_seq, 2);
+    assert_eq!(frames[0].ciphertext, vec![0xde, 0xad, 2]);
+    assert_eq!(relay.watermark("p1", &alice), 2);
+    let accepted = relay
+        .submit("p1", &alice, &bob, 3, b"sealed")
+        .expect("new delivery");
+    assert_eq!(accepted.delivery_seq, 3);
+}
