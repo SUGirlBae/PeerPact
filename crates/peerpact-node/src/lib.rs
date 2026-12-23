@@ -3,7 +3,7 @@
 //! The binary in `main.rs` is a thin shell around this crate so that everything
 //! the node does is reachable from a test without spawning a process:
 //!
-//! * [`mcp`] — the declared tool surface, exactly 51 `peerpact_*` tools.
+//! * [`mcp`] — the declared tool surface, 52 `peerpact_*` tools.
 //! * [`tools`] — their behaviour, over a [`peerpact_store::Store`].
 //! * [`workflow`] — autonomous `teamwork` / `swarm` / `boost` goal coordination.
 //! * [`git_collab`] — safe local Git operations and patch synchronization.
@@ -32,6 +32,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod adaptive_probe;
+pub mod artifact_transfer;
 pub mod blob;
 pub mod bound_auth;
 pub mod checkpoint;
@@ -65,6 +66,7 @@ pub mod roster;
 pub mod route_set;
 pub mod route_sign;
 pub mod server;
+mod task_status;
 mod team_scope;
 pub mod tools;
 pub mod tunnel;

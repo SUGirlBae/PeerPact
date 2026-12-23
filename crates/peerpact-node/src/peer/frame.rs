@@ -208,6 +208,13 @@ pub enum PeerFrame {
         #[serde(default)]
         bytes_hex: String,
     },
+    /// A consent-gated artifact transfer packet.
+    Artifact {
+        /// Project scope.
+        project_id: String,
+        /// Artifact offer, pull, data or cancellation.
+        packet: crate::artifact_transfer::Packet,
+    },
     /// A node-only reachability check that does not wake an agent.
     Probe {
         /// Project bound to the authenticated peer session.
@@ -349,7 +356,7 @@ impl PeerFrame {
             Self::Telemetry { .. } | Self::MemberTags { .. } | Self::NodeProfile { .. } => {
                 FrameKind::Telemetry
             }
-            Self::Blob { .. } | Self::GitSync { .. } => FrameKind::Chunk,
+            Self::Blob { .. } | Self::Artifact { .. } | Self::GitSync { .. } => FrameKind::Chunk,
             Self::Probe { .. } | Self::ProbeAck { .. } => FrameKind::Heartbeat,
             Self::Hello { .. } => FrameKind::Hello,
         }
@@ -364,6 +371,7 @@ impl PeerFrame {
             | Self::Boost { project_id, .. }
             | Self::Telemetry { project_id, .. }
             | Self::Blob { project_id, .. }
+            | Self::Artifact { project_id, .. }
             | Self::Probe { project_id, .. }
             | Self::ProbeAck { project_id, .. }
             | Self::Hello { project_id, .. }

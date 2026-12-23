@@ -1731,6 +1731,8 @@ async fn serve_direct_outbox_retry(node: SharedNode) {
             && (node
                 .graph_pending
                 .load(std::sync::atomic::Ordering::Acquire)
+                || crate::task_status::maintenance_due(&node)
+                || crate::artifact_transfer::maintenance_due(&node)
                 || node.store.pending_count().await.unwrap_or(0) > 0)
         {
             let _flushed = node.flush_outbox().await;
@@ -2140,6 +2142,7 @@ async fn handle_connection(node: SharedNode, mut stream: tokio::net::TcpStream) 
                 if flush_node
                     .graph_pending
                     .load(std::sync::atomic::Ordering::Acquire)
+                    || crate::task_status::maintenance_due(&flush_node)
                     || flush_node.store.pending_count().await.unwrap_or(0) > 0
                 {
                     let _flushed = flush_node.flush_outbox().await;
@@ -2347,6 +2350,7 @@ async fn apply_relay_inbound(
         && (node
             .graph_pending
             .load(std::sync::atomic::Ordering::Acquire)
+            || crate::task_status::maintenance_due(&node)
             || node.store.pending_count().await.unwrap_or(0) > 0)
     {
         let _flushed = node.flush_outbox().await;
@@ -5330,20 +5334,36 @@ mod tests {
         })
         .await
         .unwrap();
-        let _posted_b = b
+        let reverse_watermark = relay.delivered_watermark(project, &a.device_fp);
+        let posted_b = b
             .call(
                 "peerpact_board_post",
                 &serde_json::json!({"project_id":project,"text":"server-reverse-proof"}),
             )
             .await;
+        assert!(crate::mcp::is_ok(&posted_b), "{posted_b}");
         wait_marker(&a, project, "server-reverse-proof").await;
+        // The Board write is visible before its inbound peer mutation guard
+        // releases and the relay acknowledges delivery. Probe sealing correctly
+        // returns 429 while that same peer is still busy. The recovery test
+        // measures a settled server route, not contention with the prior write.
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while relay.delivered_watermark(project, &a.device_fp) <= reverse_watermark
+                || a.store.pending_count().await.unwrap() != 0
+                || b.store.pending_count().await.unwrap() != 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("reverse Board delivery and peer queues must settle before probing");
         let probe = a
             .call(
                 "peerpact_probe",
                 &serde_json::json!({"project_id":project,"to":b.device_fp,"timeout_ms":5000}),
             )
             .await;
-        assert_eq!(probe["data"]["probes"][0]["status"], 200);
+        assert_eq!(probe["data"]["probes"][0]["status"], 200, "{probe}");
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
             while relay.delivered_watermark(project, &b.device_fp) == 0
                 || relay.delivered_watermark(project, &a.device_fp) == 0
@@ -5625,6 +5645,29 @@ mod tests {
 
         client_task.abort();
         relay_server.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_idle_retry_runs_due_task_maintenance_and_disarms_without_policy() {
+        use std::sync::atomic::Ordering;
+        let (node, _dir) = probe_test_node(&[]).await;
+        node.graph_pending.store(false, Ordering::Release);
+        assert_eq!(node.store.pending_count().await.unwrap(), 0);
+        assert!(crate::task_status::maintenance_due(&node));
+        let task = tokio::spawn(serve_direct_outbox_retry(Arc::clone(&node)));
+        let done = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while node.task_status_due.load(Ordering::Acquire) != i64::MAX {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        task.abort();
+        assert!(
+            done.is_ok(),
+            "direct idle retry did not reconcile due task status"
+        );
+        assert!(!crate::task_status::maintenance_due(&node));
+        assert_eq!(node.store.pending_count().await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -5961,5 +6004,161 @@ mod tests {
         ));
         // With an endpoint registered, direct path is the first hop.
         assert_eq!(comp.peer_transport_path("11223344"), Some("direct_tcp"));
+    }
+    /// Real loopback direct TCP listeners and daemon retry tasks, with no relay
+    /// or model. The file exceeds the agent message limiter by design.
+    #[tokio::test]
+    async fn artifact_auto_transfer_uses_only_direct_tcp() {
+        use peerpact_crypto::session::{InitiatorHandshake, ResponderHandshake};
+        use peerpact_crypto::Identity;
+        let project = "artifact-direct-lab";
+        let da = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let ida = Identity::generate();
+        let idb = Identity::generate();
+        let pa = ida.public();
+        let pb = idb.public();
+        let init = InitiatorHandshake::start(&ida, &idb.fingerprint());
+        let resp = ResponderHandshake::answer(&idb, &ida.fingerprint(), init.public_key()).unwrap();
+        let sa = init.finish(resp.public_key()).unwrap();
+        let sb = resp.finish().unwrap();
+        let wa = da.path().join("workspace");
+        let wb = db.path().join("workspace");
+        std::fs::create_dir(&wa).unwrap();
+        std::fs::create_dir(&wb).unwrap();
+        let a = Arc::new(
+            crate::Node::with_identity(
+                peerpact_store::Store::open(&da.path().join("db.sqlite"))
+                    .await
+                    .unwrap(),
+                crate::Ports::default(),
+                ida,
+                Some(wa.clone()),
+                da.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let b = Arc::new(
+            crate::Node::with_identity(
+                peerpact_store::Store::open(&db.path().join("db.sqlite"))
+                    .await
+                    .unwrap(),
+                crate::Ports::default(),
+                idb,
+                Some(wb.clone()),
+                db.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        a.install_persisted_session(&pb, project, "collaborator", sa)
+            .await;
+        b.install_persisted_session(&pa, project, "collaborator", sb)
+            .await;
+        for (node, peer, workspace) in [(&a, &pb, &wa), (&b, &pa, &wb)] {
+            let bind = node
+                .call(
+                    "peerpact_workspace_bind",
+                    &serde_json::json!({"project_id":project,"abs_root":workspace}),
+                )
+                .await;
+            assert!(crate::mcp::is_ok(&bind), "{bind}");
+            let fp = peer.fingerprint.to_hex();
+            sqlx::query("INSERT INTO peers(project_id,fingerprint,display_name,os_arch,role,pubkey,paired_at,trust_state) VALUES(?,?,?,'synthetic','collaborator',?,?,'pinned')")
+               .bind(project).bind(&fp).bind(&fp).bind(hex::decode(&peer.signing_key).unwrap()).bind(peerpact_store::now_ms())
+               .execute(node.store.pool()).await.unwrap();
+            crate::project_transport_policy::replace_after_local_confirmation(
+                &node.store,
+                project,
+                None,
+                crate::project_transport_policy::DeploymentMode::P2pOnly,
+            )
+            .await
+            .unwrap();
+        }
+        async fn listen(node: SharedNode) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_connection(Arc::clone(&node), stream));
+                }
+            });
+            (endpoint, task)
+        }
+        let (ea, ta) = listen(Arc::clone(&a)).await;
+        let (eb, tb) = listen(Arc::clone(&b)).await;
+        let sink_a = Arc::new(DirectTcpSink::new());
+        let sink_b = Arc::new(DirectTcpSink::new());
+        sink_a.register_endpoint(&b.device_fp, &eb).unwrap();
+        sink_b.register_endpoint(&a.device_fp, &ea).unwrap();
+        a.set_sink(sink_a);
+        b.set_sink(sink_b);
+        let retry_a = tokio::spawn(serve_direct_outbox_retry(Arc::clone(&a)));
+        let retry_b = tokio::spawn(serve_direct_outbox_retry(Arc::clone(&b)));
+        // 8MiB, 128 chunks; a real direct route, no public or production relay.
+        let size = 8 * 1024 * 1024;
+        let bytes = (0..size).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        let hash = blake3::hash(&bytes);
+        std::fs::write(wa.join("direct.bin"), &bytes).unwrap();
+        let start = std::time::Instant::now();
+        let offer=a.call("peerpact_artifact_transfer",&serde_json::json!({"action":"offer","project_id":project,"rel_path":"direct.bin","peer_fp":b.device_fp})).await;
+        assert!(crate::mcp::is_ok(&offer), "{offer}");
+        let id = offer["data"]["id"].as_str().unwrap();
+        let accepted = b
+            .call(
+                "peerpact_artifact_transfer",
+                &serde_json::json!({"action":"accept","project_id":project,"id":id,"auto":true}),
+            )
+            .await;
+        assert!(crate::mcp::is_ok(&accepted), "{accepted}");
+        let complete = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                let recv = b
+                    .call(
+                        "peerpact_artifact_transfer",
+                        &serde_json::json!({"action":"status","project_id":project,"id":id}),
+                    )
+                    .await;
+                let send = a
+                    .call(
+                        "peerpact_artifact_transfer",
+                        &serde_json::json!({"action":"status","project_id":project,"id":id}),
+                    )
+                    .await;
+                if recv["data"]["state"] == "complete" && send["data"]["state"] == "complete" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(
+            complete.is_ok(),
+            "direct auto transfer incomplete: {}",
+            b.call(
+                "peerpact_artifact_transfer",
+                &serde_json::json!({"action":"status","project_id":project,"id":id})
+            )
+            .await
+        );
+        let save=b.call("peerpact_artifact_transfer",&serde_json::json!({"action":"materialize","project_id":project,"id":id,"rel_path":"direct.bin"})).await;
+        assert!(crate::mcp::is_ok(&save), "{save}");
+        assert_eq!(
+            blake3::hash(&std::fs::read(wb.join("direct.bin")).unwrap()),
+            hash
+        );
+        let complete: i64 = sqlx::query_scalar("SELECT complete FROM artifact_blobs WHERE hash=?")
+            .bind(hash.to_hex().to_string())
+            .fetch_one(b.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(complete, 1);
+
+        assert_eq!(a.peer_transport_path(project, &b.device_fp), "direct_tcp");
+        eprintln!("direct artifact 8MiB matched in {:.2?}", start.elapsed());
+        retry_a.abort();
+        retry_b.abort();
+        ta.abort();
+        tb.abort();
     }
 }

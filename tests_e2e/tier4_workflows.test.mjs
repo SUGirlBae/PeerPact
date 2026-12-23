@@ -341,7 +341,7 @@ async function installationJourney(mode) {
     assert.deepEqual(await hook(host, target, 'SessionStart', { conversationId, invocationNum: 0 }), {});
     const descriptors = jsonFile(path.join(target, 'adapters', 'deepseek', 'tools-openai.json'));
     const names = descriptors.map((entry) => entry.function?.name);
-    assert.equal(names.length, 51);
+    assert.equal(names.length, 52);
     assert.deepEqual([...names].sort(), [...CANONICAL_51_TOOLS].sort());
     const bridge = await installedBridge(host, target, [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },

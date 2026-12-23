@@ -228,6 +228,14 @@ pub(crate) async fn claim(
     }
     let (branch, base_commit, worktree_epoch, worktree_expiry) =
         validate(&mut session, node, scope).await?;
+    let remote_check = crate::task_status::check_claim(
+        node,
+        scope,
+        &session.task_id,
+        &branch,
+        &session.owned_paths,
+    )
+    .await;
     let token_digest = digest(token)?;
     let owner_key = node.public_identity().signing_key;
     let claim_id = blake3::hash(
@@ -310,6 +318,7 @@ pub(crate) async fn claim(
         }
         return Ok(existing.claim.clone());
     }
+    remote_check?;
     if previous_index.is_some_and(|i| !live(&ledger.records[i].claim, now)) {
         return Err(error("source task lease is stale"));
     }
@@ -377,6 +386,8 @@ pub(crate) async fn claim(
     });
     save(&mut tx, &key, &ledger).await?;
     tx.commit().await.map_err(store_error)?;
+    node.task_status_due
+        .store(0, std::sync::atomic::Ordering::Release);
     let kind = if previous.is_some() {
         "task.ownership.handoff"
     } else {
@@ -427,6 +438,8 @@ pub(crate) async fn release(
     save(&mut tx, &key, &ledger).await?;
     tx.commit().await.map_err(store_error)?;
     if changed {
+        node.task_status_due
+            .store(0, std::sync::atomic::Ordering::Release);
         node.notify_ui(
             &scope.project_id,
             "workflow",

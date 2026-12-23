@@ -2849,6 +2849,29 @@
           return card;
         }));
       }
+      const remote = state.task_remote_status;
+      if (host && remote?.enabled) {
+        const team = el('div', 'card');
+        team.appendChild(el('strong', '', tr('Remote task ownership', 'Quyền giữ việc liên máy')));
+        const status = remote.coordination === 'conflict' ? tr('Conflicting reports', 'Có báo cáo chồng lấn') : remote.coordination === 'observed_clear_not_exclusive' ? tr('No observed conflict (not exclusive)', 'Chưa thấy chồng lấn (không độc quyền)') : tr('Unknown or incomplete', 'Chưa đủ dữ liệu');
+        team.appendChild(el('div','meta-text', status));
+        if (remote.binding_current === false) team.appendChild(el('div','meta-text',tr('Local checkout changed; confirm policy again.','Kho mã cục bộ đã đổi; xác nhận lại quyền chia sẻ.')));
+        for (const peer of Array.isArray(remote.peers) ? remote.peers : []) {
+          const row = el('div','card-meta');
+          const report = peer.report;
+          row.appendChild(el('div','mono',[String(peer.identity?.fingerprint || 'peer'), peer.status, Number(report?.claims_total || 0) + ' ' + tr('claims','việc')].join(' · ')));
+          if (report?.generated_at_ms) row.appendChild(el('div','meta-text',new Date(report.generated_at_ms).toLocaleString()));
+          for (const claim of Array.isArray(report?.claims) ? report.claims : []) {
+            row.appendChild(el('div','meta-text',[String(claim.claim_id || '').slice(0,8),claim.branch, Number(claim.file_count||0) + ' ' + tr('paths','đường dẫn')].filter(Boolean).join(' · ')));
+            if (Array.isArray(claim.paths)) row.appendChild(el('div','meta-text',claim.paths.join(', ')));
+          }
+          if (report?.preview_truncated) row.appendChild(el('div','meta-text',tr('Limited preview','Đang xem một phần thông tin')));
+          team.appendChild(row);
+        }
+        if (remote.conflicts?.length) team.appendChild(el('span','badge warning',remote.conflicts.length + ' ' + tr('observed conflicts','xung đột đã quan sát')));
+        if (remote.conflict_preview_truncated) team.appendChild(el('div','meta-text',tr('Conflict preview limited; not proof of clearance.','Danh sách xung đột giới hạn; chưa xác nhận quyền.')));
+        host.prepend(team);
+      }
       if (uiState.permissionDirty || $('permission-save-btn').disabled) return;
       const mode = state.permission_mode || state.permissionMode || state.permissions?.mode;
       if (mode && $('permission-mode')) $('permission-mode').value = mode;

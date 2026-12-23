@@ -1,6 +1,6 @@
 //! MCP contract test (spec §9.6, §11.1, M5 §3.2).
 //!
-//! Asserts the surface an Antigravity client will actually see: 51 tools, all
+//! Asserts the surface an Antigravity client will actually see: 52 tools, all
 //! prefixed, the exact spec names in the exact grouping, HTTP REST dispatch,
 //! `mcp-stdio` JSON-RPC round-trip, and — the part that matters most — that a
 //! failed call always carries one of the twelve codes and never an invented one.
@@ -66,8 +66,8 @@ const SPEC_PREFIX_39: [&str; 39] = [
     "peerpact_kill_switch",
 ];
 
-/// The exact 51 names of spec §9.6 + M5 §3.2, in spec order.
-const SPEC_NAMES: [&str; 51] = [
+/// The 52 names of spec §9.6 + M5 §3.2, in spec order.
+const SPEC_NAMES: [&str; 52] = [
     "peerpact_status",
     "peerpact_pair_create",
     "peerpact_pair_join",
@@ -119,6 +119,7 @@ const SPEC_NAMES: [&str; 51] = [
     "peerpact_git_sync",
     "peerpact_auth_export",
     "peerpact_auth_import",
+    "peerpact_artifact_transfer",
 ];
 
 async fn state() -> (ApiState, tempfile::TempDir) {
@@ -217,8 +218,8 @@ fn run_mcp_stdio(requests: &[Value]) -> Vec<String> {
 }
 
 #[test]
-fn all_51_tools_listed_with_39_prefix_preserved() {
-    assert_eq!(TOOLS.len(), 51);
+fn all_52_tools_listed_with_39_prefix_preserved() {
+    assert_eq!(TOOLS.len(), 52);
     let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
     assert_eq!(&names[..39], &SPEC_PREFIX_39);
     assert_eq!(names, SPEC_NAMES.to_vec());
@@ -239,13 +240,13 @@ fn every_tool_is_prefixed() {
 fn group_counts_match_the_spec_table() {
     use peerpact_node::ToolGroup;
     let count = |group: ToolGroup| TOOLS.iter().filter(|tool| tool.group == group).count();
-    // 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2 == 51
+    // 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2 == 51 legacy + one artifact tool
     assert_eq!(count(ToolGroup::Lifecycle), 6);
     assert_eq!(count(ToolGroup::Board), 5);
     assert_eq!(count(ToolGroup::Wait), 2);
     assert_eq!(count(ToolGroup::Task), 6);
     assert_eq!(count(ToolGroup::Boost), 3);
-    assert_eq!(count(ToolGroup::File), 4);
+    assert_eq!(count(ToolGroup::File), 5);
     assert_eq!(count(ToolGroup::Workspace), 7);
     assert_eq!(count(ToolGroup::Env), 2);
     assert_eq!(count(ToolGroup::Ops), 5);
@@ -258,7 +259,7 @@ fn group_counts_match_the_spec_table() {
 }
 
 #[tokio::test]
-async fn tools_list_over_json_rpc_has_all_51() {
+async fn tools_list_over_json_rpc_has_all_52() {
     let (state, _dir) = state().await;
     let response = dispatch(
         &state,
@@ -266,7 +267,7 @@ async fn tools_list_over_json_rpc_has_all_51() {
     )
     .await;
     let tools = response["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 51);
+    assert_eq!(tools.len(), 52);
     for (index, tool) in tools.iter().enumerate() {
         assert_eq!(tool["name"].as_str(), Some(SPEC_NAMES[index]));
     }
@@ -468,7 +469,7 @@ async fn every_tool_has_a_real_fixture_and_an_exact_result_contract() {
         tool_ok(
             "peerpact_status",
             json!({"project_id":"contract"}),
-            json!({"device_fp":"aabbccdd","project_id":"contract","tools":51,"killed":false}),
+            json!({"device_fp":"aabbccdd","project_id":"contract","tools":52,"killed":false}),
         ),
         tool_ok(
             "peerpact_pair_create",
@@ -730,6 +731,11 @@ async fn every_tool_has_a_real_fixture_and_an_exact_result_contract() {
             ErrorCode::PathConflict,
             "cannot import this node's own auth card",
         ),
+        tool_ok(
+            "peerpact_artifact_transfer",
+            json!({"action":"list","project_id":"contract"}),
+            json!({"transfers":[]}),
+        ),
     ];
     assert_eq!(fixtures.len(), TOOLS.len());
     assert_eq!(
@@ -873,7 +879,7 @@ async fn status_shape_is_stable() {
     let payload: Value = serde_json::from_str(text).expect("json");
     assert_eq!(payload["ok"], true);
     assert_eq!(payload["data"]["killed"], false);
-    assert_eq!(payload["data"]["tools"], 51);
+    assert_eq!(payload["data"]["tools"], 52);
     assert!(payload["data"]["ports"]["mcp"]
         .as_str()
         .unwrap_or_default()
@@ -893,7 +899,7 @@ async fn http_tools_and_events_ack_endpoints_work() {
     let (state, _dir) = state().await;
     let app = control_router(state.clone());
 
-    // 1. GET /v1/tools returns all 51 tools with typed inputSchema.
+    // 1. GET /v1/tools returns all 52 tools with typed inputSchema.
     let list_resp = app
         .clone()
         .oneshot(
@@ -910,7 +916,7 @@ async fn http_tools_and_events_ack_endpoints_work() {
     let list_bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
     let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
     let tools = list_json["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 51);
+    assert_eq!(tools.len(), 52);
     // Look the tool up by name, never by index: an insertion anywhere in TOOLS
     // must not silently retarget this assertion.
     let workflow_run = tools
@@ -940,7 +946,7 @@ async fn http_tools_and_events_ack_endpoints_work() {
     let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
     let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
     assert_eq!(status_json["ok"], true);
-    assert_eq!(status_json["data"]["tools"], 51);
+    assert_eq!(status_json["data"]["tools"], 52);
 
     // 3. POST /v1/events/ack persists coldstart.cursor in local_device.
     let ack_resp = app
@@ -998,14 +1004,14 @@ fn mcp_stdio_round_trips_json_rpc_without_corrupting_stdout() {
 
     let r2: Value = serde_json::from_str(&lines[1]).expect("valid JSON response 2");
     assert_eq!(r2["id"], 2);
-    assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 51);
+    assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 52);
 
     let r3: Value = serde_json::from_str(&lines[2]).expect("valid JSON response 3");
     assert_eq!(r3["id"], 3);
     let inner: Value =
         serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(inner["ok"], true);
-    assert_eq!(inner["data"]["tools"], 51);
+    assert_eq!(inner["data"]["tools"], 52);
 }
 
 #[test]

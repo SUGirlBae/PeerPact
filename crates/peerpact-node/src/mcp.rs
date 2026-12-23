@@ -1,4 +1,4 @@
-//! The 51 `peerpact_*` tools (spec §9.6 + M5 §3.2).
+//! The 52 `peerpact_*` tools (spec §9.6 + M5 §3.2).
 //!
 //! The list is the contract: the tool names, their order and their grouping are
 //! fixed by the spec, and `tests/mcp_contract.rs` asserts all three. Each spec is
@@ -90,8 +90,8 @@ pub struct ToolSpec {
 }
 
 /// The complete tool surface, in spec §9.6 + M5 §3.2 order:
-/// 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2 = 51.
-pub const TOOLS: [ToolSpec; 51] = [
+/// 6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2 = 51 legacy, plus one additive artifact tool.
+pub const TOOLS: [ToolSpec; 52] = [
     // Lifecycle and pairing (6).
     ToolSpec {
         name: "peerpact_status",
@@ -705,7 +705,7 @@ pub const TOOLS: [ToolSpec; 51] = [
             },
         ],
     },
-    // Files and blobs (4).
+    // Files and blobs (4 legacy).
     ToolSpec {
         name: "peerpact_file_send",
         group: ToolGroup::File,
@@ -1328,6 +1328,18 @@ pub const TOOLS: [ToolSpec; 51] = [
             },
         ],
     },
+    ToolSpec {
+        name: "peerpact_artifact_transfer",
+        group: ToolGroup::File,
+        summary: "Explicit scoped artifact offer, accept, pull, pause, resume, status, list, cancel, materialize or reoffer",
+        required: &["action", "project_id"],
+        optional: &[
+          ToolArgSpec { name: "peer_fp", json_type: "string", description: "Recipient fingerprint for offer" },
+          ToolArgSpec { name: "id", json_type: "string", description: "Transfer ID" },
+          ToolArgSpec { name: "auto", json_type: "boolean", description: "Explicit auto-pull permission on accept" },
+          ToolArgSpec { name: "rel_path", json_type: "string", description: "Explicit local workspace path" },
+        ],
+    },
 ];
 
 /// Find a tool by wire name.
@@ -1463,7 +1475,7 @@ mod tests {
 
     #[test]
     fn there_are_fifty_one_tools() {
-        assert_eq!(TOOLS.len(), 51);
+        assert_eq!(TOOLS.len(), 52);
     }
 
     #[test]
@@ -1481,7 +1493,7 @@ mod tests {
         assert_eq!(count(ToolGroup::Wait), 2);
         assert_eq!(count(ToolGroup::Task), 6);
         assert_eq!(count(ToolGroup::Boost), 3);
-        assert_eq!(count(ToolGroup::File), 4);
+        assert_eq!(count(ToolGroup::File), 5);
         assert_eq!(count(ToolGroup::Workspace), 7);
         assert_eq!(count(ToolGroup::Env), 2);
         assert_eq!(count(ToolGroup::Ops), 5);

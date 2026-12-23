@@ -44,8 +44,8 @@ import {
 } from '../adapters/deepseek/adapter.mjs';
 import { buildCreateConversationRequest } from './coldstart-daemon.mjs';
 
-const EXPECTED_51_TOOLS = [
-  // The exact 51 names in `peerpact-node/src/mcp.rs`, index 0..50.
+const EXPECTED_52_TOOLS = [
+  // The exact 52 names in `peerpact-node/src/mcp.rs`, index 0..51.
   'peerpact_status',
   'peerpact_pair_create',
   'peerpact_pair_join',
@@ -98,6 +98,7 @@ const EXPECTED_51_TOOLS = [
   'peerpact_git_sync',
   'peerpact_auth_export',
   'peerpact_auth_import',
+  'peerpact_artifact_transfer',
 ];
 
 function startMockServer(handler) {
@@ -225,16 +226,16 @@ test('registry_and_all_concrete_adapter_configs_are_structurally_valid', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. DeepSeek OpenAI function-calling schema (51 tools)
+// 2. DeepSeek OpenAI function-calling schema (52 tools)
 // ---------------------------------------------------------------------------
 
-test('tools_openai_json_contains_all_51_tools_with_valid_openai_schemas', () => {
+test('tools_openai_json_contains_all_52_tools_with_valid_openai_schemas', () => {
   const tools = loadOpenAiTools();
   assert.ok(Array.isArray(tools));
-  assert.equal(tools.length, 51);
+  assert.equal(tools.length, 52);
 
   const names = tools.map((item) => item?.function?.name);
-  assert.deepEqual(names, EXPECTED_51_TOOLS);
+  assert.deepEqual(names, EXPECTED_52_TOOLS);
 
   for (const item of tools) {
     assert.equal(item.type, 'function');
@@ -264,16 +265,20 @@ test('tools_openai_json_contains_all_51_tools_with_valid_openai_schemas', () => 
   assert.equal(authExport.properties.display_name.type, 'string');
   const authImport = tools.find((t) => t.function.name === 'peerpact_auth_import').function.parameters;
   assert.equal(authImport.properties.format.type, 'string');
+  assert.equal(authExport.properties.bound_mode.type, 'string');
+  assert.equal(authExport.properties.roster_recipient.type, 'string');
+  assert.equal(authImport.properties.cards.type, 'array');
+  assert.equal(authImport.properties.roster_list.type, 'boolean');
 });
 
-test('tools_openai_json_descriptions_match_mcp_rs_tool_summaries_for_all_51_tools', () => {
+test('tools_openai_json_descriptions_match_mcp_rs_tool_summaries_for_all_52_tools', () => {
   const src = readFileSync(path.join(REPO_ROOT, 'crates', 'peerpact-node', 'src', 'mcp.rs'), 'utf8');
   const summaries = new Map();
   const re = /name:\s*"(peerpact_[a-z0-9_]+)",\s*group:[^\n]*\n\s*summary:\s*"((?:[^"\\]|\\.)*)"/g;
   for (const m of src.matchAll(re)) summaries.set(m[1], JSON.parse(`"${m[2]}"`));
-  assert.equal(summaries.size, 51, 'parsed one ToolSpec summary per tool');
+  assert.equal(summaries.size, 52, 'parsed one ToolSpec summary per tool');
   const tools = loadOpenAiTools();
-  assert.equal(tools.length, 51);
+  assert.equal(tools.length, 52);
   for (const item of tools) {
     assert.equal(item.function.description, summaries.get(item.function.name), `description drift: ${item.function.name}`);
   }
@@ -904,7 +909,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
 
   try {
     const listed = await fetchNodeTools(server.url, { env: { PEERPACT_CONTROL_TOKEN: '' } });
-    assert.equal(listed.tools.length, 51);
+    assert.equal(listed.tools.length, 52);
 
     const callRes = await dispatchOpenAiToolCall(
       { function: { name: 'peerpact_status', arguments: JSON.stringify({ verbose: true }) } },
@@ -916,7 +921,7 @@ test('deepseek_adapter_connects_to_rest_v1_tools_and_executes_tool_call_loop', a
 
     const req = framedRequest('review diff');
     const chatPayload = buildDeepSeekChatPayload(req);
-    assert.equal(chatPayload.tools.length, 51);
+    assert.equal(chatPayload.tools.length, 52);
     assert.throws(() => buildDeepSeekChatPayload('unwrapped prompt'), /unwrapped-prompt/);
 
     await assert.rejects(

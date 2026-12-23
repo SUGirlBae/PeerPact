@@ -1051,6 +1051,9 @@ pub struct Node {
     pub events: EventQueue,
     pub(crate) direct_wake_enabled: bool,
     pub(crate) direct_wake_notify: Arc<tokio::sync::Notify>,
+    pub(crate) task_status_due: Arc<AtomicI64>,
+    pub(crate) task_status_dispatching: Arc<AtomicBool>,
+    pub(crate) task_status_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) direct_wake_wait_sessions: Arc<Mutex<HashSet<String>>>,
     pub(crate) graph_pending: Arc<AtomicBool>,
     pub(crate) graph_pending_cursor: Arc<AtomicI64>,
@@ -1059,6 +1062,9 @@ pub struct Node {
     pub ui_events: UiEventStream,
     /// Content-addressed blobs.
     pub blobs: BlobStore,
+    pub(crate) artifact_lock: Arc<Mutex<()>>,
+    pub(crate) artifact_bulk: Arc<Mutex<crate::artifact_transfer::BulkBudget>>,
+    pub(crate) artifact_due_ms: Arc<AtomicI64>,
     /// Bind addresses.
     pub ports: Ports,
     /// This node's fingerprint.
@@ -1185,12 +1191,18 @@ impl Node {
             direct_wake_enabled: std::env::var("PEERPACT_DIRECT_WAKE_ENABLED").as_deref()
                 == Ok("1"),
             direct_wake_notify: Arc::new(tokio::sync::Notify::new()),
+            task_status_due: Arc::new(AtomicI64::new(0)),
+            task_status_dispatching: Arc::new(AtomicBool::new(false)),
+            task_status_lock: Arc::new(tokio::sync::Mutex::new(())),
             direct_wake_wait_sessions: Arc::new(Mutex::new(HashSet::new())),
             graph_pending: Arc::new(AtomicBool::new(true)),
             graph_pending_cursor: Arc::new(AtomicI64::new(0)),
             graph_pending_lock: Arc::new(tokio::sync::Mutex::new(())),
             ui_events,
             blobs,
+            artifact_lock: Arc::new(Mutex::new(())),
+            artifact_bulk: Arc::new(Mutex::new(crate::artifact_transfer::BulkBudget::default())),
+            artifact_due_ms: Arc::new(AtomicI64::new(0)),
             ports,
             device_fp,
             identity,
@@ -2417,8 +2429,28 @@ impl Node {
         &self,
         project: Option<&str>,
     ) -> Result<GitWorkspaceScope, peerpact_proto::ProtoError> {
-        use peerpact_proto::ProtoError;
         let guard = Arc::clone(&self.git_scope_gate).read_owned().await;
+        self.git_scope_with_guard(project, guard).await
+    }
+
+    pub(crate) async fn try_git_scope_for_status(
+        &self,
+        project: &str,
+    ) -> Result<GitWorkspaceScope, peerpact_proto::ProtoError> {
+        let guard = Arc::clone(&self.git_scope_gate)
+            .try_read_owned()
+            .map_err(|_| {
+                peerpact_proto::ProtoError::new(ErrorCode::RateLimited, "workspace binding is busy")
+            })?;
+        self.git_scope_with_guard(Some(project), guard).await
+    }
+
+    async fn git_scope_with_guard(
+        &self,
+        project: Option<&str>,
+        guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    ) -> Result<GitWorkspaceScope, peerpact_proto::ProtoError> {
+        use peerpact_proto::ProtoError;
         let requested = project.map(str::trim);
         if requested == Some("") {
             return Err(ProtoError::new(
@@ -3196,6 +3228,7 @@ impl Node {
             "peerpact_boost_request" => self.boost_request(args).await,
             "peerpact_boost_round" => self.boost_round(args).await,
             "peerpact_boost_conclude" => self.boost_conclude(args).await,
+            "peerpact_artifact_transfer" => crate::artifact_transfer::tool(self, args).await,
             "peerpact_file_send" => self.file_send(args).await,
             "peerpact_file_fetch" => self.file_fetch(args),
             "peerpact_blob_list" => self.blob_list(),
@@ -7621,6 +7654,7 @@ impl Node {
                 // `conflict_*` and `env_doctor` see the new value immediately.
                 git_collab::invalidate_git_read_cache(Some(&path));
                 self.set_workspace_root(Some(path));
+                self.task_status_due.store(0, Ordering::Release);
                 mcp::ok(json!({"binding_id": binding_id, "abs_root": abs_root}))
             }
             Err(err) => store_error(StoreError::Sqlx(err)),
@@ -8469,6 +8503,11 @@ impl Node {
         };
         let workspace_guard = self.git_workspace_lock(&root).lock_owned().await;
         if action != GitBranchAction::List {
+            if action != GitBranchAction::Create {
+                if let Err(err) = crate::task_status::deny_generic(self, &scope.project_id).await {
+                    return mcp::err(err.code, err.detail);
+                }
+            }
             if let Err(err) = crate::team_scope::deny_generic_mutation(self, &root, None).await {
                 return mcp::err(err.code, err.detail);
             }
@@ -8525,6 +8564,9 @@ impl Node {
         let (root, claim) = match self.git_task_worktree(&scope, args).await {
             Ok(Some((root, claim))) => (root, Some(claim)),
             Ok(None) => {
+                if let Err(err) = crate::task_status::deny_generic(self, &scope.project_id).await {
+                    return mcp::err(err.code, err.detail);
+                }
                 if let Err(err) =
                     crate::team_scope::deny_generic_mutation(self, &scope.root, None).await
                 {
@@ -8589,6 +8631,19 @@ impl Node {
         if claim.is_some() {
             // Narrow the gap between assignment/lease validation and Git execution.
             if let Err(err) = self.git_task_worktree(&scope, args).await {
+                return mcp::err(err.code, err.detail);
+            }
+        }
+        if let Some(claim) = claim.as_ref() {
+            if let Err(err) = crate::task_status::check_claim(
+                self,
+                &scope,
+                &claim.session.task_id,
+                &claim.branch,
+                &claim.session.owned_paths,
+            )
+            .await
+            {
                 return mcp::err(err.code, err.detail);
             }
         }
@@ -11591,10 +11646,20 @@ impl Node {
             sealed.header.seq,
             peerpact_store::now_ms()
         );
-        self.store
-            .enqueue_to(&msg_id, project_id, Some(peer_fp), &bytes)
-            .await
-            .map_err(|err| err.code().unwrap_or(ErrorCode::HashMismatch))?;
+        if let PeerFrame::Artifact {
+            packet: crate::artifact_transfer::Packet::Data { id, index, .. },
+            ..
+        } = body
+        {
+            self.store
+                .enqueue_artifact_data_to(&msg_id, project_id, peer_fp, &bytes, id, *index)
+                .await
+        } else {
+            self.store
+                .enqueue_to(&msg_id, project_id, Some(peer_fp), &bytes)
+                .await
+        }
+        .map_err(|err| err.code().unwrap_or(ErrorCode::HashMismatch))?;
         let (kind_label, ch_opt, ref_opt, summary_base, tags) = frame_flow_meta(body);
         let is_hello_init = matches!(
             body,
@@ -11828,6 +11893,41 @@ impl Node {
             )
             .await
             .map(|msg_id| msg_id.is_some())
+    }
+
+    pub(crate) async fn enqueue_task_status_to(
+        &self,
+        project_id: &str,
+        observer: &PublicIdentity,
+        body: &PeerFrame,
+    ) -> Result<String, ErrorCode> {
+        let fp = observer.fingerprint.to_hex();
+        let access = self
+            .peer_mutation_access(&fp)
+            .map_err(|_| ErrorCode::RateLimited)?;
+        if !self
+            .pinned_peer_identity(&fp)
+            .is_ok_and(|(id, role, scope)| {
+                &id == observer
+                    && scope == project_id
+                    && matches!(role.as_str(), "owner" | "collaborator")
+            })
+        {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        let mut peer_keys = HELD_INBOUND_PEER_LOCKS
+            .try_with(|held| held.borrow().clone())
+            .unwrap_or_default();
+        peer_keys.insert(fp.clone());
+        let enqueue_guard = self.peer.outbox_enqueue_lock.lock().await;
+        let result = HELD_INBOUND_PEER_LOCKS
+            .scope(
+                std::cell::RefCell::new(peer_keys),
+                self.enqueue_frame_to_locked(&enqueue_guard, project_id, &fp, body),
+            )
+            .await?;
+        drop(access);
+        result.ok_or(ErrorCode::NotPaired)
     }
 
     /// Seal `body` for one specific established peer, queue it in the outbox,
@@ -12154,6 +12254,73 @@ impl Node {
         project_id: &str,
         peer_fp: &str,
     ) -> bool {
+        self.enqueue_recovery_rekey_locked(enqueue_guard, project_id, peer_fp, true)
+            .await
+    }
+
+    /// Current exact pinned session epoch for an explicitly accepted artifact.
+    pub(crate) fn artifact_session_epoch(
+        &self,
+        project: &str,
+        peer: &PublicIdentity,
+    ) -> Option<u64> {
+        let state = self.peer.state.lock().ok()?;
+        let s = state.find_session(&peer.fingerprint.to_hex())?;
+        (s.project_id == project
+            && s.identity == *peer
+            && s.state == SessionState::Established
+            && matches!(s.role.as_str(), "owner" | "collaborator"))
+        .then_some(s.session_epoch)
+    }
+
+    /// Queue the existing signed Hello recovery handshake without invoking a
+    /// recursive outbox flush. A locally accepted file retry is the only caller.
+    pub(crate) async fn queue_artifact_rekey(
+        &self,
+        project: &str,
+        peer: &PublicIdentity,
+    ) -> Result<(), ErrorCode> {
+        let fp = peer.fingerprint.to_hex();
+        let _access = self.peer_mutation_access_async(&fp).await;
+        HELD_INBOUND_PEER_LOCKS
+            .scope(
+                std::cell::RefCell::new(HashSet::from([fp.clone()])),
+                async {
+                    self.kill_switch.guard()?;
+                    if self.artifact_session_epoch(project, peer).is_none() {
+                        return Err(ErrorCode::ConsentRequired);
+                    }
+                    let guard = self.peer.outbox_enqueue_lock.lock().await;
+                    // Reuse an already queued Hello for this exact pinned session.
+                    if self
+                        .peer
+                        .state
+                        .lock()
+                        .ok()
+                        .is_some_and(|state| state.pending_hello.keys().any(|(p, _)| p == &fp))
+                    {
+                        return Ok(());
+                    }
+                    if self
+                        .enqueue_recovery_rekey_locked(&guard, project, &fp, false)
+                        .await
+                    {
+                        Ok(())
+                    } else {
+                        Err(ErrorCode::NotPaired)
+                    }
+                },
+            )
+            .await
+    }
+
+    async fn enqueue_recovery_rekey_locked(
+        &self,
+        enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
+        project_id: &str,
+        peer_fp: &str,
+        stale_only: bool,
+    ) -> bool {
         let Some(_workload_guard) = self.try_begin_workload() else {
             return false;
         };
@@ -12170,7 +12337,7 @@ impl Node {
         }
         let session_epoch = self.peer.state.lock().ok().and_then(|st| {
             st.find_session(&peer_canon)
-                .and_then(|s| (!s.rotated_by_reply).then_some(s.session_epoch))
+                .and_then(|s| (!stale_only || !s.rotated_by_reply).then_some(s.session_epoch))
         });
         let Some(session_epoch) = session_epoch else {
             return false;
@@ -13231,11 +13398,6 @@ impl Node {
                     "superseded hello frame on previous session ignored",
                 ));
             }
-            if !is_hello_body {
-                self.rate_limiter
-                    .admit(&sender, &session_project, peerpact_store::now_ms())
-                    .map_err(|_| ErrorCode::RateLimited)?;
-            }
             let wake_auth =
                 opened_identity
                     .clone()
@@ -13247,6 +13409,20 @@ impl Node {
                             .to_hex()
                             .to_string(),
                     });
+            let file_bulk = match &opened.body {
+                PeerFrame::Artifact { project_id, packet } => crate::artifact_transfer::admit_bulk(
+                    self,
+                    project_id,
+                    packet,
+                    wake_auth.as_ref(),
+                )?,
+                _ => false,
+            };
+            if !is_hello_body && !file_bulk {
+                self.rate_limiter
+                    .admit(&sender, &session_project, peerpact_store::now_ms())
+                    .map_err(|_| ErrorCode::RateLimited)?;
+            }
             let outcome = match sync::apply_with_prev_hello_locked(
                 self,
                 &sender,
@@ -15710,6 +15886,8 @@ impl Node {
     /// spin the loop or block the rows behind it.
     pub async fn flush_outbox(&self) -> usize {
         crate::graph_observation::reconcile(self).await;
+        crate::task_status::reconcile(self).await;
+        crate::artifact_transfer::reconcile(self).await;
         let mut total_sent = 0usize;
         for _ in 0..=(crate::manual_auth::MAX_EXPORT_SALTS + 4) {
             for (proj, peer_fp) in self.pending_reconcile_peers() {
@@ -17453,6 +17631,13 @@ fn frame_flow_meta(
             None,
             None,
             format!("telemetry ({kind}:{severity})"),
+            Vec::new(),
+        ),
+        PeerFrame::Artifact { packet, .. } => (
+            "artifact",
+            None,
+            Some(packet.id().to_owned()),
+            "artifact transfer".to_owned(),
             Vec::new(),
         ),
         PeerFrame::Blob {

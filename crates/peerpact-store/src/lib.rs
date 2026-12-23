@@ -961,17 +961,100 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically enqueue an authenticated artifact data frame and its local
+    /// audit marker. Only this explicit path is eligible for post-ACK payload
+    /// compaction; ordinary messages retain their existing bytes and semantics.
+    /// Reusing an existing message id does not relabel or overwrite it.
+    /// # Errors
+    /// Returns a store error when the transaction fails.
+    pub async fn enqueue_artifact_data_to(
+        &self,
+        msg_id: &str,
+        project_id: &str,
+        peer_fp: &str,
+        frame: &[u8],
+        transfer_id: &str,
+        index: u32,
+    ) -> Result<(), StoreError> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let inserted=sqlx::query(
+            "INSERT INTO outbox (msg_id,project_id,peer_fp,frame_blob,attempts,next_attempt_at,acked_at,created_at)
+             VALUES (?,?,?,?,0,?,NULL,?) ON CONFLICT(msg_id) DO NOTHING")
+            .bind(msg_id).bind(project_id).bind(peer_fp).bind(frame).bind(now).bind(now)
+            .execute(&mut *tx).await?;
+        if inserted.rows_affected() == 1 {
+            let marker = serde_json::json!({"state":"pending","transfer_id":transfer_id,"index":index,"project_id":project_id,"peer_fp":peer_fp});
+            sqlx::query("INSERT INTO local_device(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+             .bind(format!("artifact.outbox.{msg_id}")).bind(marker.to_string()).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Mark a frame as acknowledged by its peer.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlx`] when the update fails.
     pub async fn ack(&self, msg_id: &str) -> Result<(), StoreError> {
-        sqlx::query("UPDATE outbox SET acked_at = ? WHERE msg_id = ? AND acked_at IS NULL")
-            .bind(now_ms())
-            .bind(msg_id)
-            .execute(&self.pool)
-            .await?;
+        let key = format!("artifact.outbox.{msg_id}");
+        if self.get_local(&key).await?.is_none() {
+            // Ordinary outbox retains its exact old payload.
+            sqlx::query("UPDATE outbox SET acked_at = ? WHERE msg_id = ? AND acked_at IS NULL")
+                .bind(now_ms())
+                .bind(msg_id)
+                .execute(&self.pool)
+                .await?;
+            return Ok(());
+        }
+        let at = now_ms();
+        let mut tx = self.pool.begin().await?;
+        // Acquire the write lock before reading the actual ACKed payload. A
+        // concurrent reseal cannot change the digest after this point.
+        let payload: Option<Vec<u8>> = sqlx::query_scalar(
+            "UPDATE outbox SET acked_at=? WHERE msg_id=? AND acked_at IS NULL RETURNING frame_blob",
+        )
+        .bind(at)
+        .bind(msg_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(payload) = payload {
+            let value: String = sqlx::query_scalar("SELECT v FROM local_device WHERE k=?")
+                .bind(&key)
+                .fetch_one(&mut *tx)
+                .await?;
+            let mut marker: serde_json::Value = serde_json::from_str(&value).map_err(|_| {
+                StoreError::Protocol(peerpact_proto::ProtoError::new(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    "artifact outbox marker malformed",
+                ))
+            })?;
+            if marker.get("state").and_then(serde_json::Value::as_str) != Some("pending") {
+                return Err(StoreError::Protocol(peerpact_proto::ProtoError::new(
+                    peerpact_proto::ErrorCode::HashMismatch,
+                    "artifact outbox marker state invalid",
+                )));
+            }
+            marker["state"] = serde_json::json!("acked");
+            marker["sealed_blake3"] =
+                serde_json::json!(blake3::hash(&payload).to_hex().to_string());
+            marker["sealed_bytes"] = serde_json::json!(payload.len());
+            marker["acked_at"] = serde_json::json!(at);
+            sqlx::query("UPDATE local_device SET v=? WHERE k=?")
+                .bind(marker.to_string())
+                .bind(&key)
+                .execute(&mut *tx)
+                .await?;
+            // Keep msg_id, recipient, project and ACK time; reclaim only the
+            // large authenticated artifact payload. No pending bytes are cleared.
+            sqlx::query("UPDATE outbox SET frame_blob=X'' WHERE msg_id=? AND acked_at=?")
+                .bind(msg_id)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1007,13 +1090,14 @@ impl Store {
         Ok(())
     }
 
-    /// The payload and attempt count of an outbox row.
+    /// The retained payload and attempt count of an outbox row. An acknowledged
+    /// compacted artifact payload is absent; its audit marker and ACK row remain.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlx`] when the query fails.
     pub async fn outbox_frame(&self, msg_id: &str) -> Result<Option<(Vec<u8>, i64)>, StoreError> {
-        let row = sqlx::query("SELECT frame_blob, attempts FROM outbox WHERE msg_id = ?")
+        let row = sqlx::query("SELECT frame_blob, attempts FROM outbox WHERE msg_id = ? AND NOT (acked_at IS NOT NULL AND length(frame_blob)=0 AND EXISTS(SELECT 1 FROM local_device WHERE k='artifact.outbox.'||outbox.msg_id))")
             .bind(msg_id)
             .fetch_optional(&self.pool)
             .await?;

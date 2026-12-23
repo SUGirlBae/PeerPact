@@ -903,11 +903,17 @@
     "type": "function",
     "function": {
       "name": "peerpact_auth_export",
-      "description": "Export a signed manual peer auth card in md, txt, or json",
+      "description": "Export a signed manual peer auth card or recipient-bound discovery roster",
       "parameters": {
         "type": "object",
         "properties": {
           "format": { "type": "string", "description": "format (required)" },
+          "bound_mode": { "type": "string", "description": "Explicit v2 pairing: open or reply (JSON only; new peers only)" },
+          "bound_opening": { "type": "string", "description": "Exact signed v2 opening JSON, required for bound reply" },
+          "role": { "type": "string", "description": "Explicit local role granted to opening issuer on bound reply" },
+          "roster_recipient": { "type": "string", "description": "Already-pinned project peer to receive a signed discovery roster" },
+          "roster_cards_content": { "type": "string", "description": "Signed JSON card array of currently pinned members for roster export" },
+          "roster_cards_path": { "type": "string", "description": "Bounded file containing signed project membership cards for roster export" },
           "project_id": { "type": "string", "description": "Project id to bind in the card" },
           "path": { "type": "string", "description": "Optional file path to write the exported card" },
           "endpoint": { "type": "string", "description": "Optional explicit peer host:port endpoint" },
@@ -927,11 +933,16 @@
     "type": "function",
     "function": {
       "name": "peerpact_auth_import",
-      "description": "Verify and import a manual peer auth card (.md, .txt, or .json)",
+      "description": "Verify/import auth cards, or discover from an explicit owner-sponsored roster without pinning",
       "parameters": {
         "type": "object",
         "properties": {
+          "bound_mode": { "type": "string", "description": "Explicit v2 pairing: reply (single JSON reply for exact locally issued opening; no Hello)" },
+          "roster_sponsor": { "type": "string", "description": "Explicit locally pinned project owner sponsor; roster import is discovery only" },
+          "roster_list": { "type": "boolean", "description": "Revalidate and list cached roster from the selected sponsor without granting trust" },
           "content": { "type": "string", "description": "Inline manual peer auth card text" },
+          "cards": { "type": "array", "description": "JSON array of 1 to 64 signed auth card objects (requires project_id)" },
+          "project_id": { "type": "string", "description": "Required project for a JSON array (up to 64 auth cards)" },
           "path": { "type": "string", "description": "File path to manual peer auth card" },
           "format": { "type": "string", "description": "Optional format override: md, txt, or json" },
           "role": { "type": "string", "description": "Role to assign: owner, collaborator, or observer" },
@@ -939,6 +950,45 @@
           "args": { "type": "object", "description": "tool-specific extra arguments" }
         },
         "required": [],
+        "additionalProperties": true
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "peerpact_artifact_transfer",
+      "description": "Explicit scoped artifact offer, accept, pull, pause, resume, status, list, cancel, materialize or reoffer",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "peer_fp": {
+            "type": "string",
+            "description": "Recipient fingerprint for offer"
+          },
+          "id": {
+            "type": "string",
+            "description": "Transfer ID"
+          },
+          "rel_path": {
+            "type": "string",
+            "description": "Explicit local workspace path"
+          },
+          "args": {
+            "type": "object",
+            "description": "tool-specific extra arguments"
+          }
+        },
+        "required": [
+          "action",
+          "project_id"
+        ],
         "additionalProperties": true
       }
     }
