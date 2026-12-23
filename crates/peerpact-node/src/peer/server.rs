@@ -1529,14 +1529,14 @@ async fn reject_killed_connection(mut stream: tokio::net::TcpStream) {
     }
 }
 
-/// Bind `0.0.0.0:{peer}` and accept connections until the task is dropped.
+/// Bind the configured numeric peer address and accept connections until dropped.
 ///
 /// # Errors
 ///
 /// Returns the bind error when the port is unavailable. The caller decides whether
 /// that is fatal; [`spawn`] treats it as the offline transition.
 pub async fn serve_peer(node: SharedNode) -> std::io::Result<tokio::task::JoinHandle<()>> {
-    let addr = node.ports.peer_addr();
+    let addr = node.ports.peer_bind_addr()?;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     Ok(tokio::spawn(async move {
         loop {

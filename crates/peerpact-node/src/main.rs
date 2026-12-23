@@ -770,6 +770,8 @@ async fn main() -> ExitCode {
 
 async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     let ports = ports(&cli);
+    // Reject an invalid bind setting before opening a replica or any listener.
+    ports.peer_bind_addr()?;
     let data_dir = resolve_data_dir(cli.data_dir.as_deref());
     let json_output = cli.json;
     let command = cli.command.unwrap_or(Command::Serve);

@@ -134,10 +134,90 @@ impl Ports {
         format!("127.0.0.1:{}", self.metrics)
     }
 
-    /// The peer address, which is the one surface that binds every interface.
+    /// The configured direct peer address. The historical default is all IPv4
+    /// interfaces; explicit `PEERPACT_PEER_BIND` accepts a numeric IP only.
+    /// Invalid configuration is never resolved through DNS.
+    ///
+    /// # Errors
+    ///
+    /// Returns InvalidInput for an invalid or non-UTF-8 bind value.
+    pub fn peer_bind_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        parse_peer_bind_addr(std::env::var_os("PEERPACT_PEER_BIND").as_deref(), self.peer)
+    }
+
+    /// Display the configured direct peer endpoint, retaining the legacy string
+    /// API. Invalid input is not a usable address; listeners use peer_bind_addr.
     #[must_use]
     pub fn peer_addr(&self) -> String {
-        format!("0.0.0.0:{}", self.peer)
+        self.peer_bind_addr()
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|_| "invalid peer bind configuration".to_owned())
+    }
+}
+
+fn parse_peer_bind_addr(
+    value: Option<&std::ffi::OsStr>,
+    port: u16,
+) -> std::io::Result<std::net::SocketAddr> {
+    let ip = match value {
+        None => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        Some(raw) => raw
+            .to_str()
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "PEERPACT_PEER_BIND must be a numeric IPv4 or IPv6 address",
+                )
+            })?,
+    };
+    Ok(std::net::SocketAddr::new(ip, port))
+}
+
+#[cfg(test)]
+mod peer_bind_tests {
+    use super::parse_peer_bind_addr;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn default_preserves_all_ipv4_interfaces() {
+        assert_eq!(
+            parse_peer_bind_addr(None, 8788)
+                .map(|a| a.to_string())
+                .ok()
+                .as_deref(),
+            Some("0.0.0.0:8788")
+        );
+    }
+
+    #[test]
+    fn explicit_loopback_ip_selects_only_that_interface() {
+        assert_eq!(
+            parse_peer_bind_addr(Some(OsStr::new("127.0.0.1")), 18788)
+                .map(|a| a.to_string())
+                .ok()
+                .as_deref(),
+            Some("127.0.0.1:18788")
+        );
+        assert_eq!(
+            parse_peer_bind_addr(Some(OsStr::new("::1")), 18788)
+                .map(|a| a.to_string())
+                .ok()
+                .as_deref(),
+            Some("[::1]:18788")
+        );
+    }
+
+    #[test]
+    fn invalid_or_hostname_bind_is_rejected_not_resolved() {
+        for raw in ["localhost", "", "127.0.0.1:8788", " 127.0.0.1", "invalid"] {
+            assert_eq!(
+                parse_peer_bind_addr(Some(OsStr::new(raw)), 8788)
+                    .err()
+                    .map(|err| err.kind()),
+                Some(std::io::ErrorKind::InvalidInput)
+            );
+        }
     }
 }
 
@@ -3037,7 +3117,7 @@ impl Node {
             "dropped_events": self.events.dropped_events(),
             "ports": {
                 "mcp": self.ports.mcp_addr(),
-                "peer": self.ports.peer_addr(),
+                "peer": self.ports.peer_bind_addr().ok().map(|addr| addr.to_string()),
                 "metrics": self.ports.metrics_addr(),
             },
             "tools": TOOLS.len(),

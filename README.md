@@ -401,3 +401,6 @@ See [LICENSE](LICENSE) for the full license text, [NOTICE](NOTICE) for copyright
 
 
 **Opt-in recipient-bound pairing v2 (GUI/CLI/MCP):** [new-peer setup and safety limits](docs/bound-auth-v2.md). Existing v1 pins and legacy Quick Connect remain unchanged.
+
+
+For isolated SSH-forwarded or local-only testing, set `PEERPACT_PEER_BIND=127.0.0.1` on the node process. The direct peer listener defaults to `0.0.0.0` for backward compatibility. Only numeric IPv4/IPv6 addresses are accepted; invalid values stop startup. This setting does not publish an endpoint or change an explicit auth-card relay URL. MCP, metrics and embedded ingress remain loopback.

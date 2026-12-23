@@ -1700,7 +1700,11 @@ pub async fn load_deck_and_graph(
         tags: self_tags.clone(),
         channels: self_channels.clone(),
         transport_path: self_transport_path.to_owned(),
-        endpoint: Some(node.ports.peer_addr()),
+        endpoint: node
+            .ports
+            .peer_bind_addr()
+            .ok()
+            .map(|addr| addr.to_string()),
         outbox_pending: 0,
         active_tasks_count: self_active_tasks,
         active_leases_count: self_active_leases,
