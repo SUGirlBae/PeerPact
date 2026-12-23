@@ -524,6 +524,220 @@ pub(crate) async fn check_reserved(node: &Node, request: ReservedCheck) -> WakeR
     Ok(())
 }
 
+/// A separate owner-created capability is scoped to one existing grant/session
+/// and only authorizes delivery of one opaque wait notice. Never an MCP arg.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WaitRequest {
+    grant_id: String,
+    session_id: String,
+    capability: String,
+    wait_ms: u64,
+}
+fn wait_key(grant_id: &str) -> String {
+    format!("wake_wait.v1.{grant_id}")
+}
+async fn current_wait_grant(node: &Node, grant_id: &str, session_id: &str) -> WakeResult<Grant> {
+    if !enabled(node) || !valid_id(grant_id) || !valid_id(session_id) {
+        return Err(blocked());
+    }
+    let now = peerpact_store::now_ms();
+    let raw:Option<String>=sqlx::query_scalar("SELECT grant_json FROM direct_wake_grants WHERE grant_id=? AND session_id=? AND revoked_at IS NULL AND expires_at>?")
+        .bind(grant_id).bind(session_id).bind(now).fetch_optional(node.store.pool()).await.map_err(db_error)?;
+    let grant: Grant = raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .ok_or_else(blocked)?;
+    if grant.grant_id != grant_id || grant.session_id != session_id || !grant.valid(node, now) {
+        return Err(blocked());
+    }
+    Ok(grant)
+}
+/// The owner obtains the one-time capability via authenticated loopback control,
+/// then provisions a private host-only file. Store only a domain-bound digest.
+pub(crate) async fn register_wait(node: &Node, scope: GrantScope) -> WakeResult<String> {
+    let _guard = node.auth_membership_lock.lock().await;
+    current_wait_grant(node, &scope.grant_id, &scope.session_id).await?;
+    let token = format!("{}{}", nonce(), nonce());
+    let digest = wait_digest(&scope.grant_id, &scope.session_id, &token);
+    let count = sqlx::query("INSERT INTO local_device(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING")
+        .bind(wait_key(&scope.grant_id))
+        .bind(digest)
+        .execute(node.store.pool())
+        .await
+        .map_err(db_error)?
+        .rows_affected();
+    if count != 1 || !enabled(node) {
+        return Err(blocked());
+    }
+    Ok(token)
+}
+fn wait_digest(grant: &str, session: &str, token: &str) -> String {
+    blake3::hash(format!("peerpact/authorized-wait/v1\0{grant}\0{session}\0{token}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+async fn wait_authority(node: &Node, request: &WaitRequest) -> WakeResult<Grant> {
+    use subtle::ConstantTimeEq;
+    let grant = current_wait_grant(node, &request.grant_id, &request.session_id).await?;
+    if !valid_hex(&request.capability, 64) {
+        return Err(blocked());
+    }
+    let digest = node
+        .store
+        .get_local(&wait_key(&request.grant_id))
+        .await
+        .map_err(db_error)?
+        .ok_or_else(blocked)?;
+    let expected = wait_digest(&request.grant_id, &request.session_id, &request.capability);
+    if !bool::from(digest.as_bytes().ct_eq(expected.as_bytes())) {
+        return Err(blocked());
+    }
+    Ok(grant)
+}
+
+/// One outstanding bounded wait per exact host session, released on timeout,
+/// revocation, cancellation or client disconnect. A durable reservation still
+/// prevents duplicates if the process dies after claiming.
+struct WaitingSession<'a> {
+    node: &'a Node,
+    session: String,
+}
+impl Drop for WaitingSession<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.node.direct_wake_wait_sessions.lock() {
+            s.remove(&self.session);
+        }
+    }
+}
+fn acquire_wait<'a>(node: &'a Node, session: &str) -> WakeResult<WaitingSession<'a>> {
+    let mut sessions = node.direct_wake_wait_sessions.lock().map_err(db_error)?;
+    if !sessions.insert(session.to_owned()) {
+        return Err(blocked());
+    }
+    Ok(WaitingSession {
+        node,
+        session: session.to_owned(),
+    })
+}
+
+/// Complete only the verified reservation. The receipt records creation of a
+/// local wait result, not that the host received it or called a model.
+async fn complete_wait(
+    node: &Node,
+    request: &WaitRequest,
+    seq: i64,
+    claim_nonce: &str,
+) -> WakeResult<()> {
+    let _guard = node.auth_membership_lock.lock().await;
+    wait_authority(node, request).await?;
+    let mut tx = node.store.pool().begin().await.map_err(db_error)?;
+    let now = peerpact_store::now_ms();
+    let changed=sqlx::query("UPDATE direct_wake_projections SET status='accepted',settled_at=? WHERE projection_seq=? AND grant_id=? AND claim_nonce=? AND status='reserved'")
+        .bind(now).bind(seq).bind(&request.grant_id).bind(claim_nonce).execute(&mut *tx).await.map_err(db_error)?.rows_affected();
+    if changed != 1 {
+        return Err(blocked());
+    }
+    validate_reserved(
+        &mut tx,
+        node,
+        &request.grant_id,
+        &request.session_id,
+        seq,
+        now,
+    )
+    .await?;
+    if !enabled(node) {
+        return Err(blocked());
+    }
+    tx.commit().await.map_err(db_error)?;
+    if !enabled(node) {
+        return Err(blocked());
+    }
+    Ok(())
+}
+
+/// Notification-backed waiting for an already-authorized host turn. Never
+/// interprets prose, sends a model request, or creates an infinite task.
+pub(crate) async fn wait_once(node: &Node, request: WaitRequest) -> WakeResult<Value> {
+    if request.wait_ms > 120_000 {
+        return Err(blocked());
+    }
+    let grant = wait_authority(node, &request).await?;
+    let _lease = acquire_wait(node, &request.session_id)?;
+    let remaining = grant.expires_at_ms.saturating_sub(peerpact_store::now_ms());
+    if remaining <= 0 {
+        return Err(blocked());
+    }
+    let delay = request.wait_ms.min(remaining as u64);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(delay);
+    let mut killed = node.kill_switch.subscribe();
+    loop {
+        let notified = node.direct_wake_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        wait_authority(node, &request).await?;
+        let candidates = read_projections(
+            node,
+            &ProjectionQuery {
+                grant_id: request.grant_id.clone(),
+                session_id: request.session_id.clone(),
+                after: 0,
+                wait_ms: 0,
+            },
+        )
+        .await?;
+        if let Some(v) = candidates.first() {
+            let seq = v["projectionSeq"].as_i64().ok_or_else(blocked)?;
+            let msg = v["messageId"]
+                .as_str()
+                .filter(|v| valid_id(v))
+                .ok_or_else(blocked)?;
+            let project = v["projectId"]
+                .as_str()
+                .filter(|v| valid_id(v))
+                .ok_or_else(blocked)?;
+            let reservation = claim(
+                node,
+                Claim {
+                    grant_id: request.grant_id.clone(),
+                    session_id: request.session_id.clone(),
+                    projection_seq: seq,
+                },
+            )
+            .await?;
+            if complete_wait(node, &request, seq, &reservation)
+                .await
+                .is_err()
+            {
+                let _ = settle(
+                    node,
+                    Settlement {
+                        grant_id: request.grant_id.clone(),
+                        session_id: request.session_id.clone(),
+                        projection_seq: seq,
+                        claim_nonce: reservation,
+                        status: "denied".into(),
+                    },
+                )
+                .await;
+                return Err(blocked());
+            }
+            // No raw prose, auth material, permissions or author key in output.
+            return Ok(
+                json!({"status":"notice","projectId":project,"messageId":msg,"projectionSeq":seq}),
+            );
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(json!({"status":"timeout"}));
+        }
+        tokio::select! {
+            _=tokio::time::sleep_until(deadline)=>{wait_authority(node,&request).await?;return Ok(json!({"status":"timeout"}));},
+            _=killed.changed()=>return Err(blocked()),
+            _=&mut notified=>{},
+        }
+    }
+}
+
 /// Record only local dispatch receipt. Accepted does not mean task completed.
 pub(crate) async fn settle(node: &Node, request: Settlement) -> WakeResult<()> {
     if !valid_id(&request.grant_id)
@@ -874,5 +1088,156 @@ mod tests {
                 )
             ]
         );
+    }
+    #[tokio::test]
+    async fn actual_two_node_authorized_wait_returns_one_opaque_mcp_notice() {
+        if std::env::var_os("PEERPACT_TRUSTED_WAKE_MOCK_TEST").is_none() {
+            return;
+        }
+        let relay = Relay::new();
+        let ad = tempfile::tempdir().unwrap();
+        let bd = tempfile::tempdir().unwrap();
+        let a = make(ad.path(), &relay, false).await;
+        let b = Arc::new(make(bd.path(), &relay, true).await);
+        let opening = open_bound_auth(&a, opts()).await.unwrap();
+        let reply = reply_bound_auth(&b, &opening, opts(), "collaborator")
+            .await
+            .unwrap();
+        import_bound_reply(&a, &reply, PROJECT, "collaborator")
+            .await
+            .unwrap();
+        let grant = Grant {
+            schema: 1,
+            enabled: true,
+            grant_id: "wait-grant".into(),
+            project_id: PROJECT.into(),
+            session_id: "waiting-host-session".into(),
+            local: FullKey::from(&b.public_identity()),
+            senders: vec![FullKey::from(&a.public_identity())],
+            scope: SCOPE.into(),
+            expires_at_ms: peerpact_store::now_ms() + 60000,
+        };
+        install_grant(&b, grant.clone()).await.unwrap();
+        let scope = || GrantScope {
+            grant_id: grant.grant_id.clone(),
+            session_id: grant.session_id.clone(),
+        };
+        let capability = register_wait(&b, scope()).await.unwrap();
+        assert!(register_wait(&b, scope()).await.is_err());
+        let digest = b
+            .store
+            .get_local(&wait_key(&grant.grant_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(digest, capability);
+        let req = |ms| WaitRequest {
+            grant_id: grant.grant_id.clone(),
+            session_id: grant.session_id.clone(),
+            capability: capability.clone(),
+            wait_ms: ms,
+        };
+        let mut bad = req(0);
+        bad.capability = "0".repeat(64);
+        assert!(wait_once(&b, bad).await.is_err());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let token = nonce();
+        let app = crate::server::control_router(crate::server::ApiState::with_control_token(
+            b.clone(),
+            Some(token.clone()),
+        ));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let secrets = tempfile::tempdir().unwrap();
+        let registration = secrets.path().join("registration.json");
+        let control = secrets.path().join("control.token");
+        std::fs::write(
+            &registration,
+            json!({"grantId":grant.grant_id,"sessionId":grant.session_id,"capability":capability})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(&control, &token).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&registration, &control] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugin/scripts/fixtures/wake-wait-mcp-runner.mjs");
+        let call = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("node")
+                .arg(fixture)
+                .env("PEERPACT_WAKE_WAIT_ENABLED", "1")
+                .env("PEERPACT_WAKE_CONTROL_ORIGIN", origin)
+                .env("PEERPACT_WAKE_REGISTRATION_FILE", registration)
+                .env("PEERPACT_WAKE_CONTROL_TOKEN_FILE", control)
+                .output()
+                .unwrap()
+        });
+        // Only the test harness observes the actual outstanding server lease.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while b.direct_wake_wait_sessions.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            wait_once(&b, req(0)).await.is_err(),
+            "same session already waiting"
+        );
+        deliver(&relay, &a, &b, false, "ordinary PRIVATE RAW").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!call.is_finished(), "ordinary post did not wake");
+        deliver(&relay, &a, &b, true, "explicit PRIVATE RAW").await;
+        let out = call.await.unwrap();
+        server.abort();
+        assert!(out.status.success());
+        let notice: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(notice["status"], "notice");
+        assert!(!notice.to_string().contains("PRIVATE RAW"));
+        let row: (String, String) =
+            sqlx::query_as("SELECT msg_id,status FROM direct_wake_projections")
+                .fetch_one(b.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(notice["messageId"], row.0);
+        assert_eq!(row.1, "accepted");
+        let pending = tokio::spawn({
+            let b = b.clone();
+            let r = req(5000);
+            async move { wait_once(&b, r).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while b.direct_wake_wait_sessions.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        b.kill_switch.engage();
+        assert!(pending.await.unwrap().is_err());
+        b.kill_switch.release();
+        let pending = tokio::spawn({
+            let b = b.clone();
+            let r = req(5000);
+            async move { wait_once(&b, r).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while b.direct_wake_wait_sessions.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        revoke_grant(&b, scope()).await.unwrap();
+        assert!(pending.await.unwrap().is_err());
+        assert!(b.direct_wake_wait_sessions.lock().unwrap().is_empty());
+        assert!(wait_once(&b, req(0)).await.is_err());
     }
 }

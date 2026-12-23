@@ -1048,6 +1048,7 @@ pub struct Node {
     pub events: EventQueue,
     pub(crate) direct_wake_enabled: bool,
     pub(crate) direct_wake_notify: Arc<tokio::sync::Notify>,
+    pub(crate) direct_wake_wait_sessions: Arc<Mutex<HashSet<String>>>,
     /// Bounded UI invalidation stream (separate from hook/peer event cursors).
     pub ui_events: UiEventStream,
     /// Content-addressed blobs.
@@ -1170,6 +1171,7 @@ impl Node {
             direct_wake_enabled: std::env::var("PEERPACT_DIRECT_WAKE_ENABLED").as_deref()
                 == Ok("1"),
             direct_wake_notify: Arc::new(tokio::sync::Notify::new()),
+            direct_wake_wait_sessions: Arc::new(Mutex::new(HashSet::new())),
             ui_events,
             blobs,
             ports,
