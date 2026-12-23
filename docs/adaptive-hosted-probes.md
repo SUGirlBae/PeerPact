@@ -8,10 +8,10 @@ Explicit `PEERPACT_PROBE_INTERVAL_S=0` still disables background probes.
 Direct/self-host-only modes retain their existing scheduler and explicit
 manual Probe continues unchanged.
 
-The existing local timer is jittered by node identity, at least 10 seconds
+The default Free profile caps automatic proofs at one per hour. Operators can set `PEERPACT_HOSTED_AUTO_PROOF_INTERVAL_S=3600..86400` to make it more conservative, or `0` to disable; invalid configuration also disables it. The existing local timer is jittered by node identity, at least 10 seconds
 between local checks. A healthy current shared WSS subscription for the exact
 configured project is only a **scheduling gate** — not remote presence. At most
-one automatic proof may be reserved per node per 10 minutes, and per exact
+one automatic proof may be reserved per node per hour, and per exact
 project/full signing key at most once per hour. Both timestamps are atomically
 persisted before any network proof, preventing restart or clock rollback from
 resetting the budget. If the local relay is not ready, no full-sweep fallback
@@ -29,8 +29,8 @@ full signing key/project and:
 A genuine old idle peer is not probed simply because the relay or another
 peer is reachable. The scheduler prioritizes pending work, new pairing, then
 route expiry. An explicit user-targeted Probe can always be requested.
-A theoretical cap for 50 nodes is 7,200 automatic proofs/day (up to 14,400
-probe/reply submissions before retries or other traffic), not a promise of
+A theoretical cap for 50 nodes is 1,200 automatic proofs/day (up to 2,400
+probe/reply HTTP submissions and about 2,400 socket ACK quota units before retries or other traffic), not a promise of
 Cloudflare Free capacity. Actual delivery, WSS reconnections, grants, user
 probes, relay quotas and other account traffic require separate metering.
 
@@ -62,7 +62,7 @@ transport uses a local test bridge, not a public WAN trial.
 
 The 8/50 candidate/scheduler tests use synthetic real signing identities,
 persisted SQLite budget, deterministic clock advancement, idle zero targets,
-at most six actual automatic proof reservations per simulated hour per node,
+at most one actual automatic proof reservation per simulated hour per node,
 one winner on race, store reopen and clock rollback; not 8/50 live machines.
 UI diagnostics exercises recent/stale/unknown without inferring remote status
 from healthy local relay, and legacy status still renders.

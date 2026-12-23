@@ -55,7 +55,7 @@ try{
       {type:'CompiledWasm',path:resolve(root,'generated/peerpact_relay_core_bg.wasm')},
     ],
     compatibilityDate:'2026-12-01',durableObjects:{PROJECTS:{className:'ProjectRelay',useSQLite:true}},
-    bindings:{...(beta?{NATIVE_RELAY_CLOSED_BETA:'1'}:{NATIVE_RELAY_TOKEN:relayToken}),NATIVE_RELAY_ROSTER:JSON.stringify(rows),NATIVE_RELAY_ENABLE_WS:'1',NATIVE_RELAY_LIFECYCLE:'1',NATIVE_RELAY_LIFECYCLE_AUDIENCE:audience},
+    bindings:{...(beta?{NATIVE_RELAY_CLOSED_BETA:'1'}:{NATIVE_RELAY_TOKEN:relayToken}),NATIVE_RELAY_ROSTER:JSON.stringify(rows),NATIVE_RELAY_ENABLE_WS:'1',NATIVE_RELAY_LIFECYCLE:'1',NATIVE_RELAY_LIFECYCLE_AUDIENCE:audience,...(process.env.PEERPACT_TEST_EXTENDED_LEASE==='1'?{NATIVE_RELAY_WS_LEASE_MS:'3600000'}:{})},
     outboundService:async()=>assert.fail('native relay must never contact an upstream')
   }]};
   mf=new Miniflare(convertV4MiniflareOptions(options));

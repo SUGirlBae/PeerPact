@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import {wsLeaseMs,DEFAULT_WS_LEASE_MS,MAX_WS_LEASE_MS,NODE_DAY,PROJECT_DAY} from './closed-beta-policy.mjs';
+assert.equal(DEFAULT_WS_LEASE_MS,900000);
+assert.equal(MAX_WS_LEASE_MS,3600000);
+assert.equal(wsLeaseMs(undefined,true),DEFAULT_WS_LEASE_MS);
+assert.equal(wsLeaseMs('3600000',false),DEFAULT_WS_LEASE_MS);
+assert.equal(wsLeaseMs('3600000',true),MAX_WS_LEASE_MS);
+assert.equal(wsLeaseMs('1800000',true),1800000);
+for(const raw of ['1','0','3600001','-3600000','3600000.0','03600000',' 3600000','arbitrary'])assert.equal(wsLeaseMs(raw,true),DEFAULT_WS_LEASE_MS);
+const n=50,proofsPerNode=24,proofUnits=4,leaseRequests=2;
+const forecast=lease=>({proofs:n*proofsPerNode*proofUnits,lease:n*(86400000/lease)*leaseRequests});
+const normal=forecast(DEFAULT_WS_LEASE_MS),extended=forecast(MAX_WS_LEASE_MS);
+assert.deepEqual(normal,{proofs:4800,lease:9600});
+assert.deepEqual(extended,{proofs:4800,lease:2400});
+assert.equal(PROJECT_DAY-normal.proofs-normal.lease,600);
+assert.equal(PROJECT_DAY-extended.proofs-extended.lease,7800);
+assert.equal(NODE_DAY,600);
+console.log('lease configuration and conservative 50-node quota model PASS');

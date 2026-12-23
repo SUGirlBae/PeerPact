@@ -2,7 +2,7 @@
 // fetch, no arbitrary route registration, no hosted model/provider.
 import wasm from './generated/peerpact_relay_core_bg.wasm';
 import {initSync,inspect_wire,advances,next_sequence,ack_sequence,render_wire,public_fingerprint,inspect_ws_ack,inspect_renewal} from './generated/peerpact_relay_core.js';
-import {MAX_GRANT_MS,NODE_MINUTE,NODE_DAY,PROJECT_MINUTE,PROJECT_DAY,quotaNext} from './closed-beta-policy.mjs';
+import {MAX_GRANT_MS,NODE_MINUTE,NODE_DAY,PROJECT_MINUTE,PROJECT_DAY,quotaNext,wsLeaseMs} from './closed-beta-policy.mjs';
 import {GrantLifecycle,lifecycle,validLifecycleRow} from './grant-lifecycle.mjs';
 initSync({module:wasm});
 const methods=new Map([['/health','GET'],['/v1/relay/register','POST'],['/v1/relay/submit','POST'],['/v1/relay/drain','GET'],['/v1/relay/ack','POST'],['/v1/relay/ws','GET'],['/v1/relay/renew-challenge','POST'],['/v1/relay/renew-rotate','POST']]);
@@ -16,8 +16,8 @@ const wire=(s,b)=>new Response(render_wire(JSON.stringify(b)),{status:s,headers:
 const pad=v=>v.padStart(20,'0');
 const decimal=v=>v.replace(/^0+(?=\d)/,'');
 const MAX_FRAMES=64,MAX_MAILBOX_BYTES=512*1024,MAX_PROJECT_BYTES=8*1024*1024;
-const WS_LEASE_MS=15*60*1000;
 const closedBeta=env=>env.NATIVE_RELAY_CLOSED_BETA==='1';
+const leaseMs=env=>wsLeaseMs(env.NATIVE_RELAY_WS_LEASE_MS,closedBeta(env)&&lifecycle(env));
 const live=(env,row)=>!!row&&(!closedBeta(env)||(lifecycle(env)?!row.revoked&&row.renewableUntilMs>Date.now():row.expiresAtMs>Date.now()));
 const generationFor=(env,row,legacy)=>closedBeta(env)?row?row.grantId+':'+row.credentialHash:null:legacy;
 const toHex=b=>Array.from(new Uint8Array(b),n=>n.toString(16).padStart(2,'0')).join('');
@@ -154,9 +154,20 @@ export class ProjectRelay {
     const [rows,generation]=await Promise.all([roster(this.env),bearerGeneration(this.env)]);
     return {rows,generation};
   }
+  async observePolicy(rows){
+    const generation=await bearerGeneration(this.env),lease=leaseMs(this.env);
+    // An operator's new roster/tombstone/lease is applied before any early
+    // admission denial. Existing idle sockets with revoked credentials or a
+    // newly shortened lease are swept on the first observed DO request.
+    if(this.observedRows!==rows||this.observedGeneration!==generation||this.observedLease!==lease){
+      await this.sweep({rows,generation});
+      this.observedRows=rows;this.observedGeneration=generation;this.observedLease=lease;
+    }
+  }
   attachment(ws,policy){
     let a;try{a=ws.deserializeAttachment();}catch{return null;}
     if(this.lifecycleDowngraded||!wsEnabled(this.env)||!a||!policy.rows||a.expires<=Date.now())return null;
+    if(a.openedAt!==undefined&&(!Number.isSafeInteger(a.openedAt)||a.openedAt<0||a.openedAt>Date.now()||a.expires>a.openedAt+leaseMs(this.env)))return null;
     const row=policy.rows.get(a.alias),m=this.mailbox(a.peer),session=this.one('SELECT signed_at FROM ws_session WHERE peer=?',a.peer);
     if(this.grants&&row)this.grants.sync(row);
     if(!this.admitted(row)||!this.grantGeneration(row,policy.generation)||a.generation!==this.grantGeneration(row,policy.generation)||row.project!==a.project||row.fp!==a.peer||row.nodeKey!==a.key||!m||m.pubkey!==a.key||!session||session.signed_at!==a.signedAt)return null;
@@ -208,7 +219,8 @@ export class ProjectRelay {
     // a fresh signed handshake. Attachments survive isolate eviction.
     const [client,server]=Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server,[row.nodeId]);
-    server.serializeAttachment({alias:row.nodeId,project:row.project,peer:row.fp,key:row.nodeKey,generation,signedAt:pad(proof.timestamp),expires:Math.min(Date.now()+WS_LEASE_MS,this.grants?this.grants.get(row.nodeId).expires:closedBeta(this.env)?row.expiresAtMs:Infinity),pushed:'0'});
+    const openedAt=Date.now();
+    server.serializeAttachment({alias:row.nodeId,project:row.project,peer:row.fp,key:row.nodeKey,generation,signedAt:pad(proof.timestamp),openedAt,expires:Math.min(openedAt+leaseMs(this.env),this.grants?this.grants.get(row.nodeId).expires:closedBeta(this.env)?row.expiresAtMs:Infinity),pushed:'0'});
     await this.sweep(policy);
     await this.ctx.storage.sync();
     this.push(server,policy);
@@ -234,8 +246,10 @@ export class ProjectRelay {
   webSocketError(ws){closeSocket(ws,1011);}
   async fetch(request){
     try{
+      const rows=await roster(this.env);
+      await this.observePolicy(rows);
       if(this.lifecycleDowngraded)return deny(503,'lifecycle downgrade refused');
-      const rows=await roster(this.env),alias=request.headers.get('x-peerpact-native-alias'),row=rows?.get(alias);
+      const alias=request.headers.get('x-peerpact-native-alias'),row=rows?.get(alias);
       if(this.grants&&row)this.grants.sync(row);
       if(!this.admitted(row))return deny(closedBeta(this.env)?401:404,'not admitted');
       const project=row.project,url=new URL(request.url),path=url.pathname;

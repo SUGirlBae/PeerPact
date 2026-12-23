@@ -18,9 +18,11 @@ async function keys(project,expires=Date.now()+3600000,until=Date.now()+2*864000
  return {nodeId:await nodeIdFor(nodeKey),nodeKey,project,fp:hex(blake3(pk).slice(0,4)),credential,credentialHash:await digest(credential),grantId:rnd(16),expiresAtMs:expires,membershipEpoch:1,renewableUntilMs:until,revoked:false,sign:async s=>hex(await crypto.subtle.sign('Ed25519',pair.privateKey,new TextEncoder().encode(s)))};
 }
 const A=await keys('p'),B=await keys('p'),C=await keys('other',Date.now()-1000),D=await keys('other',Date.now()-2000,Date.now()-1000);
+const E=await keys('p',Date.now()+15000);
 const row=({nodeId,nodeKey,project,credentialHash,grantId,expiresAtMs,membershipEpoch,renewableUntilMs,revoked})=>({nodeId,nodeKey,project,credentialHash,grantId,expiresAtMs,membershipEpoch,renewableUntilMs,revoked});
-const members=[A,B,C,D],root=import.meta.dirname,base='https://worker.example.org',dir=await mkdtemp(resolve(os.tmpdir(),'native-relay-lifecycle-'));
-const bindings={NATIVE_RELAY_CLOSED_BETA:'1',NATIVE_RELAY_ENABLE_WS:'1',NATIVE_RELAY_LIFECYCLE:'1',NATIVE_RELAY_LIFECYCLE_AUDIENCE:audience,NATIVE_RELAY_ROSTER:JSON.stringify(members.map(row))};
+const members=[A,B,C,D,E],root=import.meta.dirname,base='https://worker.example.org',dir=await mkdtemp(resolve(os.tmpdir(),'native-relay-lifecycle-'));
+const extendedLease=process.env.PEERPACT_TEST_EXTENDED_LEASE==='1';
+const bindings={NATIVE_RELAY_CLOSED_BETA:'1',NATIVE_RELAY_ENABLE_WS:'1',NATIVE_RELAY_LIFECYCLE:'1',...(extendedLease?{NATIVE_RELAY_WS_LEASE_MS:'3600000'}:{}),NATIVE_RELAY_LIFECYCLE_AUDIENCE:audience,NATIVE_RELAY_ROSTER:JSON.stringify(members.map(row))};
 execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1','-keyout',resolve(dir,'key.pem'),'-out',resolve(dir,'cert.pem')],{stdio:'ignore'});
 const ca=await readFile(resolve(dir,'cert.pem'),'utf8'),privateKey=await readFile(resolve(dir,'key.pem'),'utf8');
 const opts={https:true,httpsCert:ca,httpsKey:privateKey,cf:false,telemetry:{enabled:false},resourcePersistencePath:dir,workers:[{name:'lifecycle-test',modulesRoot:root,modules:[
@@ -59,6 +61,13 @@ const reconfigure=async()=>{bindings.NATIVE_RELAY_ROSTER=JSON.stringify(members.
 try{
  mf=new Miniflare(convertV4MiniflareOptions(opts));
  await check(await register(A),200,'A register');await check(await register(B),200,'B register');
+ await check(await register(E),200,'short grant E register');
+ const expiring=await open(E);
+ // Even explicit 60-minute renewable lease stays below the hard access grant
+ // deadline; an inactive socket closes from the exact DO alarm, no request.
+ await delay(Math.max(0,E.expiresAtMs-Date.now()-200));
+ await closed(expiring);
+ await check(await req(E,'/health'),401,'hard short access deadline despite extended lease');
  const initial=await open(A),old=A.credential;
  await check(await post(A,'challenge',await proof(A,'challenge',1,0,undefined,undefined,rnd(32))),403,'wrong audience');
  await check(await post(A,'challenge',await proof(B,'challenge',1,0)),403,'wrong node proof');
@@ -91,7 +100,10 @@ try{
  const reauth=await open(A);await check(await submit(B,A,1),200,'new generation receives frames');assert.equal((await next(reauth)).delivery_seq,1);reauth.send('{"ack_watermark":1}');
  // Revocation tombstone cannot be undone by stale operator config, even
  // during lost-response grace; explicit newer epoch required.
- const revoked=closed(reauth);A.revoked=true;await reconfigure();await revoked;
+ const revoked=closed(reauth);A.revoked=true;await reconfigure();
+ // An operator applies the new roster and wakes this project through its
+ // still-admitted authenticated node. The DO sweeps before any admission denial.
+ await check(await req(B,'/health'),200,'operator policy wake after tombstone');await revoked;
  await check(await req(A,'/health'),401,'revoked current');
  await check(await post(A,'rotate',winning,old),401,'revoked exact retry denied');
  A.revoked=false;await reconfigure();await check(await req(A,'/health'),401,'stale same epoch cannot reopen');
@@ -109,7 +121,7 @@ try{
  // re-admit the original bootstrap digest on the same durable mailbox.
  const lifeRows=bindings.NATIVE_RELAY_ROSTER;
  delete bindings.NATIVE_RELAY_LIFECYCLE;delete bindings.NATIVE_RELAY_LIFECYCLE_AUDIENCE;
- bindings.NATIVE_RELAY_ROSTER=JSON.stringify(members.filter(k=>k!==D&&k!==C).map(k=>{const {membershipEpoch,renewableUntilMs,revoked,...staticRow}=row(k);return staticRow;}));
+ bindings.NATIVE_RELAY_ROSTER=JSON.stringify(members.filter(k=>k!==D&&k!==C&&k!==E).map(k=>{const {membershipEpoch,renewableUntilMs,revoked,...staticRow}=row(k);return staticRow;}));
  await mf.setOptions(convertV4MiniflareOptions(opts));
  await check(await req(B,'/health'),503,'lifecycle-to-static downgrade refused on same DO');
  bindings.NATIVE_RELAY_LIFECYCLE='1';bindings.NATIVE_RELAY_LIFECYCLE_AUDIENCE=audience;bindings.NATIVE_RELAY_ROSTER=lifeRows;
@@ -128,5 +140,5 @@ try{
    }
  }
  await inspectFiles(dir);assert.ok(sqliteFiles>0,'actual SQLite files inspected');
- console.log('PASS actual lifecycle signed one-time challenge, concurrent CAS, lost-response restart idempotency, old credential denial, new WSS reauth, tombstone revocation and stale epoch refusal, bounded expired-access renewal; requests',count);
+ console.log('PASS actual lifecycle with '+(extendedLease?'explicit renewable 60min lease':'default renewable 15min lease')+': hard short access expiry alarm, signed one-time challenge, concurrent CAS, lost-response restart idempotency, old credential denial, new WSS reauth, operator wake tombstone revocation and stale epoch refusal, bounded expired-access renewal; requests',count);
 }finally{for(const ws of sockets)try{ws.terminate();}catch{}if(mf)await mf.dispose();await rm(dir,{recursive:true,force:true});}

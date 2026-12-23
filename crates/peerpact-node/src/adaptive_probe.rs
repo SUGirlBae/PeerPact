@@ -4,13 +4,27 @@ use crate::Node;
 use peerpact_crypto::fingerprint_of;
 use peerpact_store::Store;
 
-pub(crate) const GLOBAL_INTERVAL_MS: i64 = 10 * 60 * 1000;
+const GLOBAL_INTERVAL_MS: i64 = 60 * 60 * 1000;
 const TARGET_INTERVAL_MS: i64 = 60 * 60 * 1000;
 const RECENT_MS: i64 = 5 * 60 * 1000;
 const NEW_PIN_MS: i64 = 20 * 60 * 1000;
 const ROUTE_ACTIVE_MS: i64 = 30 * 60 * 1000;
 const ROUTE_REFRESH_MS: i64 = 60 * 60 * 1000;
 const GLOBAL_KEY: &str = "adaptive-probe.global.v1";
+
+// Free/default profile caps automatic presence proofs at one per hour per
+// node. An operator may make this more conservative or turn it off. This
+// configuration never limits real traffic or an explicit manual Probe.
+fn configured_interval(value: Option<&str>) -> Option<i64> {
+    let Some(raw) = value else {
+        return Some(GLOBAL_INTERVAL_MS);
+    };
+    let secs = raw.parse::<u64>().ok()?;
+    if secs.to_string() != raw || !(3600..=86400).contains(&secs) {
+        return None;
+    }
+    i64::try_from(secs).ok()?.checked_mul(1000)
+}
 
 pub(crate) fn verified_key(project: &str, full_key: &str) -> String {
     format!(
@@ -91,27 +105,24 @@ fn choose(candidates: &[Candidate], now: i64, own: &str) -> Option<Candidate> {
         .map(|(_, c)| c.clone())
 }
 
-async fn budget_available(store: &Store, now: i64) -> bool {
+async fn budget_available(store: &Store, now: i64, interval: i64) -> bool {
     match store.get_local(GLOBAL_KEY).await {
         Ok(None) => true,
         Ok(Some(v)) => v
             .parse::<i64>()
-            .is_ok_and(|at| at >= 0 && at <= now.saturating_sub(GLOBAL_INTERVAL_MS)),
+            .is_ok_and(|at| at >= 0 && at <= now.saturating_sub(interval)),
         Err(_) => false,
     }
 }
 
 // Reserve both persistent clocks in one transaction before any network proof.
 // Restarts and clock rollback cannot reset the rate budget.
-async fn claim(store: &Store, project: &str, pin: &[u8; 32], now: i64) -> bool {
+async fn claim(store: &Store, project: &str, pin: &[u8; 32], now: i64, interval: i64) -> bool {
     let Ok(mut tx) = store.pool().begin().await else {
         return false;
     };
     let key = target_key(project, pin);
-    for (key, interval) in [
-        (key.as_str(), TARGET_INTERVAL_MS),
-        (GLOBAL_KEY, GLOBAL_INTERVAL_MS),
-    ] {
+    for (key, interval) in [(key.as_str(), TARGET_INTERVAL_MS), (GLOBAL_KEY, interval)] {
         let result=sqlx::query("INSERT INTO local_device(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE printf('%lld',CAST(local_device.v AS INTEGER))=local_device.v AND CAST(local_device.v AS INTEGER)>=0 AND CAST(local_device.v AS INTEGER)<=?")
             .bind(key).bind(now.to_string()).bind(now.saturating_sub(interval)).execute(&mut *tx).await;
         if !result.is_ok_and(|r| r.rows_affected() == 1) {
@@ -128,8 +139,16 @@ pub(crate) async fn tick(node: &Node, project: &str) {
     if node.kill_switch.is_engaged() || !node.hosted_wss_ready(project) {
         return;
     }
+    let configured = match std::env::var("PEERPACT_HOSTED_AUTO_PROOF_INTERVAL_S") {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => return,
+    };
+    let Some(interval) = configured_interval(configured.as_deref()) else {
+        return;
+    };
     let now = peerpact_store::now_ms();
-    if !budget_available(&node.store, now).await {
+    if !budget_available(&node.store, now, interval).await {
         return;
     }
     let rows=sqlx::query_as::<_,(String,Vec<u8>,i64,bool,Option<String>,Option<String>)>(
@@ -189,7 +208,7 @@ pub(crate) async fn tick(node: &Node, project: &str) {
     let Some(chosen) = choose(&candidates, now, &node.identity().public().signing_key) else {
         return;
     };
-    if !claim(&node.store, &chosen.project, &chosen.pin, now).await {
+    if !claim(&node.store, &chosen.project, &chosen.pin, now, interval).await {
         return;
     }
     let result = node
@@ -234,21 +253,21 @@ mod tests {
                 c.pending_work = true;
             }
             let mut total = 0;
-            for tick in 0..60 {
+            for tick in 0..(24 * 60) {
                 let now = NOW + tick * 60_000;
-                if budget_available(&store, now).await {
+                if budget_available(&store, now, GLOBAL_INTERVAL_MS).await {
                     if let Some(c) = choose(&all, now, "self") {
-                        assert!(claim(&store, &c.project, &c.pin, now).await);
-                        assert!(!claim(&store, &c.project, &c.pin, now).await);
+                        assert!(claim(&store, &c.project, &c.pin, now, GLOBAL_INTERVAL_MS).await);
+                        assert!(!claim(&store, &c.project, &c.pin, now, GLOBAL_INTERVAL_MS).await);
                         let idx = all.iter().position(|x| x.pin == c.pin).unwrap();
                         all[idx].last_attempt = Some(now);
                         total += 1;
                     }
                 }
             }
-            assert_eq!(total, 6);
+            assert_eq!(total, 24);
             assert!(
-                !budget_available(&store, NOW).await,
+                !budget_available(&store, NOW, GLOBAL_INTERVAL_MS).await,
                 "rollback/restart cannot reset"
             );
         }
@@ -260,12 +279,12 @@ mod tests {
         let a = [1; 32];
         let b = [2; 32];
         let (x, y) = tokio::join!(
-            claim(&store, "team", &a, NOW),
-            claim(&store, "team", &b, NOW)
+            claim(&store, "team", &a, NOW, GLOBAL_INTERVAL_MS),
+            claim(&store, "team", &b, NOW, GLOBAL_INTERVAL_MS)
         );
         assert_ne!(x, y);
-        assert!(!budget_available(&store, NOW).await);
-        assert!(budget_available(&store, NOW + GLOBAL_INTERVAL_MS).await);
+        assert!(!budget_available(&store, NOW, GLOBAL_INTERVAL_MS).await);
+        assert!(budget_available(&store, NOW + GLOBAL_INTERVAL_MS, GLOBAL_INTERVAL_MS).await);
     }
 
     #[tokio::test]
@@ -273,13 +292,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budget.db");
         let store = Store::open(&path).await.unwrap();
-        assert!(claim(&store, "team", &[1; 32], NOW).await);
+        assert!(claim(&store, "team", &[1; 32], NOW, GLOBAL_INTERVAL_MS).await);
         drop(store);
         let restored = Store::open(&path).await.unwrap();
-        assert!(!budget_available(&restored, NOW + 1).await);
-        assert!(!budget_available(&restored, NOW - 1).await);
-        assert!(!claim(&restored, "team", &[2; 32], NOW + 1).await);
-        assert!(claim(&restored, "team", &[2; 32], NOW + GLOBAL_INTERVAL_MS).await);
+        assert!(!budget_available(&restored, NOW + 1, GLOBAL_INTERVAL_MS).await);
+        assert!(!budget_available(&restored, NOW - 1, GLOBAL_INTERVAL_MS).await);
+        assert!(!claim(&restored, "team", &[2; 32], NOW + 1, GLOBAL_INTERVAL_MS).await);
+        assert!(
+            claim(
+                &restored,
+                "team",
+                &[2; 32],
+                NOW + GLOBAL_INTERVAL_MS,
+                GLOBAL_INTERVAL_MS
+            )
+            .await
+        );
+    }
+
+    #[test]
+    fn free_interval_is_operator_configurable_but_never_faster_than_hourly() {
+        assert_eq!(configured_interval(None), Some(GLOBAL_INTERVAL_MS));
+        assert_eq!(configured_interval(Some("3600")), Some(GLOBAL_INTERVAL_MS));
+        assert_eq!(configured_interval(Some("7200")), Some(7_200_000));
+        for bad in [
+            "0", "600", "3599", "86401", "-1", " 3600", "03600", "garbage",
+        ] {
+            assert!(configured_interval(Some(bad)).is_none());
+        }
     }
 
     #[test]

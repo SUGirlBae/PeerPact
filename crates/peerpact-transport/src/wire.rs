@@ -147,6 +147,13 @@ impl From<WireError> for ErrorCode {
             WireError::BadEndpoint(_) => Self::VersionUnsupported,
             // A dead path is not a protocol error: the frame must be queued.
             WireError::Io(_) => Self::NotPaired,
+            // A relay's actual quota/backpressure is not evidence that a peer
+            // is unpaired. Keep the same sealed outbox frame queued and report
+            // the existing rate-limit outcome (the fallback ladder may still try
+            // another explicitly approved route).
+            WireError::Refused(ref message) if message == "status 429 from relay" => {
+                Self::RateLimited
+            }
             WireError::Refused(_) => Self::NotPaired,
             WireError::PermanentTunnelDead(_) => Self::NotPaired,
             WireError::DnsFailure(_) => Self::NotPaired,
@@ -2576,7 +2583,14 @@ mod tests {
                     .unwrap();
             let err = transport.submit_detailed(b"sealed").await.unwrap_err();
             assert_eq!(err.is_permanent_tunnel_dead(), dead, "{status} json={json}");
-            assert_eq!(ErrorCode::from(err), ErrorCode::NotPaired);
+            assert_eq!(
+                ErrorCode::from(err),
+                if status.starts_with("429") {
+                    ErrorCode::RateLimited
+                } else {
+                    ErrorCode::NotPaired
+                }
+            );
             assert_eq!(transport.consecutive_failures().await, 1);
             server.await.unwrap();
         }
