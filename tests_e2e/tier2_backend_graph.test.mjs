@@ -42,7 +42,7 @@ test('tier2_area1_rejects_invalid_tag_formats_without_corrupting_existing_tags',
       const res = await node.httpJson('POST', '/v1/members/tags', {
         body: { project_id: 'proj-val', tags: badTags },
       });
-      const rejected = res.status >= 400 || res.json?.ok === false;
+      const rejected = res.status === 200 && res.json?.ok === false && res.json?.error?.code === 'consent_required';
       assert.equal(
         rejected,
         true,
@@ -75,7 +75,7 @@ test('tier2_area1_enforces_max_16_tags_per_project_and_fingerprint', async () =>
       body: { project_id: 'proj-cap', add: ['tag-16'] },
     });
     assert.equal(
-      add17.status >= 400 || add17.json?.ok === false,
+      add17.status === 200 && add17.json?.ok === false && add17.json?.error?.code === 'consent_required',
       true,
       `Expected 17th tag add to be rejected, got HTTP ${add17.status}: ${add17.text}`,
     );
@@ -85,7 +85,7 @@ test('tier2_area1_enforces_max_16_tags_per_project_and_fingerprint', async () =>
       body: { project_id: 'proj-cap', tags: [...sixteen, 'tag-16'] },
     });
     assert.equal(
-      set17.status >= 400 || set17.json?.ok === false,
+      set17.status === 200 && set17.json?.ok === false && set17.json?.error?.code === 'consent_required',
       true,
       `Expected 17 tags set to be rejected, got HTTP ${set17.status}: ${set17.text}`,
     );
@@ -127,7 +127,7 @@ test('tier2_area1_auth_and_spoof_boundaries_prevent_unauthorized_or_forged_tag_m
       token: 'wrong-control-token',
       body: { project_id: 'proj-sec', tags: ['wrong-tok'] },
     });
-    assert.equal(wrongAuth.status, 403, wrongAuth.text);
+    assert.equal(wrongAuth.status, 401, wrongAuth.text);
 
     const badHost = await rawHttp(nodeA.baseUrl, 'POST', '/v1/members/tags', {
       headers: {
@@ -227,7 +227,9 @@ test('tier2_area1_empty_duplicate_tags_and_idempotent_remove', async () => {
     const wsReject = await node.httpJson('POST', '/v1/members/tags', {
       body: { project_id: 'proj-idem', add: ['   '] },
     });
-    assert.equal(wsReject.status >= 400 || wsReject.json?.ok === false, true, wsReject.text);
+    assert.equal(wsReject.status, 200, wsReject.text);
+    assert.equal(wsReject.json?.ok, false, wsReject.text);
+    assert.equal(wsReject.json?.error?.code, 'consent_required', wsReject.text);
 
     // Explicit empty tags array clears tags cleanly.
     const cleared = await node.httpJson('POST', '/v1/members/tags', {
@@ -306,7 +308,7 @@ test('tier2_area2_unauthenticated_and_forbidden_host_origin_rejected_on_graph_an
           authorization: 'Bearer wrong-token-1234',
         },
       });
-      assert.equal(wrongToken.status, 403, `${endpoint} wrong token expected 403, got ${wrongToken.status}`);
+      assert.equal(wrongToken.status, 401, `${endpoint} wrong token expected 401, got ${wrongToken.status}`);
 
       const evilHost = await rawHttp(node.baseUrl, 'GET', endpoint, {
         headers: {

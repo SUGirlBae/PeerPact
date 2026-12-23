@@ -19,6 +19,8 @@
 
 #![deny(missing_docs)]
 
+pub mod event_store;
+pub mod projections;
 pub mod schema;
 
 use std::path::Path;
@@ -91,6 +93,51 @@ pub enum StoreError {
         /// The id that was not found.
         id: String,
     },
+    /// The database additive schema is newer than this binary understands.
+    #[error("unsupported schema version {found}; maximum supported is {max_supported}")]
+    UnsupportedSchemaVersion {
+        /// Version found in the migration ledger or requested by the caller.
+        found: u32,
+        /// Highest version supported by this binary.
+        max_supported: u32,
+    },
+    /// A stored migration name or checksum differs from the binary's migration.
+    #[error(
+        "migration checksum/name mismatch at version {version}: expected {expected}, found {found}"
+    )]
+    MigrationChecksumMismatch {
+        /// Migration version.
+        version: u32,
+        /// Expected checksum.
+        expected: String,
+        /// Stored checksum.
+        found: String,
+    },
+    /// A migration step failed and its transaction was rolled back.
+    #[error("migration {version} failed: {message}")]
+    MigrationFailed {
+        /// Migration version.
+        version: u32,
+        /// Bounded error description.
+        message: String,
+    },
+    /// Event append expected a stale or future stream version.
+    #[error(
+        "stream {stream_kind}/{stream_id} version conflict: expected {expected}, actual {actual}"
+    )]
+    StreamVersionConflict {
+        /// Stream family.
+        stream_kind: String,
+        /// Stream identifier.
+        stream_id: String,
+        /// Expected stream version.
+        expected: i64,
+        /// Current stream version.
+        actual: i64,
+    },
+    /// A local event envelope failed schema, size, or secret/path validation.
+    #[error("invalid local event: {0}")]
+    EventValidation(String),
     /// A value read back from the database did not parse.
     #[error("corrupt row: {0}")]
     Corrupt(String),
@@ -148,7 +195,12 @@ impl StoreError {
             Self::Protocol(_)
             | Self::LeaseHeld { .. }
             | Self::Unknown { .. }
-            | Self::Corrupt(_) => false,
+            | Self::Corrupt(_)
+            | Self::UnsupportedSchemaVersion { .. }
+            | Self::MigrationChecksumMismatch { .. }
+            | Self::MigrationFailed { .. }
+            | Self::StreamVersionConflict { .. }
+            | Self::EventValidation(_) => false,
         }
     }
 
@@ -162,7 +214,15 @@ impl StoreError {
         match self {
             Self::LeaseHeld { .. } => Some(ErrorCode::LeaseHeld),
             Self::Protocol(e) => Some(e.code),
-            Self::Busy(_) | Self::Sqlx(_) | Self::Unknown { .. } | Self::Corrupt(_) => None,
+            Self::Busy(_)
+            | Self::Sqlx(_)
+            | Self::Unknown { .. }
+            | Self::Corrupt(_)
+            | Self::UnsupportedSchemaVersion { .. }
+            | Self::MigrationChecksumMismatch { .. }
+            | Self::MigrationFailed { .. }
+            | Self::StreamVersionConflict { .. }
+            | Self::EventValidation(_) => None,
         }
     }
 }
@@ -260,14 +320,29 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open (or create) the replica at `path`, apply the schema if needed, and
-    /// return it.
+    /// Open (or create) the replica at `path`, apply the frozen v1 schema if needed,
+    /// and return it. Additive migrations are validated read-only but not applied.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlx`] or [`StoreError::Busy`] when the file
-    /// cannot be opened or the schema cannot be applied.
+    /// cannot be opened or the schema cannot be applied, and fails closed on an
+    /// unsupported additive schema or migration checksum mismatch.
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_internal(path, false).await
+    }
+
+    /// Open (or create) the replica and apply all supported additive migrations.
+    /// The v1 `local_device.schema_version` compatibility floor remains `"1"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when opening or applying the additive migration fails.
+    pub async fn open_with_additive_migrations(path: &Path) -> Result<Self, StoreError> {
+        Self::open_internal(path, true).await
+    }
+
+    async fn open_internal(path: &Path, apply_additive: bool) -> Result<Self, StoreError> {
         let opts = Self::connect_options()
             .filename(path)
             .create_if_missing(true);
@@ -279,7 +354,11 @@ impl Store {
                 .map_err(StoreError::from)
         })
         .await?;
-        Self::init(pool).await
+        let store = Self::init(pool).await?;
+        if apply_additive {
+            store.apply_additive_migrations().await?;
+        }
+        Ok(store)
     }
 
     /// Open a single-connection in-memory replica. Intended for tests and for
@@ -296,6 +375,17 @@ impl Store {
             .connect_with(opts)
             .await?;
         Self::init(pool).await
+    }
+
+    /// Open a single-connection in-memory replica and apply v2/v3 additive migrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when connection, v1 schema, or additive migration fails.
+    pub async fn open_in_memory_with_additive_migrations() -> Result<Self, StoreError> {
+        let store = Self::open_in_memory().await?;
+        store.apply_additive_migrations().await?;
+        Ok(store)
     }
 
     fn connect_options() -> SqliteConnectOptions {
@@ -334,7 +424,56 @@ impl Store {
         if needs_migrate {
             schema::migrate(&mut conn).await?;
         }
+        drop(conn);
+        // Read-only ledger validation preserves exact v1-only open behavior while
+        // rejecting newer/tampered additive databases before any caller uses them.
+        schema::inspect_additive_schema(pool).await?;
         Ok(())
+    }
+
+    /// Apply all supported additive migrations up to v3.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error on migration failure or unsupported/tampered schema.
+    pub async fn apply_additive_migrations(&self) -> Result<u32, StoreError> {
+        self.apply_additive_migrations_up_to(schema::CURRENT_ADDITIVE_SCHEMA_VERSION)
+            .await
+    }
+
+    /// Apply additive migrations sequentially through `target_version`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error on migration failure or unsupported/tampered schema.
+    pub async fn apply_additive_migrations_up_to(
+        &self,
+        target_version: u32,
+    ) -> Result<u32, StoreError> {
+        schema::apply_additive_migrations_with_specs(
+            &self.pool,
+            &schema::ADDITIVE_MIGRATIONS,
+            target_version,
+        )
+        .await
+    }
+
+    /// Highest additive migration version currently applied (`1` for v1-only).
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when ledger inspection fails.
+    pub async fn additive_schema_version(&self) -> Result<u32, StoreError> {
+        schema::inspect_additive_schema(&self.pool).await
+    }
+
+    /// Whether the additive durable event journal is installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when ledger inspection fails.
+    pub async fn has_additive_event_store(&self) -> Result<bool, StoreError> {
+        Ok(self.additive_schema_version().await? >= 2)
     }
 
     /// The underlying pool, for callers that need a bespoke query.
@@ -952,7 +1091,20 @@ impl Store {
     ///
     /// Returns [`StoreError::Sqlx`] when the insert fails.
     pub async fn insert_message(&self, message: &NewMessage<'_>) -> Result<(), StoreError> {
-        sqlx::query(
+        self.insert_message_if_new(message).await.map(|_| ())
+    }
+
+    /// True only for the writer that inserted this message. A duplicate must
+    /// not notify an agent again, even if two transports deliver it concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] when the insert fails.
+    pub async fn insert_message_if_new(
+        &self,
+        message: &NewMessage<'_>,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
             "INSERT INTO messages
                (msg_id, project_id, channel_id, seq, author_fp, kind, body_json, ref_seq, created_at, received_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -970,7 +1122,7 @@ impl Store {
         .bind(now_ms())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     /// Board messages after `since_seq`, oldest first.

@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { STRUCTURED_TASK_EVIDENCE } from './lib/scenario.mjs';
 import {
   pairTwoNodes,
   startNode,
@@ -525,7 +526,7 @@ test('tier1_area2_graph_captures_transport_board_task_boost_and_lease_edges', as
 
     await nodeB.toolCall('peerpact_task_accept', { project_id: 'proj-edges', task_id: t1.data.task_id }, { requireOk: true });
     await nodeB.toolCall('peerpact_task_update', { project_id: 'proj-edges', task_id: t1.data.task_id, state: 'active' }, { requireOk: true });
-    await nodeB.toolCall('peerpact_task_submit', { project_id: 'proj-edges', task_id: t1.data.task_id, evidence: 'done-1' }, { requireOk: true });
+    await nodeB.toolCall('peerpact_task_submit', { project_id: 'proj-edges', task_id: t1.data.task_id, evidence: STRUCTURED_TASK_EVIDENCE }, { requireOk: true });
 
     await waitFor(async () => {
       const d = await nodeA.httpJson('GET', '/v1/deck?project_id=proj-edges');

@@ -122,6 +122,9 @@ All `/v1/tunnel/*` routes are mounted on `127.0.0.1:8787` behind `guard_control_
 | `/v1/tunnel/tailscale-enable` | `/api/actions/tunnel-tailscale` | `POST` | Enable Tailscale `funnel` or `serve` |
 | `/v1/auth/export` | `/api/actions/auth-export` | `POST` | Export `peerpact-auth` card, auto-injecting active tunnel `effective_url` as `relay_url` when omitted |
 | `/v1/auth/import` | `/api/actions/auth-import` | `POST` | Verify & import pasted `peerpact-auth` card and attach dynamic relay sink/client |
+| `GET /v1/connection/report` | `/api/connection/report` | `GET` | Connectivity diagnostics report (real peer route, RTT/last probe, pending/outbox) |
+| `POST /v1/peers/:fp/reconnect` | `/api/actions/peer-reconnect` | `POST` | Explicit peer reconnect (`project_id?`, `timeout_ms?`); real probe ACK only on status 200 |
+| `POST /v1/peers/:fp/route` | `/api/actions/peer-route` | `POST` | Scoped signed-URL repair (`endpoint?`/`relay_url?`: absent=unchanged, null=clear, value=set) |
 
 ---
 

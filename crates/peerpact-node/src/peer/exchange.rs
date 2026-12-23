@@ -535,6 +535,7 @@ mod tests {
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         };

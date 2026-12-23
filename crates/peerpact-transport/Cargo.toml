@@ -15,7 +15,7 @@ rand = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
-tokio-tungstenite = { workspace = true }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 blake3 = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true }

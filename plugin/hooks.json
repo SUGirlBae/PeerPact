@@ -17,7 +17,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "write_to_file|replace_file_content|multi_replace_file_content",
+        "matcher": "write_file|edit_file|apply_edits|mcp_agy-fast_fast_apply_edits|write_to_file|replace_file_content|multi_replace_file_content",
         "hooks": [
           {
             "type": "command",

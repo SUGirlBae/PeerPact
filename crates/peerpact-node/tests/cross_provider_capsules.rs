@@ -522,6 +522,7 @@ async fn two_node_capsule_attachments_anti_echo_and_peer_content_framing_roundtr
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: vec![BoardAttachment {
                 hash: "0".repeat(64),
@@ -549,6 +550,7 @@ async fn two_node_capsule_attachments_anti_echo_and_peer_content_framing_roundtr
             tags: Vec::new(),
             markers: Vec::new(),
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: vec![BoardAttachment {
                 hash: blake3::hash(b"hello").to_hex().to_string(),
@@ -758,6 +760,7 @@ async fn deck_enrichment_and_sync_settings_endpoints_work_behind_control_guard()
                 task_id: None,
             }],
             ref_seq: None,
+            ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
         },

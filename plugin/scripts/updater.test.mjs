@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import { Readable } from 'node:stream';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import {
   INSTALL_MARKER_NAME,
@@ -21,7 +22,9 @@ import { createPeerUiHandler } from '../sidecars/peer_ui/lib/handler.mjs';
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_PLUGIN_DIR = path.resolve(SCRIPTS_DIR, '..');
 const INSTALLER_PATH = path.join(SCRIPTS_DIR, 'install-antigravity.mjs');
-const MAIN_MJS_PATH = path.join(REPO_PLUGIN_DIR, 'sidecars', 'peer_ui', 'main.mjs');
+const { publicKey: RELEASE_TEST_PUBLIC_KEY, privateKey: RELEASE_TEST_PRIVATE_KEY } = generateKeyPairSync('ed25519');
+const RELEASE_TEST_PUBLIC_KEY_PEM = RELEASE_TEST_PUBLIC_KEY.export({ type: 'spki', format: 'pem' });
+const FULL_COMMIT = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 
 const MANIFEST = {
   name: 'PeerPact',
@@ -239,6 +242,81 @@ test('clean reinstall removes stale managed files, preserves sibling dirs and ~/
   assert.equal(checkRes.status, 0, checkRes.stdout + checkRes.stderr);
 });
 
+test('updater validates markerless legacy manifests before either update mode', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-updater-legacy-guard-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(home);
+  const env = { HOME: home, USERPROFILE: home };
+  const src = makeSourceTree(tmp);
+
+  for (const mode of ['incremental', 'clean']) {
+    for (const variant of ['missing', 'wrong', 'malformed', 'hardlinked']) {
+      const target = path.join(home, `${mode}-${variant}`, 'peerpact');
+      fs.mkdirSync(path.join(target, 'scripts'), { recursive: true });
+      const manifestPath = path.join(target, 'plugin.json');
+      if (variant === 'wrong') fs.writeFileSync(manifestPath, JSON.stringify({ ...MANIFEST, name: 'OtherPlugin' }));
+      if (variant === 'malformed') fs.writeFileSync(manifestPath, '{not json');
+      if (variant === 'hardlinked') {
+        fs.writeFileSync(manifestPath, JSON.stringify(MANIFEST));
+        fs.linkSync(manifestPath, path.join(tmp, `${mode}-external-manifest.json`));
+      }
+      const runtimePath = path.join(target, 'scripts', 'runtime.mjs');
+      fs.writeFileSync(runtimePath, '// user-owned runtime\n');
+      assert.throws(
+        () => applyPluginUpdate({ mode, targetDir: target, sourceDir: src, env }),
+        /unrecognized|plugin\.json|ownership|link/i,
+        `${mode}:${variant}`,
+      );
+      assert.equal(fs.readFileSync(runtimePath, 'utf8'), '// user-owned runtime\n');
+      assert.equal(fs.existsSync(path.join(target, INSTALL_MARKER_NAME)), false);
+    }
+
+    const validTarget = path.join(home, `${mode}-valid`, 'peerpact');
+    fs.mkdirSync(path.join(validTarget, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(validTarget, 'plugin.json'), JSON.stringify(MANIFEST));
+    const result = applyPluginUpdate({ mode, targetDir: validTarget, sourceDir: src, env });
+    assert.equal(result.ok, true);
+    assert.equal(fs.existsSync(path.join(validTarget, INSTALL_MARKER_NAME)), true);
+  }
+});
+
+test('incremental prunes only owned or known legacy tests and preserves arbitrary user tests', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-updater-prune-tests-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(home);
+  const env = { HOME: home, USERPROFILE: home };
+  const src = makeSourceTree(tmp, {
+    'scripts/owned-custom.test.mjs': '// formerly owned\n',
+    'scripts/owned-legacy.test.mjs': '// formerly owned\n',
+  });
+  const target = path.join(home, 'plugins', 'peerpact');
+  applyPluginUpdate({ mode: 'incremental', targetDir: target, sourceDir: src, env });
+  fs.unlinkSync(path.join(src, 'scripts', 'owned-custom.test.mjs'));
+  fs.unlinkSync(path.join(src, 'scripts', 'owned-legacy.test.mjs'));
+  fs.writeFileSync(path.join(target, 'scripts', 'arbitrary.test.mjs'), '// user test\n');
+
+  const updated = applyPluginUpdate({ mode: 'incremental', targetDir: target, sourceDir: src, env });
+  assert.deepEqual(updated.files_removed, ['scripts/owned-custom.test.mjs', 'scripts/owned-legacy.test.mjs']);
+  assert.equal(fs.existsSync(path.join(target, 'scripts', 'owned-custom.test.mjs')), false);
+  assert.equal(fs.existsSync(path.join(target, 'scripts', 'owned-legacy.test.mjs')), false);
+  assert.equal(fs.readFileSync(path.join(target, 'scripts', 'arbitrary.test.mjs'), 'utf8'), '// user test\n');
+
+  const legacyTarget = path.join(home, 'legacy', 'peerpact');
+  fs.mkdirSync(path.join(legacyTarget, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(legacyTarget, 'plugin.json'), JSON.stringify(MANIFEST));
+  fs.writeFileSync(path.join(legacyTarget, 'scripts', 'updater.test.mjs'), '// known legacy test\n');
+  fs.writeFileSync(path.join(legacyTarget, 'scripts', 'user.test.mjs'), '// arbitrary user test\n');
+  const dry = applyPluginUpdate({ mode: 'incremental', dryRun: true, targetDir: legacyTarget, sourceDir: src, env });
+  assert.deepEqual(dry.files_removed, ['scripts/updater.test.mjs']);
+  assert.equal(fs.existsSync(path.join(legacyTarget, 'scripts', 'updater.test.mjs')), true);
+  const legacy = applyPluginUpdate({ mode: 'incremental', targetDir: legacyTarget, sourceDir: src, env });
+  assert.deepEqual(legacy.files_removed, ['scripts/updater.test.mjs']);
+  assert.equal(fs.existsSync(path.join(legacyTarget, 'scripts', 'updater.test.mjs')), false);
+  assert.equal(fs.readFileSync(path.join(legacyTarget, 'scripts', 'user.test.mjs'), 'utf8'), '// arbitrary user test\n');
+});
+
 test('node_client, handler, and main.mjs SidecarApp expose all R2-R5 routes and enforce update path gate', async (t) => {
   const SECRET = 'm2-control-token-abcdef0123456789';
   const calls = [];
@@ -358,23 +436,56 @@ test('node_client, handler, and main.mjs SidecarApp expose all R2-R5 routes and 
   assert.equal(updateRes.body.data.mode, 'clean');
   assert.equal(fs.existsSync(path.join(target, 'plugin.json')), true);
 
-  // Verify every required route is explicitly registered in main.mjs SidecarApp.
-  const mainSrc = fs.readFileSync(MAIN_MJS_PATH, 'utf8');
-  for (const route of [
-    '/api/tunnel/status',
-    '/api/actions/tunnel-cloudflare',
-    '/api/actions/tunnel-tailscale',
-    '/api/actions/tunnel-disable',
-    '/api/tunnel/tailscale-check',
-    '/api/actions/node-profile',
-    '/api/actions/auth-export',
-    '/api/actions/auth-import',
-    '/api/version',
-    '/api/actions/version-check',
-    '/api/actions/update-apply',
-  ]) {
-    assert.ok(mainSrc.includes(`'${route}'`), `main.mjs SidecarApp missing route ${route}`);
-  }
+  // Execute main.mjs against a recording SDK: dead route arrays and wrong verbs fail.
+  const requiredRoutes = [
+    ['GET', '/api/tunnel/status'],
+    ['POST', '/api/actions/tunnel-cloudflare'],
+    ['POST', '/api/actions/tunnel-tailscale'],
+    ['POST', '/api/actions/tunnel-disable'],
+    ['GET', '/api/tunnel/tailscale-check'],
+    ['POST', '/api/actions/node-profile'],
+    ['POST', '/api/actions/auth-export'],
+    ['POST', '/api/actions/auth-import'],
+    ['GET', '/api/version'],
+    ['POST', '/api/actions/version-check'],
+    ['POST', '/api/actions/update-apply'],
+  ];
+  const requiredKeys = new Set(requiredRoutes.map(([method, route]) => `${method} ${route}`));
+  const { app } = await startRecordingPeerUi(tmp, { port, token: SECRET, env: {}, timeoutMs: 15_000 });
+  assert.deepEqual(
+    app.apiRoutes.map(({ method, path: route }) => `${method} ${route}`).filter((key) => requiredKeys.has(key)).sort(),
+    [...requiredKeys].sort(),
+  );
+  const versionRoute = app.apiRoutes.find(({ method, path: route }) => method === 'GET' && route === '/api/version');
+  const versionResponse = await versionRoute.handler({});
+  assert.equal(versionResponse.status, 200);
+  assert.equal(JSON.parse(versionResponse.body).data.has_update, true);
+
+  assert.deepEqual(calls.map(({ method, url, body }) => ({ method, url, body })), [
+    { method: 'GET', url: '/v1/tunnel/status', body: null },
+    { method: 'POST', url: '/v1/tunnel/enable', body: { mode: 'named', token: 'cf-secret', static_url: 'https://peer.example.test' } },
+    { method: 'POST', url: '/v1/tunnel/disable', body: {} },
+    { method: 'GET', url: '/v1/tunnel/tailscale-check', body: null },
+    { method: 'POST', url: '/v1/tunnel/tailscale-enable', body: { tailscale_mode: 'serve' } },
+    { method: 'GET', url: '/v1/node/profile', body: null },
+    { method: 'POST', url: '/v1/node/profile', body: { ai_model: 'gpt-5', adapter: 'codex' } },
+    { method: 'POST', url: '/v1/auth/export', body: { format: 'json' } },
+    { method: 'POST', url: '/v1/auth/import', body: { content: 'valid-card', role: 'collaborator' } },
+    { method: 'POST', url: '/v1/auth/import', body: { content: 'bad' } },
+    { method: 'GET', url: '/v1/version', body: null },
+    { method: 'POST', url: '/v1/version/check', body: {} },
+    { method: 'GET', url: '/v1/tunnel/status', body: null },
+    { method: 'POST', url: '/v1/tunnel/enable', body: { mode: 'quick' } },
+    { method: 'POST', url: '/v1/tunnel/tailscale-enable', body: { tailscale_mode: 'funnel' } },
+    { method: 'POST', url: '/v1/tunnel/disable', body: {} },
+    { method: 'GET', url: '/v1/tunnel/tailscale-check', body: null },
+    { method: 'POST', url: '/v1/node/profile', body: { ai_model: 'claude-sonnet-4' } },
+    { method: 'POST', url: '/v1/auth/export', body: { format: 'md' } },
+    { method: 'POST', url: '/v1/auth/import', body: { content: 'valid' } },
+    { method: 'GET', url: '/v1/version', body: null },
+    { method: 'POST', url: '/v1/version/check', body: {} },
+    { method: 'GET', url: '/v1/version', body: null },
+  ]);
 });
 
 test('node_client sets per-call timeoutMs for tunnel and version operations', async (t) => {
@@ -458,6 +569,36 @@ test('handler update-apply treats null target_dir/source_dir as omitted and reje
   assert.equal(invoked.length, 1);
 });
 
+async function startRecordingPeerUi(tmp, options) {
+  const sdkRoot = path.join(tmp, 'recording-peer-ui');
+  fs.cpSync(path.join(REPO_PLUGIN_DIR, 'sidecars', 'peer_ui'), sdkRoot, { recursive: true });
+  const sdkPackage = path.join(sdkRoot, 'node_modules', 'sidecar_sdk');
+  fs.mkdirSync(sdkPackage, { recursive: true });
+  fs.writeFileSync(path.join(sdkPackage, 'package.json'), JSON.stringify({
+    name: 'sidecar_sdk',
+    type: 'module',
+    exports: './index.js',
+  }));
+  fs.writeFileSync(path.join(sdkPackage, 'index.js'), `
+export class SidecarApp {
+  constructor() { this.apiRoutes = []; this.pageRoutes = []; }
+  page(path, handler) { this.pageRoutes.push({ path, handler }); }
+  api(path, handler, method) { this.apiRoutes.push({ path, handler, method }); }
+  async run() { return { close: async () => undefined }; }
+}
+export class Response {
+  constructor(body, options = {}) {
+    this.body = body;
+    this.status = options.status ?? 200;
+    this.headers = options.headers ?? {};
+    this.contentType = options.contentType;
+  }
+}
+`);
+  const { startPeerUiSidecar } = await import(pathToFileURL(path.join(sdkRoot, 'main.mjs')).href);
+  return startPeerUiSidecar(options);
+}
+
 function buildTestTarGz(entries) {
   const chunks = [];
   for (const entry of entries) {
@@ -537,13 +678,47 @@ function makeResponse(status, body) {
   return {
     status,
     ok: status >= 200 && status < 300,
+    headers: new Headers(),
+    body: Readable.toWeb(Readable.from([buf])),
     async json() { return JSON.parse(buf.toString('utf8')); },
     async text() { return buf.toString('utf8'); },
-    async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); },
   };
 }
 
-test('resolveRemotePluginSource verifies SHA256 release asset, applies synchronous update, and cleans up staging', async (t) => {
+function testAttestationRunner(tag = 'v0.1.0', commit = FULL_COMMIT) {
+  return (_command, args) => {
+    const assetPath = args[2];
+    const digest = createHash('sha256').update(fs.readFileSync(assetPath)).digest('hex');
+    return JSON.stringify([{
+      verificationResult: {
+        statement: { subject: [{ digest: { sha256: digest } }] },
+        signature: { certificate: {
+          githubWorkflowRef: `SUGirlBae/PeerPact/.github/workflows/release.yml@refs/tags/${tag}`,
+          githubWorkflowSha: commit,
+          sourceRepositoryDigest: commit,
+          sourceRepositoryOwner: 'SUGirlBae',
+          sourceRepositoryName: 'PeerPact',
+        } },
+      },
+      repository: 'SUGirlBae/PeerPact',
+    }]);
+  };
+}
+
+function signTestSums(sumsText, tag = 'v0.1.0') {
+  const repo = 'SUGirlBae/PeerPact';
+  const sha256sumsSha256 = createHash('sha256').update(Buffer.from(sumsText, 'utf8')).digest('hex');
+  const message = `peerpact-release-v1\nrepo=${repo}\ntag=${tag}\nsha256sums=${sha256sumsSha256}\n${sumsText}`;
+  return JSON.stringify({
+    schemaVersion: 1,
+    repo,
+    tag,
+    sha256sumsSha256,
+    signature: sign(null, Buffer.from(message, 'utf8'), RELEASE_TEST_PRIVATE_KEY).toString('base64'),
+  });
+}
+
+test('resolveRemotePluginSource verifies Ed25519-signed SHA256 release asset, applies synchronous update, and cleans up staging', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-remote-rel-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -560,25 +735,32 @@ test('resolveRemotePluginSource verifies SHA256 release asset, applies synchrono
   ]);
   const digest = createHash('sha256').update(pluginTar).digest('hex');
   const sums = `${digest}  peerpact-plugin.tar.gz\n${'0'.repeat(64)}  peerpact-linux-x86_64.tar.gz\n`;
+  const signature = signTestSums(sums);
 
   const fetchImpl = async (url) => {
     if (url.endsWith('/releases/latest')) {
       return makeResponse(200, {
         tag_name: 'v0.1.0',
+        target_commitish: FULL_COMMIT,
         draft: false,
         prerelease: false,
         assets: [
           { name: 'peerpact-plugin.tar.gz', browser_download_url: 'https://downloads.example.test/peerpact-plugin.tar.gz' },
           { name: 'SHA256SUMS', browser_download_url: 'https://downloads.example.test/SHA256SUMS' },
+          { name: 'SHA256SUMS.sig', browser_download_url: 'https://downloads.example.test/SHA256SUMS.sig' },
         ],
       });
     }
+    if (url.includes('/git/ref/tags/v0.1.0')) {
+      return makeResponse(200, { ref: 'refs/tags/v0.1.0', object: { type: 'commit', sha: FULL_COMMIT } });
+    }
     if (url === 'https://downloads.example.test/SHA256SUMS') return makeResponse(200, sums);
+    if (url === 'https://downloads.example.test/SHA256SUMS.sig') return makeResponse(200, signature);
     if (url === 'https://downloads.example.test/peerpact-plugin.tar.gz') return makeResponse(200, pluginTar);
     return makeResponse(404, { message: 'Not Found' });
   };
 
-  const staged = await resolveRemotePluginSource({ fetchImpl, env: {} });
+  const staged = await resolveRemotePluginSource({ fetchImpl, env: {}, publicKeyPem: RELEASE_TEST_PUBLIC_KEY_PEM, attestationRunner: testAttestationRunner() });
   let applyRes;
   try {
     assert.equal(staged.version, 'v0.1.0');
@@ -593,54 +775,42 @@ test('resolveRemotePluginSource verifies SHA256 release asset, applies synchrono
   assert.equal(fs.readFileSync(path.join(target, 'skills', 'peerpact', 'SKILL.md'), 'utf8'), '# Remote Release\n');
 });
 
-test('resolveRemotePluginSource falls back on 404 to main tarball with PAX paths and skips non-plugin files', async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-remote-main-'));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-
-  const mainTar = buildTestTarGz([
-    { name: 'PeerPact-main/', type: '5' },
-    { name: 'PeerPact-main/README.md', data: '# Ignored repo readme\n' },
-    { name: 'PeerPact-main/crates/peerpact-node/src/main.rs', data: 'fn main() {}\n' },
-    { name: 'PeerPact-main/plugin/', type: '5' },
-    { name: 'PeerPact-main/plugin/plugin.json', data: JSON.stringify(MANIFEST) },
-    {
-      name: 'PeerPact-main/plugin/sidecars/peer_ui/long.txt',
-      paxPath: 'PeerPact-main/plugin/sidecars/peer_ui/nested/deep/file-with-very-long-pax-path-name-exceeding-ustar.txt',
-      data: 'pax-ok\n',
-    },
-  ]);
-
+test('resolveRemotePluginSource fails closed on 404 and never falls back to codeload main', async () => {
+  const urls = [];
   const fetchImpl = async (url) => {
+    urls.push(url);
     if (url.endsWith('/releases/latest')) return makeResponse(404, { message: 'Not Found' });
-    if (url.includes('/releases?per_page=10')) {
-      return makeResponse(200, [{ tag_name: 'v0.1.0-rc1', draft: false, prerelease: true, assets: [] }]);
-    }
-    if (url === 'https://codeload.github.com/SUGirlBae/PeerPact/tar.gz/refs/heads/main') {
-      return makeResponse(200, mainTar);
-    }
-    return makeResponse(404, { message: 'Not Found' });
+    if (url.includes('/releases?per_page=10')) return makeResponse(404, { message: 'Not Found' });
+    if (url.includes('codeload')) throw new Error('codeload must not be called');
+    throw new Error(`Unexpected URL: ${url}`);
   };
+  await assert.rejects(
+    () => resolveRemotePluginSource({ fetchImpl, env: {} }),
+    (error) => error?.code === 'no_eligible_release',
+  );
+  assert.equal(urls.some((url) => url.includes('codeload')), false);
+});
 
-  const staged = await resolveRemotePluginSource({
-    fetchImpl,
-    env: { PEERPACT_UPDATE_MANIFEST_URL: 'https://api.github.com/repos/SUGirlBae/PeerPact/releases/latest' },
-  });
-  try {
-    assert.equal(staged.version, 'main');
-    assert.equal(staged.sourceKind, 'github-main');
-    assert.equal(
-      fs.readFileSync(
-        path.join(staged.sourceDir, 'sidecars', 'peer_ui', 'nested', 'deep', 'file-with-very-long-pax-path-name-exceeding-ustar.txt'),
-        'utf8',
-      ),
-      'pax-ok\n',
+test('resolveRemotePluginSource rejects feeds with no eligible release without codeload fallback', async () => {
+  const ineligible = { tag_name: 'v0.1.0-rc1', draft: true, prerelease: true, assets: [] };
+  for (const latestStatus of [200, 404]) {
+    const urls = [];
+    const fetchImpl = async (url) => {
+      urls.push(url);
+      if (url.endsWith('/releases/latest')) {
+        return makeResponse(latestStatus, latestStatus === 200 ? ineligible : { message: 'Not Found' });
+      }
+      if (url.includes('/releases?per_page=10')) return makeResponse(200, [ineligible]);
+      if (url.includes('codeload')) return makeResponse(500, { message: 'codeload must not be called' });
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+    await assert.rejects(
+      () => resolveRemotePluginSource({ fetchImpl, env: {} }),
+      (error) => error?.code === 'no_eligible_release',
+      `latest HTTP ${latestStatus}`,
     );
-    assert.equal(fs.existsSync(path.join(staged.sourceDir, 'README.md')), false);
-    assert.equal(fs.existsSync(path.join(staged.sourceDir, 'crates')), false);
-  } finally {
-    staged.cleanup();
+    assert.equal(urls.some((url) => url.includes('codeload')), false);
   }
-  assert.equal(fs.existsSync(staged.sourceDir), false);
 });
 
 test('resolveRemotePluginSource rejects checksum mismatch, symlinks, path traversal, offline flag, and HTTP 500', async () => {
@@ -648,55 +818,51 @@ test('resolveRemotePluginSource rejects checksum mismatch, symlinks, path traver
     () => resolveRemotePluginSource({ env: { PEERPACT_UPDATE_OFFLINE: '1' }, fetchImpl: async () => makeResponse(200, {}) }),
     /PEERPACT_UPDATE_OFFLINE/,
   );
-
   await assert.rejects(
     () => resolveRemotePluginSource({ env: {}, fetchImpl: async () => makeResponse(500, { message: 'boom' }) }),
     /HTTP 500/,
   );
 
-  const validTar = buildTestTarGz([
-    { name: 'plugin/plugin.json', data: JSON.stringify(MANIFEST) },
-  ]);
+  const fetchSignedArchive = (archive, sumsText) => async (url) => {
+    if (url.endsWith('/releases/latest')) {
+      return makeResponse(200, {
+        tag_name: 'v0.1.0',
+        target_commitish: FULL_COMMIT,
+        assets: [
+          { name: 'peerpact-plugin.tar.gz', browser_download_url: 'https://downloads.example.test/p.tgz' },
+          { name: 'SHA256SUMS', browser_download_url: 'https://downloads.example.test/sums' },
+          { name: 'SHA256SUMS.sig', browser_download_url: 'https://downloads.example.test/sig' },
+        ],
+      });
+    }
+    if (url.includes('/git/ref/tags/v0.1.0')) {
+      return makeResponse(200, { ref: 'refs/tags/v0.1.0', object: { type: 'commit', sha: FULL_COMMIT } });
+    }
+    if (url.endsWith('/sums')) return makeResponse(200, sumsText);
+    if (url.endsWith('/sig')) return makeResponse(200, signTestSums(sumsText));
+    return makeResponse(200, archive);
+  };
+  const resolveSigned = (archive, sumsText) => resolveRemotePluginSource({
+    env: {},
+    publicKeyPem: RELEASE_TEST_PUBLIC_KEY_PEM,
+    attestationRunner: testAttestationRunner(),
+    fetchImpl: fetchSignedArchive(archive, sumsText),
+  });
+
+  const validTar = buildTestTarGz([{ name: 'plugin/plugin.json', data: JSON.stringify(MANIFEST) }]);
   await assert.rejects(
-    () => resolveRemotePluginSource({
-      env: {},
-      fetchImpl: async (url) => {
-        if (url.endsWith('/releases/latest')) {
-          return makeResponse(200, {
-            tag_name: 'v0.1.0',
-            assets: [
-              { name: 'peerpact-plugin.tar.gz', browser_download_url: 'https://downloads.example.test/p.tgz' },
-              { name: 'SHA256SUMS', browser_download_url: 'https://downloads.example.test/sums' },
-            ],
-          });
-        }
-        if (url.endsWith('/sums')) return makeResponse(200, `${'a'.repeat(64)}  peerpact-plugin.tar.gz\n`);
-        return makeResponse(200, validTar);
-      },
-    }),
+    () => resolveSigned(validTar, `${'a'.repeat(64)}  peerpact-plugin.tar.gz\n`),
     /checksum mismatch/i,
   );
 
-  const symlinkTar = buildTestTarGz([
-    { name: 'PeerPact-main/plugin/plugin.json', data: JSON.stringify(MANIFEST) },
-    { name: 'PeerPact-main/plugin/bad-link', type: '2', linkname: '/etc/passwd' },
-  ]);
-  await assert.rejects(
-    () => resolveRemotePluginSource({
-      env: {},
-      fetchImpl: async (url) => (url.includes('codeload') ? makeResponse(200, symlinkTar) : makeResponse(404, {})),
-    }),
-    /unsafe archive link/i,
-  );
-
-  const traversalTar = buildTestTarGz([
-    { name: 'PeerPact-main/plugin/../escape.txt', data: 'bad' },
-  ]);
-  await assert.rejects(
-    () => resolveRemotePluginSource({
-      env: {},
-      fetchImpl: async (url) => (url.includes('codeload') ? makeResponse(200, traversalTar) : makeResponse(404, {})),
-    }),
-    /unsafe archive path/i,
-  );
+  for (const [archive, code] of [
+    [buildTestTarGz([
+      { name: 'plugin/plugin.json', data: JSON.stringify(MANIFEST) },
+      { name: 'plugin/bad-link', type: '2', linkname: '/etc/passwd' },
+    ]), 'unsafe_archive_link'],
+    [buildTestTarGz([{ name: 'plugin/../escape.txt', data: 'bad' }]), 'unsafe_archive_path'],
+  ]) {
+    const sums = `${createHash('sha256').update(archive).digest('hex')}  peerpact-plugin.tar.gz\n`;
+    await assert.rejects(() => resolveSigned(archive, sums), (error) => error?.code === code);
+  }
 });

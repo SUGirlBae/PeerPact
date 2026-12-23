@@ -15,10 +15,14 @@
 //! Everything here takes `&Node`, so a test can drive a full inbound frame against
 //! a real SQLite replica with no socket and no process.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use peerpact_proto::ErrorCode;
 use peerpact_store::{AuditResult, NewMessage};
 
 use crate::events::Event;
+use crate::manual_auth::relay_url_invalid;
 use crate::ops_log::{NewOpsLogEntry, OpsLogLevel, OpsSubsystem};
 use crate::peer::frame::{BoardAttachment, BoardMarker, PeerFrame};
 use crate::tools::Node;
@@ -106,6 +110,7 @@ pub(crate) async fn apply_with_prev_hello(
 }
 
 async fn log_inbound_probe(node: &Node, level: OpsLogLevel, message: String) {
+    let message = crate::tools::sanitize_probe_log_field(&message, 1024);
     let result = match node.ops_logger().await {
         Ok(logger) => {
             logger
@@ -197,6 +202,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
             tags,
             markers,
             ref_seq,
+            ref_msg_id,
             thread_id,
             attachments,
         } => {
@@ -212,6 +218,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 tags,
                 markers,
                 *ref_seq,
+                ref_msg_id.as_deref(),
                 thread_id.as_deref(),
                 attachments,
             )
@@ -392,6 +399,7 @@ async fn apply_board(
     tags: &[String],
     markers: &[BoardMarker],
     ref_seq: Option<i64>,
+    ref_msg_id: Option<&str>,
     thread_id: Option<&str>,
     attachments: &[BoardAttachment],
 ) -> Result<InboundOutcome, ErrorCode> {
@@ -539,16 +547,33 @@ async fn apply_board(
     if is_handoff {
         resolved_mentions.retain(|m| !m.eq_ignore_ascii_case("@all"));
     }
-    let resolved_ref_seq =
-        resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await;
-    let resolved_thread_id = if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(tid.to_owned())
-    } else if let Some(r) = resolved_ref_seq {
-        node.resolve_thread_id_for_ref_seq(project_id, &channel_id, r)
-            .await
+    // A known id is authoritative. An absent parent (e.g. another unicast)
+    // must not resolve to an unrelated local message with the same sequence.
+    let resolved_ref_seq = if let Some(parent) = ref_msg_id {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM messages WHERE msg_id = ? AND project_id = ?
+             AND channel_id = ? AND kind = 'board' AND seq IS NOT NULL",
+        )
+        .bind(parent)
+        .bind(project_id)
+        .bind(&channel_id)
+        .fetch_optional(node.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?
     } else {
-        None
+        resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await
     };
+    let incoming_thread_id = thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let resolved_thread_id =
+        if (ref_seq.is_some() || ref_msg_id.is_some()) && resolved_ref_seq.is_none() {
+            None
+        } else if let Some(r) = resolved_ref_seq {
+            node.resolve_thread_id_for_ref_seq(project_id, &channel_id, r)
+                .await
+                .or_else(|| incoming_thread_id.map(str::to_owned))
+        } else {
+            incoming_thread_id.map(str::to_owned)
+        };
 
     // The remote author assigned its own sequence number. Record the local one too
     // so `messages_since` orders a mixed-author channel with no gaps: the local
@@ -589,8 +614,9 @@ async fn apply_board(
     }
     let body_json = serde_json::Value::Object(body_obj).to_string();
 
-    node.store
-        .insert_message(&NewMessage {
+    let inserted = node
+        .store
+        .insert_message_if_new(&NewMessage {
             msg_id,
             project_id,
             channel_id: &channel_id,
@@ -603,6 +629,10 @@ async fn apply_board(
         })
         .await
         .map_err(store_code)?;
+
+    if !inserted {
+        return Ok(InboundOutcome::ignored("duplicate board message"));
+    }
 
     let channel_subscribed = node
         .channel_subscription_state(project_id, channel)
@@ -629,7 +659,7 @@ async fn apply_board(
     // Push after the row is durable: a woken host must find the message.
     node.events.push(event.clone());
 
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -638,7 +668,10 @@ async fn apply_board(
             AuditResult::Ok,
             Some(&format!("{{\"author\":\"{author_fp}\"}}")),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, msg_id, "failed to record inbound board audit");
+    }
 
     Ok(InboundOutcome {
         written: 1,
@@ -728,6 +761,302 @@ pub(crate) fn is_valid_task_transition(from: Option<&str>, to: &str) -> bool {
         Some("declined") => matches!(to, "proposed" | "cancelled"),
         Some("verified" | "cancelled") | Some(_) => false,
     }
+}
+
+async fn validate_task_evidence_ref(
+    node: &Node,
+    project_id: &str,
+    seq: i64,
+) -> Result<(), ErrorCode> {
+    let exists = sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM messages WHERE project_id = ? AND seq = ? LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(seq)
+    .fetch_optional(node.store.pool())
+    .await
+    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    if exists.is_some() {
+        Ok(())
+    } else {
+        Err(ErrorCode::ConsentRequired)
+    }
+}
+
+const RECOGNIZED_EVIDENCE_KEYS: [&str; 18] = [
+    "evidence",
+    "proof",
+    "command",
+    "output",
+    "hash",
+    "blake3",
+    "sha256",
+    "path",
+    "rel_path",
+    "board_seq",
+    "ref_seq",
+    "summary",
+    "artifacts",
+    "checks",
+    "tests",
+    "commit",
+    "digest",
+    "ref",
+];
+
+const DIGEST_KEYS: [&str; 4] = ["hash", "blake3", "sha256", "digest"];
+const COMMAND_EXECUTABLES: [&str; 5] = ["cargo", "node", "npm", "git", "pytest"];
+
+fn valid_command(command: &str) -> bool {
+    let command = command.trim();
+    if command.len() < 8 || command.starts_with("xxxx") {
+        return false;
+    }
+    let Some((executable, arguments)) = command.split_once(char::is_whitespace) else {
+        return false;
+    };
+    COMMAND_EXECUTABLES.contains(&executable)
+        && !arguments.trim().is_empty()
+        && !arguments.contains('\0')
+}
+
+fn valid_test_output(output: &str) -> bool {
+    let output = output.trim();
+    if output.len() < 8 {
+        return false;
+    }
+    let has_test_result = output.contains("test result:ok")
+        || output.contains("test result: ok")
+        || output.contains("test result: OK");
+    let has_passed = output.split_whitespace().any(|part| part == "passed");
+    let has_zero_failed = output.match_indices("0 failed").any(|(i, _)| {
+        output[i + 8..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit())
+            && (i == 0
+                || !output[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_digit()))
+    });
+    let nonzero_failed = output.match_indices(" failed").any(|(i, _)| {
+        let prefix = &output[..i];
+        let digits: String = prefix
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        !digits.is_empty() && digits.chars().any(|c| c != '0')
+    });
+    let failed_result = output.contains("test result: FAILED");
+    let nonzero_exit = output.lines().any(|line| {
+        let line = line.trim();
+        ["exit ", "exit code ", "exit status ", "exit_code:"]
+            .iter()
+            .any(|prefix| {
+                line.strip_prefix(prefix)
+                    .is_some_and(|n| n.trim().parse::<i64>().is_ok_and(|n| n != 0))
+            })
+    });
+    let has_exit_zero = output.lines().any(|line| {
+        let line = line.trim();
+        line == "exit 0"
+            || line == "exit code 0"
+            || line == "exit status 0"
+            || line == "exit_code:0"
+            || line == "exit_code: 0"
+    });
+    let valid_zero = has_zero_failed && !nonzero_failed && !failed_result && !nonzero_exit;
+    (has_test_result && valid_zero)
+        || (has_passed && valid_zero)
+        || (has_exit_zero && !nonzero_failed && !failed_result && !nonzero_exit)
+}
+
+fn command_output_valid(command: &str, output: &str) -> bool {
+    valid_command(command) && valid_test_output(output)
+}
+
+fn string_evidence_valid(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    if valid_digest(text) {
+        return true;
+    }
+    let Some((digest, description)) = text
+        .strip_prefix("blake3:")
+        .or_else(|| text.strip_prefix("sha256:"))
+        .and_then(|value| value.split_once(char::is_whitespace))
+    else {
+        return false;
+    };
+    valid_digest(digest.trim()) && description.trim().len() >= 8
+}
+
+fn valid_hex(value: &str, min_len: usize, max_len: usize) -> bool {
+    (min_len..=max_len).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && valid_hex(value, 64, 64)
+}
+
+fn valid_commit(value: &str) -> bool {
+    (7..=40).contains(&value.len()) && valid_hex(value, 7, 40)
+}
+
+fn valid_relative_path(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    std::path::Path::new(trimmed)
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn object_evidence_valid(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let has_board_ref = ["board_seq", "ref_seq"].iter().any(|key| {
+        object
+            .get(*key)
+            .is_some_and(|value| value.as_i64().is_some_and(|seq| seq >= 0))
+    });
+    let has_digest = DIGEST_KEYS.iter().any(|key| {
+        object
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| valid_digest(value.trim()))
+    });
+    let has_commit = object
+        .get("commit")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| valid_commit(value.trim()));
+    let has_command_output = match (object.get("command"), object.get("output")) {
+        (Some(serde_json::Value::String(command)), Some(serde_json::Value::String(output))) => {
+            command_output_valid(command, output)
+        }
+        _ => false,
+    };
+    has_board_ref || has_digest || has_commit || has_command_output
+}
+
+fn validate_evidence_value<'a>(
+    node: &'a Node,
+    project_id: &'a str,
+    value: &'a serde_json::Value,
+) -> Pin<Box<dyn Future<Output = Result<(), ErrorCode>> + Send + 'a>> {
+    Box::pin(async move {
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                Err(ErrorCode::ConsentRequired)
+            }
+            serde_json::Value::String(text) => {
+                let text = text.trim();
+                if let Some(raw_seq) = text.strip_prefix('#') {
+                    if raw_seq.is_empty() || !raw_seq.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(ErrorCode::ConsentRequired);
+                    }
+                    let seq = raw_seq
+                        .parse::<i64>()
+                        .map_err(|_| ErrorCode::ConsentRequired)?;
+                    validate_task_evidence_ref(node, project_id, seq).await
+                } else if string_evidence_valid(text) {
+                    Ok(())
+                } else {
+                    Err(ErrorCode::ConsentRequired)
+                }
+            }
+            serde_json::Value::Array(items) => {
+                if items.is_empty() {
+                    return Err(ErrorCode::ConsentRequired);
+                }
+                for item in items {
+                    validate_evidence_value(node, project_id, item).await?;
+                }
+                Ok(())
+            }
+            serde_json::Value::Object(object) => {
+                if object.is_empty() || !object_evidence_valid(object) {
+                    return Err(ErrorCode::ConsentRequired);
+                }
+                for key in RECOGNIZED_EVIDENCE_KEYS {
+                    let Some(nested) = object.get(key) else {
+                        continue;
+                    };
+                    if matches!(key, "board_seq" | "ref_seq") {
+                        let Some(seq) = nested.as_i64() else {
+                            return Err(ErrorCode::ConsentRequired);
+                        };
+                        validate_task_evidence_ref(node, project_id, seq).await?;
+                    } else if DIGEST_KEYS.contains(&key) {
+                        if !nested
+                            .as_str()
+                            .is_some_and(|value| valid_digest(value.trim()))
+                        {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                    } else if key == "commit" {
+                        if !nested
+                            .as_str()
+                            .is_some_and(|value| valid_commit(value.trim()))
+                        {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                    } else if matches!(key, "path" | "rel_path") {
+                        if !nested.as_str().is_some_and(valid_relative_path) {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                    } else if key == "evidence" || key == "proof" {
+                        validate_evidence_value(node, project_id, nested).await?;
+                    } else if key == "command" || key == "output" {
+                        if !nested.as_str().is_some_and(|value| value.trim().len() >= 8) {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                    } else if !nested.is_string() && !nested.is_array() && !nested.is_object() {
+                        return Err(ErrorCode::ConsentRequired);
+                    } else if nested.is_array() || nested.is_object() {
+                        validate_evidence_value(node, project_id, nested).await?;
+                    } else if nested.as_str().is_some_and(|value| value.trim().is_empty()) {
+                        return Err(ErrorCode::ConsentRequired);
+                    }
+                }
+                if let (Some(command), Some(output)) = (object.get("command"), object.get("output"))
+                {
+                    if !command_output_valid(
+                        command.as_str().unwrap_or_default(),
+                        output.as_str().unwrap_or_default(),
+                    ) {
+                        return Err(ErrorCode::ConsentRequired);
+                    }
+                }
+                Ok(())
+            }
+        }
+    })
+}
+
+/// Validate task evidence and any board references it carries.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::ConsentRequired`] for empty or malformed evidence,
+/// unsupported prose, unrecognized proof objects, or references that do not
+/// exist in this project.
+pub(crate) async fn validate_task_evidence(
+    node: &Node,
+    project_id: &str,
+    ev: &serde_json::Value,
+) -> Result<(), ErrorCode> {
+    validate_evidence_value(node, project_id, ev).await
 }
 
 type ExistingTaskRow = (
@@ -1105,6 +1434,59 @@ async fn apply_task(
             .map(|_| author_fp)
     };
 
+    if matches!(effective_state, "submitted" | "verified" | "rejected") {
+        let incoming: Option<serde_json::Map<String, serde_json::Value>> =
+            if contract_json.trim().is_empty() {
+                if matches!(effective_state, "submitted" | "verified") {
+                    return Err(ErrorCode::ConsentRequired);
+                }
+                None
+            } else {
+                match serde_json::from_str::<serde_json::Value>(contract_json) {
+                    Ok(serde_json::Value::Object(object)) => {
+                        if object.is_empty() && matches!(effective_state, "submitted" | "verified")
+                        {
+                            return Err(ErrorCode::ConsentRequired);
+                        }
+                        Some(object)
+                    }
+                    Ok(_) | Err(_) => return Err(ErrorCode::ConsentRequired),
+                }
+            };
+        for key in ["evidence", "verifier_evidence"] {
+            if let Some(evidence) = incoming.as_ref().and_then(|object| object.get(key)) {
+                validate_task_evidence(node, project_id, evidence).await?;
+            }
+        }
+        if matches!(effective_state, "submitted" | "verified") {
+            let mut effective = existing_row
+                .as_ref()
+                .and_then(|(_, _, existing, _, _, _, _)| {
+                    serde_json::from_str::<serde_json::Value>(existing).ok()
+                })
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            if let Some(ref incoming) = incoming {
+                effective.extend(incoming.clone());
+            }
+            let mut valid_proof = false;
+            for key in ["evidence", "verifier_evidence"] {
+                if let Some(evidence) = effective.get(key) {
+                    if validate_task_evidence(node, project_id, evidence)
+                        .await
+                        .is_ok()
+                    {
+                        valid_proof = true;
+                        break;
+                    }
+                }
+            }
+            if !valid_proof {
+                return Err(ErrorCode::ConsentRequired);
+            }
+        }
+    }
+
     node.store
         .upsert_project(project_id, project_id, None)
         .await
@@ -1250,20 +1632,58 @@ async fn apply_boost(
     if !legal.contains(&state) {
         return Err(ErrorCode::VersionUnsupported);
     }
-    let existing_row: Option<(String, String)> =
-        sqlx::query_as("SELECT project_id, state FROM boost_sessions WHERE boost_id = ?")
-            .bind(boost_id)
-            .fetch_optional(node.store.pool())
-            .await
-            .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
-    if let Some((ref row_project_id, _)) = existing_row {
+    let existing_row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT project_id, state, conclusion FROM boost_sessions WHERE boost_id = ?",
+    )
+    .bind(boost_id)
+    .fetch_optional(node.store.pool())
+    .await
+    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    if let Some((ref row_project_id, _, _)) = existing_row {
         if row_project_id != project_id {
             return Err(ErrorCode::NotPaired);
         }
     }
-    let existing_terminal = existing_row.as_ref().is_some_and(|(_, st)| {
+    let existing_terminal = existing_row.as_ref().is_some_and(|(_, st, _)| {
         matches!(st.as_str(), "concluded" | "budget_exhausted" | "declined")
     });
+    if existing_terminal {
+        let (existing_state, existing_conclusion) = existing_row
+            .as_ref()
+            .map(|(_, st, conclusion)| (st.as_str(), conclusion.as_deref()))
+            .unwrap_or_default();
+        let clean_conclusion = conclusion
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let allow_conclusion = existing_state == "budget_exhausted"
+            && existing_conclusion.is_none()
+            && state == "concluded"
+            && clean_conclusion.is_some();
+        if !allow_conclusion {
+            return Ok(InboundOutcome {
+                written: 0,
+                event: None,
+                summary: format!("boost {boost_id} is terminal; ignored late {state} frame"),
+            });
+        }
+        let now = peerpact_store::now_ms();
+        sqlx::query(
+            "UPDATE boost_sessions SET conclusion = ?, updated_at = ?
+             WHERE boost_id = ? AND state = 'budget_exhausted' AND conclusion IS NULL",
+        )
+        .bind(clean_conclusion.as_deref())
+        .bind(now)
+        .bind(boost_id)
+        .execute(node.store.pool())
+        .await
+        .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+        return Ok(InboundOutcome {
+            written: 1,
+            event: None,
+            summary: format!("boost {boost_id} conclusion recorded without state change"),
+        });
+    }
 
     node.store
         .upsert_project(project_id, project_id, None)
@@ -1293,14 +1713,15 @@ async fn apply_boost(
          ON CONFLICT(boost_id) DO UPDATE SET
            state = CASE
                WHEN boost_sessions.state IN ('concluded', 'budget_exhausted', 'declined')
-                    AND excluded.state IN ('open', 'active')
                THEN boost_sessions.state
                ELSE excluded.state
            END,
-           max_rounds = COALESCE(?, boost_sessions.max_rounds),
-           turn_budget = COALESCE(?, boost_sessions.turn_budget),
-           rounds_used = MAX(boost_sessions.rounds_used, COALESCE(?, boost_sessions.rounds_used)),
-           conclusion = COALESCE(excluded.conclusion, boost_sessions.conclusion),
+           max_rounds = boost_sessions.max_rounds,
+           turn_budget = boost_sessions.turn_budget,
+           rounds_used = MIN(boost_sessions.max_rounds,
+                               MAX(boost_sessions.rounds_used,
+                                   COALESCE(?, boost_sessions.rounds_used))),
+           conclusion = COALESCE(boost_sessions.conclusion, excluded.conclusion),
            updated_at = excluded.updated_at",
     )
     .bind(boost_id)
@@ -1314,8 +1735,6 @@ async fn apply_boost(
     .bind(insert_conclusion.as_deref())
     .bind(now)
     .bind(now)
-    .bind(clamped_max_rounds)
-    .bind(clamped_turn_budget)
     .bind(normalized_round)
     .execute(node.store.pool())
     .await
@@ -1335,8 +1754,7 @@ async fn apply_boost(
         .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
     }
 
-    let is_late_regression = existing_terminal && matches!(state, "open" | "active");
-    if !is_late_regression && (state == "active" || (round_index.is_some() && state != "open")) {
+    if state == "active" || (round_index.is_some() && state != "open") {
         let round_idx = normalized_round.unwrap_or(0);
         let channel_id = format!("{project_id}:boost");
         node.store
@@ -1445,7 +1863,64 @@ async fn apply_telemetry(
         .await
         .map_err(store_code)?;
 
-    let event_id = format!("{author_fp}-{}-{kind}", peerpact_store::now_ms());
+    // For quota_exhausted, parse target task_id BEFORE generating event_id so
+    // deduplication is per (author_fp, project_id, task_id, reclaim_pass) and
+    // inactive tasks on the author replica never duplicate telemetry or reclaim.
+    let target_task_id = if kind == "quota_exhausted" {
+        serde_json::from_str::<serde_json::Value>(detail_json)
+            .ok()
+            .and_then(|v| {
+                v.get("task_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+
+    let targeted_rows: Vec<(String, String, String, Option<String>, String)> =
+        if let Some(ref tid) = target_task_id {
+            sqlx::query_as(
+                "SELECT task_id, state, author_fp, assignee_fp, contract_json
+                 FROM tasks WHERE project_id = ? AND task_id = ? AND assignee_fp = ?",
+            )
+            .bind(project_id)
+            .bind(tid)
+            .bind(author_fp)
+            .fetch_all(node.store.pool())
+            .await
+            .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
+        } else {
+            Vec::new()
+        };
+
+    // On the task author replica, an already-inactive targeted task (e.g., already
+    // reclaimed to proposed/cancelled) must not insert duplicate telemetry or re-emit events.
+    if let Some((_, t_state, t_author_fp, _, _)) = targeted_rows.first() {
+        if t_author_fp == &node.device_fp && t_state != "active" {
+            return Ok(InboundOutcome {
+                written: 0,
+                event: None,
+                summary: format!("telemetry {kind} from {author_fp} (duplicate/inactive)"),
+            });
+        }
+    }
+
+    let event_id = if let Some(ref tid) = target_task_id {
+        let reclaim_pass = targeted_rows
+            .first()
+            .and_then(|(_, _, _, _, contract_json)| {
+                serde_json::from_str::<serde_json::Value>(contract_json).ok()
+            })
+            .and_then(|v| v.get("reclaim")?.get("pass")?.as_u64())
+            .unwrap_or(0);
+        format!("{author_fp}-{project_id}-{tid}-p{reclaim_pass}-quota_exhausted")
+    } else {
+        format!("{author_fp}-{}-{kind}", peerpact_store::now_ms())
+    };
+
     let detail = if detail_json.is_empty() {
         None
     } else {
@@ -1468,41 +1943,34 @@ async fn apply_telemetry(
     .await
     .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
 
+    // If deduplication hit (no row inserted), skip duplicate events/reclaimable.
+    if result.rows_affected() == 0 {
+        return Ok(InboundOutcome {
+            written: 0,
+            event: None,
+            summary: format!("telemetry {kind} from {author_fp} (duplicate)"),
+        });
+    }
+
     let mut emitted_event = None;
     if kind == "quota_exhausted" {
-        let target_task_id = serde_json::from_str::<serde_json::Value>(detail_json)
-            .ok()
-            .and_then(|v| {
-                v.get("task_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
-        let rows: Vec<(String, String, String, Option<String>)> =
-            if let Some(ref tid) = target_task_id {
-                sqlx::query_as(
-                    "SELECT task_id, state, author_fp, assignee_fp
-                 FROM tasks WHERE project_id = ? AND task_id = ? AND assignee_fp = ?",
-                )
-                .bind(project_id)
-                .bind(tid)
-                .bind(author_fp)
-                .fetch_all(node.store.pool())
-                .await
-                .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
-            } else {
-                sqlx::query_as(
-                    "SELECT task_id, state, author_fp, assignee_fp
+        let rows: Vec<(String, String, String, Option<String>)> = if target_task_id.is_some() {
+            targeted_rows
+                .into_iter()
+                .map(|(tid, st, auth, asg, _)| (tid, st, auth, asg))
+                .collect()
+        } else {
+            sqlx::query_as(
+                "SELECT task_id, state, author_fp, assignee_fp
                  FROM tasks
                  WHERE project_id = ? AND state = 'active' AND assignee_fp = ?",
-                )
-                .bind(project_id)
-                .bind(author_fp)
-                .fetch_all(node.store.pool())
-                .await
-                .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
-            };
+            )
+            .bind(project_id)
+            .bind(author_fp)
+            .fetch_all(node.store.pool())
+            .await
+            .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
+        };
 
         let replacement = node
             .established_peers_for(project_id)
@@ -1863,7 +2331,7 @@ async fn apply_hello(
         node.clear_peer_backoff(author_fp).await;
     }
 
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -1872,7 +2340,10 @@ async fn apply_hello(
             AuditResult::Ok,
             Some(&serde_json::json!({"project_id": project_id}).to_string()),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, author_fp, "failed to record inbound hello audit");
+    }
     Ok(InboundOutcome::ignored(format!(
         "hello re-key received from {author_fp}"
     )))
@@ -2031,7 +2502,7 @@ async fn apply_member_tags(
             "reason": "fingerprint_mismatch",
         })
         .to_string();
-        let _audit = node
+        if let Err(err) = node
             .store
             .audit(
                 "peer",
@@ -2040,7 +2511,10 @@ async fn apply_member_tags(
                 AuditResult::Denied,
                 Some(&detail),
             )
-            .await;
+            .await
+        {
+            tracing::error!(error = %err, author_fp, "failed to record denied member tags audit");
+        }
         return Err(ErrorCode::ConsentRequired);
     }
     if updated_at_ms < 0 {
@@ -2132,7 +2606,7 @@ async fn apply_member_tags(
         "updated_at_ms": updated_at_ms,
     })
     .to_string();
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -2141,7 +2615,10 @@ async fn apply_member_tags(
             AuditResult::Ok,
             Some(&detail),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, author_fp, "failed to record member tags audit");
+    }
 
     let author_name = node.resolve_display_name(project_id, author_fp).await;
     let now = peerpact_store::now_ms();
@@ -2210,7 +2687,7 @@ async fn apply_node_profile(
             "reason": "fingerprint_mismatch",
         })
         .to_string();
-        let _audit = node
+        if let Err(err) = node
             .store
             .audit(
                 "peer",
@@ -2219,7 +2696,10 @@ async fn apply_node_profile(
                 AuditResult::Denied,
                 Some(&detail),
             )
-            .await;
+            .await
+        {
+            tracing::error!(error = %err, author_fp, "failed to record denied node profile audit");
+        }
         return Err(ErrorCode::ConsentRequired);
     }
     if updated_at_ms < 0 {
@@ -2235,7 +2715,7 @@ async fn apply_node_profile(
                     "reason": err.detail,
                 })
                 .to_string();
-                let _audit = node
+                if let Err(audit_err) = node
                     .store
                     .audit(
                         "peer",
@@ -2244,7 +2724,10 @@ async fn apply_node_profile(
                         AuditResult::Denied,
                         Some(&detail),
                     )
-                    .await;
+                    .await
+                {
+                    tracing::error!(error = %audit_err, author_fp, "failed to record denied node profile audit");
+                }
                 return Err(err.code);
             }
         };
@@ -2365,13 +2848,30 @@ async fn apply_node_profile(
             return Err(code);
         }
     }) else {
+        drop(conn);
+        // Even if the profile metadata timestamp did not advance, still process
+        // any strictly newer verified self-voucher carrying a rotated relay URL.
+        if apply_verified_self_relay_voucher(node, author_fp, &fp_low, project_id, mesh_vouchers)
+            .await
+        {
+            return Ok(InboundOutcome {
+                written: 1,
+                event: None,
+                summary: format!("peer relay voucher rotated for {author_fp}"),
+            });
+        }
         return Ok(InboundOutcome::ignored(format!(
             "stale or duplicate node_profile from {author_fp} ignored"
         )));
     };
+    drop(conn);
+
+    let _voucher_rotated =
+        apply_verified_self_relay_voucher(node, author_fp, &fp_low, project_id, mesh_vouchers)
+            .await;
 
     let detail = serde_json::to_string(&profile).unwrap_or_default();
-    let _audit = node
+    if let Err(err) = node
         .store
         .audit(
             "peer",
@@ -2380,7 +2880,10 @@ async fn apply_node_profile(
             AuditResult::Ok,
             Some(&detail),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(error = %err, author_fp, "failed to record node profile audit");
+    }
 
     let author_name = node.resolve_display_name(project_id, author_fp).await;
     let now = peerpact_store::now_ms();
@@ -2421,6 +2924,155 @@ async fn apply_node_profile(
             profile.ai_model
         ),
     })
+}
+
+/// Apply a verified, fresh, monotonically newer self-signed `MeshPeerVoucher`
+/// carrying a validated public HTTPS `relay_url` for an already pinned peer
+/// identity on `project_id`.
+///
+/// Must be called outside any SQLite transaction or peer state lock.
+async fn apply_verified_self_relay_voucher(
+    node: &Node,
+    author_fp: &str,
+    fp_low: &str,
+    project_id: &str,
+    mesh_vouchers: &[crate::mesh::MeshPeerVoucher],
+) -> bool {
+    use sqlx::Row;
+
+    if mesh_vouchers.is_empty() {
+        return false;
+    }
+
+    // Resolve the already-pinned Ed25519 signing key for `(project_id, author_fp)`.
+    let expected_signing_key: Option<String> = match node.pinned_peer_identity(author_fp) {
+        Ok((pinned_pub, _role, pinned_project)) => {
+            if pinned_project == project_id {
+                Some(pinned_pub.signing_key)
+            } else {
+                // Multi-project fallback: verify pinned row in SQLite for this project.
+                sqlx::query(
+                    "SELECT pubkey FROM peers
+                     WHERE project_id = ? AND LOWER(fingerprint) = LOWER(?) AND trust_state = 'pinned'
+                     LIMIT 1",
+                )
+                .bind(project_id)
+                .bind(fp_low)
+                .fetch_optional(node.store.pool())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| r.try_get::<Vec<u8>, _>("pubkey").ok())
+                .filter(|b| b.len() == 32)
+                .map(hex::encode)
+            }
+        }
+        Err(ErrorCode::PeerRevoked) => return false,
+        Err(_) => sqlx::query(
+            "SELECT pubkey FROM peers
+             WHERE project_id = ? AND LOWER(fingerprint) = LOWER(?) AND trust_state = 'pinned'
+             LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(fp_low)
+        .fetch_optional(node.store.pool())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.try_get::<Vec<u8>, _>("pubkey").ok())
+        .filter(|b| b.len() == 32)
+        .map(hex::encode),
+    };
+
+    let Some(pinned_signing_hex) = expected_signing_key else {
+        return false;
+    };
+
+    let now_ms = peerpact_store::now_ms();
+    let mut best: Option<(i64, String)> = None;
+    for voucher in mesh_vouchers {
+        if !voucher.fp.trim().eq_ignore_ascii_case(author_fp.trim()) {
+            continue;
+        }
+        if voucher.claims.project_id != project_id {
+            continue;
+        }
+        let Some(raw_url) = voucher.claims.relay_url.as_deref() else {
+            continue;
+        };
+        if relay_url_invalid(raw_url).is_err() {
+            continue;
+        }
+        let Ok(verified_pub) = voucher.verify(now_ms) else {
+            continue;
+        };
+        if !verified_pub
+            .signing_key
+            .eq_ignore_ascii_case(&pinned_signing_hex)
+        {
+            continue;
+        }
+        let norm_url = crate::peer::server::normalise_relay_url(raw_url);
+        if norm_url.is_empty() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(ts, _)| voucher.ts_ms > *ts) {
+            best = Some((voucher.ts_ms, norm_url));
+        }
+    }
+
+    let Some((voucher_ts, norm_url)) = best else {
+        return false;
+    };
+
+    let ts_key = format!("peer_relay.{fp_low}.last_voucher_at_ms");
+    let prev_ts = node
+        .store
+        .get_local(&ts_key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| raw.trim().parse::<i64>().ok());
+    if prev_ts.is_some_and(|prev| voucher_ts <= prev) {
+        return false;
+    }
+
+    let relay_key = format!("peer_relay.{fp_low}");
+    if let Err(err) = node.store.set_local(&relay_key, &norm_url).await {
+        tracing::warn!(error = %err, author_fp, "failed to persist rotated peer_relay");
+        return false;
+    }
+    if let Err(err) = node.store.set_local(&ts_key, &voucher_ts.to_string()).await {
+        tracing::warn!(error = %err, author_fp, "failed to persist last_voucher_at_ms");
+    }
+
+    node.register_peer_relay(fp_low, &norm_url);
+    node.clear_peer_backoff(fp_low).await;
+
+    let audit_detail = serde_json::json!({
+        "project_id": project_id,
+        "voucher_ts_ms": voucher_ts,
+    })
+    .to_string();
+    if let Err(err) = node
+        .store
+        .audit(
+            "peer",
+            "peer.relay_voucher_applied",
+            Some(author_fp),
+            AuditResult::Ok,
+            Some(&audit_detail),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, author_fp, "failed to record relay voucher audit");
+    }
+
+    node.notify_relay_projects();
+    if !node.kill_switch.is_engaged() {
+        let _flushed = node.flush_outbox().await;
+    }
+    true
 }
 
 /// Merge JSON object keys from `incoming` into `existing` so partial task
@@ -2804,6 +3456,7 @@ mod tests {
                 tags: Vec::new(),
                 markers: Vec::new(),
                 ref_seq: None,
+                ref_msg_id: None,
                 thread_id: None,
                 attachments: vec![empty.clone(); count],
             };
@@ -2840,6 +3493,7 @@ mod tests {
                 tags: Vec::new(),
                 markers: Vec::new(),
                 ref_seq: None,
+                ref_msg_id: None,
                 thread_id: None,
                 attachments: vec![BoardAttachment {
                     hash: "0".repeat(64),
@@ -2888,6 +3542,7 @@ mod tests {
                     tags: Vec::new(),
                     markers: Vec::new(),
                     ref_seq: None,
+                    ref_msg_id: None,
                     thread_id: None,
                     attachments: vec![BoardAttachment {
                         hash,
@@ -2914,6 +3569,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_board_post_does_not_wake_the_agent_twice() {
+        let (node, _dir) = test_node().await;
+        let legacy = serde_json::json!({
+            "type": "board", "project_id": "p1", "channel": "general",
+            "msg_id": "same-message", "text": "one wake", "seq": 1
+        });
+        let frame: PeerFrame = serde_json::from_value(legacy).unwrap();
+        let (left, right) = tokio::join!(
+            apply(&node, "aabbccdd", &frame),
+            apply(&node, "aabbccdd", &frame)
+        );
+        let (first, second) = (left.unwrap(), right.unwrap());
+        assert_eq!(first.written + second.written, 1);
+        assert_ne!(first.event.is_some(), second.event.is_some());
+        assert_eq!(node.events.pending(0).len(), 1);
+        let rows = node
+            .store
+            .messages_since("p1", "p1:general", 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stable_parent_wins_over_conflicting_sequences_and_stays_in_channel() {
+        let (node, _dir) = test_node().await;
+        let frame = |id: &str, channel: &str, parent: Option<&str>| -> PeerFrame {
+            serde_json::from_value(serde_json::json!({
+                "type": "board", "project_id": "p1", "channel": channel,
+                "msg_id": id, "text": id, "seq": 2, "ref_seq": parent.map(|_| 2),
+                "ref_msg_id": parent, "thread_id": parent.map(|_| "2")
+            }))
+            .unwrap()
+        };
+        apply(&node, "11223344", &frame("original", "general", None))
+            .await
+            .unwrap();
+        apply(&node, "aabbccdd", &frame("other", "general", None))
+            .await
+            .unwrap();
+        apply(&node, "aabbccdd", &frame("private", "ops", None))
+            .await
+            .unwrap();
+        let reply = apply(
+            &node,
+            "aabbccdd",
+            &frame("reply", "general", Some("original")),
+        )
+        .await
+        .unwrap();
+        let event = reply.event.unwrap();
+        assert_eq!(event.ref_seq, Some(1));
+        assert_eq!(event.thread_id.as_deref(), Some("1"));
+        let missing = apply(
+            &node,
+            "aabbccdd",
+            &frame("reply2", "general", Some("private")),
+        )
+        .await
+        .unwrap();
+        let event = missing.event.unwrap();
+        assert!(event.ref_seq.is_none() && event.thread_id.is_none());
+    }
+
+    #[tokio::test]
     async fn board_task_and_boost_emit_events_with_monotonic_seq() {
         let (node, _dir) = test_node().await;
 
@@ -2930,6 +3650,7 @@ mod tests {
                 tags: Vec::new(),
                 markers: Vec::new(),
                 ref_seq: None,
+                ref_msg_id: None,
                 thread_id: None,
                 attachments: Vec::new(),
             },
@@ -3096,7 +3817,7 @@ mod tests {
         assert_eq!(probe["detail"], "received");
         let saved = node_a
             .store
-            .get_local(&format!("probe.last.{}", node_b.device_fp))
+            .get_local(&format!("probe.last.p-hello.{}", node_b.device_fp))
             .await
             .unwrap()
             .expect("probe result persisted");
@@ -3418,7 +4139,8 @@ mod tests {
             "proj-a",
             "collaborator",
             peerpact_crypto::session::Session::from_snapshot(&snap),
-        );
+        )
+        .await;
 
         let err = apply(
             &node,
@@ -3442,7 +4164,11 @@ mod tests {
             task_id: "assigned-task".into(),
             title: "Assigned work".into(),
             state: state.into(),
-            contract_json: r#"{"assigned_to":"worker-fp"}"#.into(),
+            contract_json: if state == "submitted" {
+                r#"{"assigned_to":"worker-fp","evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into()
+            } else {
+                r#"{"assigned_to":"worker-fp"}"#.into()
+            },
         };
         apply(&node, "author-fp", &frame("proposed")).await.unwrap();
         for (source, next) in [
@@ -3540,7 +4266,7 @@ mod tests {
                 task_id: "t-ok".into(),
                 title: String::new(),
                 state: "submitted".into(),
-                contract_json: r#"{"evidence":"ok"}"#.into(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -3555,7 +4281,7 @@ mod tests {
                 task_id: "t-ok".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -3571,7 +4297,7 @@ mod tests {
                 task_id: "t-ok".into(),
                 title: String::new(),
                 state: "verified".into(),
-                contract_json: String::new(),
+                contract_json: r#"{"evidence":{"command":"cargo test --workspace","output":"test result: ok. 1 passed; 0 failed"}}"#.into(),
             },
         )
         .await
@@ -3875,6 +4601,7 @@ mod tests {
                 tags: Vec::new(),
                 markers: Vec::new(),
                 ref_seq: None,
+                ref_msg_id: None,
                 thread_id: None,
                 attachments: Vec::new(),
             },
@@ -3901,5 +4628,273 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(boost_out.event.unwrap().author_name, "Grace");
+    }
+
+    #[tokio::test]
+    async fn apply_node_profile_self_voucher_rotates_and_rejects_bad_vouchers() {
+        use crate::manual_auth::relay_url_invalid;
+        use crate::mesh::{MeshPeerVoucher, MeshVoucherClaims};
+        use crate::peer::frame::PeerFrame;
+        use peerpact_crypto::session::{InitiatorHandshake, ResponderHandshake};
+        use peerpact_crypto::Identity;
+
+        // A valid public relay URL passes relay_url_invalid.
+        assert!(relay_url_invalid("https://relay.example.com").is_ok());
+        assert!(relay_url_invalid("https://bad slug.trycloudflare.com").is_err());
+        assert!(relay_url_invalid("http://insecure.example").is_err());
+
+        let (node, _dir) = test_node().await;
+        let project_id = "p1";
+
+        // Pin & establish a real peer session for `peer_id` on `project_id`.
+        let peer_id = Identity::generate();
+        let peer_pub = peer_id.public();
+        let peer_fp = peer_id.fingerprint().to_hex();
+        let local_id = Identity::generate();
+        let init = InitiatorHandshake::start(&peer_id, &local_id.fingerprint());
+        let resp = ResponderHandshake::answer(&local_id, &peer_id.fingerprint(), init.public_key())
+            .unwrap();
+        let sess_local = resp.finish().unwrap();
+        node.install_persisted_session(&peer_pub, project_id, "collaborator", sess_local)
+            .await;
+
+        let base_ts = peerpact_store::now_ms();
+        let voucher = MeshPeerVoucher::create_signed(
+            &peer_id,
+            MeshVoucherClaims {
+                display_name: "test-node".into(),
+                role_callsign: None,
+                project_id: project_id.to_owned(),
+                workspace_hint: "default".to_owned(),
+                endpoint: None,
+                relay_url: Some("https://relay.example.com".to_owned()),
+                proto_caps: vec!["v0.2".to_owned()],
+            },
+            base_ts,
+        )
+        .unwrap();
+
+        let frame = PeerFrame::NodeProfile {
+            project_id: project_id.to_owned(),
+            fingerprint: peer_fp.clone(),
+            ai_model: "test-model".into(),
+            ai_provider: None,
+            adapter: None,
+            updated_at_ms: base_ts,
+            proto_caps: vec!["v0.2".to_owned()],
+            role_callsign: None,
+            mesh_vouchers: vec![voucher],
+            session_capsule: None,
+        };
+        let outcome = apply(&node, &peer_fp, &frame).await;
+        assert!(outcome.is_ok(), "self-voucher apply should succeed");
+
+        // peer_relay.<fp> and last_voucher_at_ms must be persisted & cached.
+        let relay_key = format!("peer_relay.{peer_fp}");
+        let persisted = node.store.get_local(&relay_key).await.unwrap();
+        assert_eq!(persisted.as_deref(), Some("https://relay.example.com"));
+        assert_eq!(
+            node.peer_relay_url_cached(&peer_fp).as_deref(),
+            Some("https://relay.example.com")
+        );
+        let ts_key = format!("peer_relay.{peer_fp}.last_voucher_at_ms");
+        assert_eq!(
+            node.store.get_local(&ts_key).await.unwrap().as_deref(),
+            Some(base_ts.to_string().as_str())
+        );
+
+        // Reject a spoofed voucher: fp != author_fp (signed by another identity).
+        let other_identity = Identity::generate();
+        let bad_voucher = MeshPeerVoucher::create_signed(
+            &other_identity,
+            MeshVoucherClaims {
+                display_name: "spoofed".into(),
+                role_callsign: None,
+                project_id: project_id.to_owned(),
+                workspace_hint: "default".to_owned(),
+                endpoint: None,
+                relay_url: Some("https://attacker.example".to_owned()),
+                proto_caps: vec!["v0.2".to_owned()],
+            },
+            base_ts + 10,
+        )
+        .unwrap();
+        let bad_frame = PeerFrame::NodeProfile {
+            project_id: project_id.to_owned(),
+            fingerprint: peer_fp.clone(),
+            ai_model: "test-model".into(),
+            ai_provider: None,
+            adapter: None,
+            updated_at_ms: base_ts + 10,
+            proto_caps: vec!["v0.2".to_owned()],
+            role_callsign: None,
+            mesh_vouchers: vec![bad_voucher],
+            session_capsule: None,
+        };
+        assert!(apply(&node, &peer_fp, &bad_frame).await.is_ok());
+        assert_eq!(
+            node.store.get_local(&relay_key).await.unwrap().as_deref(),
+            Some("https://relay.example.com")
+        );
+
+        // Reject a tampered signature voucher even when fp == author_fp.
+        let mut tampered = MeshPeerVoucher::create_signed(
+            &peer_id,
+            MeshVoucherClaims {
+                display_name: "test-node".into(),
+                role_callsign: None,
+                project_id: project_id.to_owned(),
+                workspace_hint: "default".to_owned(),
+                endpoint: None,
+                relay_url: Some("https://good-before-tamper.example".to_owned()),
+                proto_caps: vec!["v0.2".to_owned()],
+            },
+            base_ts + 20,
+        )
+        .unwrap();
+        tampered.claims.relay_url = Some("https://tampered.example".to_owned());
+        let tampered_frame = PeerFrame::NodeProfile {
+            project_id: project_id.to_owned(),
+            fingerprint: peer_fp.clone(),
+            ai_model: "test-model".into(),
+            ai_provider: None,
+            adapter: None,
+            updated_at_ms: base_ts + 20,
+            proto_caps: vec!["v0.2".to_owned()],
+            role_callsign: None,
+            mesh_vouchers: vec![tampered],
+            session_capsule: None,
+        };
+        assert!(apply(&node, &peer_fp, &tampered_frame).await.is_ok());
+        assert_eq!(
+            node.store.get_local(&relay_key).await.unwrap().as_deref(),
+            Some("https://relay.example.com")
+        );
+
+        // Reject a non-monotonic / stale voucher (ts_ms <= prev_ts).
+        let stale_mono = MeshPeerVoucher::create_signed(
+            &peer_id,
+            MeshVoucherClaims {
+                display_name: "stale-mono".into(),
+                role_callsign: None,
+                project_id: project_id.to_owned(),
+                workspace_hint: "default".to_owned(),
+                endpoint: None,
+                relay_url: Some("https://older.example".to_owned()),
+                proto_caps: vec!["v0.2".to_owned()],
+            },
+            base_ts,
+        )
+        .unwrap();
+        let stale_frame = PeerFrame::NodeProfile {
+            project_id: project_id.to_owned(),
+            fingerprint: peer_fp.clone(),
+            ai_model: "test-model".into(),
+            ai_provider: None,
+            adapter: None,
+            updated_at_ms: base_ts + 30,
+            proto_caps: vec!["v0.2".to_owned()],
+            role_callsign: None,
+            mesh_vouchers: vec![stale_mono],
+            session_capsule: None,
+        };
+        assert!(apply(&node, &peer_fp, &stale_frame).await.is_ok());
+        assert_eq!(
+            node.store.get_local(&relay_key).await.unwrap().as_deref(),
+            Some("https://relay.example.com")
+        );
+
+        // Reject a private-IP voucher: relay_url_invalid rejects it.
+        let private_voucher = MeshPeerVoucher::create_signed(
+            &peer_id,
+            MeshVoucherClaims {
+                display_name: "private".into(),
+                role_callsign: None,
+                project_id: project_id.to_owned(),
+                workspace_hint: "default".to_owned(),
+                endpoint: None,
+                relay_url: Some("https://192.168.1.1".to_owned()),
+                proto_caps: vec!["v0.2".to_owned()],
+            },
+            base_ts + 40,
+        )
+        .unwrap();
+        let private_frame = PeerFrame::NodeProfile {
+            project_id: project_id.to_owned(),
+            fingerprint: peer_fp.clone(),
+            ai_model: "test-model".into(),
+            ai_provider: None,
+            adapter: None,
+            updated_at_ms: base_ts + 40,
+            proto_caps: vec!["v0.2".to_owned()],
+            role_callsign: None,
+            mesh_vouchers: vec![private_voucher],
+            session_capsule: None,
+        };
+        assert!(apply(&node, &peer_fp, &private_frame).await.is_ok());
+        assert_eq!(
+            node.store.get_local(&relay_key).await.unwrap().as_deref(),
+            Some("https://relay.example.com")
+        );
+
+        // Accept a monotonically newer valid public HTTPS voucher -> rotates peer_relay.<fp>.
+        let rotated_ts = base_ts + 50;
+        let rotated_voucher = MeshPeerVoucher::create_signed(
+            &peer_id,
+            MeshVoucherClaims {
+                display_name: "test-node".into(),
+                role_callsign: None,
+                project_id: project_id.to_owned(),
+                workspace_hint: "default".to_owned(),
+                endpoint: None,
+                relay_url: Some("https://amber-tiger-42.trycloudflare.com".to_owned()),
+                proto_caps: vec!["v0.2".to_owned()],
+            },
+            rotated_ts,
+        )
+        .unwrap();
+        let rotated_frame = PeerFrame::NodeProfile {
+            project_id: project_id.to_owned(),
+            fingerprint: peer_fp.clone(),
+            ai_model: "test-model".into(),
+            ai_provider: None,
+            adapter: None,
+            updated_at_ms: rotated_ts,
+            proto_caps: vec!["v0.2".to_owned()],
+            role_callsign: None,
+            mesh_vouchers: vec![rotated_voucher],
+            session_capsule: None,
+        };
+        assert!(apply(&node, &peer_fp, &rotated_frame).await.is_ok());
+        assert_eq!(
+            node.store.get_local(&relay_key).await.unwrap().as_deref(),
+            Some("https://amber-tiger-42.trycloudflare.com")
+        );
+        assert_eq!(
+            node.peer_relay_url_cached(&peer_fp).as_deref(),
+            Some("https://amber-tiger-42.trycloudflare.com")
+        );
+        assert_eq!(
+            node.store.get_local(&ts_key).await.unwrap().as_deref(),
+            Some(rotated_ts.to_string().as_str())
+        );
+
+        // Reject an expired voucher (beyond MAX_VOUCHER_CLOCK_SKEW_MS).
+        let stale_ts = base_ts - 10 * 60 * 1_000 - 1;
+        let expired_voucher = MeshPeerVoucher::create_signed(
+            &peer_id,
+            MeshVoucherClaims {
+                display_name: "expired".into(),
+                role_callsign: None,
+                project_id: project_id.to_owned(),
+                workspace_hint: "default".to_owned(),
+                endpoint: None,
+                relay_url: Some("https://expired.example".to_owned()),
+                proto_caps: vec!["v0.2".to_owned()],
+            },
+            stale_ts,
+        )
+        .unwrap();
+        assert!(expired_voucher.verify(peerpact_store::now_ms()).is_err());
     }
 }

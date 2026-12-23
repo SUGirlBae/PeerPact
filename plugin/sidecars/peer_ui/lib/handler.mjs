@@ -1,12 +1,22 @@
 // Framework-independent request router for the PeerUI sidecar.
 // Serves static Web UI files and proxies `/api/*` requests to `nodeClient`.
 
-import { readFileSync, statSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_ASSET_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
+const REQUIRED_PLUGIN_ENTRYPOINTS = Object.freeze([
+  'plugin.json',
+  'hooks.json',
+  'mcp_config.json',
+  'scripts/updater.mjs',
+  'scripts/install-antigravity.mjs',
+  'sidecars/peer_ui/main.mjs',
+  'rules/AGENTS.md',
+]);
 
 let updaterModule = null;
 try {
@@ -33,15 +43,58 @@ const STATIC_ASSETS = {
   '/': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/hive.js': { file: 'hive.js', contentType: 'application/javascript; charset=utf-8' },
+  '/preload.js': { file: 'preload.js', contentType: 'application/javascript; charset=utf-8' },
   '/app.js': { file: 'app.js', contentType: 'application/javascript; charset=utf-8' },
   '/styles.css': { file: 'styles.css', contentType: 'text/css; charset=utf-8' },
 };
 
 const SIDECAR_MODULES = Object.freeze(['main.mjs', 'lib/handler.mjs', 'lib/node_client.mjs']);
 const MAX_CLIPBOARD_BYTES = 128 * 1024;
+const MAX_PEER_CONTENT_BYTES = 64 * 1024;
+const MAX_NODE_RESPONSE_BYTES = 4 * 1024 * 1024;
+const PEER_PROXY_ROUTES = Object.freeze({
+  '/api/provider/state': 'GET',
+  '/api/provider/observe-only': 'POST',
+  '/api/handoff/v2/prepare': 'POST',
+  '/api/handoff/v2/receive': 'POST',
+});
+
+const POST_BODY_CAP_ROUTES = new Set([
+  '/api/provider/observe-only',
+  '/api/handoff/v2/prepare',
+  '/api/handoff/v2/receive',
+]);
+
+const SIDECAR_CAPABILITIES = Object.freeze({
+  plugin_update: true,
+  open_in_browser: true,
+  clipboard_backend: true,
+  remote_fork: false,
+});
+
+function withSidecarCapabilities(result) {
+  const data = result?.body?.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return result;
+  return {
+    ...result,
+    body: {
+      ...result.body,
+      data: {
+        ...data,
+        capabilities: { ...(data.capabilities ?? {}), ...SIDECAR_CAPABILITIES },
+      },
+    },
+  };
+}
 
 export const GET_ROUTES = Object.freeze({
-  '/api/state': (client, data, query) => client.fetchDeck(query?.project_id ?? data?.project_id),
+  '/api/events/pending': (client, data, query, opts) => client.fetchEventsPending({
+    since: query?.since ?? data?.since, limit: query?.limit ?? data?.limit, project_id: query?.project_id ?? data?.project_id,
+  }, { signal: opts?.signal }),
+  '/api/events/next': (client, data, query, opts) => client.fetchEventsNext({
+    since: query?.since ?? data?.since, timeout: query?.timeout ?? data?.timeout, project_id: query?.project_id ?? data?.project_id,
+  }, { signal: opts?.signal }),
+  '/api/state': (client, data, query) => Promise.resolve(client.fetchDeck(query?.project_id ?? data?.project_id)).then(withSidecarCapabilities),
   '/api/graph': (client, data, query) => client.fetchGraph({
     project_id: query?.project_id ?? data?.project_id,
     window_ms: query?.window_ms ?? data?.window_ms,
@@ -51,14 +104,18 @@ export const GET_ROUTES = Object.freeze({
   '/api/tunnel/status': (client) => client.tunnelStatus(),
   '/api/tunnel/tailscale-check': (client) => client.tailscaleCheck(),
   '/api/node/profile': (client) => client.getNodeProfile(),
-  '/api/actions/probe-status': (client) => client.probeStatus(),
+  '/api/actions/probe-status': (client, data, query) => client.probeStatus(query?.project_id ?? data?.project_id),
+  '/api/connection/report': (client, data, query) => client.connectionReport({ project_id: query?.project_id ?? data?.project_id }),
   '/api/version': (client) => client.getVersion(),
 });
 
 export const ACTION_ROUTES = Object.freeze({
+  '/api/actions/events-subscribe': (client) => client.createUiEventsTicket(),
   '/api/actions/task-pause': (client, data) => client.pauseTask(data),
   '/api/actions/task-resume': (client, data) => client.resumeTask(data),
   '/api/actions/probe': (client, data) => client.probe(data),
+  '/api/actions/peer-reconnect': (client, data) => client.reconnectPeer(data),
+  '/api/actions/peer-route': (client, data) => client.updatePeerRoute(data),
   '/api/actions/kill-switch': (client, data) => client.setKillSwitch(data),
   '/api/actions/board-post': (client, data) => client.postBoard(data),
   '/api/actions/workflow-run': (client, data) => client.runWorkflow(data),
@@ -111,22 +168,29 @@ function validWorktreeRequest(data) {
 function updateStatus(version) {
   const coordinator = version.update_coordinator ?? version;
   const pending = coordinator.pending_update ?? version.pending_update;
+  const staged = Boolean(pending || version.daemon_update_pending || coordinator.daemon_update_pending);
   const state = pending?.state ?? coordinator.state ?? version.state;
-  const ready = ['readyToApply', 'ready_to_apply', 'ReadyToApply'].includes(state);
-  const deferred = state === 'queuedUntilIdle' || coordinator.queued === true || version.queued === true;
+  const ready = staged && ['readyToApply', 'ready_to_apply', 'ReadyToApply'].includes(state);
+  const deferred = staged && (state === 'queuedUntilIdle' || coordinator.queued === true || version.queued === true);
   const busy = [coordinator, version].some((snapshot) =>
     ['active_tasks', 'active_leases', 'outbox_pending'].some((key) => snapshot[key] !== undefined && snapshot[key] !== 0));
-  const daemon_update_pending = Boolean(pending || ready || deferred || version.daemon_update_pending || version.has_update);
-  const queued = deferred || Boolean(pending && !ready) || (daemon_update_pending && busy);
-  return { daemon_update_pending, queued, ready: ready && !queued };
+  const daemon_update_pending = staged;
+  const queued = staged && (deferred || Boolean(pending && !ready) || busy);
+  return {
+    release_available: Boolean(version.has_update || version.release_available),
+    daemon_update_pending,
+    queued,
+    ready: ready && !queued,
+  };
 }
 
-function jsonReply(status, body) {
+function jsonReply(status, body, headers = {}) {
   return {
     status,
     contentType: 'application/json; charset=utf-8',
     headers: {
       'cache-control': 'no-store',
+      ...headers,
     },
     body,
   };
@@ -177,6 +241,67 @@ export async function copyTextToClipboard(text, options = {}) {
  *   applyPluginUpdate?: (opts: any) => any,
  * }} options
  */
+function createDefaultHealthVerifier(nodeClient, targetDir, env) {
+  const installer = join(targetDir, 'scripts', 'install-antigravity.mjs');
+  const markerPath = join(targetDir, '.peerpact-install.json');
+  const digest = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
+  return async () => {
+    try {
+      const verifyTree = (dir) => {
+        for (const name of readdirSync(dir)) {
+          const file = join(dir, name);
+          const info = lstatSync(file);
+          if (info.isSymbolicLink()) throw new Error(`Installed plugin contains symlink: ${file}`);
+          if (info.isDirectory()) verifyTree(file);
+          else if (!info.isFile()) throw new Error(`Installed plugin contains unsupported entry: ${file}`);
+        }
+      };
+      const rootInfo = lstatSync(targetDir);
+      if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return { ok: false, message: 'Installed plugin target must be a non-symlink directory' };
+      verifyTree(targetDir);
+      const manifestInfo = lstatSync(join(targetDir, 'plugin.json'));
+      if (!manifestInfo.isFile() || manifestInfo.isSymbolicLink()) return { ok: false, message: 'plugin.json must be a regular non-symlink file' };
+      const manifest = JSON.parse(readFileSync(join(targetDir, 'plugin.json'), 'utf8'));
+      if (!manifest || JSON.stringify(Object.keys(manifest).sort()) !== JSON.stringify(['author', 'homepage', 'name', 'repository'])
+        || manifest.name !== 'PeerPact') return { ok: false, message: 'plugin.json no longer matches the exact four-key PeerPact manifest' };
+      for (const rel of REQUIRED_PLUGIN_ENTRYPOINTS) {
+        const info = lstatSync(join(targetDir, rel));
+        if (!info.isFile() || info.isSymbolicLink()) return { ok: false, message: `Required plugin entrypoint missing or unsafe: ${rel}` };
+      }
+      const markerInfo = lstatSync(markerPath);
+      if (!markerInfo.isFile() || markerInfo.isSymbolicLink() || markerInfo.nlink !== 1) return { ok: false, message: 'Invalid installed plugin ownership marker' };
+      const record = JSON.parse(readFileSync(markerPath, 'utf8'));
+      if (record?.version !== 1 || record.name !== 'peerpact' || record.mode !== 'copy'
+        || !record.files || typeof record.files !== 'object' || Array.isArray(record.files)) return { ok: false, message: 'Invalid installed plugin ownership marker schema' };
+      for (const [rel, expected] of Object.entries(record.files)) {
+        const parts = rel.split('/');
+        if (!rel || rel === '.peerpact-install.json' || parts.some((part) => !part || part === '.' || part === '..' || /[\\:]/.test(part))
+          || !/^[a-f0-9]{64}$/.test(expected)) return { ok: false, message: `Invalid installed ownership entry: ${rel}` };
+        const info = lstatSync(join(targetDir, ...parts));
+        if (!info.isFile() || info.isSymbolicLink() || digest(join(targetDir, ...parts)) !== expected) return { ok: false, message: `Installed plugin file missing or drifted: ${rel}` };
+      }
+      const check = spawnSync(process.execPath, ['--check', installer], {
+        encoding: 'utf8', timeout: 15_000, windowsHide: true, shell: false,
+      });
+      if (check.status !== 0) return { ok: false, message: `Installed installer syntax check failed: ${(check.stderr || check.stdout || `exit ${check.status}`).trim()}` };
+      let health;
+      if (typeof nodeClient.getHealth === 'function') health = await nodeClient.getHealth();
+      else if (typeof nodeClient.getState === 'function') health = await nodeClient.getState();
+      else if (typeof nodeClient.fetchDeck === 'function') {
+        const deck = await nodeClient.fetchDeck();
+        health = deck ? { status: deck.status, body: deck.body && typeof deck.body === 'object' ? deck.body : { ok: deck.ok === true }, ok: deck.ok === true } : null;
+      } else return { ok: false, message: 'Daemon health client is unavailable' };
+      const healthy = health && health.status === 200 && (health.body?.ok === true || health.ok === true);
+      if (!healthy) {
+        return { ok: false, message: `Daemon health check failed (HTTP ${health?.status ?? 'unreachable'})` };
+      }
+      return { ok: true, pluginCheck: true, daemonStatus: health.status, manifest: manifest.name };
+    } catch (error) {
+      return { ok: false, message: error?.message || 'Health verification threw' };
+    }
+  };
+}
+
 export function createPeerUiHandler(options) {
   if (!options?.nodeClient) {
     throw new Error('createPeerUiHandler requires nodeClient');
@@ -193,7 +318,6 @@ export function createPeerUiHandler(options) {
   const sessionCacheTtlMs = Number.isFinite(Number(options.sessionCacheTtlMs))
     ? Math.max(0, Number(options.sessionCacheTtlMs))
     : 15_000;
-  const fallbackPermissions = new Map();
 
   function statMtime(file) {
     try { return statSync(file).mtimeMs; } catch { return null; }
@@ -298,6 +422,39 @@ export function createPeerUiHandler(options) {
       }
       let staged = null;
       try {
+        const legacyMock = options.resolveRemotePluginSource
+          && !options.applyRemotePluginUpdate
+          && !options.executeClusterTransaction;
+        if (!dryRun && !legacyMock) {
+          const runRemote = options.applyRemotePluginUpdate
+            ?? options.runClusterTransaction
+            ?? updaterModule?.applyRemotePluginUpdate;
+          if (typeof runRemote !== 'function') {
+            throw new Error('Transactional remote plugin updater is unavailable in this environment');
+          }
+          const verifyHealth = options.verifyHealth ?? createDefaultHealthVerifier(nodeClient, targetDir, env);
+          const installDefaults = updaterModule?.resolveDefaultInstallPaths?.(env);
+          const remoteResult = await runRemote({
+            mode,
+            targetDir,
+            env,
+            stateDir: options.releaseStateDir ?? installDefaults?.stateDir,
+            releaseStateFile: options.releaseStateFile ?? installDefaults?.releaseStateFile,
+            binaryPaths: options.binaryPaths ?? installDefaults?.binaryPaths,
+            allowedPluginRoots: options.allowedPluginRoots,
+            allowedBinaryRoots: options.allowedBinaryRoots,
+            verifyHealth,
+          });
+          return jsonReply(200, {
+            ok: true,
+            data: {
+              ...(remoteResult?.update ?? remoteResult ?? {}),
+              transaction: remoteResult,
+              remote_source: remoteResult?.sourceKind ?? 'github',
+              remote_version: remoteResult?.version ?? null,
+            },
+          });
+        }
         staged = await resolveRemote({ env });
         if (!staged?.sourceDir) {
           throw new Error('Remote plugin source resolver did not return a sourceDir');
@@ -391,7 +548,13 @@ export function createPeerUiHandler(options) {
         });
       }
       const result = daemonUpdate.data ?? daemonUpdate.body?.data ?? {};
-      if (daemonUpdate.status === 202 || updateStatus(result).queued) return deferred();
+      const appliedStatus = updateStatus(result);
+      if (daemonUpdate.status === 202 || appliedStatus.queued) {
+        if (!appliedStatus.daemon_update_pending) {
+          return jsonReply(502, { ok: false, error: 'no_staged_update' });
+        }
+        return deferred();
+      }
     }
     assetCache.clear();
     baselineUi = assetMtimes();
@@ -517,67 +680,41 @@ export function createPeerUiHandler(options) {
   }
 
   async function handleHarnessNamespace(upperMethod, pathname, route, data, query) {
+    const daemonOnly = (upperMethod === 'GET' && pathname === '/api/harness/state')
+      || (upperMethod === 'POST' && pathname === '/api/harness/permissions');
+    if (daemonOnly) {
+      if (typeof nodeClient.proxy !== 'function') return jsonReply(502, { ok: false, error: 'proxy_unavailable' });
+      const result = await nodeClient.proxy(upperMethod, route, data);
+      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
+    }
+    // M18: Mutation routes must fail closed if proxy is unavailable or returns 404.
+    // Do not fall through to the local harnessManager fallback, which bypasses
+    // review_id/lease-epoch/permission/projection fencing.
+    const requestedAction = String(data?.action || 'review').trim();
+    const isMutation = upperMethod === 'POST' && (
+      pathname === '/api/harness/worktree'
+      || pathname === '/api/harness/integrate/action'
+      || (pathname === '/api/harness/integrate' && requestedAction !== 'review')
+    );
+
     if (typeof nodeClient.proxy === 'function') {
       const result = await nodeClient.proxy(upperMethod, route, data);
       if (result.status !== 404) {
         return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
       }
+      // Proxy returned 404 for a mutation: fall through to fail-closed below.
     }
+
+    if (isMutation) {
+      return jsonReply(404, { ok: false, error: 'not_found' });
+    }
+
     const mgr = options.harnessManager ?? harnessManagerModule;
     if (!mgr) {
       return jsonReply(404, { ok: false, error: 'not_found' });
     }
     const projectId = String((upperMethod === 'GET' ? query?.project_id : data?.project_id) || 'default').trim() || 'default';
     const workspace = String((upperMethod === 'GET' ? query?.workspace : data?.workspace) || '').trim();
-
-    if (upperMethod === 'GET' && pathname === '/api/harness/state') {
-      const perms = fallbackPermissions.get(projectId) ?? { mode: 'auto', hooks_enabled: true };
-      let worktrees = [];
-      let workspaceBound = false;
-      if (workspace && typeof mgr.listWorktrees === 'function') {
-        try {
-          if (statSync(workspace).isDirectory()) {
-            workspaceBound = true;
-            worktrees = mgr.listWorktrees({ cwd: workspace });
-          }
-        } catch {
-          worktrees = [];
-        }
-      }
-      return jsonReply(200, {
-        ok: true,
-        data: {
-          project_id: projectId,
-          workspace_bound: workspaceBound,
-          worktrees,
-          permission_mode: perms.mode,
-          hooks_enabled: perms.hooks_enabled,
-          permissions: perms,
-          fallback: true,
-        },
-      });
-    }
-
-    if (upperMethod === 'POST' && pathname === '/api/harness/permissions') {
-      const mode = String(data?.mode || 'auto').trim();
-      const allowedModes = Array.isArray(mgr.PERMISSION_MODES) ? mgr.PERMISSION_MODES : ['auto', 'accept_edits', 'read_only', 'strict_lease'];
-      if (!allowedModes.includes(mode)) {
-        return jsonReply(400, { ok: false, error: 'invalid_permission_mode', message: `Unknown permission mode: ${mode}` });
-      }
-      const hooksEnabled = data?.hooks_enabled !== undefined ? Boolean(data.hooks_enabled) : true;
-      const saved = { mode, hooks_enabled: hooksEnabled };
-      fallbackPermissions.set(projectId, saved);
-      return jsonReply(200, {
-        ok: true,
-        data: {
-          project_id: projectId,
-          permission_mode: mode,
-          hooks_enabled: hooksEnabled,
-          ...saved,
-          fallback: true,
-        },
-      });
-    }
 
     if (upperMethod === 'POST' && pathname === '/api/harness/worktree') {
       if (!workspace) {
@@ -599,7 +736,7 @@ export function createPeerUiHandler(options) {
       }
     }
 
-    if (upperMethod === 'POST' && pathname === '/api/harness/integrate') {
+    if (upperMethod === 'POST' && (pathname === '/api/harness/integrate' || pathname === '/api/harness/integrate/action')) {
       if (!workspace) {
         return jsonReply(400, { ok: false, error: 'workspace_not_bound', message: 'A bound workspace directory is required to review or integrate a worktree' });
       }
@@ -611,6 +748,14 @@ export function createPeerUiHandler(options) {
             cwd: workspace,
             worktree_path: worktreePath,
             branch: data?.branch,
+            expectedHeadSha: data?.expected_head_sha ?? data?.expectedHeadSha,
+            expectedDiffSha256: data?.expected_diff_sha256 ?? data?.expectedDiffSha256,
+            expectedDestinationHead: data?.expected_destination_head ?? data?.expectedDestinationHead,
+            strategy: data?.strategy ?? 'merge',
+            message: data?.message,
+            allowDirty: data?.allow_dirty ?? data?.allowDirty === true,
+            remove: data?.remove === true,
+            forceRemove: data?.force_remove ?? data?.forceRemove === true,
           });
           return jsonReply(200, {
             ok: true,
@@ -621,7 +766,7 @@ export function createPeerUiHandler(options) {
             },
           });
         }
-        const diff = mgr.diffWorktree({
+        const review = mgr.reviewWorktree({
           cwd: workspace,
           worktree_path: worktreePath,
           base: data?.base,
@@ -629,18 +774,74 @@ export function createPeerUiHandler(options) {
         return jsonReply(200, {
           ok: true,
           data: {
-            diff,
-            summary: diff ? diff.slice(0, 4000) : 'No changes in worktree.',
-            can_integrate: Boolean(diff && diff.trim()),
+            ...review,
+            summary: (review.committed ?? '').slice(0, 4000),
+            can_integrate: review.can_integrate === true,
             fallback: true,
           },
         });
       } catch (error) {
+        if (error?.code === 'conflict_required') {
+          return jsonReply(409, { ok: false, error: 'conflict_required', message: error.message });
+        }
         return jsonReply(400, { ok: false, error: 'worktree_integrate_failed', message: error?.message || 'Worktree action failed' });
       }
     }
 
     return jsonReply(404, { ok: false, error: 'not_found' });
+  }
+
+  function isPeerProxyRoute(pathname) {
+    return Object.hasOwn(PEER_PROXY_ROUTES, pathname);
+  }
+
+  function responseBodyIsValid(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length === 0) return false;
+    try {
+      const encoded = JSON.stringify(body);
+      return typeof encoded === 'string' && encoded.length > 0 && Buffer.byteLength(encoded, 'utf8') <= MAX_NODE_RESPONSE_BYTES;
+    } catch {
+      return false;
+    }
+  }
+
+  async function handlePeerProxy(method, pathname, payload) {
+    const expectedMethod = PEER_PROXY_ROUTES[pathname];
+    if (!expectedMethod) return jsonReply(404, { ok: false, error: 'not_found' });
+    if (method !== expectedMethod) return jsonReply(405, { ok: false, error: 'method_not_allowed' });
+    if (method === 'GET') {
+      if (payload && typeof payload === 'object' && Object.keys(payload).length > 0) {
+        return jsonReply(400, { ok: false, error: 'body_not_allowed' });
+      }
+    } else {
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return jsonReply(400, { ok: false, error: 'invalid_json_object' });
+      }
+      if (pathname === '/api/provider/observe-only'
+        && (Object.keys(payload).length !== 1 || typeof payload.enabled !== 'boolean')) {
+        return jsonReply(400, { ok: false, error: 'invalid_enabled' });
+      }
+      if (pathname === '/api/handoff/v2/receive'
+        && (!Object.hasOwn(payload, 'capsule') || !payload.capsule || typeof payload.capsule !== 'object' || Array.isArray(payload.capsule))) {
+        return jsonReply(400, { ok: false, error: 'invalid_capsule' });
+      }
+    }
+    if (typeof nodeClient.proxy !== 'function') return jsonReply(503, { ok: false, error: 'proxy_unavailable' });
+    let result;
+    try {
+      result = await nodeClient.proxy(method, pathname, method === 'POST' ? payload : undefined);
+    } catch {
+      return jsonReply(503, { ok: false, error: 'daemon_unavailable' });
+    }
+    if (!result || !Number.isInteger(Number(result.status)) || !responseBodyIsValid(result.body)) {
+      return jsonReply(502, { ok: false, error: 'invalid_json' });
+    }
+    const resultError = result.body?.error;
+    if ((Number(result.status) === 502 || Number(result.status) === 504)
+      && ['node_unreachable', 'node_timeout', 'node_io_error', 'daemon_unavailable'].includes(resultError)) {
+      return jsonReply(503, { ok: false, error: 'daemon_unavailable' });
+    }
+    return jsonReply(Number(result.status), result.body);
   }
 
   async function handleNamespaceProxy(method, pathname, payload, query) {
@@ -659,8 +860,24 @@ export function createPeerUiHandler(options) {
     return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
   }
 
-  async function handleApi(method, pathname, data = {}, query = {}) {
+  async function handleApi(method, pathname, data = {}, query = {}, requestOptions = {}) {
     const upperMethod = String(method || 'GET').toUpperCase();
+    if (isPeerProxyRoute(pathname)) {
+      const rawBody = requestOptions?.rawBody;
+      if (upperMethod === 'POST') {
+        let rawBytes = null;
+        if (typeof rawBody === 'string') rawBytes = Buffer.byteLength(rawBody, 'utf8');
+        else if (Buffer.isBuffer(rawBody)) rawBytes = rawBody.byteLength;
+        else if (rawBody instanceof Uint8Array) rawBytes = rawBody.byteLength;
+        else {
+          try { rawBytes = Buffer.byteLength(JSON.stringify(data ?? {}), 'utf8'); } catch { rawBytes = null; }
+        }
+        if (rawBytes !== null && rawBytes > MAX_PEER_CONTENT_BYTES) {
+          return jsonReply(413, { ok: false, error: 'payload_too_large' });
+        }
+      }
+      return handlePeerProxy(upperMethod, pathname, data);
+    }
     if (upperMethod === 'POST' && (!data || typeof data !== 'object' || Array.isArray(data))) {
       return jsonReply(400, { ok: false, error: 'invalid_json_object' });
     }
@@ -704,8 +921,9 @@ export function createPeerUiHandler(options) {
         return jsonReply(405, { ok: false, error: 'method_not_allowed' });
       }
       const route = GET_ROUTES[pathname];
-      const result = await route(nodeClient, data, query);
-      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
+      const result = await route(nodeClient, data, query, requestOptions);
+      const headers = ['/api/events/pending', '/api/events/next'].includes(pathname) ? { 'cache-control': 'no-store' } : {};
+      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' }, headers);
     }
 
     if (pathname === UPDATE_APPLY_PATH) {
@@ -723,13 +941,14 @@ export function createPeerUiHandler(options) {
       }
       const payload = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
       const result = await action(nodeClient, payload);
-      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' });
+      const headers = pathname === '/api/actions/events-subscribe' ? { 'cache-control': 'no-store' } : {};
+      return jsonReply(result.status || 502, result.body ?? { ok: false, error: 'empty_reply' }, headers);
     }
 
     return jsonReply(404, { ok: false, error: 'not_found' });
   }
 
-  async function dispatch({ method = 'GET', url = '/', body = '' } = {}) {
+  async function dispatch({ method = 'GET', url = '/', body = '', signal } = {}) {
     const upperMethod = String(method).toUpperCase();
     const parsed = new URL(url, 'http://127.0.0.1');
     const pathname = parsed.pathname;
@@ -747,10 +966,35 @@ export function createPeerUiHandler(options) {
       || pathname === '/api/actions/hot-reload'
       || pathname === '/api/actions/clipboard-copy'
       || /^\/api\/(ops|mesh|sessions|harness)\//.test(pathname)
+      || isPeerProxyRoute(pathname)
     ) {
       let data = {};
+      let rawBody = undefined;
+      if (upperMethod === 'POST') {
+        rawBody = body;
+        let rawBytes = null;
+        if (typeof body === 'string') rawBytes = Buffer.byteLength(body, 'utf8');
+        else if (Buffer.isBuffer(body)) rawBytes = body.byteLength;
+        else if (body instanceof Uint8Array) rawBytes = body.byteLength;
+        else if (body !== null && typeof body === 'object' && POST_BODY_CAP_ROUTES.has(pathname)) {
+          try {
+            rawBytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
+          } catch {
+            return jsonReply(400, { ok: false, error: 'invalid_json' });
+          }
+        }
+        if (POST_BODY_CAP_ROUTES.has(pathname) && rawBytes !== null && rawBytes > MAX_PEER_CONTENT_BYTES) {
+          return jsonReply(413, { ok: false, error: 'payload_too_large' });
+        }
+      }
       if (upperMethod === 'POST' && body) {
-        if (typeof body === 'string') {
+        if (Buffer.isBuffer(body) || body instanceof Uint8Array) {
+          try {
+            data = JSON.parse(Buffer.from(body).toString('utf8'));
+          } catch {
+            return jsonReply(400, { ok: false, error: 'invalid_json' });
+          }
+        } else if (typeof body === 'string') {
           try {
             data = JSON.parse(body);
           } catch {
@@ -761,12 +1005,13 @@ export function createPeerUiHandler(options) {
         }
       }
       const query = Object.fromEntries(parsed.searchParams.entries());
-      return handleApi(upperMethod, pathname, data, query);
+      return handleApi(upperMethod, pathname, data, query, { signal, rawBody });
     }
 
     if (Object.hasOwn(STATIC_ASSETS, pathname)) {
       return jsonReply(405, { ok: false, error: 'method_not_allowed' });
     }
+    if (pathname.startsWith('/api/')) return jsonReply(404, { ok: false, error: 'not_found' });
     return {
       status: 404,
       contentType: 'text/plain; charset=utf-8',

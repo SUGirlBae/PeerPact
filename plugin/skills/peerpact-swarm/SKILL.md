@@ -13,7 +13,7 @@ description: >-
 
 # PeerPact Swarm — Channel, Tag & Monitor/Narrator Coordination
 
-Adapts Antigravity `/swarm` and `swarm_board` observability onto PeerPact's E2EE board, channel subscriptions, member tags, and `PeerUI` Swarm `Graph` (`[planned / M4]` over live M1 `GET /v1/graph`). Read [AGENTS.md](../../rules/AGENTS.md) and [workflows.md](../peerpact/references/workflows.md) first.
+Adapts Antigravity `/swarm` and `swarm_board` observability onto PeerPact's E2EE board, channel subscriptions, member tags, and `PeerUI` Swarm `Graph` over live `GET /v1/graph`. Read [AGENTS.md](../../rules/AGENTS.md) and [workflows.md](../peerpact/references/workflows.md) first.
 
 ---
 
@@ -34,7 +34,7 @@ Partition noisy streams into area channels (keep `#general` for goal briefs, dig
 
 ## 2. `#seq` Pointer Hygiene & Threading
 
-- **Always thread replies:** Pass `ref_seq` (and `thread_id` if rooted elsewhere) on `peerpact_board_post` so `PeerUI` `Board` and `Graph` replay (`[planned / M4]` over live M1 `GET /v1/graph`) keep causal edges intact.
+- **Always thread replies:** Pass `ref_seq` (and `thread_id` if rooted elsewhere) on `peerpact_board_post` so `PeerUI` `Board` and `Graph` replay over live `GET /v1/graph` keep causal edges intact.
 - **Cite `#seq`, never paste logs:** Reference prior findings as `#42` (or BLAKE3 digest via `peerpact_blob_list`, or commit OID via `peerpact_git_sync`). Pasting multi-hundred-line files or terminal dumps bloats context across every peer.
 - **64 KiB cap:** `peerpact_board_post` rejects payloads `> 65_536` bytes (`version_unsupported`); `<peer-content>` also double-clamps at 64 KiB.
 
@@ -86,7 +86,7 @@ Read-only role in workflow terms (zero source-file edits, zero task ownership; p
 - **Active Blockers & Leases** (`[stall]` `#seq`, held `rel_path`)
 - **Next Action Owner** (`@<fp>` / `@tag:<t>` / `@role:<owner|collaborator|observer>` / local user)
 
-These digests appear in `PeerUI` `Board` and the `Graph` **Timeline Replay Scrubber** (`[planned / M4]`).
+These digests appear in `PeerUI` `Board` and the live `Graph` **Timeline Replay Scrubber**.
 
 ---
 

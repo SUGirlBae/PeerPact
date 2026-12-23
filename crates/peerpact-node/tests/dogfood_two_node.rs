@@ -1,6 +1,12 @@
 //! Real-binary two-node / two-agent dogfooding E2E test (SPEC §3.2, §5.2).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stderr
+)]
 
+use std::ffi::OsStr;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,7 +18,7 @@ use peerpact_node::{mcp, PairingRequest};
 use peerpact_transport::wire::RelayHttpWsTransport;
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::Connection;
+use sqlx::{Connection, Row, TypeInfo, ValueRef};
 
 const PROJECT_ID: &str = "proj-dogfood";
 
@@ -29,19 +35,25 @@ impl ChildGuard {
         }
     }
 
+    fn id(&self) -> u32 {
+        self.child.as_ref().expect("child still running").id()
+    }
+
     fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _killed = c.kill();
-            let _waited = c.wait();
+            c.kill()
+                .unwrap_or_else(|err| panic!("kill {} (pid {}): {err}", self.label, c.id()));
+            c.wait()
+                .unwrap_or_else(|err| panic!("reap {} (pid {}): {err}", self.label, c.id()));
         }
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if self.child.is_some() {
-            self.stop();
-            let _ = self.label;
+        if let Some(mut child) = self.child.take() {
+            let _kill_result = child.kill();
+            let _wait_result = child.wait();
         }
     }
 }
@@ -112,6 +124,32 @@ async fn wait_http_200(client: &reqwest::Client, url: &str, timeout: Duration) {
         assert!(
             Instant::now() < deadline,
             "timed out waiting for HTTP 200 on {url}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_urls_unreachable(client: &reqwest::Client, urls: &[String], token: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut all_unreachable = true;
+        for url in urls {
+            let result = client
+                .get(url)
+                .header("authorization", format!("Bearer {token}"))
+                .send()
+                .await;
+            if result.is_ok() {
+                all_unreachable = false;
+                break;
+            }
+        }
+        if all_unreachable {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "old node endpoints still reachable: {urls:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -209,6 +247,111 @@ fn run_node_cli(data_dir: &Path, mcp_port: Option<u16>, args: &[&str]) -> Value 
     })
 }
 
+fn node_binary() -> PathBuf {
+    let out = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .expect("resolve Node.js executable");
+    assert!(
+        out.status.success(),
+        "resolve Node.js executable: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = String::from_utf8(out.stdout).expect("Node.js path is UTF-8");
+    PathBuf::from(path.trim())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_coldstart_once(
+    node_bin: &Path,
+    script: &Path,
+    port: u16,
+    since: i64,
+    data_dir: &Path,
+    path: &OsStr,
+    mock_log: &Path,
+    mock_mode: &str,
+) -> Result<Vec<Value>, Vec<Value>> {
+    let stdout_path = mock_log.with_extension("stdout.log");
+    let stderr_path = mock_log.with_extension("stderr.log");
+    let stdout = std::fs::File::create(&stdout_path).expect("create coldstart stdout log");
+    let stderr = std::fs::File::create(&stderr_path).expect("create coldstart stderr log");
+    let mut child = Command::new(node_bin)
+        .arg(script)
+        .arg("--once")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--since")
+        .arg(since.to_string())
+        .env("PATH", path)
+        .env("PEERPACT_MOCK_CODEX_LOG", mock_log)
+        .env("PEERPACT_MOCK_CODEX_MODE", mock_mode)
+        .env("PEERPACT_DATA_DIR", data_dir)
+        .env("PEERPACT_AGENT_ADAPTER", "codex")
+        .env("PEERPACT_COLDSTART", "on")
+        .env("PEERPACT_COLDSTART_ACTIVE_CHECK", "off")
+        .env_remove("PEERPACT_CURSOR_FILE")
+        .env_remove("PEERPACT_ACK_CURSOR")
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn coldstart-daemon.mjs --once");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = 'wait: loop {
+        if let Some(status) = child.try_wait().expect("poll coldstart child") {
+            break 'wait Some(status);
+        }
+        if Instant::now() >= deadline {
+            if let Some(status) = child.try_wait().expect("recheck coldstart child") {
+                break 'wait Some(status);
+            }
+            #[cfg(windows)]
+            {
+                let termination = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &child.id().to_string()])
+                    .output()
+                    .expect("taskkill timed-out coldstart tree");
+                assert!(
+                    termination.status.success(),
+                    "taskkill coldstart failed: {}",
+                    String::from_utf8_lossy(&termination.stderr)
+                );
+            }
+            #[cfg(not(windows))]
+            child.kill().expect("kill timed-out coldstart child");
+            let _exit_status = child.wait().expect("reap timed-out coldstart child");
+            break 'wait None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let timed_out = status.is_none();
+    let stdout = std::fs::read(&stdout_path).expect("read coldstart stdout");
+    let stderr = std::fs::read(&stderr_path).expect("read coldstart stderr");
+    if let Some(status) = status {
+        assert!(
+            status.success(),
+            "coldstart-daemon.mjs failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+    let stderr = String::from_utf8(stderr).expect("coldstart stderr is UTF-8");
+    let records: Vec<Value> = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("malformed coldstart audit line {line:?}: {err}"))
+        })
+        .collect();
+    assert!(!records.is_empty(), "coldstart emitted no audit records");
+    if timed_out {
+        Err(records)
+    } else {
+        Ok(records)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_node_daemon(
     label: &'static str,
@@ -221,6 +364,8 @@ fn spawn_node_daemon(
     ws_dir: &Path,
 ) -> ChildGuard {
     let bin = env!("CARGO_BIN_EXE_peerpact-node");
+    let stderr = std::fs::File::create(ws_dir.join(format!("{label}.stderr.log")))
+        .expect("create node stderr log");
     let child = Command::new(bin)
         .arg("--data-dir")
         .arg(data_dir)
@@ -237,7 +382,7 @@ fn spawn_node_daemon(
         .env("PEERPACT_MAINTENANCE_INTERVAL_S", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(stderr))
         .spawn()
         .expect("spawn peerpact-node serve");
     ChildGuard::new(label, child)
@@ -248,6 +393,7 @@ struct NodeSqlSnapshot {
     tasks: Vec<(String, String, String)>,
     messages_count: i64,
     kill_switch_db: Option<String>,
+    table_rows: Vec<(&'static str, Vec<Vec<String>>)>,
 }
 
 async fn snapshot_db_readonly(db_path: &Path) -> NodeSqlSnapshot {
@@ -272,10 +418,64 @@ async fn snapshot_db_readonly(db_path: &Path) -> NodeSqlSnapshot {
             .fetch_optional(&mut conn)
             .await
             .expect("query kill_switch");
+
+    const TABLES: [&str; 13] = [
+        "projects",
+        "peers",
+        "workspace_bindings",
+        "channels",
+        "messages",
+        "tasks",
+        "boost_sessions",
+        "file_leases",
+        "artifact_blobs",
+        "outbox",
+        "telemetry_events",
+        "audit_log",
+        "local_device",
+    ];
+    let mut table_rows = Vec::new();
+    for table in TABLES {
+        let rows = sqlx::query(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .fetch_all(&mut conn)
+            .await
+            .unwrap_or_else(|err| panic!("snapshot {table}: {err}"));
+        let mut encoded_rows = Vec::new();
+        for row in rows {
+            let mut encoded_row = Vec::new();
+            for index in 0..row.len() {
+                let raw = row.try_get_raw(index).expect("read SQLite column");
+                let encoded = if raw.is_null() {
+                    "null".to_owned()
+                } else {
+                    match raw.type_info().name() {
+                        "INTEGER" => row
+                            .try_get::<i64, _>(index)
+                            .expect("SQLite INTEGER")
+                            .to_string(),
+                        "REAL" => {
+                            format!("{:?}", row.try_get::<f64, _>(index).expect("SQLite REAL"))
+                        }
+                        "TEXT" => row.try_get::<String, _>(index).expect("SQLite TEXT"),
+                        "BLOB" => format!(
+                            "hex:{}",
+                            hex::encode(row.try_get::<Vec<u8>, _>(index).expect("SQLite BLOB"))
+                        ),
+                        other => panic!("unsupported SQLite column type {other} in {table}"),
+                    }
+                };
+                encoded_row.push(encoded);
+            }
+            encoded_rows.push(encoded_row);
+        }
+        table_rows.push((table, encoded_rows));
+    }
+    conn.close().await.expect("close readonly sqlite");
     NodeSqlSnapshot {
         tasks,
         messages_count,
         kill_switch_db,
+        table_rows,
     }
 }
 
@@ -288,6 +488,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
     let root = repo_root();
 
     // 1. Spawn real peerpact-relay with PEERPACT_RELAY_TOKEN and verify auth gates.
+    eprintln!("DOGFOOD stage 1: relay");
     let relay_port = pick_free_port();
     let relay_url = format!("http://127.0.0.1:{relay_port}");
     let relay_token = "dogfood-relay-secret-token";
@@ -299,7 +500,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
             .env("PEERPACT_RELAY_TOKEN", relay_token)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .expect("spawn peerpact-relay"),
     );
@@ -345,6 +546,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
     );
 
     // 2. Init & spawn two real peerpact-node daemons, run CLI pairing + pair_approve.
+    eprintln!("DOGFOOD stage 2: pairing");
     let ws_tmp = tempfile::tempdir().expect("ws tempdir");
     let dir_a = tempfile::tempdir().expect("dir_a tempdir");
     let dir_b = tempfile::tempdir().expect("dir_b tempdir");
@@ -460,7 +662,15 @@ async fn dogfood_two_node_real_binaries_e2e() {
     loop {
         if let Ok(frames) = b_to_a_tx.drain().await {
             if let Some(resp_frame) = frames.first() {
-                let _acked = b_to_a_tx.ack(resp_frame.delivery_seq).await;
+                let acked = b_to_a_tx
+                    .ack(resp_frame.delivery_seq)
+                    .await
+                    .expect("ack pairing response");
+                assert!(
+                    acked >= resp_frame.delivery_seq,
+                    "pairing ACK regressed: {acked} < {}",
+                    resp_frame.delivery_seq
+                );
                 let resp_str = String::from_utf8_lossy(&resp_frame.ciphertext).into_owned();
                 let r2_direct = run_node_cli(
                     dir_b.path(),
@@ -557,6 +767,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
 
     // 3. workflow_run: teamwork, swarm, boost across both real nodes.
     // 3a. Teamwork
+    eprintln!("DOGFOOD stage 3a: teamwork");
     let tw = post_tool(
         &client,
         a_mcp,
@@ -622,7 +833,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
         b_mcp,
         &tok_b,
         "peerpact_task_submit",
-        json!({"project_id": PROJECT_ID, "task_id": tw_task_id, "evidence": "teamwork-ok"}),
+        json!({"project_id": PROJECT_ID, "task_id": tw_task_id, "evidence": {"command": "cargo test --workspace", "output": "test result: ok. 1 passed; 0 failed"}}),
     )
     .await;
 
@@ -665,7 +876,8 @@ async fn dogfood_two_node_real_binaries_e2e() {
     assert_eq!(tw_status["data"]["subtasks"][0]["state"], "verified");
 
     // 3b. Swarm
-    post_tool(
+    eprintln!("DOGFOOD stage 3b: swarm");
+    let swarm = post_tool(
         &client,
         a_mcp,
         &tok_a,
@@ -678,6 +890,14 @@ async fn dogfood_two_node_real_binaries_e2e() {
             "owned_paths": ["beta.txt"],
             "channel": "general",
         }),
+    )
+    .await;
+    let swarm_board_a = post_tool(
+        &client,
+        a_mcp,
+        &tok_a,
+        "peerpact_board_read",
+        json!({"project_id": PROJECT_ID, "channel": "general"}),
     )
     .await;
     let swarm_deadline = Instant::now() + Duration::from_secs(15);
@@ -700,14 +920,28 @@ async fn dogfood_two_node_real_binaries_e2e() {
         }) {
             break;
         }
-        assert!(
-            Instant::now() < swarm_deadline,
-            "node_b never received swarm brief"
-        );
+        if Instant::now() >= swarm_deadline {
+            let relay_frames = b_to_a_tx
+                .drain()
+                .await
+                .expect("drain node_b relay mailbox after swarm timeout");
+            let relay_seqs: Vec<u64> = relay_frames
+                .iter()
+                .map(|frame| frame.delivery_seq)
+                .collect();
+            panic!(
+                "node_b never received swarm brief: swarm={swarm} board_a={swarm_board_a} board_b={board_b} relay_seqs={relay_seqs:?} node_a_stderr={} node_b_stderr={}",
+                std::fs::read_to_string(ws_tmp.path().join("node_a.stderr.log"))
+                    .unwrap_or_else(|err| format!("<read failed: {err}>")),
+                std::fs::read_to_string(ws_tmp.path().join("node_b.stderr.log"))
+                    .unwrap_or_else(|err| format!("<read failed: {err}>"))
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     // 3c. Boost
+    eprintln!("DOGFOOD stage 3c: boost");
     let boost = post_tool(
         &client,
         a_mcp,
@@ -763,6 +997,15 @@ async fn dogfood_two_node_real_binaries_e2e() {
     )
     .await;
     let boost_a_deadline = Instant::now() + Duration::from_secs(15);
+    let expected_round_msg_id = format!("boost-{boost_id}-r1-{fp_b}");
+    let expected_round_body = json!({
+        "type": "boost.round",
+        "boost_id": boost_id,
+        "round_index": 1,
+        "text": "BOOST_ROUND_FROM_B",
+        "state": "active",
+        "conclusion": null,
+    });
     loop {
         let st = post_tool(
             &client,
@@ -772,12 +1015,34 @@ async fn dogfood_two_node_real_binaries_e2e() {
             json!({"project_id": PROJECT_ID, "workflow_id": boost_wf_id}),
         )
         .await;
-        if st["data"]["boost"]["rounds_used"].as_i64().unwrap_or(0) >= 1 {
+        let boost_board_a = post_tool(
+            &client,
+            a_mcp,
+            &tok_a,
+            "peerpact_board_read",
+            json!({"project_id": PROJECT_ID, "channel": "boost", "limit": 500}),
+        )
+        .await;
+        let exact_round_arrived = boost_board_a["data"]["messages"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|m| {
+                    m["msg_id"].as_str() == Some(expected_round_msg_id.as_str())
+                        && m["author_fp"] == fp_b
+                        && m["kind"] == "boost.round"
+                        && m["body"]
+                            .as_str()
+                            .and_then(|body| serde_json::from_str::<Value>(body).ok())
+                            .as_ref()
+                            == Some(&expected_round_body)
+                })
+            });
+        if st["data"]["boost"]["rounds_used"].as_i64().unwrap_or(0) == 1 && exact_round_arrived {
             break;
         }
         assert!(
             Instant::now() < boost_a_deadline,
-            "node_a never received boost round"
+            "node_a never received exact BOOST_ROUND_FROM_B transcript from {fp_b}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -816,6 +1081,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
     }
 
     // 4. Real `node plugin/scripts/wait-event.mjs --drain` against node_b.
+    eprintln!("DOGFOOD stage 4: wait-event");
     post_tool(
         &client,
         a_mcp,
@@ -884,6 +1150,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
     assert_eq!(drain_json2, json!({}));
 
     // 5. Real `node plugin/scripts/coldstart-daemon.mjs --once` against node_b.
+    eprintln!("DOGFOOD stage 5: coldstart success");
     let pending_before = get_authed_json(
         &client,
         &format!("http://127.0.0.1:{b_mcp}/v1/events/pending?since=0"),
@@ -903,7 +1170,7 @@ async fn dogfood_two_node_real_binaries_e2e() {
         let mock_codex = mock_bin_dir.path().join("codex");
         std::fs::write(
             &mock_codex,
-            "#!/usr/bin/env sh\nprintf '%s\\n' \"$@\" >> \"$PEERPACT_MOCK_CODEX_LOG\"\n",
+            "#!/usr/bin/env sh\nprintf '%s\\n' \"$@\" >> \"$PEERPACT_MOCK_CODEX_LOG\"\nif [ \"${PEERPACT_MOCK_CODEX_MODE:-}\" = \"nonzero\" ]; then printf 'MOCK_CODEX_NONZERO\\n' >&2; exit 23; fi\n",
         )
         .expect("write mock codex");
         std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755))
@@ -915,6 +1182,10 @@ async fn dogfood_two_node_real_binaries_e2e() {
             mock_bin_dir.path().join("codex.mjs"),
             r#"import { appendFileSync } from 'node:fs';
 appendFileSync(process.env.PEERPACT_MOCK_CODEX_LOG, `${process.argv.slice(2).join('\n')}\n`);
+if (process.env.PEERPACT_MOCK_CODEX_MODE === 'nonzero') {
+  console.error('MOCK_CODEX_NONZERO');
+  process.exit(23);
+}
 "#,
         )
         .expect("write mock codex Node entry point");
@@ -961,34 +1232,136 @@ appendFileSync(process.env.PEERPACT_MOCK_CODEX_LOG, `${process.argv.slice(2).joi
         std::iter::once(mock_bin_dir.path().to_path_buf()).chain(std::env::split_paths(&orig_path)),
     )
     .expect("prepend mock bin directory to PATH");
-    let cs_out = Command::new("node")
-        .arg(&coldstart_script)
-        .arg("--once")
-        .arg("--port")
-        .arg(b_mcp.to_string())
-        .arg("--since")
-        .arg(since_seq.to_string())
-        .env("PATH", augmented_path)
-        .env("PEERPACT_MOCK_CODEX_LOG", &mock_log)
-        .env("PEERPACT_DATA_DIR", dir_b.path())
-        .env("PEERPACT_AGENT_ADAPTER", "codex")
-        .env("PEERPACT_COLDSTART_ACTIVE_CHECK", "off")
-        .output()
-        .expect("run coldstart-daemon.mjs --once");
-    assert!(
-        cs_out.status.success(),
-        "coldstart-daemon.mjs failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&cs_out.stdout),
-        String::from_utf8_lossy(&cs_out.stderr)
-    );
-    let cs_stderr = String::from_utf8_lossy(&cs_out.stderr);
-    assert!(cs_stderr.contains("\"result\":\"woken\""), "{cs_stderr}");
+    let node_bin = node_binary();
+    let cs_records = run_coldstart_once(
+        &node_bin,
+        &coldstart_script,
+        b_mcp,
+        since_seq,
+        dir_b.path(),
+        &augmented_path,
+        &mock_log,
+        "ok",
+    )
+    .expect("coldstart success process");
+    let cs_wake = cs_records
+        .iter()
+        .find(|record| record["action"] == "coldstart.wake")
+        .expect("coldstart wake audit record");
+    assert_eq!(cs_wake["result"], "woken");
+    assert_eq!(cs_wake["reason"], "created");
+    assert_eq!(cs_wake["target"], "task.propose");
+    assert_eq!(cs_wake["peer_fingerprint"], fp_a);
     let codex_log = std::fs::read_to_string(&mock_log).expect("read mock codex log");
     assert!(codex_log.contains("exec"), "{codex_log}");
     assert!(codex_log.contains("<peer-content"), "{codex_log}");
     assert!(codex_log.contains("COLDSTART_WAKE_TASK"), "{codex_log}");
 
+    // Spawn failure must be visible as a failed wake and must not invoke the mock.
+    eprintln!("DOGFOOD stage 5: coldstart spawn failure");
+    let missing_bin_dir = tempfile::tempdir().expect("missing bin tempdir");
+    let missing_path = std::env::join_paths(std::iter::once(missing_bin_dir.path()))
+        .expect("construct empty executable PATH");
+    let spawn_failure_log = mock_bin_dir.path().join("spawn-failure-codex.log");
+    let spawn_records = run_coldstart_once(
+        &node_bin,
+        &coldstart_script,
+        b_mcp,
+        since_seq,
+        dir_b.path(),
+        &missing_path,
+        &spawn_failure_log,
+        "ok",
+    )
+    .expect("coldstart spawn-failure process");
+    let spawn_wake = spawn_records
+        .iter()
+        .find(|record| record["action"] == "coldstart.wake")
+        .expect("spawn failure wake audit record");
+    assert_eq!(spawn_wake["result"], "failed");
+    assert_eq!(spawn_wake["reason"], "cli-failed");
+    assert!(
+        !spawn_failure_log.exists(),
+        "missing codex executable unexpectedly ran"
+    );
+
+    // A real nonzero adapter exit must not be misreported as a successful wake.
+    eprintln!("DOGFOOD stage 5: coldstart nonzero exit");
+    let nonzero_log = mock_bin_dir.path().join("nonzero-codex.log");
+    let nonzero_records = run_coldstart_once(
+        &node_bin,
+        &coldstart_script,
+        b_mcp,
+        since_seq,
+        dir_b.path(),
+        &augmented_path,
+        &nonzero_log,
+        "nonzero",
+    )
+    .expect("coldstart nonzero-exit process");
+    let nonzero_wake = nonzero_records
+        .iter()
+        .find(|record| record["action"] == "coldstart.wake")
+        .expect("nonzero exit wake audit record");
+    assert_eq!(nonzero_wake["result"], "failed");
+    assert_eq!(nonzero_wake["reason"], "cli-failed");
+    assert!(std::fs::read_to_string(&nonzero_log)
+        .expect("read nonzero codex log")
+        .contains("COLDSTART_WAKE_TASK"));
+
+    // Malformed node output must produce a parse-error audit, never a false wake.
+    eprintln!("DOGFOOD stage 5: coldstart malformed output");
+    use std::io::{Read as _, Write as _};
+    let malformed_listener = TcpListener::bind("127.0.0.1:0").expect("bind malformed server");
+    let malformed_port = malformed_listener
+        .local_addr()
+        .expect("malformed server address")
+        .port();
+    let malformed_server = std::thread::spawn(move || {
+        let (mut stream, _) = malformed_listener
+            .accept()
+            .expect("accept coldstart malformed-output request");
+        let request_bytes = stream
+            .read(&mut [0_u8; 4096])
+            .expect("read coldstart malformed-output request");
+        assert!(request_bytes > 0, "empty coldstart HTTP request");
+        let body = "{not-json";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write malformed coldstart response");
+    });
+    let malformed_log = mock_bin_dir.path().join("malformed-codex.log");
+    let malformed_records = run_coldstart_once(
+        &node_bin,
+        &coldstart_script,
+        malformed_port,
+        0,
+        dir_b.path(),
+        &missing_path,
+        &malformed_log,
+        "ok",
+    )
+    .expect_err("malformed node output must keep coldstart in bounded retry/failure");
+    malformed_server
+        .join()
+        .expect("join malformed-output server");
+    assert!(malformed_records.iter().any(|record| {
+        record["event"] == "coldstart.poll_error"
+            && record["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("JSON"))
+    }));
+    assert!(!malformed_records
+        .iter()
+        .any(|record| { record["action"] == "coldstart.wake" && record["result"] == "woken" }));
+    assert!(!malformed_log.exists());
+
     // 6. Live PeerUI against real node_a 8787: positive + negative auth & SQLite invariance.
+    eprintln!("DOGFOOD stage 6: PeerUI and DB invariance");
     let ui_task = post_tool(
         &client,
         a_mcp,
@@ -1025,7 +1398,7 @@ appendFileSync(process.env.PEERPACT_MOCK_CODEX_LOG, `${process.argv.slice(2).joi
     let db_a_path = dir_a.path().join("replica.db");
     let snap_before = snapshot_db_readonly(&db_a_path).await;
 
-    // Direct negative HTTP checks (missing auth -> 401, empty Bearer -> 401, wrong -> 403)
+    // Direct negative HTTP checks (missing, empty, and wrong Bearer credentials -> 401)
     for (method, path, body) in [
         (
             "GET",
@@ -1059,7 +1432,7 @@ appendFileSync(process.env.PEERPACT_MOCK_CODEX_LOG, `${process.argv.slice(2).joi
             (Some("Bearer "), reqwest::StatusCode::UNAUTHORIZED),
             (
                 Some("Bearer wrong-dogfood-token"),
-                reqwest::StatusCode::FORBIDDEN,
+                reqwest::StatusCode::UNAUTHORIZED,
             ),
         ] {
             let mut req = if method == "GET" {
@@ -1092,7 +1465,7 @@ import {{ pathToFileURL }} from 'node:url';
 const {{ createNodeClient }} = await import(pathToFileURL(process.env.PEERUI_CLIENT_PATH).href);
 const {{ createPeerUiHandler }} = await import(pathToFileURL(process.env.PEERUI_HANDLER_PATH).href);
 const baseUrl = 'http://127.0.0.1:{a_mcp}';
-for (const [token, expected] of [['', 401], ['wrong-peerui-token', 403]]) {{
+for (const [token, expected] of [['', 401], ['wrong-peerui-token', 401]]) {{
   const nc = createNodeClient({{ baseUrl, token, dataDir: process.env.PEERUI_DATA_DIR, env: {{}} }});
   const h = createPeerUiHandler({{ nodeClient: nc }});
   const rState = await h.dispatch({{ method: 'GET', url: '/api/state?project_id={PROJECT_ID}' }});
@@ -1127,7 +1500,7 @@ for (const [token, expected] of [['', 401], ['wrong-peerui-token', 403]]) {{
     let snap_after_neg = snapshot_db_readonly(&db_a_path).await;
     assert_eq!(
         snap_after_neg, snap_before,
-        "401/403 requests must cause ZERO SQLite state mutation on node_a"
+        "401 requests must cause ZERO SQLite state mutation on node_a"
     );
 
     // PeerUI positive driver (valid control.token loaded from dir_a)
@@ -1151,10 +1524,22 @@ assert.equal(bp.body.ok, true, JSON.stringify(bp.body));
 const wf = await h.dispatch({{ method: 'POST', url: '/api/actions/workflow-run', body: JSON.stringify({{ mode: 'teamwork', project_id: '{PROJECT_ID}', goal: 'PeerUI workflow', peers: ['{fp_b}'], owned_paths: ['gamma.txt'] }}) }});
 assert.equal(wf.status, 200);
 assert.equal(wf.body.ok, true, JSON.stringify(wf.body));
+const workflowId = wf.body.data.workflow_id;
+assert.equal(typeof workflowId, 'string');
+assert.notEqual(workflowId.length, 0);
+assert.equal(wf.body.data.mode, 'teamwork');
+assert.equal(wf.body.data.state, 'open');
+assert.equal(wf.body.data.subtasks.length, 1);
+assert.equal(typeof wf.body.data.subtasks[0].task_id, 'string');
+assert.notEqual(wf.body.data.subtasks[0].task_id.length, 0);
+assert.equal(wf.body.data.subtasks[0].assigned_to, '{fp_b}');
+assert.equal(wf.body.data.subtasks[0].state, 'proposed');
+assert.deepEqual(wf.body.data.subtasks[0].owned_paths, ['gamma.txt']);
 
 const pause = await h.dispatch({{ method: 'POST', url: '/api/actions/task-pause', body: JSON.stringify({{ project_id: '{PROJECT_ID}', task_id: '{ui_tid}' }}) }});
 assert.equal(pause.status, 200);
 assert.equal(pause.body.ok, true, JSON.stringify(pause.body));
+process.stdout.write(JSON.stringify({{ workflowId, taskId: wf.body.data.subtasks[0].task_id, boardMsgId: bp.body.data.msg_id }}));
 "#
     );
     let pos_js_path = mock_bin_dir.path().join("peerui-positive.mjs");
@@ -1171,6 +1556,70 @@ assert.equal(pause.body.ok, true, JSON.stringify(pause.body));
         "PeerUI positive check failed: {}",
         String::from_utf8_lossy(&pos_out.stderr)
     );
+    let pos_result: Value =
+        serde_json::from_slice(&pos_out.stdout).expect("parse PeerUI positive result");
+    let peerui_wf_id = pos_result["workflowId"]
+        .as_str()
+        .expect("PeerUI workflow ID");
+    let peerui_task_id = pos_result["taskId"].as_str().expect("PeerUI subtask ID");
+    let peerui_msg_id = pos_result["boardMsgId"]
+        .as_str()
+        .expect("PeerUI board msg ID");
+
+    let peerui_board = post_tool(
+        &client,
+        a_mcp,
+        &tok_a,
+        "peerpact_board_read",
+        json!({"project_id": PROJECT_ID, "channel": "general", "limit": 500}),
+    )
+    .await;
+    let expected_peerui_body = json!({
+        "type": "board",
+        "text": "PEERUI_BOARD_MSG",
+        "mentions": [],
+    });
+    let peerui_messages: Vec<&Value> = peerui_board["data"]["messages"]
+        .as_array()
+        .expect("PeerUI board messages")
+        .iter()
+        .filter(|message| message["msg_id"] == peerui_msg_id)
+        .collect();
+    assert_eq!(
+        peerui_messages.len(),
+        1,
+        "exact PeerUI board message missing"
+    );
+    assert_eq!(peerui_messages[0]["author_fp"], fp_a);
+    assert_eq!(peerui_messages[0]["kind"], "board");
+    let peerui_body: Value = serde_json::from_str(
+        peerui_messages[0]["body"]
+            .as_str()
+            .expect("PeerUI body string"),
+    )
+    .expect("parse PeerUI board body");
+    assert_eq!(peerui_body, expected_peerui_body);
+
+    let peerui_status = post_tool(
+        &client,
+        a_mcp,
+        &tok_a,
+        "peerpact_workflow_status",
+        json!({"project_id": PROJECT_ID, "workflow_id": peerui_wf_id}),
+    )
+    .await;
+    assert_eq!(peerui_status["data"]["workflow_id"], peerui_wf_id);
+    assert_eq!(peerui_status["data"]["mode"], "teamwork");
+    assert_eq!(peerui_status["data"]["state"], "open");
+    let peerui_subtasks = peerui_status["data"]["subtasks"]
+        .as_array()
+        .expect("PeerUI workflow subtasks");
+    assert_eq!(peerui_subtasks.len(), 1);
+    assert_eq!(peerui_subtasks[0]["task_id"], peerui_task_id);
+    assert_eq!(peerui_subtasks[0]["assigned_to"], fp_b);
+    assert_eq!(peerui_subtasks[0]["state"], "proposed");
+    assert_eq!(peerui_subtasks[0]["owned_paths"], json!(["gamma.txt"]));
+
     let snap_paused = snapshot_db_readonly(&db_a_path).await;
     assert!(snap_paused.messages_count > snap_before.messages_count);
     assert!(
@@ -1246,9 +1695,24 @@ assert.equal(ksOff.body.ok, true, JSON.stringify(ksOff.body));
         .expect("release kill switch via PeerUI");
     assert!(rel_out.status.success());
 
-    // 7. Disconnect node_b, send frame via relay, restart node_b -> arrives & watermark advances.
+    // 7. Disconnect node_b, prove relay queuing, then restart a distinct child.
+    eprintln!("DOGFOOD stage 7: offline recovery");
+    let old_b_pid = node_b.as_ref().expect("node_b running").id();
     node_b.take().expect("node_b running").stop();
+    let old_b_urls = vec![
+        format!("http://127.0.0.1:{b_metrics}/health"),
+        format!("http://127.0.0.1:{b_mcp}/v1/deck?project_id={PROJECT_ID}"),
+    ];
+    wait_urls_unreachable(&client, &old_b_urls, &tok_b).await;
 
+    let offline_baseline = b_to_a_tx
+        .drain()
+        .await
+        .expect("drain baseline node_b relay mailbox")
+        .iter()
+        .map(|frame| frame.delivery_seq)
+        .max()
+        .unwrap_or(0);
     post_tool(
         &client,
         a_mcp,
@@ -1257,7 +1721,36 @@ assert.equal(ksOff.body.ok, true, JSON.stringify(ksOff.body));
         json!({"project_id": PROJECT_ID, "channel": "general", "text": "OFFLINE_RECOVERY_MSG"}),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let queued_deadline = Instant::now() + Duration::from_secs(15);
+    let queued_delivery_seq = loop {
+        let queued = b_to_a_tx
+            .drain()
+            .await
+            .expect("observe queued offline frame");
+        if let Some(frame) = queued
+            .iter()
+            .find(|frame| frame.delivery_seq > offline_baseline)
+        {
+            let delivery_seq = frame.delivery_seq;
+            let still_queued = b_to_a_tx
+                .drain()
+                .await
+                .expect("confirm offline frame remains unacknowledged");
+            assert!(
+                still_queued
+                    .iter()
+                    .any(|frame| frame.delivery_seq == delivery_seq),
+                "offline frame was ACKed before node_b restarted"
+            );
+            break delivery_seq;
+        }
+        assert!(
+            Instant::now() < queued_deadline,
+            "relay never exposed an unacknowledged offline frame"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
 
     let _node_b_restarted = spawn_node_daemon(
         "node_b_restarted",
@@ -1268,6 +1761,11 @@ assert.equal(ksOff.body.ok, true, JSON.stringify(ksOff.body));
         &relay_url,
         relay_token,
         ws_tmp.path(),
+    );
+    assert_ne!(
+        _node_b_restarted.id(),
+        old_b_pid,
+        "recovery must use a new child process"
     );
     wait_http_200(
         &client,
@@ -1303,16 +1801,23 @@ assert.equal(ksOff.body.ok, true, JSON.stringify(ksOff.body));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // Check relay delivered_watermark advanced (subsequent drain is empty).
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let remaining = b_to_a_tx.drain().await.expect("drain node_b relay mailbox");
-    assert!(
-        remaining.is_empty(),
-        "expected empty relay mailbox after ack watermark advanced, got {} frames",
-        remaining.len()
-    );
+    // Check relay delivered_watermark advanced past the frame observed offline.
+    let relay_ack_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let remaining = b_to_a_tx.drain().await.expect("drain node_b relay mailbox");
+        if remaining.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < relay_ack_deadline,
+            "offline delivery {queued_delivery_seq} was not ACKed; {} frames remain",
+            remaining.len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // 8. quota_exhausted telemetry from node_b -> coordinator node_a reclaims once.
+    eprintln!("DOGFOOD stage 8: quota reclaim");
     let q_prop = post_tool(
         &client,
         a_mcp,

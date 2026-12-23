@@ -15,6 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Transitioned project licensing from MIT to **PolyForm Strict License 1.0.0** (`LicenseRef-PolyForm-Strict-1.0.0`) effective from this revision forward across the workspace (`Cargo.toml` and all 7 workspace crates using `license-file = "LICENSE"`), root `LICENSE`, `NOTICE`, and `CONTRIBUTING.md`, `README.md`, and packaged Antigravity plugin assets (`plugin/LICENSE`, `plugin/NOTICE`).
 
+### Fixed
+
+- **Lease-guard hooks and edit coverage** — expanded `PreToolUse` matching across native, legacy, and fast-apply edit tools; the guard now checks every target in multi-path and `apply_edits` calls, resolving nested edit paths against the supplied working directory while retaining legacy tool-call compatibility.
+- **Authenticated MCP stdio bridge** — forwards JSON-RPC notifications without IDs, accepts empty `200`/`202`/`204` responses, keeps transport diagnostics off stdout, and bootstraps a refused default loopback node with a bounded detached launch, readiness poll, and single retry. Custom endpoints remain fail-fast and never trigger an implicit node launch.
+- **PeerUI control deck** — rejects empty or non-JSON proxy successes, restores controls after failed actions, distinguishes available releases from actually staged daemon updates, uses real project-scoped session sync data, gates unsupported capabilities, scopes probe caches by project and peer, and always proxies permission decisions to the daemon.
+- **Peer-content framing** — preserves exactly one truncation marker when pre-clamping is hidden by control-character stripping, removes C0/C1 controls while retaining tab/newline, and bounds escaper input as well as rendered output.
+- **Adapter and lifecycle parity** — keeps the 51-tool schemas aligned across providers and enforces one framed peer prompt at both cold-start construction and agent-dispatch boundaries.
+
+### Security
+
+- **Plugin updater validation** — validates markerless existing installations as regular, unlinked PeerPact plugin directories before incremental and clean updates; reports successful HTTP responses with no eligible release instead of falling back to branch archives; and prunes only recognized PeerPact test files from legacy managed copies.
+- **Cold-start and dispatch framing** — rejects raw, duplicated, or additionally attributed peer-content frames before any request or agent spawn.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

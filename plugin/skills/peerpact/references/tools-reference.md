@@ -21,7 +21,7 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 
 | # | Tool Name | Required Args | Optional Args (Type & Default) | Kill-Switch | Key Return Fields (`data`) |
 |---:|---|---|---|---|---|
-| 1 | `peerpact_status` | — | `project_id?: string` *(defaults to `"default"` for `local_tags`)* | Allowed | `device_fp`, `project_id`, `local_tags`, `killed`, `transport`, `transport_state`, `peers_online`, `workspace_bound`, `listening`, `dropped_events`, `ports: { mcp, peer, metrics }`, `tools: 50`, `limits: { msg_per_min_per_peer: 30, msg_per_hour_per_project: 600 }` |
+| 1 | `peerpact_status` | — | `project_id?: string` *(defaults to `"default"` for `local_tags`)* | Allowed | `device_fp`, `project_id`, `local_tags`, `killed`, `transport`, `transport_state`, `peers_online`, `workspace_bound`, `listening`, `dropped_events`, `ports: { mcp, peer, metrics }`, `tools: 51`, `limits: { msg_per_min_per_peer: 30, msg_per_hour_per_project: 600 }` |
 | 2 | `peerpact_pair_create` | `project_id` *(strictly required at `Node::call`; `consent_required` if omitted)* | `role?: string` (`"owner"\|"collaborator"\|"observer"`, default `"observer"`) | Blocked | `code` (6 chars, TTL `600s`, max `5` attempts), `code_len`, `project_id`, `expires_at`, `ttl_s`, `max_attempts`, `attempts`, `spake2_share`, `role`, `identity`, `note` |
 | 3 | `peerpact_pair_join` | `code` | `project_id?: string` (`"default"`), `github_username?: string`, `repo?: string`, `response?: string` | Blocked | Round 1: `code`, `request`, `state: "awaiting_host_answer"`. Round 2: `fingerprint`, `role`, `trust_state: "pending"`, `proof`, `github` |
 | 4 | `peerpact_pair_approve` | `fingerprint`, `role` | `project_id?: string` (`"default"`) | Blocked | `fingerprint`, `role`, `approved: true`, `trusted_peers_file` (writes `.peerpact/trusted-peers.toml` if workspace bound) |
@@ -100,7 +100,6 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 | 37 | `peerpact_diagnostics` | — | — | Allowed | `health`, `killed`, `queue_depth`, `dropped_events`, `blobs`, `peers_online`, `transport`, `transport_state`, `transport_history`, `telemetry`, `telemetry_count`, `env_doctor`, `pending_plans`, `limits` |
 | 38 | `peerpact_audit_tail` | — | `limit?: integer` (`1..1000`, default `50`) | Allowed | `entries: [{ entry_id, actor, action, target, result, detail, created_at }]` |
 | 39 | `peerpact_kill_switch` | — | `engage?: boolean` (`true`) | Allowed | `killed: bool` |
-| 40 | `peerpact_probe` | — | `to?: string`, `project_id?: string`, `timeout_ms?: integer` (`5000`) | Allowed | `project_id`, `probes: [{ project_id, to, probe_id, status, detail, latency_ms }]` — HTTP-style `200` ok, `404` not paired/unknown peer, `408` timeout, `5xx` peer error; writes ops-log entries on both ends and never wakes an agent. |
 | 40 | `peerpact_probe` | — | `to?: string`, `project_id?: string`, `timeout_ms?: integer` (`5000`) | Allowed | `project_id`, `probes: [{ project_id, to, probe_id, status, detail, latency_ms }]` — status is HTTP-style: `200` ack ok, `404` not paired/unknown peer, `408` timeout, `403` revoked, `429` rate-limited, `409` hash mismatch, `503` killed. Writes one ops-log row per probe (`probe` subsystem) and never enqueues an Event, so no agent is woken. |
 
 ### Group 10 — Autonomous Goals & Workflows (4 tools)
@@ -116,7 +115,7 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 
 | # | Tool Name | Required Args | Optional Args (Type & Default) | Kill-Switch | Key Return Fields (`data`) |
 |---:|---|---|---|---|---|
-| 45 | `peerpact_git_status` | — | `project_id?: string` | Allowed | `is_repo`, `branch`, `head_oid`, `ahead`, `behind`, `staged`, `unstaged`, `untracked` |
+| 45 | `peerpact_git_status` | — | — | Allowed | `is_repo`, `branch`, `head_oid`, `ahead`, `behind`, `staged`, `unstaged`, `untracked` |
 | 46 | `peerpact_git_diff` | — | `staged?: boolean` (`false`), `base_ref?: string`, `head_ref?: string`, `paths?: string[]`, `max_bytes?: integer` (default `262_144`, max `1_048_576`) | Allowed | `diff`, `truncated`, `total_bytes` |
 | 47 | `peerpact_git_branch` | `action` (`"list"`\|`"create"`\|`"switch"`\|`"delete"`) | `name?: string`, `start_point?: string`, `force?: boolean` | Allowed | `action`, `current_branch`, `branches: [{ name, current, oid }]` |
 | 48 | `peerpact_git_commit` | `message` | `paths?: string[]` (defaults `-u`), `author_name?: string`, `author_email?: string`, `allow_secret_consent?: boolean` | Allowed | `commit_oid`, `branch`, `committed_paths` |
@@ -163,8 +162,8 @@ Middleware `guard_control_request` validates in order: `Host` loopback (`403 for
 | `GET /v1/probe/status` | `PeerUI` | Read persisted peer probe status and recent probe logs |
 | `POST /v1/probe` | `PeerUI` | Run `peerpact_probe`; statuses are `200` ok, `404` not paired/unknown, `408` timeout, `5xx` peer error; records ops logs without waking an agent |
 | `GET /v1/deck` | `PeerUI`, `PreToolUse --lease-guard`, SessionStart digest | Full control-deck snapshot (`project_id` query): `local_node`, `peers`, `channels`, `goals`, `workflows`, `tasks`, `leases`, `board_messages`, `boost_sessions`, `telemetry_events`, `graph`, `pending_events`, `dropped_events`, `audit_tail` |
-| `GET /v1/graph` | Operators / `PeerUI` `Graph` tab *(`[planned / M4]`)* | Live M1 `GraphSnapshot` (`?project_id=&window_ms=&limit=`): `nodes`, `groups` (`channels`, `tags`, `roles`, `goals`), `edges` (12 kinds), chronological `flows`, `stats` |
-| `POST /v1/members/tags` | Operators / `PeerUI` tag editor *(`[planned / M4]`)* | Live M1 self or local coordinator peer tag editor (`{ project_id?, fingerprint?, tags?, add?, remove?, sync? }`; pass `"sync": false` to edit self tags locally while killed) |
+| `GET /v1/graph` | Operators / live `PeerUI` `Graph` tab | Live M1 `GraphSnapshot` (`?project_id=&window_ms=&limit=`): `nodes`, `groups` (`channels`, `tags`, `roles`, `goals`), `edges` (12 kinds), chronological `flows`, `stats` |
+| `POST /v1/members/tags` | Operators / live `PeerUI` tag editor | Live M1 self or local coordinator peer tag editor (`{ project_id?, fingerprint?, tags?, add?, remove?, sync? }`; pass `"sync": false` to edit self tags locally while killed) |
 
 ### Metrics Surface (`127.0.0.1:8790`, unauthenticated loopback)
 

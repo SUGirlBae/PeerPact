@@ -21,6 +21,209 @@ use tokio::sync::Notify;
 /// How many undrained events the queue keeps.
 pub const EVENT_QUEUE_CAPACITY: usize = 512;
 
+/// Capacity of the bounded local UI invalidation ring.
+pub const UI_EVENT_QUEUE_CAPACITY: usize = 512;
+
+/// One UI-stream invalidation event.
+///
+/// Unlike [`Event`] (hook/peer queue), invalidation frames carry only routing
+/// metadata and never contain peer prose, secrets, or host credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiEvent {
+    /// Monotonic UI stream sequence number starting at 1.
+    pub ui_event_seq: i64,
+    /// Originating device fingerprint.
+    pub origin_device_fp: String,
+    /// Project identifier (empty when global).
+    pub project_id: String,
+    /// UI panel hint (e.g. `"tasks"`, `"board"`, `"peers"`, `"graph"`).
+    pub panel: String,
+    /// Event kind (e.g. `"board.posted"`, `"task.updated"`).
+    pub kind: String,
+    /// Optional target entity identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    /// Whether this invalidation corresponds to a committed durable event.
+    pub durable: bool,
+    /// Current projection epoch at publication time.
+    pub projection_epoch: u64,
+    /// Event timestamp in milliseconds since Unix epoch.
+    pub occurred_at: i64,
+    /// Committed durable event sequence when `durable` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_seq: Option<i64>,
+}
+
+/// Bounded UI-event ring separated from [`EventQueue`] so UI subscribers never
+/// alter hook/peer cursor semantics or block peer receive.
+#[derive(Debug, Clone)]
+pub struct UiEventStream {
+    inner: Arc<UiEventInner>,
+}
+
+#[derive(Debug)]
+struct UiEventInner {
+    events: std::sync::Mutex<VecDeque<UiEvent>>,
+    notify: Arc<Notify>,
+    seq: AtomicI64,
+    dropped_events: AtomicU64,
+    projection_epoch: AtomicU64,
+}
+
+impl Default for UiEventStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiEventStream {
+    /// Create an empty UI event stream.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(UiEventInner {
+                events: std::sync::Mutex::new(VecDeque::new()),
+                notify: Arc::new(Notify::new()),
+                seq: AtomicI64::new(0),
+                dropped_events: AtomicU64::new(0),
+                projection_epoch: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    /// Return the shared `Notify` for subscribe-before-high-water registration.
+    #[must_use]
+    pub fn subscribe_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.notify)
+    }
+
+    /// Highest published UI stream sequence number (`0` when empty).
+    #[must_use]
+    pub fn head_seq(&self) -> i64 {
+        self.inner.seq.load(Ordering::SeqCst)
+    }
+
+    /// Oldest sequence number currently retained in the ring (`head + 1` when empty).
+    #[must_use]
+    pub fn oldest_retained_seq(&self) -> i64 {
+        let Ok(queue) = self.inner.events.lock() else {
+            return self.head_seq().saturating_add(1);
+        };
+        if let Some(first) = queue.front() {
+            first.ui_event_seq
+        } else {
+            self.head_seq().saturating_add(1)
+        }
+    }
+
+    /// Current monotonic projection epoch.
+    #[must_use]
+    pub fn projection_epoch(&self) -> u64 {
+        self.inner.projection_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Advance projection epoch and return the new value.
+    pub fn bump_projection_epoch(&self) -> u64 {
+        self.inner.projection_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Total oldest evictions due to bounded capacity.
+    #[must_use]
+    pub fn dropped_events(&self) -> u64 {
+        self.inner.dropped_events.load(Ordering::Relaxed)
+    }
+
+    /// Number of events currently retained in the ring.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.events.lock().map_or(0, |q| q.len())
+    }
+
+    /// Whether the ring currently contains no events.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Publish a UI invalidation event and wake subscribers.
+    ///
+    /// Never blocks on network I/O, never holds the mutex across `.await`,
+    /// and assigns a monotonically increasing `ui_event_seq`.
+    pub fn push(&self, mut event: UiEvent) -> UiEvent {
+        let next_seq = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        event.ui_event_seq = next_seq;
+        event.projection_epoch = self.projection_epoch();
+        if let Ok(mut queue) = self.inner.events.lock() {
+            while queue.len() >= UI_EVENT_QUEUE_CAPACITY {
+                queue.pop_front();
+                self.inner.dropped_events.fetch_add(1, Ordering::Relaxed);
+            }
+            queue.push_back(event.clone());
+        }
+        self.inner.notify.notify_waiters();
+        event
+    }
+
+    /// All retained events strictly after `since_seq`, oldest first, bounded by `limit`.
+    #[must_use]
+    pub fn pending_after(&self, since_seq: i64, limit: usize) -> Vec<UiEvent> {
+        let cap = limit.max(1);
+        let Ok(queue) = self.inner.events.lock() else {
+            return Vec::new();
+        };
+        queue
+            .iter()
+            .filter(|ev| ev.ui_event_seq > since_seq)
+            .take(cap)
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a cursor needs a full snapshot resync instead of incremental replay.
+    #[must_use]
+    pub fn needs_resync(&self, since_seq: i64) -> bool {
+        if since_seq < 0 {
+            return true;
+        }
+        let Ok(queue) = self.inner.events.lock() else {
+            return true;
+        };
+        let head = self.inner.seq.load(Ordering::SeqCst);
+        let oldest = queue
+            .front()
+            .map_or_else(|| head.saturating_add(1), |event| event.ui_event_seq);
+        since_seq > head || (head > 0 && since_seq.saturating_add(1) < oldest)
+    }
+
+    /// Wait until an event after `since_seq` exists, or `timeout` elapses.
+    ///
+    /// Registers `notified()` before checking the ring so no wakeup is lost.
+    pub async fn wait_for(&self, since_seq: i64, timeout: std::time::Duration) -> Option<UiEvent> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(ev) = self
+                .inner
+                .events
+                .lock()
+                .ok()
+                .and_then(|q| q.iter().find(|e| e.ui_event_seq > since_seq).cloned())
+            {
+                return Some(ev);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return None;
+            }
+        }
+    }
+}
+
 /// One event waiting for the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
@@ -58,6 +261,29 @@ pub struct Event {
     pub channel_subscribed: Option<bool>,
 }
 
+fn mirrored_panel_name(kind: &str) -> &'static str {
+    if kind.starts_with("task.") {
+        "tasks"
+    } else if kind.starts_with("board.") || kind.starts_with("message.") {
+        "board"
+    } else if kind.starts_with("lease.")
+        || kind.starts_with("member.")
+        || kind.starts_with("profile.")
+        || kind.starts_with("telemetry.")
+    {
+        "peers"
+    } else if kind.starts_with("boost.")
+        || kind.starts_with("goal.")
+        || kind.starts_with("workflow.")
+        || kind.starts_with("git.")
+        || kind.starts_with("file.")
+    {
+        "workflow"
+    } else {
+        "tasks"
+    }
+}
+
 /// The queue plus its wakeup signal.
 #[derive(Debug, Clone)]
 pub struct EventQueue {
@@ -70,6 +296,7 @@ struct Inner {
     notify: Notify,
     seq: AtomicI64,
     dropped_events: AtomicU64,
+    ui_mirror: Option<(UiEventStream, String)>,
 }
 
 impl Default for EventQueue {
@@ -88,6 +315,25 @@ impl EventQueue {
                 notify: Notify::new(),
                 seq: AtomicI64::new(0),
                 dropped_events: AtomicU64::new(0),
+                ui_mirror: None,
+            }),
+        }
+    }
+
+    /// Create an empty hook/peer queue that mirrors metadata-only invalidation
+    /// notifications into a separate [`UiEventStream`].
+    ///
+    /// Mirroring carries zero peer prose or secrets and never mutates hook or
+    /// `peerpact_wait` cursor semantics.
+    #[must_use]
+    pub fn with_ui_mirror(ui_stream: UiEventStream, origin_device_fp: String) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                events: std::sync::Mutex::new(VecDeque::new()),
+                notify: Notify::new(),
+                seq: AtomicI64::new(0),
+                dropped_events: AtomicU64::new(0),
+                ui_mirror: Some((ui_stream, origin_device_fp)),
             }),
         }
     }
@@ -123,14 +369,43 @@ impl EventQueue {
 
     /// Push an event and wake every waiter.
     pub fn push(&self, event: Event) {
+        let mut mirrored: Option<(String, String, String, Option<String>, i64)> = None;
         if let Ok(mut queue) = self.inner.events.lock() {
             while queue.len() >= EVENT_QUEUE_CAPACITY {
                 queue.pop_front();
                 self.inner.dropped_events.fetch_add(1, Ordering::Relaxed);
             }
+            if self.inner.ui_mirror.is_some() {
+                let panel = mirrored_panel_name(&event.kind);
+                mirrored = Some((
+                    event.project_id.clone(),
+                    panel.to_owned(),
+                    format!("event.{panel}"),
+                    event.thread_id.clone(),
+                    event.received_at,
+                ));
+            }
             queue.push_back(event);
         }
         self.inner.notify.notify_waiters();
+        if let (
+            Some((ref ui_stream, ref origin_fp)),
+            Some((project_id, panel, kind, entity_id, occurred_at)),
+        ) = (&self.inner.ui_mirror, mirrored)
+        {
+            let _pushed = ui_stream.push(UiEvent {
+                ui_event_seq: 0,
+                origin_device_fp: origin_fp.clone(),
+                project_id,
+                panel,
+                kind,
+                entity_id,
+                durable: false,
+                projection_epoch: 0,
+                occurred_at,
+                durable_seq: None,
+            });
+        }
     }
 
     /// Total number of oldest events evicted because the queue reached

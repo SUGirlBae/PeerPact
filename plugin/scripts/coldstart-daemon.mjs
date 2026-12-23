@@ -49,9 +49,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainModule } from './lib/is-main.mjs';
 
-import { buildAgentCommand, dispatchAgent } from './agent-dispatch.mjs';
+import { buildAgentCommand, dispatchAgent, framedPromptOf, REGISTRY_PATH } from './agent-dispatch.mjs';
 import { controlAuthHeaders } from './lib/control-token.mjs';
 import { writeFileAtomic } from './lib/atomic-write.mjs';
+import { loadValidatedRegistry } from './lib/adapter-registry.mjs';
 import {
   extractMentionTokens,
   mentionTextOf,
@@ -115,16 +116,51 @@ function isActiveWorkflowKind(kind) {
   return ACTIVE_WORKFLOW_KINDS.has(kind) || kind.startsWith('goal.') || kind.startsWith('boost.');
 }
 
-/** Supported CLI/agent adapters for autonomous wakeup. */
-export const SUPPORTED_ADAPTERS = Object.freeze([
-  'agy',
-  'qodercli',
-  'codex',
-  'claude',
-  'qwen',
-  'deepseek',
-  'hermes',
-]);
+const REGISTRY_SNAPSHOT = loadValidatedRegistry(REGISTRY_PATH);
+
+/** Supported CLI/agent adapters for autonomous wakeup, derived from the registry. */
+export const SUPPORTED_ADAPTERS = Object.freeze([...REGISTRY_SNAPSHOT.supportedAdapterIds]);
+
+/** Durable delivery lease states. */
+export const DELIVERY_LEASE_STATES = Object.freeze(['pending', 'accepted', 'retry', 'dead_letter', 'no_replay_by_policy']);
+
+/** Read the delivery lease journal (array of lease records). Returns [] when absent or malformed. */
+export function readDeliveryJournal(journalPath) {
+  if (!journalPath || !existsSync(journalPath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(journalPath, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Atomically write the full delivery lease journal. */
+export function writeDeliveryJournal(journalPath, leases) {
+  if (!journalPath) return;
+  const dir = path.dirname(journalPath);
+  if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
+  writeFileAtomic(journalPath, `${JSON.stringify(leases, null, 2)}\n`, { encoding: 'utf8' });
+}
+
+/**
+ * Reconcile unresolved `pending` leases by calling `reconcileDelivery(lease)`
+ * for each. Returns the updated lease array.
+ */
+export function reconcilePendingDeliveries(journalPath, reconcileDelivery) {
+  const leases = readDeliveryJournal(journalPath);
+  let changed = false;
+  const next = leases.map((lease) => {
+    if (lease.status === 'pending') {
+      const verdict = typeof reconcileDelivery === 'function' ? reconcileDelivery(lease) : { status: 'no_replay_by_policy' };
+      changed = true;
+      return { ...lease, status: verdict.status || 'no_replay_by_policy', reason: verdict.reason, updated_at: Date.now() };
+    }
+    return lease;
+  });
+  if (changed && journalPath) writeDeliveryJournal(journalPath, next);
+  return next;
+}
 
 /** At most one wake per peer per window (I3, spec §3.1). */
 export const PER_PEER_WINDOW_MS = 10 * 60 * 1000;
@@ -1040,6 +1076,11 @@ export async function runOnce(options = {}) {
     return { status: 'noop', reason: 'no-credentials', missing: transport.missing, kind: decision.kind };
   }
 
+  // R7: quota exhaustion — block all further dispatch/retry/smaller-prompt loops
+  if (options.quotaExhausted || decision.kind === 'quota.exhausted') {
+    return { status: 'stopped', reason: 'quota_exhausted' };
+  }
+
   const mode = activeCheckMode(env);
   const isCliAdapter = SUPPORTED_ADAPTERS.includes(normalizeAdapterName(transport.kind));
   if ((transport.kind === 'conversation-service' || isCliAdapter) && mode !== 'off') {
@@ -1120,6 +1161,21 @@ export async function runOnce(options = {}) {
       };
     }
 
+    // Durable delivery lease: write `pending` BEFORE dispatch (never advance
+    // `since` / call ackNodeCursor before the outcome is durably recorded).
+    let lease = null;
+    if (options.deliveryJournalFile) {
+      lease = {
+        id: randomUUID(),
+        kind: decision.kind,
+        peer,
+        seq: sequenceOf(event),
+        status: 'pending',
+        created_at: Date.now(),
+      };
+      writeDeliveryJournal(options.deliveryJournalFile, [...readDeliveryJournal(options.deliveryJournalFile), lease]);
+    }
+
     let result;
     if (transport.kind === 'conversation-service') {
       const dispatch = typeof options.dispatch === 'function' ? options.dispatch : dispatchWake;
@@ -1134,8 +1190,27 @@ export async function runOnce(options = {}) {
       result = await dispatchAdapter(transport, request, options);
     }
 
+    const ambiguous = result &&
+      (result.reason === 'cli-timeout-lock-retained'
+        || result.reason === 'cli-termination-unconfirmed-lock-retained'
+        || result.reason === 'outcome_unknown'
+        || /transport/i.test(result.reason || ''));
     const base = { kind: decision.kind, peer, seq: sequenceOf(event) };
-    if (result && result.ok) return { status: 'woken', reason: result.reason, ...base, detail: undefined };
+
+    if (result && result.ok) {
+      if (lease) {
+        const leases = readDeliveryJournal(options.deliveryJournalFile);
+        writeDeliveryJournal(options.deliveryJournalFile, leases.map((l) => l.id === lease.id ? { ...l, status: 'accepted', updated_at: Date.now() } : l));
+      }
+      return { status: 'woken', reason: result.reason, ...base, detail: undefined };
+    }
+
+    if (lease && ambiguous) {
+      const leases = readDeliveryJournal(options.deliveryJournalFile);
+      writeDeliveryJournal(options.deliveryJournalFile, leases.map((l) => l.id === lease.id ? { ...l, status: 'no_replay_by_policy', reason: result.reason, updated_at: Date.now() } : l));
+      if (typeof options.reconcileDelivery === 'function') options.reconcileDelivery(lease);
+    }
+
     return {
       status: 'failed',
       reason: result ? result.reason : 'no-result',
@@ -1364,8 +1439,19 @@ export async function runLoop(options = {}) {
   let attempt = 0;
   let last = { status: 'noop', reason: 'no-event' };
   const tagCache = createLocalTagCache({ now: options.now, ttlMs: options.tagTtlMs, fetchTags: options.fetchTags });
+  let quotaExhausted = false;
+
+  // Recover unresolved pending leases before advancing the cursor (restart recovery).
+  if (options.deliveryJournalFile) {
+    reconcilePendingDeliveries(options.deliveryJournalFile, options.reconcileDelivery);
+  }
 
   for (let iteration = 0; iteration < maxIterations; iteration += 1) {
+    if (quotaExhausted) {
+      last = { status: 'stopped', reason: 'quota_exhausted' };
+      log(auditRecord(last, null));
+      return last;
+    }
     let event = null;
     try {
       const response = await httpRequest({
@@ -1402,6 +1488,14 @@ export async function runLoop(options = {}) {
     }
     last = await runOnce({ ...options, env, event, ...(tags !== undefined ? { tags } : {}) });
     log(auditRecord(last, event));
+
+    if (last.status === 'stopped' && last.reason === 'quota_exhausted') {
+      if (!quotaExhausted) {
+        quotaExhausted = true;
+        log({ event: 'coldstart.quota_exhausted', reason: 'quota_exhausted', ts: Date.now() });
+      }
+      return last;
+    }
 
     const holdForWorking = last.status === 'skipped' && last.reason === 'conversation-working';
     if (!holdForWorking && seq !== undefined && seq > since) {
@@ -1545,17 +1639,6 @@ function baseHeaders(token) {
   };
   if (token !== '') headers['x-antigravity-csrf-token'] = token;
   return headers;
-}
-
-function framedPromptOf(request) {
-  const prompt = request && request.body && Array.isArray(request.body.prompt)
-    ? request.body.prompt[0]
-    : null;
-  const text = prompt && typeof prompt.text === 'string' ? prompt.text : '';
-  if (text === '') return { ok: false, reason: 'empty-prompt' };
-  if (!text.includes('<peer-content ')) return { ok: false, reason: 'unwrapped-prompt' };
-  if (!text.trimEnd().endsWith('</peer-content>')) return { ok: false, reason: 'unwrapped-prompt' };
-  return { ok: true, reason: 'ok' };
 }
 
 function conversationsOf(payload) {

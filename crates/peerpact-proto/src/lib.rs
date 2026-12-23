@@ -6,6 +6,7 @@
 
 #![deny(missing_docs)]
 
+pub mod capsule;
 pub mod chunk;
 pub mod error;
 pub mod frame;
@@ -13,6 +14,11 @@ pub mod identity;
 pub mod lease;
 pub mod limits;
 
+pub use capsule::{
+    ContentAddressedDeltaRef, DestinationIntent, EvidenceRef, HandoffCapsuleV2, OmissionCategory,
+    OmissionEntry, OmissionReport, HANDOFF_CAPSULE_VERSION, MAX_CAPSULE_BYTES,
+    MAX_CAPSULE_SUMMARY_CHARS, MAX_CAPSULE_TTL_MS, MAX_EVIDENCE_REFS, MAX_OMISSION_ENTRIES,
+};
 pub use chunk::{chunk_hash, split_blob, ChunkHeader};
 pub use error::{ErrorCode, ProtoError, UnknownErrorCode};
 pub use frame::{

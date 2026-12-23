@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -17,6 +18,7 @@ jobs:
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -27,6 +29,7 @@ jobs:
   clippy:
     name: clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,6 +43,7 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -53,10 +57,13 @@ jobs:
         with:
           node-version: '22'
       - run: cargo test --workspace --all-features --locked
+      - name: M0 subprocess/cache and safety integration tests
+        run: cargo test -p peerpact-node --test win_subprocess_git_cache --test safety_rules_r1_r8 --locked
 
   e2e:
     name: e2e (two-node + hardening + dogfood)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -65,11 +72,13 @@ jobs:
         with:
           node-version: '22'
       - run: cargo build --workspace --bins --locked
+      - run: node tests_e2e/run_all.mjs --tier all
       - run: cargo test -p peerpact-node --test two_node_e2e --test p0_hardening --test p1_orchestration --test p1_5_hardening --test dogfood_two_node --locked
 
   tos-guard:
     name: tos-guard
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -79,6 +88,7 @@ jobs:
   mcp-contract:
     name: mcp-contract
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -88,6 +98,7 @@ jobs:
   rustdoc:
     name: rustdoc
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -100,18 +111,45 @@ jobs:
   # needs a checkout and a Node install and nothing else. It runs all plugin
   # test suites (adapter sync, hook scripts, PeerUI sidecar, and cold-start).
   plugin-node:
-    name: plugin (node)
-    runs-on: ubuntu-latest
+    name: plugin (node, ${{ matrix.os }})
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - run: node --test plugin/scripts/*.test.mjs
+      - name: M0 anti-green manifest gate tests
+        run: node --test tests_e2e/run_all.meta.test.mjs
+      - name: M0 release trust and transaction tests
+        run: node --test plugin/scripts/release-trust-and-transaction.test.mjs
+      - name: M0 public installer end-to-end tests
+        run: node --test plugin/scripts/public-installers-e2e.test.mjs
+
+  installer-syntax:
+    name: installer syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate PowerShell installer syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path get.ps1), [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+      - run: sh -n get.sh && bash -n get.sh && ! grep -q $'\r' get.sh
 
   diff-check:
     name: diff-check
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -129,6 +167,7 @@ jobs:
   container:
     name: container (compose)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Validate the single-node compose file
@@ -145,6 +184,7 @@ jobs:
   secret-scan:
     name: secret-scan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -191,8 +231,6 @@ jobs:
                   if res.returncode == 0 and res.stdout.strip():
                       for hit in res.stdout.strip().splitlines():
                           rel = hit.split(":", 1)[1] if ":" in hit else hit
-                          if is_tos_exempt(rel):
-                              continue
                           findings.append(f"history:{c[:8]}:{name}:{rel}")
 
           for name, pat in tos_refs:
@@ -214,7 +252,7 @@ jobs:
                       for idx, line in enumerate(fh, 1):
                           for name, rx, tos_only in compiled:
                               if rx.search(line):
-                                  if is_tos_exempt(rel):
+                                  if tos_only and is_tos_exempt(rel):
                                       continue
                                   findings.append(f"tree:{rel}:{idx}:{name}")
               except (UnicodeDecodeError, OSError):
@@ -231,6 +269,7 @@ jobs:
   audit:
     name: cargo-audit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/install-action@v2

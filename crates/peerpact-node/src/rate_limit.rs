@@ -93,6 +93,8 @@ pub struct RateLimiter {
 struct LimiterInner {
     per_peer: HashMap<String, Window>,
     per_project: HashMap<String, Window>,
+    #[cfg(test)]
+    force_limited: bool,
 }
 
 impl RateLimiter {
@@ -121,6 +123,15 @@ impl RateLimiter {
                 window_resets_at: now_ms.saturating_add(MINUTE_MS),
             });
         };
+
+        #[cfg(test)]
+        if inner.force_limited {
+            return Err(RateLimited {
+                kind: LimitKind::PerPeerMinute,
+                limit: MSG_PER_MIN_PER_PEER,
+                window_resets_at: now_ms.saturating_add(MINUTE_MS),
+            });
+        }
 
         if !inner.per_peer.contains_key(peer_fp) && inner.per_peer.len() >= MAX_TRACKED_BUCKETS {
             inner
@@ -164,6 +175,14 @@ impl RateLimiter {
         Ok(())
     }
 
+    /// Force rejection until [`Self::reset`], independent of the wall-clock window.
+    #[cfg(test)]
+    pub(crate) fn force_limited_for_test(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.force_limited = true;
+        }
+    }
+
     /// How many messages `peer_fp` has used in the current minute.
     #[must_use]
     pub fn peer_used(&self, peer_fp: &str, now_ms: i64) -> u32 {
@@ -197,6 +216,10 @@ impl RateLimiter {
         if let Ok(mut inner) = self.inner.lock() {
             inner.per_peer.clear();
             inner.per_project.clear();
+            #[cfg(test)]
+            {
+                inner.force_limited = false;
+            }
         }
     }
 }

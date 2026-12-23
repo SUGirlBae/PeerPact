@@ -102,14 +102,68 @@ test('wrap_marks_a_body_that_was_cut_before_escaping', () => {
 });
 
 test('wrap_bounds_escaping_work_on_a_huge_hostile_body', () => {
-  // 2 MB of `&` would become 10 MB if it were escaped before being clamped. The
-  // pre-clamp is what keeps the escaper's input at the budget.
+  // 2 MB of `&` would become 10 MB if it were escaped before being clamped.
+  // Instrument the actual replacement sink used by escapeText: checking only
+  // the rendered size cannot prove the escaper never saw the original body.
   const budget = 4096;
-  const block = wrapPeerContent({ text: '&'.repeat(2 * 1024 * 1024) }, { maxBytes: budget });
+  const originalReplaceAll = String.prototype.replaceAll;
+  let maxEscapeInputBytes = 0;
+  String.prototype.replaceAll = function instrumentEscapeSink(searchValue, replaceValue) {
+    if (searchValue === '&') {
+      maxEscapeInputBytes = Math.max(
+        maxEscapeInputBytes,
+        Buffer.byteLength(String(this), 'utf8'),
+      );
+    }
+    return originalReplaceAll.call(this, searchValue, replaceValue);
+  };
+
+  let block;
+  try {
+    block = wrapPeerContent({ text: '&'.repeat(2 * 1024 * 1024) }, { maxBytes: budget });
+  } finally {
+    String.prototype.replaceAll = originalReplaceAll;
+  }
   const body = bodyOf(block);
+
+  assert.ok(maxEscapeInputBytes > 0, 'the escape instrumentation must observe the body');
+  assert.ok(
+    maxEscapeInputBytes <= budget,
+    `escaper received ${maxEscapeInputBytes} bytes, budget ${budget}`,
+  );
+  assert.ok(Buffer.byteLength(body, 'utf8') <= budget);
+  assert.equal(count(body, TRUNCATION_MARKER), 1);
+});
+
+test('wrap_marks_a_nul_body_cut_before_control_stripping', () => {
+  // The raw pre-clamp cuts inside a NUL run. Stripping then shrinks the body so
+  // much that the escaped result would fit unless the upstream cut is forced.
+  const budget = 200;
+  const body = bodyOf(wrapPeerContent(
+    { text: '\u0000'.repeat(1000) },
+    { maxBytes: budget },
+  ));
 
   assert.ok(Buffer.byteLength(body, 'utf8') <= budget);
   assert.equal(count(body, TRUNCATION_MARKER), 1);
+  assert.ok(body.endsWith(TRUNCATION_MARKER));
+  assert.equal(body, `event\n${TRUNCATION_MARKER}`);
+});
+
+test('wrap_strips_the_entire_c1_control_range', () => {
+  const c1 = Array.from(
+    { length: 0x20 },
+    (_, index) => String.fromCharCode(0x80 + index),
+  ).join('');
+  const body = bodyOf(wrapPeerContent({ text: `left${c1}right` }));
+
+  assert.ok(body.includes('leftright'));
+  for (let code = 0x80; code <= 0x9f; code += 1) {
+    assert.ok(
+      !body.includes(String.fromCharCode(code)),
+      `C1 control U+${code.toString(16).toUpperCase().padStart(4, '0')} survived`,
+    );
+  }
 });
 
 test('wrap_drops_a_straddling_multibyte_char_whole', () => {

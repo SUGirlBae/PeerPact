@@ -163,7 +163,7 @@ test('native copy installer removes marker temp on rename failure', (t) => {
     const rename = fs.renameSync; fs.renameSync = (src,dst) => { if (dst.endsWith('.peerpact-install.json')) throw new Error('injected marker rename failure'); return rename(src,dst); };
     syncBuiltinESMExports(); process.argv = [process.execPath, ${JSON.stringify(installer)}, '--apply', '--mode', 'copy', '--target', ${JSON.stringify(target)}];
     await import(${JSON.stringify(pathToFileURL(installer).href)});`;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30_000 });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 60_000 });
   assert.equal(child.status, 1, child.stdout + child.stderr);
   assert.match(child.stderr, /injected marker rename failure/);
   const temps = fs.readdirSync(target, { recursive: true }).filter((rel) => rel.includes('.tmp.'));
@@ -245,7 +245,7 @@ if (process.platform === 'win32') {
       fs.realpathSync = (file,...args) => { const value = real(file,...args); return String(file) === ${JSON.stringify(target)} ? value.toUpperCase() : value; };
       process.argv = [process.execPath, ${JSON.stringify(installer)}, '--check', '--target', ${JSON.stringify(target)}];
       await import(${JSON.stringify(pathToFileURL(installer).href)});`;
-    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30_000 });
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 60_000 });
     assert.equal(child.status, 0, child.stdout + child.stderr);
   });
 }

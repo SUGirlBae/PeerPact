@@ -137,6 +137,24 @@
     return [...map.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   }
 
+  /** Structural routes and locally observed traffic are different evidence. */
+  function edgeEvidence(agg, selfId) {
+    if (agg.category === 'transport') {
+      const state = agg.state === 'online' ? 'online' : agg.state === 'offline' ? 'offline' : 'unknown';
+      const pending = Math.max(0, agg.count - 1);
+      return { kind: `link-${state}`, caption: `${state}${pending ? ` · queued ${pending}` : ''}`, directional: false };
+    }
+    if (agg.category !== 'comms') return { kind: 'activity', caption: '', directional: true };
+    if (agg.from === selfId) {
+      return { kind: 'outgoing', caption: 'outgoing · delivery unconfirmed', directional: true };
+    }
+    if (agg.to === selfId) {
+      const reply = agg.kinds.includes('reply');
+      return { kind: reply ? 'received-reply' : 'received', caption: reply ? 'received reply' : 'received', directional: true };
+    }
+    return { kind: 'replicated', caption: 'replicated activity', directional: true };
+  }
+
   /** Ellipse layout; the local node sits at the top, peers follow clockwise. */
   function computeLayout(nodes, selfId, width = VIEW_W, height = VIEW_H) {
     const pos = new Map();
@@ -780,6 +798,7 @@
     edgeCategory,
     filterEdges,
     aggregateEdges,
+    edgeEvidence,
     computeLayout,
     curvedGeometry,
     sortFlows,
@@ -964,25 +983,25 @@
         const geo = agg.from === agg.to
           ? selfLoopGeometry(p1, NODE_R)
           : curvedGeometry(p1, p2, NODE_R, agg.category === 'transport' ? 0.25 : 1 + (CATEGORY_LANE[agg.category] ?? 1) * 0.5);
-        const offline = agg.category === 'transport' && agg.state && agg.state !== 'online';
+        const evidence = edgeEvidence(agg, selfId);
+        const offline = evidence.kind === 'link-offline';
         const width = Math.min(6, 1.2 + Math.sqrt(agg.count) * 0.9);
         const path = svgEl('path', {
           d: geo.d,
-          class: `gedge edge-${agg.category}${offline ? ' offline' : ''}${agg.kinds.includes('broadcast') ? ' broadcast' : ''}`,
+          class: `gedge edge-${agg.category} evidence-${evidence.kind}${offline ? ' offline' : ''}${agg.kinds.includes('broadcast') ? ' broadcast' : ''}`,
           'stroke-width': width,
           fill: 'none',
-          'marker-end': `url(#arrow-${agg.category})`,
+          ...(evidence.directional ? { 'marker-end': `url(#arrow-${agg.category})` } : {}),
           'data-edge-kind': agg.kinds.join(','),
+          'data-edge-evidence': evidence.kind,
         });
         path.appendChild(svgEl(
           'title',
           null,
-          `${agg.kinds.join('/')}: ${nameOf(agg.from)} \u2192 ${nameOf(agg.to)} \u00d7${agg.count}${agg.transport_path ? ` (${agg.transport_path})` : ''}`,
+          `${agg.kinds.join('/')}: ${nameOf(agg.from)} ${evidence.directional ? '\u2192' : '\u2014'} ${nameOf(agg.to)} · ${evidence.caption || 'activity'}${agg.transport_path ? ` (${agg.transport_path})` : ''}`,
         ));
         edgeLayer.appendChild(path);
-        const caption = agg.category === 'transport'
-          ? (agg.count > 1 ? `queued ${agg.count - 1}` : '')
-          : (agg.count > 1 ? `\u00d7${agg.count}` : '');
+        const caption = evidence.caption || (agg.count > 1 ? `\u00d7${agg.count}` : '');
         if (caption) {
           labelLayer.appendChild(svgEl('text', {
             x: geo.mid.x,

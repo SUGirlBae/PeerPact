@@ -19,6 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainModule } from './lib/is-main.mjs';
 import { copyFileAtomic, writeFileAtomic } from './lib/atomic-write.mjs';
+import { loadValidatedRegistry } from './lib/adapter-registry.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -28,102 +29,18 @@ export const DEFAULT_QODER_MCP_CONFIG = path.join(PLUGIN_ROOT, 'adapters', 'qode
 export const DEFAULT_MCP_URL = 'http://127.0.0.1:8787/mcp';
 export const DEFAULT_DISPATCH_TIMEOUT_MS = 10 * 60 * 1000;
 
-export const ADAPTER_ORDER = Object.freeze([
-  'antigravity',
-  'qoder',
-  'claude-code',
-  'codex',
-  'qwen-code',
-  'hermes',
-  'deepseek',
-]);
+const REGISTRY_SNAPSHOT = loadValidatedRegistry(REGISTRY_PATH);
 
-const ADAPTER_META = Object.freeze({
-  agy: {
-    id: 'agy',
-    agentKey: 'antigravity',
-    displayName: 'Google Antigravity',
-    consumer: 'agy',
-    hookFormat: 'agy',
-    transport: 'stdio',
-    binary: 'agy',
-    hookEvents: ['SessionStart', 'PreInvocation', 'PreToolUse', 'Stop'],
-    supportsRoles: true,
-    supportsCheckpoints: true,
-  },
-  qodercli: {
-    id: 'qodercli',
-    agentKey: 'qoder',
-    displayName: 'Qoder CLI / IDE',
-    consumer: 'qoder',
-    hookFormat: 'qoder',
-    transport: 'stdio',
-    binary: 'qodercli',
-    hookEvents: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop'],
-    supportsRoles: true,
-    supportsCheckpoints: true,
-  },
-  claude: {
-    id: 'claude',
-    agentKey: 'claude-code',
-    displayName: 'Claude Code',
-    consumer: 'claude',
-    hookFormat: 'claude',
-    transport: 'http',
-    binary: 'claude',
-    hookEvents: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop'],
-    supportsRoles: true,
-    supportsCheckpoints: true,
-  },
-  codex: {
-    id: 'codex',
-    agentKey: 'codex',
-    displayName: 'OpenAI Codex CLI',
-    consumer: 'codex',
-    hookFormat: 'codex',
-    transport: 'stdio',
-    binary: 'codex',
-    hookEvents: ['SessionStart', 'UserPromptSubmit', 'Stop'],
-    supportsRoles: true,
-    supportsCheckpoints: true,
-  },
-  qwen: {
-    id: 'qwen',
-    agentKey: 'qwen-code',
-    displayName: 'Qwen Code',
-    consumer: 'qwen',
-    hookFormat: 'qwen',
-    transport: 'stdio',
-    binary: 'qwen',
-    hookEvents: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop'],
-    supportsRoles: true,
-    supportsCheckpoints: true,
-  },
-  hermes: {
-    id: 'hermes',
-    agentKey: 'hermes',
-    displayName: 'Hermes Agent',
-    consumer: 'hermes',
-    hookFormat: 'hermes',
-    transport: 'stdio',
-    binary: 'hermes',
-    hookEvents: ['pre_llm_call'],
-    supportsRoles: true,
-    supportsCheckpoints: true,
-  },
-  deepseek: {
-    id: 'deepseek',
-    agentKey: 'deepseek',
-    displayName: 'DeepSeek Tool Harness',
-    consumer: 'deepseek',
-    hookFormat: 'plain',
-    transport: 'rest',
-    binary: 'node',
-    hookEvents: ['pre_turn_drain', 'post_loop_handoff'],
-    supportsRoles: true,
-    supportsCheckpoints: true,
-  },
-});
+export const ADAPTER_ORDER = Object.freeze([...REGISTRY_SNAPSHOT.adapterOrder]);
+
+const ADAPTER_META_FROM_REGISTRY = REGISTRY_SNAPSHOT.adapterMetaById;
+
+export const ADAPTER_META = Object.freeze(
+  Object.fromEntries([...REGISTRY_SNAPSHOT.supportedAdapterIds].map((id) => {
+    const meta = ADAPTER_META_FROM_REGISTRY.get(id);
+    return [id, meta];
+  })),
+);
 
 /**
  * Resolve optional PeerPact role/group env hints (`PEERPACT_LOCAL_ROLE`,
@@ -150,42 +67,42 @@ export function resolveRoleGroupEnv(options = {}) {
  * @returns {Record<string, any>} Parsed registry.
  */
 export function loadRegistry(registryPath = REGISTRY_PATH) {
-  return JSON.parse(readFileSync(registryPath, 'utf8'));
+  return loadValidatedRegistry(registryPath).registry;
 }
 
 /**
- * Normalize host/agent aliases onto canonical adapter IDs.
+ * Normalize host/agent aliases onto canonical adapter IDs using the
+ * validated registry's alias map (fallback to the trimmed lowercased input).
  *
  * @param {unknown} raw Raw adapter name.
  * @returns {string} Canonical ID (`agy`, `qodercli`, `codex`, `claude`, `qwen`, `deepseek`, `hermes`).
  */
 export function normalizeAgentName(raw) {
   const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  switch (value) {
-    case 'antigravity':
-    case 'agy':
-      return 'agy';
-    case 'qoder':
-    case 'qodercli':
-      return 'qodercli';
-    case 'codex':
-    case 'openai-codex':
-      return 'codex';
-    case 'claude':
-    case 'claude-code':
-      return 'claude';
-    case 'qwen':
-    case 'qwen-code':
-      return 'qwen';
-    case 'deepseek':
-    case 'deepseek-harness':
-      return 'deepseek';
-    case 'hermes':
-    case 'hermes-agent':
-      return 'hermes';
-    default:
-      return value;
-  }
+  const resolved = REGISTRY_SNAPSHOT.aliasMap.get(value);
+  if (resolved) return resolved;
+  return value;
+}
+
+/**
+ * Return a frozen snapshot of the validated registry document.
+ */
+export function getValidatedRegistrySnapshot() {
+  return REGISTRY_SNAPSHOT;
+}
+
+/**
+ * Resolve a raw adapter name/alias to its validated registry entry, returning
+ * `{status:'unsupported'}` for unknown providers.
+ *
+ * @param {string} raw Adapter name or alias.
+ * @returns {{status:'supported', meta: object} | {status:'unsupported'}}
+ */
+export function resolveRegisteredAdapter(raw) {
+  const id = normalizeAgentName(raw);
+  const meta = REGISTRY_SNAPSHOT.adapterMetaById.get(id);
+  if (!meta) return { status: 'unsupported' };
+  return { status: 'supported', meta };
 }
 
 /**
@@ -257,8 +174,12 @@ export function framedPromptOf(request) {
     text = request;
   } else if (request && typeof request === 'object') {
     const req = /** @type {Record<string, any>} */ (request);
-    if (req.body && Array.isArray(req.body.prompt) && req.body.prompt[0] && typeof req.body.prompt[0].text === 'string') {
-      text = req.body.prompt[0].text;
+    if (req.body && req.body.prompt !== undefined) {
+      if (!Array.isArray(req.body.prompt)) return { ok: false, reason: 'unwrapped-prompt' };
+      if (req.body.prompt.length === 0) return { ok: false, reason: 'empty-prompt' };
+      if (req.body.prompt.length !== 1) return { ok: false, reason: 'unwrapped-prompt' };
+      const prompt = req.body.prompt[0];
+      if (prompt && typeof prompt.text === 'string') text = prompt.text;
     } else if (typeof req.prompt === 'string') {
       text = req.prompt;
     } else if (typeof req.text === 'string') {
@@ -266,8 +187,21 @@ export function framedPromptOf(request) {
     }
   }
   if (text === '') return { ok: false, reason: 'empty-prompt' };
-  if (!text.includes('<peer-content ')) return { ok: false, reason: 'unwrapped-prompt' };
-  if (!text.trimEnd().endsWith('</peer-content>')) return { ok: false, reason: 'unwrapped-prompt' };
+
+  const openings = text.match(/<peer-content(?=[\s>])/g) ?? [];
+  const closings = text.match(/<\/peer-content\s*>/g) ?? [];
+  const openIndex = text.search(/<peer-content(?=[\s>])/);
+  const openEnd = openIndex >= 0 ? text.indexOf('>', openIndex) : -1;
+  const closeIndex = text.search(/<\/peer-content\s*>/);
+  if (
+    openings.length !== 1
+    || closings.length !== 1
+    || openEnd < 0
+    || closeIndex < openEnd
+    || !text.trimEnd().endsWith('</peer-content>')
+  ) {
+    return { ok: false, reason: 'unwrapped-prompt' };
+  }
   return { ok: true, reason: 'ok', text };
 }
 
