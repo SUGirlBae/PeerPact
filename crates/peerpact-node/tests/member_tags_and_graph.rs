@@ -2443,12 +2443,26 @@ async fn outbox_fifo_previous_sessions_inbound_deadlock_and_graph_hygiene() {
         node_b2.device_fp.clone(),
     )));
 
-    // Late S0 frame opens cleanly on restarted node_b2, and replay fails with HashMismatch.
+    // Late S0 frame opens cleanly on restarted node_b2. Exact committed-frame
+    // retransmit returns an idempotent zero-write ACK; tampered replay fails with HashMismatch.
     let out_s0 = node_b2.handle_inbound_frame(&s0_inflight).await.unwrap();
     assert_eq!(out_s0.event.unwrap().body, "in-flight under s0");
+    let replay_s0 = node_b2.handle_inbound_frame(&s0_inflight).await.unwrap();
+    assert_eq!(replay_s0.written, 0);
+    assert!(replay_s0.event.is_none());
+    let s0_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE project_id = ? AND msg_id = 'm-inflight-s0'",
+    )
+    .bind(proj_prev)
+    .fetch_one(node_b2.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(s0_count, 1);
+    let mut tampered_s0 = s0_inflight.clone();
+    tampered_s0.ciphertext[0] ^= 0x01;
     assert_eq!(
         node_b2
-            .handle_inbound_frame(&s0_inflight)
+            .handle_inbound_frame(&tampered_s0)
             .await
             .unwrap_err(),
         ErrorCode::HashMismatch

@@ -230,7 +230,7 @@ fn powershell_command() -> io::Result<Command> {
     if !reject_reparse_point(&modules_dir)?.is_dir() {
         return Err(invalid("WindowsPowerShell Modules is not a real directory"));
     }
-    let mut cmd = Command::new(ps);
+    let mut cmd = crate::git_collab::no_window_command(ps);
     // Isolate Windows PowerShell 5.1 from inherited PowerShell 7 / user
     // PSModulePath entries (e.g. pwsh 7 modules break PS 5.1 Get-Acl autoload
     // and would widen module resolution beyond validated SystemRoot).
@@ -394,7 +394,7 @@ fn run_bounded_process(
 
 fn run_tool(name: &str, args: &[OsString]) -> io::Result<Vec<u8>> {
     let tool = system_tool(name)?;
-    let mut cmd = Command::new(tool);
+    let mut cmd = crate::git_collab::no_window_command(tool);
     cmd.args(args);
     run_bounded_process(cmd, None, ACL_TIMEOUT, MAX_OUTPUT, MAX_OUTPUT)
 }
