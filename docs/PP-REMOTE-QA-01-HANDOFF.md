@@ -11,7 +11,7 @@
 | Integration source (build input) | `experiment/rc-win04-integration-20261224` | `7bbe64df96850e4728c48aff3d2acc0e88d058b1` |
 | Exact source tree | `7bbe64df^{tree}` | `8b24fad9d71d55f146d0e34dc251883385fbd264` |
 | Main repo checkout (untouched) | `main` | `332ad2cd9a9272a5b939fc1a89ff8f185b82757d` |
-| QA branch | `test/remote-resilience-qa-01` | M4 pushed at `4d6638711b002a73ea7a697608e0c9dff1ca149b` |
+| QA branch | `test/remote-resilience-qa-01` | M4 `4d6638711b002a73ea7a697608e0c9dff1ca149b`, M1 `0fc59bfe2da8263311202c6972b73b1cba6d3624`, M2 `ca43ed944992526584840ed44356865a474ac531` |
 | Live handoff observed (at M1 start) | `docs/peerpact-live-progress-20261224` | `34dec8154c5b166dd2225472f9ff0c280524f29b` |
 | Master plan observed (at M1 start) | `docs/peerpact-team-rc-plan-20261224` | `c0a14069b5252058cb7afbcdf4d13bbc3e8a4dc7` |
 
@@ -21,11 +21,11 @@ Confirmed `docs/PEERPACT_LIVE_HANDOFF.md` on `34dec8154c5b166dd2225472f9ff0c2805
 
 | Milestone | Scope | Status | Evidence / Commit |
 |---|---|---|---|
-| **M1** | Locked release build (`peerpact-node`, `peerpact-relay`), binary manifest, static wake markers, baseline sanity tests | **PASS** (pending verifier audit & commit) | `tests_e2e/remote_resilience_qa_01/evidence/7bbe64df/m1/` |
-| **M2** | Direct artifact transfer resume/integrity & committed-frame receipt benchmarks (8 MiB, 64 MiB, conditional 2 GiB) | **NOT RUN** (harness ready; waiting for exclusive CPU/disk after M1 push) | `tests_e2e/remote_resilience_qa_01/artifact/` |
-| **M3** | Synthetic 50-node single-host loopback WSS resilience/scale lab (NOT 50 real machines, NOT WAN) | **NOT RUN** (harness ready; waiting for exclusive CPU/RAM after M2) | `tests_e2e/remote_resilience_qa_01/scale50/` |
-| **M4** | Two-machine independent acceptance kit (Windows client ↔ Linux durable relay) | **KIT PUSHED / LIVE NOT RUN** (16/16 offline unit tests + preflight-only PASS; live run blocked awaiting approved hosts & sign-off) | Commit `4d6638711b002a73ea7a697608e0c9dff1ca149b` |
-| **M5** | Final consolidated audit, routing of defects/follow-ups, and handoff closeout | **NOT RUN** | Pending M2 & M3 |
+| **M1** | Locked release build (`peerpact-node`, `peerpact-relay`), binary manifest, static wake markers, baseline sanity tests | **PASS** (verified & pushed) | Commit `0fc59bfe2da8263311202c6972b73b1cba6d3624`; `tests_e2e/remote_resilience_qa_01/evidence/7bbe64df/m1/` |
+| **M2** | Direct artifact transfer resume/integrity & committed-frame receipt benchmarks (`8 MiB` direct & relay-gap, `64 MiB` direct, bottleneck breakdown; `2 GiB` HELD) | **PASS (8/64 MiB) / 2 GiB NOT RUN (HELD)** (verified & pushed) | Commit `ca43ed944992526584840ed44356865a474ac531`; `tests_e2e/remote_resilience_qa_01/evidence/7bbe64df/artifact/` |
+| **M3** | Synthetic 50-node single-host loopback WSS resilience/scale lab (NOT 50 real machines, NOT WAN) | **IN PROGRESS** (`scale-qa` granted exclusive CPU/RAM after #21) | `tests_e2e/remote_resilience_qa_01/scale50/` |
+| **M4** | Two-machine independent acceptance kit (Windows client ↔ Linux durable relay) | **KIT PUSHED / LIVE NOT RUN** (16/16 offline unit tests + preflight-only PASS; live run blocked awaiting approved hosts & sign-off) | Commit `4d6638711b002a73ea7a697608e0c9dff1ca149b`; `tests_e2e/remote_resilience_qa_01/evidence/7bbe64df/two_machine/` |
+| **M5** | Final consolidated audit, routing of defects/follow-ups, and handoff closeout | **NOT RUN** | Pending M3 |
 
 ## Host Environment
 
@@ -82,16 +82,44 @@ Redacted logs saved in `tests_e2e/remote_resilience_qa_01/evidence/7bbe64df/m1/`
 - `two_node_e2e_artifact.log`
 - `peerpact_relay_all.log`
 
+## M2 Direct Artifact Transfer Resume & Bottleneck Summary (`ca43ed94`)
+
+**Scope:** `single_host_loopback_synthetic` (`release_approval: "BLOCKED"`). Exact M1 release binaries verified unchanged (`peerpact-node` `0ce37e9f...`, `peerpact-relay` `e7327172...`). Offline harness unit tests: **13/13 PASS** (`unittest.log`). Evidence: `tests_e2e/remote_resilience_qa_01/evidence/7bbe64df/artifact/`.
+
+| Run | Chunks / Kill | Status | Steady (ms/ch) | Steady (MiB/s) | Offer (s) | Materialize (s) | Integrity | Receipts A/B (max B) | Peak RSS HWM (MiB) |
+|---|---|---|---:|---:|---:|---:|---|---|---|
+| `8mib-direct` (`direct_tcp`) | 128 / kill@76 | **PASS** | 127.244 | 0.4912 | 0.9414 | 0.0731 | py-BLAKE3 + SHA-256 + node hash match | 129/129 (52,484) | A `33.88` / B `28.22` |
+| `8mib-relay-gap` (`relay_ws_http`, dropped `Data` wm=78, `526,313 B`) | 128 / kill@76 | **PASS** | 166.913 | 0.3744 | 0.9222 | 0.0717 | py-BLAKE3 + SHA-256 + node hash match | 130/129 (52,891) | A `42.68` / B `32.19` / relay `15.74` |
+| `64mib-direct` (`direct_tcp`) | 1,024 / kill@615 (target 614) | **PASS** | 131.217 | 0.4763 (`5.95%` of 8 MiB/s) | 7.4182 (`8.627` MiB/s) | 0.1379 (`464.104` MiB/s) | node BLAKE3 cross-check + independent SHA-256 match | 256/256 (104,474; FIFO cap holds) | A `42.52` / B `32.84` |
+| `2 GiB` (32,768 chunks) | — | **NOT RUN (HELD)** | — | — | — | — | Extrapolated `75.62 min` (`71.66` steady + `3.96` offer) > `25.0 min` cap (disk OK: `80.062 GiB` ≥ `10.0 GiB`) | — | — |
+
+- All 3 completed runs verified `duplicate_messages_a=0`, `duplicate_messages_b=0`, `outbox_pending_a=0`, `outbox_pending_b=0`, `artifact_blobs_complete_count_b=1`, and `.part` files cleaned up on both nodes.
+- `64mib-direct` total active rate: `133.079 ms/ch` (`0.4696 MiB/s`), max WAL `4,400,192 B`, `outbox_compacted_acked`: A=`1,024`, B=`0`.
+- **Bottleneck breakdown (`bottleneck-breakdown.json` — routed to Shiro):**
+  - `record_committed_receipt` (`inbound_commit.v1.<peer_fp>`, WAL + `synchronous=NORMAL`, capped at 256 entries / `~104.5 KiB` JSON) is **not** the primary bottleneck (`~7.11 ms/ch` total = `5.4%` of `131.2 ms`; 8→64 MiB delta `+3.97 ms/ch`).
+  - Residual stop-and-wait round-trip overhead: **`~79.049 ms/ch` (`60.2%`)** — single-chunk stop-and-wait across outbox SQLite insert/read/compact of ~262 KiB double-hex `Data` frames (`bytes_hex` + `hex_bytes`), `save_peer_session` writes, Ed25519 sign/verify + ChaCha20-Poly1305, `spawn_blocking` hops, and direct TCP framing (no `set_nodelay` found in node/transport).
+  - `4× sync_all()` per chunk round-trip (`artifact_transfer.rs` sender `save()` L948, receiver `.part` L1014, receiver `save()` L1020, redundant second receiver `save()` L1026): **`25.058 ms/ch` (`19.1%`)**.
+  - Hard-coded `tokio::time::sleep(20ms)` per `Packet::Pull` (`artifact_transfer.rs:1079`): **`20.0 ms/ch` (`15.2%`)** (caps theoretical stop-and-wait at `3.125 MiB/s` vs `8 MiB/s` `PEER_BYTES_PER_SECOND`).
+  - Durable relay overhead vs direct: **`+39.669 ms/ch`** (`crates/peerpact-transport/src/wire.rs:1019` hex-encodes `SealedFrame` JSON into a `526,313 B` POST body, **`8.03×`** raw 64 KiB chunk, plus durable `state.v1` commit).
+  - Secondary observation: `node_a` compacted `1024/1024` `Data` outbox rows, while `node_b` compacted `0/1025` small `Pull`/`Complete` outbox rows (DB grew to `1.35 MiB` for 64 MiB transfer).
+
+## M4 Two-Machine Acceptance Kit Summary (`4d663871`)
+
+- **Scope:** Operator-ready Windows Client ↔ Linux Durable Relay runbook and fail-closed verification kit (`tests_e2e/remote_resilience_qa_01/two_machine/{CHECKLIST.md,harness.py,test_two_machine_harness.py}`).
+- **Offline unit tests:** **16/16 PASS** (`evidence/7bbe64df/two_machine/unittest.log`); `--preflight-only` against synthetic dummy ELF fixture exit `0` (`preflight-summary.json`, `fixture_scope: "synthetic_dummy_preflight_fixture_not_real_rc_package"`).
+- **Guardrails verified:** dual approval gate (`--approved-endpoint` + `--operator-approval-ref`), non-loopback & production port (`8787..8790`) refusal, dirty state & historical trial-marker refusal (`2f72f9d1`/`WakeWait`/`WakeTrial`), manifest pre-parse SHA-256/OS/arch/wake-marker checks, forbidden adapter/`wake_wait`/model-call refusal, secret & operator-path redaction.
+- **Live two-machine run:** **`NOT RUN`** (`release_approval: "BLOCKED"`).
+
 ## Cleanup Proof & Hygiene
 
 - Product diff (`git diff 7bbe64df96850e4728c48aff3d2acc0e88d058b1 -- crates/ plugin/ Cargo.toml Cargo.lock`): **0 bytes**.
 - Main repo checkout status: `## main...origin/main` (clean, untouched at `332ad2cd9a9272a5b939fc1a89ff8f185b82757d`).
-- Lingering `peerpact-node` / `peerpact-relay` processes: **0**.
-- Scratch dir `<HOME>/pp-remote-qa-01-scratch` (mode `0700`): `m1/` cleaned (empty).
-- Secret scan on M1 evidence logs: **0 matches** (`BEGIN .*PRIVATE KEY`, `ghp_`, `github_pat_`, `GH_TOKEN=`, non-redacted `Authorization: Bearer`); home directory prefix replaced with `<HOME>`.
+- Lingering `peerpact-node` / `peerpact-relay` processes after M1, M2, and M4: **0** (M3 currently running live lab).
+- Scratch dirs under `<HOME>/pp-remote-qa-01-scratch` (mode `0700`): `m1/`, `artifact/`, and `two_machine/` cleaned (empty).
+- Secret scan on M1, M2, and M4 committed files: **0 leaks** (0 `/home/antigravity` leaks).
 
 ## Blockers & Next Steps
 
-- **No M1 blockers.** Release binaries are built and verified for M2 and M3.
+- **M2 conditional gate:** `2 GiB` artifact run remains **`NOT RUN (HELD)`** pending coordinator/Hùng decision (extrapolated `~75.62 min` vs `25.0 min` cap). Runtime throughput optimizations from `bottleneck-breakdown.json` are routed to **Shiro**.
 - **Open live blockers (M4):** Real Windows Client ↔ Linux Durable Relay run remains `NOT RUN` awaiting approved Windows client host, approved Linux durable relay endpoint (SSH forward or external TLS `wss://`), and explicit Hùng/Shiro sign-off.
-- **Next:** Verifier audits M1 -> Builder commits & pushes M1 (`docs/PP-REMOTE-QA-01-HANDOFF.md` + `evidence/7bbe64df/m1/`) -> Coordinator grants M2 (`artifact-qa`) exclusive CPU/disk to run live 8 MiB / 64 MiB / conditional 2 GiB artifact transfer benchmarks -> M3 (`scale-qa`) runs N=2, N=8, N=50 synthetic loopback WSS lab -> M5 final closeout.
+- **Next:** Verifier audits this handoff update -> Builder commits & pushes `docs/PP-REMOTE-QA-01-HANDOFF.md` -> M3 (`scale-qa`) finishes N=2, N=8, N=50 synthetic loopback WSS lab -> Verifier audits & Builder pushes M3 -> M5 final closeout.
