@@ -260,6 +260,7 @@
 
         <h2 class="section-title" data-vi="Các nút ngang hàng">Peers</h2>
         <p class="hint">Member tags: authoritative <span class="tag-pill kind-custom">self</span> tags come from the peer; <span class="tag-pill kind-custom local">local</span> tags are your own coordinator annotations. Allowed: a-z, 0-9, _ : - (max 16 tags, 32 chars each).</p>
+        <p class="hint" data-vi="Thu hồi cục bộ chỉ ngắt tin cậy trên nút này; việc loại khỏi dự án trên toàn mạng yêu cầu bản ghi thu hồi có chữ ký từ cơ quan thẩm quyền dự án.">Local revocation removes trust only on this node; authorized project-wide ejection requires a signed project-authority revocation record.</p>
 
         <div id="peers-list" class="stack"></div>
 
@@ -585,12 +586,13 @@
           <div id="bound-auth-controls" class="form-grid hidden">
             <div class="form-row">
               <label class="field"><span class="field-label" data-vi="Mã dự án (bắt buộc)">Project ID (required)</span><input id="bound-project" class="input" type="text" list="project-filter-options" placeholder="Exact shared project" autocomplete="off"></label>
-              <label class="field"><span class="field-label" data-vi="Thời hạn">Lifetime</span><select id="bound-ttl" class="input"><option value="300">5 minutes</option><option value="600" selected>10 minutes</option></select></label>
+              <label class="field"><span class="field-label" data-vi="Thời hạn lời mời">Invitation lifetime</span><select id="bound-ttl" class="input"><option value="300">5 minutes</option><option value="600" selected>10 minutes</option></select></label>
             </div>
             <div class="form-row">
               <label class="field"><span class="field-label" data-vi="Đường chuyển tiếp HTTPS (tùy chọn)">HTTPS relay (optional)</span><input id="bound-relay" class="input" type="url" placeholder="https://relay.example" autocomplete="off"></label>
               <label class="field"><span class="field-label" data-vi="Điểm cuối trực tiếp (tùy chọn)">Direct endpoint (optional)</span><input id="bound-endpoint" class="input" type="text" placeholder="host:8788" autocomplete="off"></label>
             </div>
+            <p class="hint" data-vi="Lời mời hết hạn sau 5 hoặc 10 phút, nhưng nút đã ghép đôi không tự mất quyền thành viên. Không cần tạo thẻ mới khi lời mời hết hạn. Quyền ghép đôi tồn tại cho đến khi bị thu hồi cục bộ hoặc bị loại khỏi dự án bởi cơ quan thẩm quyền hợp lệ.">Invitation expires after 5 or 10 minutes; established peer membership does not expire with it. Do not create a new card when the invitation expires. Local pairing remains until locally revoked or removed by an authorized project-wide ejection.</p>
             <p class="hint" data-vi="Cần URL relay hoặc điểm cuối trực tiếp có thể truy cập.">Provide a reachable relay URL or direct endpoint; public-link setup can fill the relay.</p>
             <form id="bound-open-form" class="form-grid">
               <h3 class="section-title" data-vi="1. Máy mời: tạo lời mời">1. Inviter: create signed invitation</h3>

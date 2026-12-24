@@ -2603,6 +2603,52 @@ pub async fn load_deck_and_graph(
         }
     }
 
+    let mut replied_msgs: HashSet<(String, String, i64)> = HashSet::new();
+    for m in &raw_messages {
+        if let Some(parent_seq) = m.ref_seq {
+            if let Some(parent_author) =
+                msg_author_by_seq.get(&(m.project_id.clone(), m.channel_id.clone(), parent_seq))
+            {
+                if !canon(&m.author_fp).eq_ignore_ascii_case(parent_author) {
+                    replied_msgs.insert((m.project_id.clone(), m.channel_id.clone(), parent_seq));
+                }
+            }
+        }
+    }
+    let evidence_rank = |ev: DeliveryEvidence| -> u8 {
+        match ev {
+            DeliveryEvidence::RecipientPersistedLocal => 6,
+            DeliveryEvidence::PeerAckUnverified => 5,
+            DeliveryEvidence::RelayAccepted => 4,
+            DeliveryEvidence::LocalQueued | DeliveryEvidence::DeferredLocal => 3,
+            DeliveryEvidence::RecipientRejectedLocal => 2,
+            DeliveryEvidence::LocalPersisted
+            | DeliveryEvidence::RecipientAppliedLocal
+            | DeliveryEvidence::RecipientAcceptedNoWrite
+            | DeliveryEvidence::RecipientResolutionUnknown => 1,
+        }
+    };
+    let mut best_evidence_by_msg_id: HashMap<String, DeliveryEvidence> = HashMap::new();
+    for f in &flows {
+        let Some(ref ref_id) = f.ref_id else {
+            continue;
+        };
+        let Some(ev) = f.delivery_evidence else {
+            continue;
+        };
+        if f.channel.as_deref() == Some("git") {
+            continue;
+        }
+        best_evidence_by_msg_id
+            .entry(ref_id.clone())
+            .and_modify(|cur| {
+                if evidence_rank(ev) > evidence_rank(*cur) {
+                    *cur = ev;
+                }
+            })
+            .or_insert(ev);
+    }
+
     flows.sort_by(|a, b| {
         a.ts_ms
             .cmp(&b.ts_ms)
@@ -2869,6 +2915,32 @@ pub async fn load_deck_and_graph(
     let board_messages: Vec<Value> = raw_messages[board_start..]
         .iter()
         .map(|msg| {
+            let is_replied = msg.seq.is_some_and(|s| {
+                replied_msgs.contains(&(msg.project_id.clone(), msg.channel_id.clone(), s))
+            });
+            let is_inbound = !msg.author_fp.eq_ignore_ascii_case(&node.device_fp);
+            let evidence = best_evidence_by_msg_id.get(&msg.msg_id).copied();
+            let delivery_state = if is_replied {
+                "replied"
+            } else if is_inbound {
+                "recipient_persisted"
+            } else {
+                match evidence {
+                    Some(DeliveryEvidence::RecipientPersistedLocal) => "recipient_persisted",
+                    Some(DeliveryEvidence::PeerAckUnverified) => "peer_acked",
+                    Some(DeliveryEvidence::RelayAccepted) => "relay_acked",
+                    Some(DeliveryEvidence::LocalQueued | DeliveryEvidence::DeferredLocal) => {
+                        "queued"
+                    }
+                    Some(DeliveryEvidence::RecipientRejectedLocal) => "rejected",
+                    _ => "local_persisted",
+                }
+            };
+            let resolved_evidence = if is_inbound {
+                Some(DeliveryEvidence::RecipientPersistedLocal)
+            } else {
+                evidence.or(Some(DeliveryEvidence::LocalPersisted))
+            };
             json!({
                 "msg_id": msg.msg_id,
                 "project_id": msg.project_id,
@@ -2887,6 +2959,9 @@ pub async fn load_deck_and_graph(
                 "ref_seq": msg.ref_seq,
                 "created_at": msg.created_at,
                 "received_at": msg.received_at,
+                "delivery_state": delivery_state,
+                "delivery_evidence": resolved_evidence,
+                "delivery_evidence_label": resolved_evidence.map(DeliveryEvidence::label),
             })
         })
         .collect();
@@ -3374,5 +3449,133 @@ mod tests {
         assert_eq!(parse_channel_sub_v2_key("channel_sub_v2.+4.acme.ops"), None);
         assert_eq!(parse_channel_sub_v2_key("channel_sub_v2.3.   .ops"), None);
         assert_eq!(parse_channel_sub_v2_key("channel_sub_v2.4.acme.   "), None);
+    }
+
+    #[tokio::test]
+    async fn board_messages_report_distinct_delivery_states() {
+        use crate::bound_auth::{
+            import_bound_reply, open_bound_auth, reply_bound_auth, BoundAuthOptions,
+        };
+        use crate::{InProcessRelaySink, SealedFrame};
+        use peerpact_crypto::Identity;
+        use peerpact_relay::Relay;
+        use std::sync::Arc;
+
+        let relay = Relay::new();
+        let ad = tempfile::tempdir().unwrap();
+        let bd = tempfile::tempdir().unwrap();
+        let a = Node::with_identity(
+            Store::open_with_additive_migrations(&ad.path().join("replica.db"))
+                .await
+                .unwrap(),
+            Ports::default(),
+            Identity::generate(),
+            None,
+            ad.path().join("blobs"),
+        )
+        .unwrap();
+        let b = Node::with_identity(
+            Store::open_with_additive_migrations(&bd.path().join("replica.db"))
+                .await
+                .unwrap(),
+            Ports::default(),
+            Identity::generate(),
+            None,
+            bd.path().join("blobs"),
+        )
+        .unwrap();
+        let opts = BoundAuthOptions {
+            project_id: "proj-ds".into(),
+            display_name: "ds".into(),
+            peer_endpoint: None,
+            relay_url: None,
+            ttl_secs: 600,
+        };
+        let open = open_bound_auth(&a, opts.clone()).await.unwrap();
+        let reply = reply_bound_auth(&b, &open, opts, "collaborator")
+            .await
+            .unwrap();
+        import_bound_reply(&a, &reply, "proj-ds", "collaborator")
+            .await
+            .unwrap();
+
+        // 1. Offline post without sink -> queued
+        let res_q = a
+            .call(
+                "peerpact_board_post",
+                &json!({"project_id":"proj-ds","to":b.device_fp,"text":"queued msg"}),
+            )
+            .await;
+        let msg_q = res_q["data"]["msg_id"].as_str().unwrap().to_owned();
+        let deck_q = load_deck_and_graph(&a, Some("proj-ds"), None, 50).await;
+        let row_q = deck_q
+            .board_messages
+            .iter()
+            .find(|m| m["msg_id"] == msg_q)
+            .unwrap();
+        assert_eq!(row_q["delivery_state"], "queued");
+
+        // 2. Attach relay sink & post -> relay_acked (flush delivers queued + new)
+        relay.register_in("proj-ds", &a.device_fp).unwrap();
+        relay.register_in("proj-ds", &b.device_fp).unwrap();
+        a.set_sink(Arc::new(InProcessRelaySink::new(
+            relay.clone(),
+            a.device_fp.clone(),
+        )));
+        b.set_sink(Arc::new(InProcessRelaySink::new(
+            relay.clone(),
+            b.device_fp.clone(),
+        )));
+        let res_r = a
+            .call(
+                "peerpact_board_post",
+                &json!({"project_id":"proj-ds","to":b.device_fp,"text":"relay msg"}),
+            )
+            .await;
+        let msg_r = res_r["data"]["msg_id"].as_str().unwrap().to_owned();
+        let deck_r = load_deck_and_graph(&a, Some("proj-ds"), None, 50).await;
+        let row_r = deck_r
+            .board_messages
+            .iter()
+            .find(|m| m["msg_id"] == msg_r)
+            .unwrap();
+        assert_eq!(row_r["delivery_state"], "relay_acked");
+
+        // 3. Deliver to B -> recipient_persisted on B
+        let frames = relay.drain_in("proj-ds", &b.device_fp).unwrap();
+        for f in &frames {
+            let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
+            b.handle_inbound_frame(&sealed).await.unwrap();
+        }
+        if let Some(max_seq) = frames.iter().map(|f| f.delivery_seq).max() {
+            relay.ack_in("proj-ds", &b.device_fp, max_seq).unwrap();
+        }
+        let deck_b = load_deck_and_graph(&b, Some("proj-ds"), None, 50).await;
+        let row_b = deck_b
+            .board_messages
+            .iter()
+            .find(|m| m["msg_id"] == msg_r)
+            .unwrap();
+        assert_eq!(row_b["delivery_state"], "recipient_persisted");
+        let b_seq = row_b["seq"].as_i64().unwrap();
+
+        // 4. B replies to msg_r and A receives -> replied on A
+        b.call(
+            "peerpact_board_post",
+            &json!({"project_id":"proj-ds","to":a.device_fp,"ref_seq":b_seq,"text":"reply msg"}),
+        )
+        .await;
+        let a_frames = relay.drain_in("proj-ds", &a.device_fp).unwrap();
+        for f in &a_frames {
+            let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
+            a.handle_inbound_frame(&sealed).await.unwrap();
+        }
+        let deck_a = load_deck_and_graph(&a, Some("proj-ds"), None, 50).await;
+        let row_a = deck_a
+            .board_messages
+            .iter()
+            .find(|m| m["msg_id"] == msg_r)
+            .unwrap();
+        assert_eq!(row_a["delivery_state"], "replied");
     }
 }
