@@ -642,16 +642,9 @@ fn apply(path: &Path, is_dir: bool) -> io::Result<()> {
         verify_single_hardlink(path)?;
     }
     let (owner_sid, _dacl_sddl) = owner_and_dacl_sddl(path)?;
-    if owner_sid != sid {
-        let _output = run_tool(
-            "icacls.exe",
-            &[
-                path.as_os_str().to_owned(),
-                OsString::from("/setowner"),
-                OsString::from(format!("*{sid}")),
-            ],
-        )?;
-    }
+    // Strip inherited ACEs and grant owner-only full control BEFORE changing
+    // owner: Windows `icacls /setowner` converts inherited ACEs into explicit
+    // ACEs, which would otherwise survive a subsequent `/inheritance:r` call.
     let grant = if is_dir {
         format!("*{sid}:(OI)(CI)F")
     } else {
@@ -666,6 +659,16 @@ fn apply(path: &Path, is_dir: bool) -> io::Result<()> {
             OsString::from(grant),
         ],
     )?;
+    if owner_sid != sid {
+        let _output = run_tool(
+            "icacls.exe",
+            &[
+                path.as_os_str().to_owned(),
+                OsString::from("/setowner"),
+                OsString::from(format!("*{sid}")),
+            ],
+        )?;
+    }
     let (verified_owner, verified_dacl) = owner_and_dacl_sddl(path)?;
     if !verify_owner_and_sddl(&verified_owner, &verified_dacl, &sid, is_dir) {
         return Err(remediation_error(
@@ -1128,5 +1131,72 @@ mod tests {
         harden_private_file(&file).expect("apply restores exact owner");
         let (owner_repaired, dacl_repaired) = owner_and_dacl_sddl(&file).expect("re-read repaired");
         assert!(verify_owner_and_sddl(&owner_repaired, &dacl_repaired, sid, false));
+    }
+
+    #[test]
+    fn harden_strips_inherited_admin_system_aces_before_setowner_and_rejects_explicit_everyone() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let parent = temp.path().join("parent");
+        fs::create_dir(&parent).expect("create parent");
+        let sid = current_user_sid().expect("current user SID");
+        assert_ne!(sid, "S-1-5-32-544");
+
+        // Reproduce Python 3.13 `os.mkdir(..., 0o700)` under elevated Windows Admin:
+        // parent has explicit SYSTEM, Administrators, and OWNER RIGHTS (OI)(CI)F ACEs.
+        assert!(icacls_raw(&[
+            parent.as_os_str(),
+            std::ffi::OsStr::new("/inheritance:r"),
+            std::ffi::OsStr::new("/grant:r"),
+            std::ffi::OsStr::new("*S-1-5-18:(OI)(CI)F"),
+            std::ffi::OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
+            std::ffi::OsStr::new("*S-1-3-4:(OI)(CI)F"),
+        ])
+        .success());
+
+        // (a) Child owned by Administrators with strictly inherited SYSTEM/Admin/OWNER RIGHTS ACEs.
+        let child = parent.join("child");
+        fs::create_dir(&child).expect("create child");
+        assert!(icacls_raw(&[
+            child.as_os_str(),
+            std::ffi::OsStr::new("/setowner"),
+            std::ffi::OsStr::new("*S-1-5-32-544"),
+        ])
+        .success());
+        // `/reset` restores strictly inherited ACEs from `parent` without changing owner.
+        assert!(icacls_raw(&[child.as_os_str(), std::ffi::OsStr::new("/reset")]).success());
+        let (raw_owner, raw_sddl) = owner_and_dacl_sddl(&child).expect("read raw child ACL");
+        assert_eq!(raw_owner, "S-1-5-32-544", "expected Admin-owned child: {raw_owner}");
+        assert!(
+            raw_sddl.starts_with("D:AI("),
+            "expected inherited DACL before harden: {raw_sddl}"
+        );
+
+        harden_private_dir(&child).expect("harden inherited Admin-owned child");
+        verify_private_dir(&child).expect("verify hardened child");
+        let (owner_after, dacl_after) = owner_and_dacl_sddl(&child).expect("read hardened child ACL");
+        assert_eq!(owner_after, sid);
+        assert!(
+            dacl_after.starts_with("D:PAI("),
+            "expected protected DACL after harden: {dacl_after}"
+        );
+        assert!(verify_owner_and_sddl(&owner_after, &dacl_after, sid, true));
+
+        // (b) Explicit Everyone:(OI)(CI)RX ACE still fails closed on harden and verify.
+        let explicit_child = parent.join("explicit_child");
+        fs::create_dir(&explicit_child).expect("create explicit child");
+        assert!(icacls_raw(&[
+            explicit_child.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new("*S-1-1-0:(OI)(CI)RX"),
+        ])
+        .success());
+        assert!(
+            harden_private_dir(&explicit_child).is_err(),
+            "explicit Everyone ACE must fail closed on harden_private_dir"
+        );
+        assert!(
+            verify_private_dir(&explicit_child).is_err(),
+            "explicit Everyone ACE must fail closed on verify_private_dir"
+        );
     }
 }
