@@ -3200,6 +3200,31 @@ pub fn git_harness_list_worktrees(root: &Path) -> Result<Vec<GitHarnessWorktreeI
     Ok(worktrees)
 }
 
+/// Strip the Windows verbatim disk prefix (`\\?\C:\...` -> `C:\...`) when
+/// passing canonicalized paths to `git.exe`, which otherwise rewrites it to
+/// `//?/C:/...` and fails with `Invalid argument`.
+/// Non-disk verbatim paths (e.g. `\\?\UNC\...`) and non-Windows paths are kept
+/// unchanged; callers still perform containment checks on the canonical path.
+pub(crate) fn git_cli_path_str(path: &Path) -> Result<String, ProtoError> {
+    let raw = path.to_str().ok_or_else(|| {
+        ProtoError::new(ErrorCode::PathConflict, "worktree path is not valid UTF-8")
+    })?;
+    #[cfg(windows)]
+    {
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+            {
+                return Ok(rest.to_owned());
+            }
+        }
+    }
+    Ok(raw.to_owned())
+}
+
 /// Create an isolated Git worktree inside `root` (`shell = false`).
 ///
 /// # Errors
@@ -3245,22 +3270,23 @@ pub fn git_harness_create_worktree(
     let abs_str = abs_path.to_str().map(str::to_owned).ok_or_else(|| {
         ProtoError::new(ErrorCode::PathConflict, "worktree path is not valid UTF-8")
     })?;
+    let abs_git_str = git_cli_path_str(&abs_path)?;
 
     let out = if let Some(b) = clean_branch {
         let ref_name = format!("refs/heads/{b}");
         let exists = run_git(root, &["show-ref", "--verify", "--quiet", &ref_name])?.status_ok;
         if exists {
-            run_git(root, &["worktree", "add", "--", &abs_str, b])?
+            run_git(root, &["worktree", "add", "--", &abs_git_str, b])?
         } else {
             run_git(
                 root,
-                &["worktree", "add", "-b", b, "--", &abs_str, clean_base],
+                &["worktree", "add", "-b", b, "--", &abs_git_str, clean_base],
             )?
         }
     } else {
         run_git(
             root,
-            &["worktree", "add", "--detach", "--", &abs_str, clean_base],
+            &["worktree", "add", "--detach", "--", &abs_git_str, clean_base],
         )?
     };
 

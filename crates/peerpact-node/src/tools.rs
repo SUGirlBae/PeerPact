@@ -23286,6 +23286,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         }
     }
@@ -23469,6 +23470,11 @@ mod tests {
         );
 
         // Downgraded to observer -> ConsentRequired (never ACK Board/Task/Boost/Chunk/Telemetry).
+        sqlx::query("UPDATE peers SET role = 'observer' WHERE project_id = 'p' AND LOWER(fingerprint) = LOWER(?)")
+            .bind(&node_a.device_fp)
+            .execute(node_b.store.pool())
+            .await
+            .unwrap();
         {
             let mut st = node_b.peer.state.lock().unwrap();
             st.find_session_mut_untracked(&node_a.device_fp)
@@ -23479,6 +23485,11 @@ mod tests {
             node_b.handle_inbound_frame(&sealed).await.unwrap_err(),
             ErrorCode::ConsentRequired
         );
+        sqlx::query("UPDATE peers SET role = 'collaborator' WHERE project_id = 'p' AND LOWER(fingerprint) = LOWER(?)")
+            .bind(&node_a.device_fp)
+            .execute(node_b.store.pool())
+            .await
+            .unwrap();
         {
             let mut st = node_b.peer.state.lock().unwrap();
             st.find_session_mut_untracked(&node_a.device_fp)
@@ -23606,6 +23617,11 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        sqlx::query("UPDATE peers SET role = 'observer' WHERE project_id = 'p' AND LOWER(fingerprint) = LOWER(?)")
+            .bind(&node_a.device_fp)
+            .execute(node_b.store.pool())
+            .await
+            .unwrap();
         {
             let mut st = node_b.peer.state.lock().unwrap();
             st.find_session_mut_untracked(&node_a.device_fp)
@@ -23616,6 +23632,11 @@ mod tests {
             node_b.handle_inbound_frame(&denied_obs).await.unwrap_err(),
             ErrorCode::ConsentRequired
         );
+        sqlx::query("UPDATE peers SET role = 'collaborator' WHERE project_id = 'p' AND LOWER(fingerprint) = LOWER(?)")
+            .bind(&node_a.device_fp)
+            .execute(node_b.store.pool())
+            .await
+            .unwrap();
         {
             let mut st = node_b.peer.state.lock().unwrap();
             st.find_session_mut_untracked(&node_a.device_fp)

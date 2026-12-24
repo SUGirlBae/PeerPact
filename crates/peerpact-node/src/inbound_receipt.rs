@@ -370,6 +370,7 @@ mod tests {
             ref_seq: None,
             ref_msg_id: None,
             thread_id: None,
+            wake_target: None,
             attachments: Vec::new(),
         }
     }
