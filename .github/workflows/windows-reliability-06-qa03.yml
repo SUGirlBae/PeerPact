@@ -1,0 +1,261 @@
+name: Windows Reliability 06 QA03
+
+on:
+  push:
+    branches:
+      - experiment/windows-reliability-06-qa03
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  PEERPACT_UPDATE_OFFLINE: '1'
+  PEERPACT_COLDSTART: 'off'
+
+jobs:
+  qa03-msvc:
+    name: MSVC P0 tests + QA03 4-pair gate (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify exact source, diff, and MSVC host
+        run: |
+          set -euo pipefail
+          PARENT="$(git rev-parse HEAD^)"
+          PARENT_TREE="$(git rev-parse 'HEAD^1^{tree}')"
+          echo "head=$(git rev-parse HEAD)"
+          echo "parent=$PARENT"
+          echo "parent_tree=$PARENT_TREE"
+          test "$PARENT" = "2d620d40b474293ca70042841b92b1ea2662ccee"
+          test "$PARENT_TREE" = "5877ea849a03e751b716a933cb3df03c14fc9850"
+          DIFF="$(git diff --name-only HEAD^ HEAD)"
+          echo "diff=$DIFF"
+          test "$DIFF" = ".github/workflows/windows-reliability-06-qa03.yml"
+          rustc -vV
+          cargo --version
+          python --version
+          HOST="$(rustc -vV | awk '/^host: /{print $2}')"
+          test "$HOST" = "x86_64-pc-windows-msvc"
+          echo "image_os=${ImageOS:-unset} image_version=${ImageVersion:-unset}"
+
+      - name: Step A - P0 native tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -j 2 -p peerpact-node --lib win_acl:: -- --test-threads=1 --nocapture
+          cargo test --locked -j 2 -p peerpact-node --lib hosted_renewal:: -- --test-threads=1
+          cargo test --locked -j 2 -p peerpact-node --test win_subprocess_git_cache --test tos_guard
+
+      - name: Step B - Exact locked MSVC release build (lab test only)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -j 2 -p peerpact-node -p peerpact-relay --bins
+
+      # Checkout donor QA03 AFTER Step A so tos_guard scans only the candidate tree.
+      - name: Checkout unmodified donor QA03 harness
+        uses: actions/checkout@v4
+        with:
+          repository: SUGirlBae/PeerPact
+          ref: 453504a3e0b4056d40af6fea61311a0a3353d714
+          fetch-depth: 1
+          persist-credentials: false
+          path: qa03-original
+
+      - name: Stage lab-test-only package and adapt QA03 BASE anchor
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          set -euo pipefail
+          DONOR="$(git -C qa03-original rev-parse HEAD)"
+          echo "donor=$DONOR"
+          test "$DONOR" = "453504a3e0b4056d40af6fea61311a0a3353d714"
+          rm -rf lab-test-only qa03-harness qa03-evidence
+          mkdir -p lab-test-only qa03-harness qa03-evidence
+          cp target/release/peerpact-node.exe lab-test-only/peerpact-node.exe
+          cp target/release/peerpact-relay.exe lab-test-only/peerpact-relay.exe
+          cp plugin/scripts/wake-wait-mcp.mjs lab-test-only/wake-wait-mcp.mjs
+          cp qa03-original/tests_e2e/live_acceptance_03/*.py qa03-harness/
+          python -B - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          COMMIT = "2d620d40b474293ca70042841b92b1ea2662ccee"
+          OLD_BASE = 'BASE = "fb8e8f4f32b71f421406d30cdbd41e1557c50383"'
+          NEW_BASE = f'BASE = "{COMMIT}"'
+
+          lab_py = Path("qa03-harness/lab.py")
+          text = lab_py.read_text(encoding="utf-8")
+          count = text.count(OLD_BASE)
+          assert count == 1, f"expected exact 1 BASE occurrence, got {count}"
+          lab_py.write_text(text.replace(OLD_BASE, NEW_BASE, 1), encoding="utf-8", newline="\n")
+
+          def info(name):
+              p = Path("lab-test-only") / name
+              data = p.read_bytes()
+              return {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+          node = info("peerpact-node.exe")
+          relay = info("peerpact-relay.exe")
+          wake = info("wake-wait-mcp.mjs")
+
+          manifest = {
+              "schema": 1,
+              "kind": "baseline",
+              "commit": COMMIT,
+              "os": "windows",
+              "arch": "x86_64",
+              "node": {"path": "peerpact-node.exe", "size": node["size"], "sha256": node["sha256"]},
+              "relay": {"path": "peerpact-relay.exe", "size": relay["size"], "sha256": relay["sha256"]},
+          }
+          mpath = Path("lab-test-only/LAB-TEST-CANDIDATE.json")
+          mbytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").encode("utf-8")
+          mpath.write_bytes(mbytes)
+          msha = hashlib.sha256(mbytes).hexdigest()
+
+          sums = [
+              f"{node['sha256']}  peerpact-node.exe",
+              f"{relay['sha256']}  peerpact-relay.exe",
+              f"{wake['sha256']}  wake-wait-mcp.mjs",
+              f"{msha}  LAB-TEST-CANDIDATE.json",
+          ]
+          Path("lab-test-only/SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8", newline="\n")
+          Path("qa03-evidence/manifest.sha256").write_text(msha + "\n", encoding="utf-8", newline="\n")
+          print(json.dumps({
+              "event": "staged_lab_package",
+              "commit": COMMIT,
+              "node": node,
+              "relay": relay,
+              "wake_wait": wake,
+              "manifest_sha256": msha,
+          }), flush=True)
+          PY
+
+      - name: Independent harness offline unit tests
+        run: |
+          set -euo pipefail
+          (cd qa03-harness && python -B -m unittest test_acceptance -v)
+
+      - name: Four fresh local QA03 pairs (--volatile-relay)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          set -euo pipefail
+          MSHA="$(tr -d '\r\n' < qa03-evidence/manifest.sha256)"
+          for CASE in lost-peer-ack-warm lost-peer-ack lost-server-ack matrix; do
+            echo "=== QA03 START $CASE $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+            set +e
+            python -B qa03-harness/run.py \
+              --baseline \
+              --manifest lab-test-only/LAB-TEST-CANDIDATE.json \
+              --manifest-sha256 "$MSHA" \
+              --volatile-relay \
+              --case "$CASE" > "qa03-evidence/${CASE}.json" 2> "qa03-evidence/${CASE}.stderr.txt"
+            RC=$?
+            set -e
+            echo "=== QA03 END $CASE rc=$RC $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+          done
+
+      - name: Confirm evidence, no production approval
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          cases = ("lost-peer-ack-warm", "lost-peer-ack", "lost-server-ack", "matrix")
+          total_checks = 0
+          pass_checks = 0
+          not_run_checks = 0
+          summary = {}
+          ok = True
+          for case in cases:
+              p = Path("qa03-evidence") / f"{case}.json"
+              if not p.exists():
+                  summary[case] = {"error": "missing_report"}
+                  ok = False
+                  continue
+              r = json.loads(p.read_text(encoding="utf-8"))
+              checks = r.get("checks", [])
+              c_pass = sum(1 for c in checks if c.get("status") == "PASS")
+              c_not_run = sum(1 for c in checks if c.get("status") == "NOT_RUN")
+              c_other = len(checks) - c_pass - c_not_run
+              total_checks += len(checks)
+              pass_checks += c_pass
+              not_run_checks += c_not_run
+              case_ok = (
+                  r.get("status") == "PASS"
+                  and r.get("cleanup") == "PASS"
+                  and r.get("children_stopped") is True
+                  and r.get("model_invoked") is False
+                  and r.get("release_approval") == "BLOCKED"
+                  and r.get("first_probe_reliability") == "PASS"
+                  and r.get("probe_anomalies") == []
+                  and c_other == 0
+              )
+              if not case_ok:
+                  ok = False
+              summary[case] = {
+                  "status": r.get("status"),
+                  "cleanup": r.get("cleanup"),
+                  "children_stopped": r.get("children_stopped"),
+                  "model_invoked": r.get("model_invoked"),
+                  "release_approval": r.get("release_approval"),
+                  "first_probe_reliability": r.get("first_probe_reliability"),
+                  "probe_anomalies": len(r.get("probe_anomalies", [])),
+                  "checks_total": len(checks),
+                  "checks_pass": c_pass,
+                  "checks_not_run": c_not_run,
+                  "checks_other": c_other,
+                  "failure": r.get("failure"),
+                  "started_utc": r.get("started_utc"),
+                  "finished_utc": r.get("finished_utc"),
+              }
+          result = {
+              "all_ok": ok,
+              "total_checks": total_checks,
+              "pass_checks": pass_checks,
+              "not_run_checks": not_run_checks,
+              "cases": summary,
+          }
+          Path("qa03-evidence/SUMMARY.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8", newline="\n")
+          print(json.dumps(result, indent=2), flush=True)
+          if not ok or total_checks != 52 or pass_checks != 51 or not_run_checks != 1:
+              sys.exit(1)
+          PY
+
+      - name: Upload TEST-ONLY-2d620d40-Windows-x64
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TEST-ONLY-2d620d40-Windows-x64
+          path: lab-test-only
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload QA03-EVIDENCE-2d620d40-Windows-x64
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: QA03-EVIDENCE-2d620d40-Windows-x64
+          path: qa03-evidence
+          retention-days: 7
+          if-no-files-found: warn
