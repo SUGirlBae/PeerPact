@@ -13390,20 +13390,31 @@ impl Node {
         // leaves the critical section — never the guard.
         let mut open_revision: Option<u64> = None;
         let mut opened_identity: Option<PublicIdentity> = None;
-        let (
-            opened,
-            opened_prev_hello_id,
-            ignore_prev_hello,
-            role_str,
-            session_project,
-            promoted_meta,
-            confirmed_meta,
-            new_epoch_opt,
-            stale_hello_msg_ids,
-            stale_hello_waiters,
-            update_hello_outbox_blobs,
-            cleared_candidates_on_primary,
-        ) = loop {
+        enum OpenLoopExit {
+            Opened {
+                opened: crate::peer::frame::OpenedFrame,
+                opened_prev_hello_id: Option<u64>,
+                ignore_prev_hello: bool,
+                role_str: String,
+                session_project: String,
+                promoted_meta: Option<PromotedCandidateMeta>,
+                confirmed_meta: Option<PromotedCandidateMeta>,
+                new_epoch_opt: Option<u64>,
+                stale_hello_msg_ids: Vec<String>,
+                stale_hello_waiters: Vec<u64>,
+                update_hello_outbox_blobs: Vec<(String, Vec<u8>)>,
+                cleared_candidates_on_primary: bool,
+                matched_session_key_digest: String,
+                matched_peer_signing_key: String,
+            },
+            Retransmit {
+                peer_identity: PublicIdentity,
+                role_str: String,
+                session_project: String,
+                candidate_key_digests: Vec<String>,
+            },
+        }
+        let open_exit = loop {
             let step = {
                 let Ok(mut state) = self.peer.state.lock() else {
                     return Err(ErrorCode::NotPaired);
@@ -13441,6 +13452,10 @@ impl Node {
                         frame,
                     ) {
                         Ok(opened) => {
+                            let matched_key_digest =
+                                crate::inbound_receipt::session_recv_key_commitment(cipher);
+                            let matched_signing_key =
+                                peer_identity.signing_key.trim().to_ascii_lowercase();
                             for prev in &mut session.previous_sessions {
                                 if prev.grace_until_ms.is_none() {
                                     prev.grace_until_ms =
@@ -13483,35 +13498,39 @@ impl Node {
                                 let new_epoch = primary_epochs.map(|(_, ne)| ne);
                                 // Pending Hello epochs advance only after a
                                 // non-transient apply outcome.
-                                (
+                                OpenLoopExit::Opened {
                                     opened,
-                                    None,
-                                    false,
+                                    opened_prev_hello_id: None,
+                                    ignore_prev_hello: false,
                                     role_str,
                                     session_project,
-                                    None,
+                                    promoted_meta: None,
                                     confirmed_meta,
-                                    new_epoch,
-                                    Vec::new(),
-                                    Vec::new(),
-                                    Vec::new(),
-                                    cleared_only,
-                                )
+                                    new_epoch_opt: new_epoch,
+                                    stale_hello_msg_ids: Vec::new(),
+                                    stale_hello_waiters: Vec::new(),
+                                    update_hello_outbox_blobs: Vec::new(),
+                                    cleared_candidates_on_primary: cleared_only,
+                                    matched_session_key_digest: matched_key_digest,
+                                    matched_peer_signing_key: matched_signing_key,
+                                }
                             } else {
-                                (
+                                OpenLoopExit::Opened {
                                     opened,
-                                    None,
-                                    false,
+                                    opened_prev_hello_id: None,
+                                    ignore_prev_hello: false,
                                     role_str,
                                     session_project,
-                                    None,
-                                    None,
-                                    None,
-                                    Vec::new(),
-                                    Vec::new(),
-                                    Vec::new(),
-                                    false,
-                                )
+                                    promoted_meta: None,
+                                    confirmed_meta: None,
+                                    new_epoch_opt: None,
+                                    stale_hello_msg_ids: Vec::new(),
+                                    stale_hello_waiters: Vec::new(),
+                                    update_hello_outbox_blobs: Vec::new(),
+                                    cleared_candidates_on_primary: false,
+                                    matched_session_key_digest: matched_key_digest,
+                                    matched_peer_signing_key: matched_signing_key,
+                                }
                             }
                         }
                         Err(ErrorCode::HashMismatch) => {
@@ -13527,14 +13546,23 @@ impl Node {
                                     frame,
                                 ) {
                                     Ok(opened) => {
-                                        fallback_opened = Some((opened, prev.prev_id, rev_idx));
+                                        let key_digest =
+                                            crate::inbound_receipt::session_recv_key_commitment(
+                                                &prev.session,
+                                            );
+                                        fallback_opened =
+                                            Some((opened, prev.prev_id, rev_idx, key_digest));
                                         break;
                                     }
                                     Err(ErrorCode::HashMismatch) => continue,
                                     Err(other) => return Err(other),
                                 }
                             }
-                            if let Some((opened, prev_id, rev_idx)) = fallback_opened {
+                            if let Some((opened, prev_id, rev_idx, matched_key_digest)) =
+                                fallback_opened
+                            {
+                                let matched_signing_key =
+                                    peer_identity.signing_key.trim().to_ascii_lowercase();
                                 let (prev_hello_id, ignore_hello) = match &opened.body {
                                     PeerFrame::Hello { signature, .. } => {
                                         if signature.starts_with("v2:init:") {
@@ -13586,20 +13614,22 @@ impl Node {
                                     }
                                     _ => (None, false),
                                 };
-                                (
+                                OpenLoopExit::Opened {
                                     opened,
-                                    prev_hello_id,
-                                    ignore_hello,
+                                    opened_prev_hello_id: prev_hello_id,
+                                    ignore_prev_hello: ignore_hello,
                                     role_str,
                                     session_project,
-                                    None,
-                                    None,
-                                    None,
-                                    Vec::new(),
-                                    Vec::new(),
-                                    Vec::new(),
-                                    false,
-                                )
+                                    promoted_meta: None,
+                                    confirmed_meta: None,
+                                    new_epoch_opt: None,
+                                    stale_hello_msg_ids: Vec::new(),
+                                    stale_hello_waiters: Vec::new(),
+                                    update_hello_outbox_blobs: Vec::new(),
+                                    cleared_candidates_on_primary: false,
+                                    matched_session_key_digest: matched_key_digest,
+                                    matched_peer_signing_key: matched_signing_key,
+                                }
                             } else {
                                 let mut cand_match = None;
                                 for (idx, cand) in session.candidate_sessions.iter_mut().enumerate()
@@ -13615,7 +13645,11 @@ impl Node {
                                     ) {
                                         Ok(opened) => {
                                             if opened.header.project_id == cand_project {
-                                                cand_match = Some((idx, opened));
+                                                let key_digest =
+                                                    crate::inbound_receipt::session_recv_key_commitment(
+                                                        &cand.session,
+                                                    );
+                                                cand_match = Some((idx, opened, key_digest));
                                                 break;
                                             }
                                             cand.session = Session::from_snapshot(&before_snap);
@@ -13627,9 +13661,48 @@ impl Node {
                                         }
                                     }
                                 }
-                                let Some((idx, opened)) = cand_match else {
-                                    return Err(ErrorCode::HashMismatch);
+                                let Some((idx, opened, matched_key_digest)) = cand_match else {
+                                    if frame.header.kind == peerpact_proto::FrameKind::Hello
+                                        || session_state != SessionState::Established
+                                    {
+                                        return Err(ErrorCode::HashMismatch);
+                                    }
+                                    let mut candidate_key_digests = Vec::new();
+                                    if let Some(ref primary_s) = session.session {
+                                        if frame.direction_tag == primary_s.recv_direction().tag()
+                                            && frame.counter < primary_s.received()
+                                        {
+                                            candidate_key_digests.push(
+                                                crate::inbound_receipt::session_recv_key_commitment(
+                                                    primary_s,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    for prev in &session.previous_sessions {
+                                        if frame.direction_tag
+                                            == prev.session.recv_direction().tag()
+                                            && frame.counter < prev.session.received()
+                                        {
+                                            candidate_key_digests.push(
+                                                crate::inbound_receipt::session_recv_key_commitment(
+                                                    &prev.session,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    if candidate_key_digests.is_empty() {
+                                        return Err(ErrorCode::HashMismatch);
+                                    }
+                                    break OpenLoopExit::Retransmit {
+                                        peer_identity,
+                                        role_str,
+                                        session_project,
+                                        candidate_key_digests,
+                                    };
                                 };
+                                let matched_signing_key =
+                                    peer_identity.signing_key.trim().to_ascii_lowercase();
                                 let cand = session.candidate_sessions.remove(idx);
                                 session.candidate_sessions.clear();
                                 let was_unconfirmed =
@@ -13718,20 +13791,22 @@ impl Node {
                                     }
                                 }
                                 let stale_waiters: Vec<u64> = stale_wids.into_iter().collect();
-                                (
+                                OpenLoopExit::Opened {
                                     opened,
-                                    None,
-                                    false,
-                                    promoted_role,
-                                    promoted_project,
-                                    Some(meta),
-                                    None,
-                                    Some(new_epoch),
-                                    stale_msg_ids,
-                                    stale_waiters,
-                                    update_blobs,
-                                    false,
-                                )
+                                    opened_prev_hello_id: None,
+                                    ignore_prev_hello: false,
+                                    role_str: promoted_role,
+                                    session_project: promoted_project,
+                                    promoted_meta: Some(meta),
+                                    confirmed_meta: None,
+                                    new_epoch_opt: Some(new_epoch),
+                                    stale_hello_msg_ids: stale_msg_ids,
+                                    stale_hello_waiters: stale_waiters,
+                                    update_hello_outbox_blobs: update_blobs,
+                                    cleared_candidates_on_primary: false,
+                                    matched_session_key_digest: matched_key_digest,
+                                    matched_peer_signing_key: matched_signing_key,
+                                }
                             }
                         }
                         Err(other) => return Err(other),
@@ -13745,6 +13820,101 @@ impl Node {
                 break res;
             }
             enqueue_guard_opt = Some(self.peer.outbox_enqueue_lock.lock().await);
+        };
+
+        let (
+            opened,
+            opened_prev_hello_id,
+            ignore_prev_hello,
+            role_str,
+            session_project,
+            promoted_meta,
+            confirmed_meta,
+            new_epoch_opt,
+            stale_hello_msg_ids,
+            stale_hello_waiters,
+            update_hello_outbox_blobs,
+            cleared_candidates_on_primary,
+            matched_session_key_digest,
+            matched_peer_signing_key,
+        ) = match open_exit {
+            OpenLoopExit::Opened {
+                opened,
+                opened_prev_hello_id,
+                ignore_prev_hello,
+                role_str,
+                session_project,
+                promoted_meta,
+                confirmed_meta,
+                new_epoch_opt,
+                stale_hello_msg_ids,
+                stale_hello_waiters,
+                update_hello_outbox_blobs,
+                cleared_candidates_on_primary,
+                matched_session_key_digest,
+                matched_peer_signing_key,
+            } => (
+                opened,
+                opened_prev_hello_id,
+                ignore_prev_hello,
+                role_str,
+                session_project,
+                promoted_meta,
+                confirmed_meta,
+                new_epoch_opt,
+                stale_hello_msg_ids,
+                stale_hello_waiters,
+                update_hello_outbox_blobs,
+                cleared_candidates_on_primary,
+                matched_session_key_digest,
+                matched_peer_signing_key,
+            ),
+            OpenLoopExit::Retransmit {
+                peer_identity,
+                role_str,
+                session_project,
+                candidate_key_digests,
+            } => {
+                self.kill_switch.guard().map_err(|_| ErrorCode::Killed)?;
+                // A committed-frame replay must obey the same current durable
+                // project membership as a freshly opened frame.
+                let role_str = self
+                    .checked_durable_peer_role(&session_project, &peer_identity)
+                    .await?
+                    .unwrap_or(role_str);
+                crate::inbound_receipt::verify_committed_receipt(
+                    &self.store,
+                    frame,
+                    &own,
+                    &peer_identity,
+                    &role_str,
+                    &session_project,
+                    &candidate_key_digests,
+                    &self.rate_limiter,
+                    peerpact_store::now_ms(),
+                )
+                .await?;
+                self.touch_peer_last_seen(&session_project, &sender).await;
+                let has_retry_backoff =
+                    self.peer
+                        .outbox_retry_until_ms
+                        .lock()
+                        .ok()
+                        .is_some_and(|cooldowns| {
+                            cooldowns
+                                .keys()
+                                .any(|k| k.trim().eq_ignore_ascii_case(&sender))
+                        });
+                if self.is_peer_delivery_offline(&sender)
+                    || self.peer_transport_path(&session_project, &sender) == "offline_outbox"
+                    || has_retry_backoff
+                {
+                    self.clear_peer_backoff(&sender).await;
+                }
+                return Ok(InboundOutcome::ignored(
+                    "duplicate already-committed frame acknowledged",
+                ));
+            }
         };
 
         #[cfg(test)]
@@ -14033,6 +14203,40 @@ impl Node {
                     }
                     for msg_id in &stale_hello_msg_ids {
                         superseded.insert(msg_id.clone());
+                    }
+                }
+            }
+            if apply_res.is_ok()
+                && frame.header.kind != peerpact_proto::FrameKind::Hello
+                && frame.header.kind == opened.body.kind()
+                && !is_hello_body
+                && !ignore_prev_hello
+            {
+                if let Ok(frame_digest) = crate::inbound_receipt::committed_frame_digest(frame) {
+                    let (durable_board_msg_id, durable_task_id) =
+                        crate::inbound_receipt::durable_ids_for_frame(&opened.body);
+                    let receipt = crate::inbound_receipt::CommittedFrameReceipt {
+                        frame_digest,
+                        sender_fp: sender.trim().to_ascii_lowercase(),
+                        recipient_fp: own.to_hex().to_ascii_lowercase(),
+                        project_id: session_project.clone(),
+                        peer_signing_key: matched_peer_signing_key,
+                        session_key_digest: matched_session_key_digest,
+                        counter: frame.counter,
+                        kind: frame.header.kind,
+                        durable_board_msg_id,
+                        durable_task_id,
+                        committed_at_ms: peerpact_store::now_ms(),
+                    };
+                    if let Err(code) =
+                        crate::inbound_receipt::record_committed_receipt(&self.store, receipt).await
+                    {
+                        tracing::warn!(
+                            code = code.as_str(),
+                            sender = %sender,
+                            counter = frame.counter,
+                            "failed to persist committed inbound frame receipt"
+                        );
                     }
                 }
             }
@@ -23066,6 +23270,661 @@ mod tests {
                 .policy_fenced_transport_and_route("legacy", "deadbeef")
                 .await,
             ("offline_outbox", "offline_outbox")
+        );
+    }
+
+    fn receipt_test_board(project_id: &str, msg_id: &str, text: &str, seq: i64) -> PeerFrame {
+        PeerFrame::Board {
+            project_id: project_id.to_owned(),
+            channel: "general".to_owned(),
+            msg_id: msg_id.to_owned(),
+            text: text.to_owned(),
+            seq: Some(seq),
+            mentions: Vec::new(),
+            tags: Vec::new(),
+            markers: Vec::new(),
+            ref_seq: None,
+            ref_msg_id: None,
+            thread_id: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_receipt_warm_and_cold_restart_retransmit_ack_once() {
+        let (node_a, node_b, _dir_a, dir_b) = paired_probe_nodes().await;
+        let sealed = node_a
+            .seal_for(
+                "p",
+                &node_b.device_fp,
+                &receipt_test_board("p", "m-warm", "hello once", 1),
+            )
+            .unwrap()
+            .unwrap();
+        let first = node_b.handle_inbound_frame(&sealed).await.unwrap();
+        assert_eq!(first.written, 1);
+        assert!(first.event.is_some());
+        let counter_after_commit = node_b
+            .live_peer_session_status(&node_a.device_fp)
+            .unwrap()
+            .recv_counter;
+        assert_eq!(counter_after_commit, sealed.counter + 1);
+
+        // Warm lost-ACK retransmission: zero writes, zero extra events, counter unchanged.
+        let retry = node_b.handle_inbound_frame(&sealed).await.unwrap();
+        assert_eq!(retry.written, 0);
+        assert!(retry.event.is_none());
+        assert_eq!(
+            node_b
+                .live_peer_session_status(&node_a.device_fp)
+                .unwrap()
+                .recv_counter,
+            counter_after_commit
+        );
+        let msg_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE project_id = 'p' AND msg_id = 'm-warm'",
+        )
+        .fetch_one(node_b.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(msg_count, 1);
+        assert_eq!(node_b.events.len(), 1);
+
+        // Next fresh frame still opens cleanly.
+        let next = node_a
+            .seal_for(
+                "p",
+                &node_b.device_fp,
+                &receipt_test_board("p", "m-next", "hello next", 2),
+            )
+            .unwrap()
+            .unwrap();
+        let next_out = node_b.handle_inbound_frame(&next).await.unwrap();
+        assert_eq!(next_out.written, 1);
+        assert!(next_out.event.is_some());
+        assert_eq!(node_b.events.len(), 2);
+
+        // Cold restart: reopen Node B from SQLite replica; retransmit ACKs with 0 events.
+        let id_b_sign = node_b.signing_secret_bytes();
+        let id_b_static = node_b.identity.static_secret_bytes();
+        drop(node_b);
+        let reopened_id = Identity::from_secret_bytes(&id_b_sign, &id_b_static).unwrap();
+        let reopened_store = Store::open(&dir_b.path().join("b.db")).await.unwrap();
+        let reopened = Node::with_identity(
+            reopened_store,
+            Ports::default(),
+            reopened_id,
+            None,
+            dir_b.path().join("blobs"),
+        )
+        .unwrap();
+        reopened.restore_persisted_sessions().await.unwrap();
+
+        let cold_retry = reopened.handle_inbound_frame(&sealed).await.unwrap();
+        assert_eq!(cold_retry.written, 0);
+        assert!(cold_retry.event.is_none());
+        let cold_msg_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE project_id = 'p' AND msg_id = 'm-warm'",
+        )
+        .fetch_one(reopened.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(cold_msg_count, 1);
+        assert_eq!(reopened.events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn inbound_receipt_rejects_uncommitted_tampered_revoked_downgraded_repinned_rotated_and_deleted(
+    ) {
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        let sealed = node_a
+            .seal_for(
+                "p",
+                &node_b.device_fp,
+                &receipt_test_board("p", "m-adv", "committed", 1),
+            )
+            .unwrap()
+            .unwrap();
+        let uncommitted = node_a
+            .seal_for(
+                "p",
+                &node_b.device_fp,
+                &receipt_test_board("p", "m-never", "never", 2),
+            )
+            .unwrap()
+            .unwrap();
+
+        // Commit frame 0 only, then advance recv_counter past frame 1 without committing it.
+        assert_eq!(
+            node_b.handle_inbound_frame(&sealed).await.unwrap().written,
+            1
+        );
+        let mut fake_advanced = node_b
+            .peer
+            .state
+            .lock()
+            .unwrap()
+            .find_session(&node_a.device_fp)
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .snapshot();
+        fake_advanced.recv_counter = 2;
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_a.device_fp)
+                .unwrap()
+                .session = Some(Session::from_snapshot(&fake_advanced));
+        }
+        assert_eq!(
+            node_b.handle_inbound_frame(&uncommitted).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+
+        // 1-bit tamper on ciphertext, signature, sent_at_ms, seq, or project_id -> HashMismatch.
+        let mut tampered_ct = sealed.clone();
+        tampered_ct.ciphertext[0] ^= 0x01;
+        assert_eq!(
+            node_b.handle_inbound_frame(&tampered_ct).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+        let mut tampered_sig = sealed.clone();
+        let ch = if tampered_sig.signature.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        tampered_sig.signature.replace_range(0..1, ch);
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&tampered_sig)
+                .await
+                .unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+        let mut tampered_ts = sealed.clone();
+        tampered_ts.header.sent_at_ms += 1;
+        assert_eq!(
+            node_b.handle_inbound_frame(&tampered_ts).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+        let mut tampered_seq = sealed.clone();
+        tampered_seq.header.seq += 1;
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&tampered_seq)
+                .await
+                .unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+        let mut tampered_proj = sealed.clone();
+        tampered_proj.header.project_id = "other".to_owned();
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&tampered_proj)
+                .await
+                .unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+
+        // Downgraded to observer -> ConsentRequired (never ACK Board/Task/Boost/Chunk/Telemetry).
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_a.device_fp)
+                .unwrap()
+                .role = "observer".to_owned();
+        }
+        assert_eq!(
+            node_b.handle_inbound_frame(&sealed).await.unwrap_err(),
+            ErrorCode::ConsentRequired
+        );
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_a.device_fp)
+                .unwrap()
+                .role = "collaborator".to_owned();
+        }
+
+        // Changed Ed25519 pin -> HashMismatch.
+        let orig_signing_key = {
+            let mut st = node_b.peer.state.lock().unwrap();
+            let s = st.find_session_mut_untracked(&node_a.device_fp).unwrap();
+            let orig = s.identity.signing_key.clone();
+            s.identity.signing_key = "ff".repeat(32);
+            orig
+        };
+        assert_eq!(
+            node_b.handle_inbound_frame(&sealed).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_a.device_fp)
+                .unwrap()
+                .identity
+                .signing_key = orig_signing_key;
+        }
+
+        // Rotated session key -> HashMismatch.
+        let saved_orig_sess = node_b
+            .peer
+            .state
+            .lock()
+            .unwrap()
+            .find_session(&node_a.device_fp)
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .snapshot();
+        let init2 = InitiatorHandshake::start(&node_a.identity, &node_b.identity.fingerprint());
+        let resp2 = ResponderHandshake::answer(
+            &node_b.identity,
+            &node_a.identity.fingerprint(),
+            init2.public_key(),
+        )
+        .unwrap();
+        let mut rotated_snap = resp2.finish().unwrap().snapshot();
+        rotated_snap.recv_counter = 2;
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_a.device_fp)
+                .unwrap()
+                .session = Some(Session::from_snapshot(&rotated_snap));
+        }
+        assert_eq!(
+            node_b.handle_inbound_frame(&sealed).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_a.device_fp)
+                .unwrap()
+                .session = Some(Session::from_snapshot(&saved_orig_sess));
+        }
+
+        // Deleted Board row from SQLite -> HashMismatch.
+        sqlx::query("DELETE FROM messages WHERE project_id = 'p' AND msg_id = 'm-adv'")
+            .execute(node_b.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            node_b.handle_inbound_frame(&sealed).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+
+        // Revoked peer after commit -> PeerRevoked.
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            let s = st.find_session_mut_untracked(&node_a.device_fp).unwrap();
+            s.state = SessionState::Revoked;
+            s.session = None;
+        }
+        assert_eq!(
+            node_b.handle_inbound_frame(&sealed).await.unwrap_err(),
+            ErrorCode::PeerRevoked
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_receipt_excludes_denied_frames_and_hello_and_respects_rate_limit_and_task_proof(
+    ) {
+        let (node_a, node_b, _dir_a, dir_b) = paired_probe_nodes().await;
+
+        // 1. Hello is never recorded or short-circuited by receipt store.
+        let hello = PeerFrame::Hello {
+            project_id: "p".to_owned(),
+            ephemeral_key: "11".repeat(32),
+            signature: "22".repeat(64),
+        };
+        let sealed_hello = node_a
+            .seal_for("p", &node_b.device_fp, &hello)
+            .unwrap()
+            .unwrap();
+        let _hello_res = node_b.handle_inbound_frame(&sealed_hello).await;
+        assert!(
+            crate::inbound_receipt::load_committed_receipts(&node_b.store, &node_a.device_fp)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&sealed_hello)
+                .await
+                .unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+
+        // 2. Denied frames (observer, wrong project, killed, rate-limited) are never recorded.
+        let denied_obs = node_a
+            .seal_for(
+                "p",
+                &node_b.device_fp,
+                &receipt_test_board("p", "m-obs", "no", 1),
+            )
+            .unwrap()
+            .unwrap();
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_a.device_fp)
+                .unwrap()
+                .role = "observer".to_owned();
+        }
+        assert_eq!(
+            node_b.handle_inbound_frame(&denied_obs).await.unwrap_err(),
+            ErrorCode::ConsentRequired
+        );
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_a.device_fp)
+                .unwrap()
+                .role = "collaborator".to_owned();
+        }
+        assert_eq!(
+            node_b.handle_inbound_frame(&denied_obs).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+
+        let wrong_proj = node_a
+            .seal_for(
+                "p",
+                &node_b.device_fp,
+                &receipt_test_board("wrong-p", "m-wp", "no", 2),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            node_b.handle_inbound_frame(&wrong_proj).await.unwrap_err(),
+            ErrorCode::NotPaired
+        );
+        assert_eq!(
+            node_b.handle_inbound_frame(&wrong_proj).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+
+        let node_a_snap_before_denied = node_a
+            .peer
+            .state
+            .lock()
+            .unwrap()
+            .find_session(&node_b.device_fp)
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .snapshot();
+        let killed_frame = node_a
+            .seal_for(
+                "p",
+                &node_b.device_fp,
+                &receipt_test_board("p", "m-kill", "no", 3),
+            )
+            .unwrap()
+            .unwrap();
+        node_b.kill_switch.engage();
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&killed_frame)
+                .await
+                .unwrap_err(),
+            ErrorCode::Killed
+        );
+        node_b.kill_switch.release();
+
+        node_b.rate_limiter.force_limited_for_test();
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&killed_frame)
+                .await
+                .unwrap_err(),
+            ErrorCode::RateLimited
+        );
+        node_b.rate_limiter.reset();
+        assert!(
+            crate::inbound_receipt::load_committed_receipts(&node_b.store, &node_a.device_fp)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Restore sender counter because killed/rate-limited frames did not advance node_b.
+        {
+            let mut st = node_a.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_b.device_fp)
+                .unwrap()
+                .session = Some(Session::from_snapshot(&node_a_snap_before_denied));
+        }
+
+        // 3. Task commit + durable proof + deletion fails closed.
+        let task = PeerFrame::Task {
+            project_id: "p".to_owned(),
+            task_id: "t-receipt-1".to_owned(),
+            title: "verify receipt".to_owned(),
+            state: "proposed".to_owned(),
+            contract_json: "{}".to_owned(),
+        };
+        let sealed_task = node_a
+            .seal_for("p", &node_b.device_fp, &task)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&sealed_task)
+                .await
+                .unwrap()
+                .written,
+            1
+        );
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&sealed_task)
+                .await
+                .unwrap()
+                .written,
+            0
+        );
+        sqlx::query("DELETE FROM tasks WHERE project_id = 'p' AND task_id = 't-receipt-1'")
+            .execute(node_b.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            node_b.handle_inbound_frame(&sealed_task).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+
+        // 4. Rate limiter caps duplicate retry floods on a committed Board frame.
+        let flood = node_a
+            .seal_for(
+                "p",
+                &node_b.device_fp,
+                &receipt_test_board("p", "m-flood", "flood", 4),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            node_b.handle_inbound_frame(&flood).await.unwrap().written,
+            1
+        );
+        let mut saw_rate_limit = false;
+        for _ in 0..=MSG_PER_MIN_PER_PEER {
+            match node_b.handle_inbound_frame(&flood).await {
+                Ok(out) => assert_eq!(out.written, 0),
+                Err(ErrorCode::RateLimited) => {
+                    saw_rate_limit = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error during duplicate retry flood: {other:?}"),
+            }
+        }
+        assert!(
+            saw_rate_limit,
+            "rate_limiter must cap duplicate retry floods"
+        );
+
+        // 5. Crash between SQLite commit and save_peer_session recovers on restart.
+        let crash_frame = node_a
+            .seal_for(
+                "p",
+                &node_b.device_fp,
+                &receipt_test_board("p", "m-crash", "crash", 5),
+            )
+            .unwrap()
+            .unwrap();
+        let pre_snap = node_b
+            .peer
+            .state
+            .lock()
+            .unwrap()
+            .find_session(&node_a.device_fp)
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .snapshot();
+        node_b.rate_limiter.reset();
+        assert_eq!(
+            node_b
+                .handle_inbound_frame(&crash_frame)
+                .await
+                .unwrap()
+                .written,
+            1
+        );
+        // Simulate crash before save_peer_session by restoring pre-commit recv_counter and clearing receipt.
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            st.find_session_mut_untracked(&node_a.device_fp)
+                .unwrap()
+                .session = Some(Session::from_snapshot(&pre_snap));
+        }
+        node_b.save_peer_session(&node_a.device_fp).await.unwrap();
+        sqlx::query("DELETE FROM local_device WHERE k = ?")
+            .bind(crate::inbound_receipt::receipt_storage_key(
+                &node_a.device_fp,
+            ))
+            .execute(node_b.store.pool())
+            .await
+            .unwrap();
+        let id_b_sign = node_b.signing_secret_bytes();
+        let id_b_static = node_b.identity.static_secret_bytes();
+        drop(node_b);
+        let reopened = Node::with_identity(
+            Store::open(&dir_b.path().join("b.db")).await.unwrap(),
+            Ports::default(),
+            Identity::from_secret_bytes(&id_b_sign, &id_b_static).unwrap(),
+            None,
+            dir_b.path().join("blobs"),
+        )
+        .unwrap();
+        reopened.restore_persisted_sessions().await.unwrap();
+        let rec = reopened.handle_inbound_frame(&crash_frame).await.unwrap();
+        assert_eq!(rec.written, 0);
+        assert!(rec.event.is_none());
+        let rec2 = reopened.handle_inbound_frame(&crash_frame).await.unwrap();
+        assert_eq!(rec2.written, 0);
+        assert!(rec2.event.is_none());
+        let crash_msg_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE project_id = 'p' AND msg_id = 'm-crash'",
+        )
+        .fetch_one(reopened.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(crash_msg_count, 1);
+        assert_eq!(reopened.events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn inbound_receipt_rejects_mismatched_header_kind_spoofing_heartbeat() {
+        use crate::peer::frame::FrameHeader;
+
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        let body = receipt_test_board("p", "m-spoof", "spoofed board", 1);
+        let plaintext = body.encode().unwrap();
+        let header = FrameHeader {
+            version: peerpact_proto::PROTOCOL_VERSION,
+            sender: node_a.device_fp.clone(),
+            recipient: node_b.device_fp.clone(),
+            kind: peerpact_proto::FrameKind::Heartbeat,
+            seq: 1,
+            sent_at_ms: 1000,
+            project_id: "p".to_owned(),
+        };
+        let aad = header.aad().unwrap();
+        let mut signed = aad.clone();
+        signed.extend_from_slice(&plaintext);
+        let signature = hex::encode(node_a.identity.sign(&signed));
+        let (direction_tag, counter, ciphertext) = {
+            let mut st = node_a.peer.state.lock().unwrap();
+            let sess = st
+                .find_session_mut_untracked(&node_b.device_fp)
+                .unwrap()
+                .session
+                .as_mut()
+                .unwrap();
+            let dir = sess.send_direction().tag();
+            let ctr = sess.sent();
+            let ct = sess.seal_frame(&aad, &plaintext).unwrap();
+            (dir, ctr, ct)
+        };
+        let spoofed = SealedFrame {
+            header,
+            direction_tag,
+            counter,
+            signature,
+            ciphertext,
+        };
+
+        // Even if accepted as collaborator, mismatched header/body kind is never recorded.
+        let _initial = node_b.handle_inbound_frame(&spoofed).await.unwrap();
+        assert!(
+            crate::inbound_receipt::load_committed_receipts(&node_b.store, &node_a.device_fp)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Downgrade to observer and retry: must fail closed (never ACKed).
+        let (session_key_digest, peer_signing_key) = {
+            let mut st = node_b.peer.state.lock().unwrap();
+            let s = st.find_session_mut_untracked(&node_a.device_fp).unwrap();
+            s.role = "observer".to_owned();
+            (
+                crate::inbound_receipt::session_recv_key_commitment(s.session.as_ref().unwrap()),
+                s.identity.signing_key.trim().to_ascii_lowercase(),
+            )
+        };
+        assert_eq!(
+            node_b.handle_inbound_frame(&spoofed).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+
+        // Defense-in-depth: even a pre-seeded mismatched receipt cannot bypass verify.
+        let forged_receipt = crate::inbound_receipt::CommittedFrameReceipt {
+            frame_digest: crate::inbound_receipt::committed_frame_digest(&spoofed).unwrap(),
+            sender_fp: node_a.device_fp.to_ascii_lowercase(),
+            recipient_fp: node_b.device_fp.to_ascii_lowercase(),
+            project_id: "p".to_owned(),
+            peer_signing_key,
+            session_key_digest,
+            counter: spoofed.counter,
+            kind: peerpact_proto::FrameKind::Heartbeat,
+            durable_board_msg_id: Some("m-spoof".to_owned()),
+            durable_task_id: None,
+            committed_at_ms: peerpact_store::now_ms(),
+        };
+        let encoded = serde_json::to_string(&vec![forged_receipt]).unwrap();
+        node_b
+            .store
+            .set_local(
+                &crate::inbound_receipt::receipt_storage_key(&node_a.device_fp),
+                &encoded,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            node_b.handle_inbound_frame(&spoofed).await.unwrap_err(),
+            ErrorCode::HashMismatch
         );
     }
 }

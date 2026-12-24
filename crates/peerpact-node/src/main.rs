@@ -1444,7 +1444,11 @@ fn lock_local_replica(data_dir: &Path, exclusive: bool) -> std::io::Result<Optio
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     #[cfg(windows)]
     {
-        peerpact_node::win_acl::harden_private_dir(data_dir)?;
+        if exclusive {
+            peerpact_node::win_acl::harden_private_dir(data_dir)?;
+        } else {
+            peerpact_node::win_acl::verify_private_dir(data_dir)?;
+        }
     }
     let path = data_dir.join("peerpact.replica-mode.lock");
     #[cfg(unix)]
@@ -1461,15 +1465,16 @@ fn lock_local_replica(data_dir: &Path, exclusive: bool) -> std::io::Result<Optio
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
-    options.mode(0o600);
-    #[cfg(windows)]
-    options.share_mode(0x1 | 0x2);
-    let file = options.open(&path)?;
-    #[cfg(unix)]
-    {
+    let file = {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600);
+        let file = options.open(&path)?;
         let opened = file.metadata()?;
         let current = std::fs::symlink_metadata(&path)?;
         if !current.is_file()
@@ -1480,12 +1485,34 @@ fn lock_local_replica(data_dir: &Path, exclusive: bool) -> std::io::Result<Optio
                 "replica-mode lock changed while opening",
             ));
         }
-    }
+        file
+    };
     #[cfg(windows)]
-    {
-        peerpact_node::win_acl::reject_reparse_point(&path)?;
-        peerpact_node::win_acl::harden_private_file(&path)?;
-    }
+    let file = {
+        let mut create_opts = std::fs::OpenOptions::new();
+        create_opts
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0x1 | 0x2);
+        match create_opts.open(&path) {
+            Ok(created) => {
+                peerpact_node::win_acl::harden_private_file(&path)?;
+                created
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                peerpact_node::win_acl::verify_private_file(&path)?;
+                let opened = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0x1 | 0x2)
+                    .open(&path)?;
+                peerpact_node::win_acl::verify_private_file(&path)?;
+                opened
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let result = if exclusive {
         fs4::FileExt::try_lock(&file)
     } else {
@@ -2487,6 +2514,8 @@ mod tests {
     #[test]
     fn project_mode_cli_and_lifetime_replica_lock() {
         let temp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        peerpact_node::win_acl::harden_private_dir(temp.path()).unwrap();
         #[cfg(any(unix, windows))]
         {
             let a = lock_local_replica(temp.path(), false).unwrap();
@@ -2604,6 +2633,8 @@ mod tests {
     #[tokio::test]
     async fn project_mode_cli_persists_only_after_stopped_confirmed_cas() {
         let temp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        peerpact_node::win_acl::harden_private_dir(temp.path()).unwrap();
         let dir = temp.path();
         let store = Store::open_with_additive_migrations(&dir.join("replica.db"))
             .await
