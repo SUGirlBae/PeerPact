@@ -53,9 +53,12 @@ struct Cli {
 enum Command {
     /// Serve the relay surface. This is the default.
     Serve {
-        /// Port to bind on every interface.
+        /// Port to bind on every interface unless --bind is provided.
         #[arg(long)]
         port: Option<u16>,
+        /// Numeric address for the legacy relay (defaults to 0.0.0.0).
+        #[arg(long)]
+        bind: Option<IpAddr>,
     },
     /// Private persistent transport-server profile (loopback + external TLS/SSH).
     /// This is an opaque relay, not a project archive or coordinator.
@@ -168,9 +171,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         legacy => {
-            let port = match legacy {
-                Some(Command::Serve { port }) => resolve_port(port.or(cli.port)),
-                _ => resolve_port(cli.port),
+            let (port, bind) = match legacy {
+                Some(Command::Serve { port, bind }) => (resolve_port(port.or(cli.port)), bind.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))),
+                _ => (resolve_port(cli.port), IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
             };
             let auth = RelayAuthConfig {
                 require_peer_auth: true,
@@ -184,7 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 Relay::with_auth(auth)
             };
-            let addr: SocketAddr = format!("0.0.0.0:{port}").parse()?;
+            let addr = SocketAddr::new(bind, port);
             (addr, relay, "legacy_relay", false)
         }
     };
@@ -354,7 +357,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["peerpact-relay", "serve", "--port", "9999"]).expect("parse");
         match cli.command {
-            Some(Command::Serve { port }) => assert_eq!(port, Some(9999)),
+            Some(Command::Serve { port, .. }) => assert_eq!(port, Some(9999)),
             other => panic!("expected serve, got {other:?}"),
         }
     }
@@ -363,7 +366,7 @@ mod tests {
     fn serve_without_a_port_is_fine() {
         let cli = Cli::try_parse_from(["peerpact-relay", "serve"]).expect("parse");
         match cli.command {
-            Some(Command::Serve { port }) => assert!(port.is_none()),
+            Some(Command::Serve { port, .. }) => assert!(port.is_none()),
             other => panic!("expected serve, got {other:?}"),
         }
     }
@@ -459,6 +462,11 @@ mod tests {
         assert!(!populated.join("state.v1").exists());
     }
 
+    #[test]
+    fn legacy_serve_accepts_loopback_bind() {
+        let parsed = Cli::try_parse_from(["peerpact-relay", "serve", "--bind", "127.0.0.1", "--port", "48900"]).unwrap();
+        assert!(matches!(parsed.command, Some(Command::Serve { bind: Some(_), port: Some(48900) })));
+    }
     #[test]
     fn archive_requires_explicit_project_and_confirmation() {
         assert!(Cli::try_parse_from([

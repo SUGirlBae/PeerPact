@@ -309,7 +309,7 @@ pub(crate) async fn load_runtime(
 ) -> Result<Option<ProjectTransportPolicy>, PolicyError> {
     let key = record_key(project_id)?;
     let raw = store.get_local(&key).await.map_err(|_| PolicyError::Storage)?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     if raw.is_some() { return Err(PolicyError::Storage); }
     raw.map(|record| parse_stored(&record, project_id)).transpose()
 }

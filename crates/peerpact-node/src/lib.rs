@@ -63,6 +63,8 @@ pub mod route_sign;
 pub mod server;
 pub mod tools;
 pub mod tunnel;
+#[cfg(windows)]
+pub mod win_acl;
 pub mod version_check;
 pub mod workflow;
 pub mod worktree_lease;
