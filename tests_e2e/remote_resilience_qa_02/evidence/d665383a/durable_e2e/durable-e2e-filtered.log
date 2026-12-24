@@ -1,0 +1,8 @@
+[relay] 2026-12-24T15:35:04.063800Z  INFO peerpact-relay listening addr=127.0.0.1:26000 role="relay" profile="private_durable_server" archive_enabled=false
+[relay] 2026-12-24T15:35:05.164389Z  INFO peerpact-relay listening addr=127.0.0.1:26000 role="relay" profile="private_durable_server" archive_enabled=false
+[node-A] 2026-12-24T15:35:04.756134Z  WARN relay unreachable; queueing project=pp-remote-qa-02-durable route="shared_relay" code="not_paired"
+[node-A] 2026-12-24T15:35:04.756890Z  WARN relay unreachable; queueing project=default route="shared_relay" code="not_paired"
+[node-C] 2026-12-24T15:35:04.755874Z  WARN relay unreachable; queueing project=pp-remote-qa-02-durable route="shared_relay" code="not_paired"
+[node-C] 2026-12-24T15:35:04.756146Z  WARN relay unreachable; queueing project=default route="shared_relay" code="not_paired"
+[node-D] 2026-12-24T15:35:04.755840Z  WARN relay unreachable; queueing project=pp-remote-qa-02-durable route="shared_relay" code="not_paired"
+[node-D] 2026-12-24T15:35:04.756019Z  WARN relay unreachable; queueing project=default route="shared_relay" code="not_paired"

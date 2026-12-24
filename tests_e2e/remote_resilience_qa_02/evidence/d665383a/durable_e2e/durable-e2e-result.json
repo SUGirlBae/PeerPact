@@ -1,0 +1,350 @@
+{
+  "milestone": "QA02-M3",
+  "kind": "test-only",
+  "scope": "single_host_loopback_durable_d665383a",
+  "release_approval": "BLOCKED",
+  "source_commit": "d665383a7886ac6344d842a2df9da5d9de5d5e63",
+  "binaries": {
+    "peerpact_node": {
+      "sha256": "0ce37e9fa619f38052328a98959a5e18a12017fcc7a7b12286be07407fe1aff8",
+      "bytes": 44196712
+    },
+    "peerpact_relay": {
+      "sha256": "e73271729a706a61dc33ab1f89fce541e70d2c2467abf6c893c127ac4e1f3b87",
+      "bytes": 5060584
+    }
+  },
+  "lab_config": {
+    "project_id": "pp-remote-qa-02-durable",
+    "nodes": [
+      "A",
+      "B",
+      "C (authorized observer)",
+      "D (unauthorized observer/sender)"
+    ],
+    "relay_profile": "private_durable_server",
+    "bind": "127.0.0.1",
+    "probe_interval_s": 0,
+    "ports_reserved_excluded": [
+      8787,
+      8788,
+      8789,
+      8790
+    ]
+  },
+  "thresholds": {
+    "kind": "test-only",
+    "scope": "single_host_loopback_durable_d665383a",
+    "release_approval": "BLOCKED",
+    "bidirectional_relay_ack_200": true,
+    "bidirectional_sender_outbox_acked": true,
+    "bidirectional_recipient_board_persisted": true,
+    "bidirectional_reply_linkage_verified": true,
+    "offline_pre_restart_relay_ack_while_recipient_zero_rows": true,
+    "offline_post_restart_relay_ack_while_recipient_zero_rows": true,
+    "offline_delivered_exact_once_ratio": 1.0,
+    "lost_ack_submit_drop_and_retry_observed": true,
+    "lost_ack_exact_once_board_rows": true,
+    "ws_replay_injected": true,
+    "ws_replay_zero_dup_board_rows": true,
+    "ws_replay_zero_extra_wakes": true,
+    "max_duplicate_messages": 0,
+    "max_lost_messages": 0,
+    "max_stuck_outbox_rows": 0,
+    "graph_authorized_c_both_phases": true,
+    "graph_unauthorized_d_zero_rows": true,
+    "graph_zero_body_leaks": 0,
+    "wake_plain_delta": 0,
+    "wake_prose_at_delta": 0,
+    "wake_unauth_sender_delta": 0,
+    "wake_authorized_target_delta": 1,
+    "wake_api_matches_msg_id": true,
+    "wake_revoked_delta": 0,
+    "max_wrong_agent_wakes": 0,
+    "min_free_disk_bytes": 10737418240,
+    "max_lingering_lab_processes": 0,
+    "require_scratch_cleaned": true
+  },
+  "stage_times_s": {
+    "setup_s": 0.527,
+    "bidirectional_s": 0.156,
+    "offline_relay_restart_s": 2.658,
+    "lost_ack_s": 2.352,
+    "graph_s": 0.276,
+    "wake_and_replay_s": 2.896,
+    "audit_s": 0.008
+  },
+  "total_elapsed_s": 8.904,
+  "proxy_stats": {
+    "http_total": {
+      "GET /v1/relay/drain": 22,
+      "GET /v1/relay/ws": 16,
+      "POST /v1/relay/ack": 1,
+      "POST /v1/relay/register": 16,
+      "POST /v1/relay/submit": 17
+    },
+    "submit_200_acks": 15,
+    "dropped_submit_acks": 1,
+    "ws_upgrades_total": 16,
+    "ws_active": 8,
+    "upstream_connect_errors": 0
+  },
+  "metrics": {
+    "bidirectional": {
+      "a_to_b": {
+        "relay_ack_200": true,
+        "relay_ack_delivery_seq": 1,
+        "sender_outbox_acked": true,
+        "sender_outbox_attempts": 0,
+        "recipient_board_persisted": true,
+        "recipient_seq": 1
+      },
+      "b_to_a": {
+        "relay_ack_200": true,
+        "relay_ack_delivery_seq": 1,
+        "sender_outbox_acked": true,
+        "sender_outbox_attempts": 0,
+        "recipient_board_persisted": true,
+        "reply_linkage_ok": true,
+        "recipient_seq": 2,
+        "recipient_ref_seq": 1,
+        "expected_ref_seq": 1
+      }
+    },
+    "offline_recovery": {
+      "pre_restart": {
+        "relay_ack_200": true,
+        "sender_outbox_acked": true,
+        "recipient_rows_while_offline": 0,
+        "relay_state_bytes_before_restart": 3713
+      },
+      "post_restart": {
+        "relay_ack_200": true,
+        "sender_outbox_acked": true,
+        "recipient_rows_while_offline": 0
+      },
+      "expected": 2,
+      "delivered_exact_once": 2,
+      "reply_after_recovery_ok": true
+    },
+    "exactly_once": {
+      "lost_ack_drop_injected": true,
+      "lost_ack_submit_count": 2,
+      "lost_ack_outbox_attempts": 1,
+      "lost_ack_recipient_count": 1,
+      "ws_replay_frames_captured": 1,
+      "ws_replay_injected": true,
+      "ws_replay_msg_count": 1,
+      "ws_replay_wake_delta": 0
+    },
+    "duplicate_messages": 0,
+    "lost_messages": 0,
+    "stuck_outbox_rows": 0,
+    "graph": {
+      "authorized_c_phases": {
+        "local_persisted": 1,
+        "recipient_persisted": 1
+      },
+      "authorized_c_has_observed_edge": true,
+      "authorized_c_both_phases": true,
+      "unauthorized_d_obs_rows": 0,
+      "unauthorized_d_has_edge": false,
+      "body_leaks": 0
+    },
+    "wake": {
+      "plain_delta": 0,
+      "prose_at_delta": 0,
+      "unauth_sender_delta": 0,
+      "authorized_target_delta": 1,
+      "wake_next_api_count": 1,
+      "wake_next_matches_msg_id": true,
+      "replay_delta": 0,
+      "revoked_delta": 0,
+      "wrong_agent_wakes": 0
+    },
+    "resources": {
+      "node_peak_rss_bytes": {
+        "A": 28737536,
+        "B": 28692480,
+        "C": 27766784,
+        "D": 26968064
+      },
+      "relay_peak_rss_bytes": 4800512,
+      "controller_and_proxy_peak_rss_bytes": 30199808,
+      "aggregate_peak_rss_bytes": 147165184,
+      "min_free_disk_bytes": 85137293312
+    },
+    "cleanup": {
+      "children_stopped": true,
+      "lingering_processes": 0,
+      "lingering_pids": [],
+      "scratch_removed": true
+    }
+  },
+  "verdict": {
+    "all_passed": true,
+    "checks": {
+      "bidi_a_to_b_relay_ack_200": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "bidi_a_to_b_sender_outbox_acked": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "bidi_a_to_b_recipient_board_persisted": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "bidi_b_to_a_relay_ack_200": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "bidi_b_to_a_sender_outbox_acked": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "bidi_b_to_a_recipient_board_persisted": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "bidi_reply_linkage_verified": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "offline_pre_restart_relay_ack_while_b_zero": {
+        "pass": true,
+        "actual": "ack=True,b_rows=0",
+        "expected": "ack=True,b_rows=0"
+      },
+      "offline_post_restart_relay_ack_while_b_zero": {
+        "pass": true,
+        "actual": "ack=True,b_rows=0",
+        "expected": "ack=True,b_rows=0"
+      },
+      "offline_delivered_exact_once": {
+        "pass": true,
+        "actual": "2/2",
+        "expected": "100%"
+      },
+      "offline_reply_b_to_a_persisted": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "lost_ack_drop_and_retry_observed": {
+        "pass": true,
+        "actual": "dropped=True,submits=2",
+        "expected": "dropped=True,submits>=2"
+      },
+      "lost_ack_exact_once_board_row": {
+        "pass": true,
+        "actual": 1,
+        "expected": 1
+      },
+      "ws_replay_injected": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "ws_replay_zero_dup_board_rows": {
+        "pass": true,
+        "actual": 1,
+        "expected": 1
+      },
+      "ws_replay_zero_extra_wakes": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "zero_duplicate_messages": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "zero_lost_messages": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "zero_stuck_outbox_rows": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "graph_authorized_c_both_phases": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "graph_unauthorized_d_zero_rows": {
+        "pass": true,
+        "actual": "rows=0,edge=False",
+        "expected": "rows=0,edge=False"
+      },
+      "graph_zero_body_leaks": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_plain_zero": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_prose_at_zero": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_unauth_sender_d_zero": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_authorized_target_exact_one": {
+        "pass": true,
+        "actual": 1,
+        "expected": 1
+      },
+      "wake_api_matches_msg_id": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "wake_revoked_zero": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_zero_wrong_agent_wakes": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "free_disk_ge_10gib": {
+        "pass": true,
+        "actual": 85137293312,
+        "expected": ">= 10737418240"
+      },
+      "zero_lingering_lab_processes": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "scratch_cleaned": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      }
+    }
+  },
+  "status": "PASS"
+}

@@ -1,0 +1,11 @@
+test_read_only_inspection (test_durable_e2e.DbInspectionTests.test_read_only_inspection) ... ok
+test_lost_ack_drop_and_ws_replay (test_durable_e2e.LoopbackRelayProxyTests.test_lost_ack_drop_and_ws_replay) ... ok
+test_disjoint_and_excludes_reserved (test_durable_e2e.PortAllocatorTests.test_disjoint_and_excludes_reserved) ... ok
+test_scrubs_secrets_ansi_home_and_tunnel (test_durable_e2e.RedactorTests.test_scrubs_secrets_ansi_home_and_tunnel) ... ok
+test_pass_and_all_fail_modes (test_durable_e2e.ThresholdTests.test_pass_and_all_fail_modes) ... ok
+test_roundtrip_partial (test_durable_e2e.WsCodecTests.test_roundtrip_partial) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.168s
+
+OK
