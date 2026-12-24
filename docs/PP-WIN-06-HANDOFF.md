@@ -84,7 +84,20 @@
     - `live_readers_and_mcp_connect_allowed`: **PASS** (`status` `72 ms`, `project-mode` show `unknown_project_not_lock_refused` `4,230 ms`, `mcp-stdio --connect` `79 ms`, `project-mode --confirm` refused `rc=1` `25,727 ms` `"local PeerPact replica is in use"`)
     - `stop_and_crash_reopen_same_dir`: **PASS** (note: on Windows, `Popen.terminate()` maps to `TerminateProcess`; both restarts preserved lock files & identical `device_fp`)
     - `acl_and_dpapi_not_weakened`: **PASS** (dir `D:PAI(A;OICI;FA;;;LA)`, both lock files `D:PAI(A;;FA;;;LA)`, single hardlink, no reparse; `Everyone:R` and hardlink negatives on `peerpact.replica-writer.lock` fail closed; hardlink `init` recovers)
-    - `distinct_data_dirs_parallel`: **FAIL on 45s startup budget** (`daemon2_start` timed out at `45,304 ms`, `exited_early: false`). **Confirmed NOT a writer-lock defect:** standalone 90s probe on the same `c7915b86` binary started both daemons cleanly (`d1=40,703 ms`, `d2=44,508 ms`, `both_alive=true`, `distinct_fp=true`, `4/4` reaped). Extra `peerpact.replica-writer.lock` ACL calls pushed unpatched `win_acl.rs` past 45s under stripped env; M3's `PSModulePath=""` + direct .NET ACL fix will be re-tested with `c7915b86` in a throwaway local merge check after M3 lands.
+    - `distinct_data_dirs_parallel`: **FAIL on 45s startup budget** (`daemon2_start` timed out at `45,304 ms`, `exited_early: false`). **Confirmed NOT a writer-lock defect:** standalone 90s probe on the same `c7915b86` binary started both daemons cleanly (`d1=40,703 ms`, `d2=44,508 ms`, `both_alive=true`, `distinct_fp=true`, `4/4` reaped).
+- **Throwaway local-only merge compatibility check (`c7915b86` + `2d620d40`, NEVER pushed, worktree removed):**
+  - Merge SHA (local detached): `5980266b640f698f35eb61779a4ef64fba581775` (`tree 8aec9b41957eb73847e5f4d5745d3e4c658ecd4d`), **zero conflicts**.
+  - `bound_auth_cli::cli_one_writer_per_replica_even_on_different_ports`: **1/1 PASS** (`32.80s` under concurrent CPU build load).
+  - Release `peerpact-node.exe` (merge-check): `50,102,207` B, SHA-256 `e650a128e0c42ce4502a353ec197406bb7befab161b7ad397e545b36f041ecea`.
+  - **`test_writer_lock.py`: `5/5 PASS` (`3.61x` faster overall!)** — report `writer-lock-merge-c7915b86-2d620d40.json` (`9,523` B, SHA-256 `18afa5fc196374b770c45f0a53a6dfa114fb1a98e72556d85ed713ee0a9f3bfe`, `25/25` reaped, `0` survivors, `temp_cleanup_ok: true`, 0 leaks):
+    - Total suite: `282,590 ms` (4/5) -> **`78,374 ms` (5/5)**
+    - `daemon1_start`: `33,209 ms` -> **`12,877 ms`** (`2.58x` faster)
+    - `daemon2_start`: `timeout 45,304 ms` -> **`10,139 ms`** (`4.4x` faster; `34.9s` headroom under 45s budget)
+    - Conflicts `serve` / `init` / `mcp-stdio`: `13,721 / 15,559 / 11,757 ms` -> **`5,048 / 5,284 / 4,163 ms`** (`ports_2_listened=[]`)
+    - `project_mode_show` / `project_mode_mutate_negative`: `4,230 / 25,727 ms` -> **`1,470 / 2,211 ms`** (`11.6x` faster mutate refusal)
+    - Restarts (terminate / hard-kill): `28,164 / 15,745 ms` -> **`2,893 / 2,916 ms`** (`9.7x` / `5.4x` faster)
+    - ACL neg (`setup` / `init` / `serve`): `21,418 / 9,889 / 8,987 ms` -> **`6,384 / 2,781 / 3,071 ms`**
+    - Hardlink neg (`setup` / `init` / `serve` / `recover`): `20,921 / 7,900 / 18,042 / 10,317 ms` -> **`9,139 / 2,622 / 5,867 / 3,207 ms`**
 
 ## Priority 3 — Cross-Host Two-Machine Acceptance
 
