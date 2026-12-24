@@ -167,8 +167,8 @@ jobs:
         env:
           PEERPACT_UPDATE_OFFLINE: '1'
         run: node --test plugin/scripts/install-antigravity.test.mjs plugin/scripts/installers-atomic.test.mjs plugin/scripts/updater.test.mjs plugin/scripts/release-trust-and-transaction.test.mjs plugin/scripts/public-installers-e2e.test.mjs
-      - name: Build binaries for real installer/upgrade/rollback drill
-        run: cargo build --locked -p peerpact-node -p peerpact-relay --bins
+      - name: Build release binaries for real installer/upgrade/rollback drill
+        run: cargo build --release --locked -p peerpact-node -p peerpact-relay --bins
       - name: Exercise real binary install -> downgrade refusal -> upgrade -> rollback drill
         shell: bash
         run: |
@@ -179,7 +179,7 @@ jobs:
           import http from 'node:http';
           import os from 'node:os';
           import path from 'node:path';
-          import { spawnSync } from 'node:child_process';
+          import { spawn } from 'node:child_process';
           import { createHash, generateKeyPairSync, sign } from 'node:crypto';
           import { gzipSync } from 'node:zlib';
           import { loadReleaseState } from './plugin/scripts/lib/release-state.mjs';
@@ -188,8 +188,8 @@ jobs:
           const ext = isWin ? '.exe' : '';
           const platform = isWin ? 'windows-x86_64' : 'linux-x86_64';
           const hostAsset = isWin ? `peerpact-${platform}.zip` : `peerpact-${platform}.tar.gz`;
-          const nodeSrc = path.resolve(`target/debug/peerpact-node${ext}`);
-          const relaySrc = path.resolve(`target/debug/peerpact-relay${ext}`);
+          const nodeSrc = path.resolve(`target/release/peerpact-node${ext}`);
+          const relaySrc = path.resolve(`target/release/peerpact-relay${ext}`);
           const nodeBytes = fs.readFileSync(nodeSrc);
           const relayBytes = fs.readFileSync(relaySrc);
           const nodeSha = createHash('sha256').update(nodeBytes).digest('hex');
@@ -221,9 +221,15 @@ jobs:
           function makeTar(entries) {
             return gzipSync(Buffer.concat([...entries.map((e) => tarEntry(...e)), Buffer.alloc(1024)]));
           }
+          const CRC_TABLE = new Uint32Array(256);
+          for (let i = 0; i < 256; i += 1) {
+            let c = i;
+            for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+            CRC_TABLE[i] = c >>> 0;
+          }
           function crc32(buf) {
             let c = 0xffffffff;
-            for (const b of buf) { c ^= b; for (let k = 0; k < 8; k += 1) c = (c >>> 1) ^ ((c & 1) ? 0xedb88320 : 0); }
+            for (let i = 0; i < buf.length; i += 1) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
             return (c ^ 0xffffffff) >>> 0;
           }
           function makeZip(files) {
@@ -309,13 +315,13 @@ jobs:
           const temp = path.join(root, 'tmp');
           fs.mkdirSync(home, { recursive: true });
           fs.mkdirSync(temp, { recursive: true });
-          const runInstall = (tag) => {
+          const runInstall = (tag) => new Promise((resolve, reject) => {
             const cmd = isWin ? 'pwsh' : 'bash';
             const args = isWin
               ? ['-NoProfile', '-File', path.resolve('get.ps1'), '-BinDir', binDir, '-Version', tag]
               : [path.resolve('get.sh'), '--bin-dir', binDir, '--version', tag];
-            return spawnSync(cmd, args, {
-              encoding: 'utf8',
+            const child = spawn(cmd, args, {
+              stdio: ['ignore', 'pipe', 'pipe'],
               env: {
                 ...process.env, HOME: home, USERPROFILE: home, TEMP: temp, TMP: temp, TMPDIR: temp,
                 PEERPACT_API_BASE_URL: origin, PEERPACT_RELEASE_BASE_URL: `${origin}/releases/download`,
@@ -324,10 +330,16 @@ jobs:
                 NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
               },
             });
-          };
+            let stdout = '';
+            let stderr = '';
+            child.stdout.on('data', (chunk) => { stdout += chunk; });
+            child.stderr.on('data', (chunk) => { stderr += chunk; });
+            child.once('error', reject);
+            child.once('close', (status) => resolve({ status, stdout, stderr }));
+          });
           try {
             // 1. Fresh install v0.1.0 with real binaries
-            const r1 = runInstall('v0.1.0');
+            const r1 = await runInstall('v0.1.0');
             assert.equal(r1.status, 0, r1.stdout + r1.stderr);
             const installedNode = path.join(binDir, `peerpact-node${ext}`);
             const installedRelay = path.join(binDir, `peerpact-relay${ext}`);
@@ -338,12 +350,12 @@ jobs:
             assert.equal(state1.lastKnownGood.binaryManifest.entries.length, 2);
 
             // 2. Downgrade v0.0.9 must be refused without --allow-downgrade
-            const rDown = runInstall('v0.0.9');
+            const rDown = await runInstall('v0.0.9');
             assert.notEqual(rDown.status, 0);
             assert.equal(loadReleaseState(path.join(binDir, '.peerpact-release.json')).installedTag, 'v0.1.0');
 
             // 3. Upgrade v0.2.0 fails in plugin apply -> atomic rollback restores v0.1.0 binaries & state
-            const rUp = runInstall('v0.2.0');
+            const rUp = await runInstall('v0.2.0');
             assert.notEqual(rUp.status, 0);
             assert.equal(createHash('sha256').update(fs.readFileSync(installedNode)).digest('hex'), nodeSha);
             assert.equal(createHash('sha256').update(fs.readFileSync(installedRelay)).digest('hex'), relaySha);
