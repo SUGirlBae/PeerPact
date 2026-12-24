@@ -1,0 +1,112 @@
+# Isolated native Windows verification of fix/windows-ci-acl-05 (0241783b).
+# No release or artifact publishing.
+name: PP-WIN-05 Windows ACL fix verification (isolated)
+on:
+  push:
+    branches:
+      - experiment/windows-ci-acl-05-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-acl-05-verify
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  native-windows:
+    name: native windows-latest (0241783b)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify exact candidate, runner OS and Rust host
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/experiment/windows-ci-acl-05-verify
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 0241783b67be1cf20adb406d4fd21ced5aeb0a34
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/windows-ci-acl-05-verify.yml
+          test -z "$(git status --porcelain)"
+          test "$RUNNER_OS:$RUNNER_ARCH" = Windows:X64
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = x86_64-pc-windows-msvc
+          git log -1 --format='workflow commit %H; tree %T'
+          git log -1 HEAD^ --format='source commit %H; tree %T'
+          rustc -vV
+          cargo -V
+          node -v
+          node --check plugin/scripts/wake-wait-mcp.mjs
+
+      - name: Build native node and relay binaries
+        id: native_build
+        run: cargo build --locked -p peerpact-node -p peerpact-relay --bins
+
+      - name: Exercise native explicit modes and signed WebSocket
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          for case_name in explicit_project_modes_send_receive_and_preserve_pending_across_outage signed_relay_ws_initial_http_overlap_preserves_three_distinct_frames; do
+            test_name="peer::server::tests::$case_name"
+            log="$(mktemp)"
+            cargo test --locked -p peerpact-node --lib "$test_name" -- --exact --test-threads=1 | tee "$log"
+            grep -F "test $test_name ... ok" "$log"
+            rm -f "$log"
+          done
+
+      - name: Exercise authenticated pairing and two-node Board
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        run: cargo test --locked -p peerpact-node --test bound_auth --test two_node_e2e -- --test-threads=1
+
+      - name: Verify actual wait adapter with synthetic two-node mock only
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        env:
+          PEERPACT_TRUSTED_WAKE_MOCK_TEST: '1'
+        run: |
+          set -euo pipefail
+          test_name=direct_wake::tests::actual_two_node_authorized_wait_returns_one_opaque_mcp_notice
+          log="$(mktemp)"
+          cargo test --locked -p peerpact-node --lib "$test_name" -- --exact --test-threads=1 | tee "$log"
+          grep -F "test $test_name ... ok" "$log"
+          rm -f "$log"
+
+      - name: Windows native DPAPI synthetic rotation, restart, revoke and ACL
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --locked -p peerpact-node --lib hosted_renewal::tests:: -- --test-threads=1 | tee "$log"
+          for case_name in private_pending_state_survives_restart_and_locks_out_second_writer malformed_missing_lock_and_unsafe_modes_fail_closed expired_retry_grace_recovers_only_server_confirmed_pending_generation full_rotation_lost_ack_rollback_and_revoke_lifecycle open_async_and_ensure_do_not_block_tokio_runtime transient_dpapi_failure_preserves_pending_and_recovers; do
+            grep -F "test hosted_renewal::tests::$case_name ... ok" "$log"
+          done
+          rm -f "$log"
+
+      - name: Native direct lost-ACK, V2 repair, signed receipt and graph regressions
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p peerpact-node --lib -- inbound_receipt bound_auth::repair_journal::tests board_receipt:: graph_observation:: --test-threads=1
+
+      - name: Windows ACL regression tests
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        run: |
+          cargo test --locked -p peerpact-node --lib win_acl:: -- --test-threads=1
+
+      - name: Windows subprocess hygiene and ToS guard tests
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        run: |
+          cargo test --locked -p peerpact-node --test win_subprocess_git_cache --test tos_guard
