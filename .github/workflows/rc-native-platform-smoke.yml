@@ -1,0 +1,79 @@
+# Isolated, source-only RC smoke gate. Never publishes binaries or releases.
+name: RC native macOS smoke (isolated)
+
+on:
+  push:
+    branches:
+      - experiment/rc-native-platform-smoke-20261224
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc-native-macos-smoke-20261224
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  macos-native:
+    name: macOS native compile and loopback transport
+    runs-on: macos-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify isolated candidate and native host
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/experiment/rc-native-platform-smoke-20261224
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = db83f8ed0eec42d9d6301eb077a7d45f279a302a
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/rc-native-platform-smoke.yml
+          test -z "$(git status --porcelain)"
+          test "$RUNNER_OS" = macOS
+          test "$(uname -s)" = Darwin
+          sw_vers
+          uname -m
+          git log -1 --format='source commit %H; tree %T'
+          rustc -vV
+          cargo -V
+          case "$(uname -m)" in
+            arm64) expected=aarch64-apple-darwin ;;
+            x86_64) expected=x86_64-apple-darwin ;;
+            *) exit 1 ;;
+          esac
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$expected"
+          # macOS /var is a symlink. Use a canonical temporary directory
+          # so fixtures exercise the normal path policy without weakening it.
+          root="$(cd "$RUNNER_TEMP" && pwd -P)"
+          fixture_tmp="$(mktemp -d "$root/peerpact-smoke.XXXXXX")"
+          echo "TMPDIR=$fixture_tmp" >> "$GITHUB_ENV"
+
+      - name: Build native node and relay binaries
+        run: cargo build --locked -p peerpact-node -p peerpact-relay --bins
+
+      - name: Exercise three deployment modes and signed WebSocket receipt
+        run: |
+          set -euo pipefail
+          for case_name in explicit_project_modes_send_receive_and_preserve_pending_across_outage signed_relay_ws_initial_http_overlap_preserves_three_distinct_frames; do
+            test_name="peer::server::tests::$case_name"
+            log="$(mktemp "$TMPDIR/cargo-mode.XXXXXX")"
+            cargo test --locked -p peerpact-node --lib "$test_name" -- --exact --test-threads=1 | tee "$log"
+            grep -F "test $test_name ... ok" "$log"
+          done
+
+      - name: Bound pairing, Board exchange and opaque relay restart
+        run: |
+          set -euo pipefail
+          cargo test --locked -p peerpact-node --test bound_auth --test two_node_e2e -- --test-threads=1
+          cargo test --locked -p peerpact-relay --test private_server -- --test-threads=1
