@@ -778,6 +778,7 @@ pub(crate) async fn visible(node: &Node, project: &str) -> Result<Vec<VisibleEdg
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::{
@@ -1303,7 +1304,7 @@ mod tests {
         let observed_a = wait_a.await.unwrap();
         let observed_b = wait_b.await.unwrap();
         let elapsed = start.elapsed();
-        eprintln!("two authenticated project UI subscribers observed receipt in {} ms (local in-process, not WAN guarantee)",elapsed.as_millis());
+        tracing::debug!("two authenticated project UI subscribers observed receipt in {} ms (local in-process, not WAN guarantee)",elapsed.as_millis());
         assert!(elapsed < Duration::from_secs(1));
         assert_eq!(observed_a["event"], observed_b["event"]);
         assert_eq!(observed_a["event"]["kind"], "graph.observation.committed");

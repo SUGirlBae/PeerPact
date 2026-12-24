@@ -840,7 +840,7 @@ impl ScopedProjectBackup {
 }
 
 /// Summary of rows restored by [`Store::restore_project_scope`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRestoreReport {
     /// Restored project identifier.
     pub project_id: String,

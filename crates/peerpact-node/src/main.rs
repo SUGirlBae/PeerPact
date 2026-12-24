@@ -105,6 +105,27 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Export one project's scoped replica state to a checksum-verified JSON file.
+    ProjectExport {
+        /// Target project identifier.
+        #[arg(long)]
+        project_id: String,
+        /// Override the replica state directory (defaults to `--data-dir` / `PEERPACT_DATA_DIR`).
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+        /// Output JSON file path (`-` for stdout).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Restore one project's scoped replica state from a checksum-verified JSON file.
+    ProjectRestore {
+        /// Input JSON file path (`-` for stdin).
+        #[arg(long = "in")]
+        in_path: PathBuf,
+        /// Override the replica state directory (defaults to `--data-dir` / `PEERPACT_DATA_DIR`).
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+    },
     /// Print the node's status as JSON and exit.
     Status,
     /// Pairing commands.
@@ -823,11 +844,201 @@ async fn main() -> ExitCode {
     }
 }
 
+#[cfg(windows)]
+struct WindowsConfigAclHook;
+
+#[cfg(windows)]
+impl peerpact_sync::config::ConfigAclHook for WindowsConfigAclHook {
+    fn check_acl(&self, path: &Path, is_dir: bool) -> Result<(), peerpact_proto::ProtoError> {
+        let res = if is_dir {
+            peerpact_node::win_acl::verify_private_dir(path)
+        } else {
+            peerpact_node::win_acl::verify_private_file(path)
+        };
+        res.map_err(|err| {
+            peerpact_proto::ProtoError::new(
+                peerpact_proto::ErrorCode::ConsentRequired,
+                format!(
+                    "windows config ACL check failed for {}: {err}",
+                    path.display()
+                ),
+            )
+        })
+    }
+}
+
+fn load_runtime_config(
+    cli: &Cli,
+    data_dir: &Path,
+) -> Result<peerpact_sync::config::ResolvedPeerPactConfig, Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    let hook_inst = WindowsConfigAclHook;
+    #[cfg(windows)]
+    let acl_hook: Option<&dyn peerpact_sync::config::ConfigAclHook> = Some(&hook_inst);
+    #[cfg(not(windows))]
+    let acl_hook: Option<&dyn peerpact_sync::config::ConfigAclHook> = None;
+
+    let cfg = match std::env::var("PEERPACT_CONFIG") {
+        Ok(path) if !path.trim().is_empty() => {
+            peerpact_sync::config::load_peerpact_config_file(Path::new(path.trim()), acl_hook)?
+        }
+        _ => peerpact_sync::config::load_peerpact_config(data_dir, acl_hook)?,
+    };
+    let overrides = peerpact_sync::config::RuntimeConfig {
+        data_dir: cli.data_dir.clone(),
+        mcp_port: cli.mcp_port,
+        peer_port: cli.peer_port,
+        metrics_port: cli.metrics_port,
+        tunnel_ingress_port: cli.tunnel_ingress_port,
+        ..Default::default()
+    };
+    Ok(cfg.resolve_with_env(Some(&overrides), |k| std::env::var(k).ok())?)
+}
+
+async fn run_project_export(
+    target_dir: &Path,
+    project_id: &str,
+    out: &Path,
+    json_output: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let db_path = target_dir.join("replica.db");
+    if !db_path.is_file() {
+        return Err(format!(
+            "project-export requires an existing local replica at {}",
+            target_dir.display()
+        )
+        .into());
+    }
+    let _lock = lock_local_replica(target_dir, false)?;
+    peerpact_node::bound_auth::check_normal_replica_start(&db_path).await?;
+    let store = Store::open_with_additive_migrations(&db_path).await?;
+    let backup = store.export_project_scope(project_id).await?;
+    let rendered = serde_json::to_vec_pretty(&backup)?;
+    if out == Path::new("-") {
+        emit_json(&serde_json::to_value(&backup)?, json_output)?;
+        return Ok(true);
+    }
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(out) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to overwrite symlink output path".into());
+        }
+        #[cfg(windows)]
+        {
+            peerpact_node::win_acl::reject_reparse_point(out)?;
+        }
+    }
+    std::fs::write(out, &rendered)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        peerpact_node::win_acl::harden_private_file(out)?;
+    }
+    emit_json(
+        &json!({
+            "ok": true,
+            "project_id": backup.payload.project.project_id,
+            "out": out.display().to_string(),
+            "bytes": rendered.len(),
+            "checksum_blake3": backup.checksum_blake3,
+        }),
+        json_output,
+    )?;
+    Ok(true)
+}
+
+async fn run_project_restore(
+    target_dir: &Path,
+    in_path: &Path,
+    mcp_port: u16,
+    json_output: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
+    let raw = if in_path == Path::new("-") {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .take((MAX_BACKUP_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_BACKUP_BYTES {
+            return Err("project backup input exceeds 64 MiB limit".into());
+        }
+        buf
+    } else {
+        let meta = std::fs::symlink_metadata(in_path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("project-restore input path must be a regular non-symlink file".into());
+        }
+        #[cfg(windows)]
+        {
+            peerpact_node::win_acl::reject_reparse_point(in_path)?;
+        }
+        if meta.len() > MAX_BACKUP_BYTES as u64 {
+            return Err("project backup input exceeds 64 MiB limit".into());
+        }
+        std::fs::read(in_path)?
+    };
+    let backup: peerpact_store::ScopedProjectBackup = serde_json::from_slice(&raw)?;
+    backup.verify_integrity()?;
+
+    #[cfg(not(windows))]
+    {
+        std::fs::create_dir_all(target_dir)?;
+    }
+    #[cfg(windows)]
+    {
+        peerpact_node::win_acl::harden_private_dir(target_dir)?;
+    }
+    let db_path = target_dir.join("replica.db");
+    let _mode_lock = lock_local_replica(target_dir, true)?;
+    let _writer_lock = lock_replica_writer(target_dir)?;
+    if db_path.is_file() {
+        #[cfg(windows)]
+        let control_probe_timeout = Duration::from_secs(4);
+        #[cfg(not(windows))]
+        let control_probe_timeout = Duration::from_millis(500);
+        let control_probe = tokio::time::timeout(
+            control_probe_timeout,
+            tokio::net::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], mcp_port))),
+        )
+        .await;
+        if !matches!(control_probe, Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            return Err(format!(
+                "configured local control port {mcp_port} is active or could not be confirmed stopped; stop the daemon first"
+            )
+            .into());
+        }
+        peerpact_node::bound_auth::check_normal_replica_start(&db_path).await?;
+    }
+    let store = Store::open_with_additive_migrations(&db_path).await?;
+    let report = store.restore_project_scope(&backup).await?;
+    emit_json(&serde_json::to_value(&report)?, json_output)?;
+    Ok(true)
+}
+
 async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
-    let ports = ports(&cli);
+    let data_dir = resolve_data_dir(cli.data_dir.as_deref());
+    let resolved_cfg = load_runtime_config(&cli, &data_dir)?;
+    let mut ports = ports(&cli);
+    if cli.mcp_port.is_none() && std::env::var_os("PEERPACT_PORT_MCP").is_none() {
+        ports.mcp = resolved_cfg.mcp_port;
+    }
+    if cli.peer_port.is_none() && std::env::var_os("PEERPACT_PORT_PEER").is_none() {
+        ports.peer = resolved_cfg.peer_port;
+    }
+    if cli.metrics_port.is_none() && std::env::var_os("PEERPACT_PORT_METRICS").is_none() {
+        ports.metrics = resolved_cfg.metrics_port;
+    }
     // Reject an invalid bind setting before opening a replica or any listener.
     ports.peer_bind_addr()?;
-    let data_dir = resolve_data_dir(cli.data_dir.as_deref());
     let json_output = cli.json;
     let command = cli.command.unwrap_or(Command::Serve);
     // Live commands must not open a second store or create an identity. Once
@@ -984,6 +1195,18 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             };
             emit_json(&serde_json::to_value(policy)?, json_output)?;
             return Ok(true);
+        }
+        Command::ProjectExport {
+            project_id,
+            state_dir,
+            out,
+        } => {
+            let target_dir = state_dir.as_deref().unwrap_or(&data_dir);
+            return run_project_export(target_dir, project_id, out, json_output).await;
+        }
+        Command::ProjectRestore { in_path, state_dir } => {
+            let target_dir = state_dir.as_deref().unwrap_or(&data_dir);
+            return run_project_restore(target_dir, in_path, ports.mcp, json_output).await;
         }
         Command::Status => Some(("peerpact_status", json!({}))),
         Command::Auth {
@@ -1185,10 +1408,7 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         store.set_local(identity::DEVICE_FP_KEY, &device_fp).await?;
     }
 
-    let workspace_root = std::env::var("PEERPACT_WORKSPACE")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|path| path.is_dir());
+    let workspace_root = resolved_cfg.workspace.filter(|path| path.is_dir());
 
     let node = Node::with_identity(
         store,
@@ -1199,7 +1419,7 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     )?;
     // A restart must not silently un-kill a node the operator stopped.
     node.kill_switch.restore(&node.store).await?;
-    if std::env::var("PEERPACT_KILL_SWITCH").as_deref() == Ok("1") {
+    if resolved_cfg.kill_switch {
         node.kill_switch.engage();
         node.kill_switch.persist(&node.store).await?;
     }
@@ -1241,7 +1461,11 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             run_init(&node, name.as_deref(), json_output).await?;
             Ok(true)
         }
-        Command::ProjectMode { .. } => Err("project-mode handled before opening node".into()),
+        Command::ProjectMode { .. }
+        | Command::ProjectExport { .. }
+        | Command::ProjectRestore { .. } => {
+            Err("project command handled before opening node".into())
+        }
         Command::Status => run_offline_status(&node, json_output).await,
         Command::Auth { .. }
         | Command::Pair { .. }
@@ -3314,5 +3538,123 @@ mod tests {
         assert!(meta.is_file());
         peerpact_node::win_acl::reject_reparse_point(&token_path)
             .expect("control.token is not a reparse point");
+    }
+
+    #[test]
+    fn project_export_and_restore_cli_parse_cleanly() {
+        let exp = Cli::try_parse_from([
+            "peerpact-node",
+            "project-export",
+            "--project-id",
+            "alpha",
+            "--state-dir",
+            "/tmp/state-a",
+            "--out",
+            "/tmp/alpha.json",
+            "--json",
+        ])
+        .expect("project-export parse");
+        assert!(matches!(
+            exp.command,
+            Some(Command::ProjectExport {
+                ref project_id,
+                state_dir: Some(_),
+                ..
+            }) if project_id == "alpha"
+        ));
+
+        let rst = Cli::try_parse_from([
+            "peerpact-node",
+            "project-restore",
+            "--in",
+            "/tmp/alpha.json",
+            "--state-dir",
+            "/tmp/state-b",
+        ])
+        .expect("project-restore parse");
+        assert!(matches!(
+            rst.command,
+            Some(Command::ProjectRestore {
+                state_dir: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn project_export_and_restore_round_trip_and_tamper_rejected() {
+        let src_dir = tempfile::tempdir().expect("src dir");
+        let dst_dir = tempfile::tempdir().expect("dst dir");
+        let out_dir = tempfile::tempdir().expect("out dir");
+        #[cfg(windows)]
+        for d in [src_dir.path(), dst_dir.path(), out_dir.path()] {
+            peerpact_node::win_acl::harden_private_dir(d).unwrap();
+        }
+        let src_store = Store::open_with_additive_migrations(&src_dir.path().join("replica.db"))
+            .await
+            .unwrap();
+        src_store
+            .upsert_project("proj-cli", "CLI Project", None)
+            .await
+            .unwrap();
+        src_store
+            .ensure_channel("ch-cli", "proj-cli", "general")
+            .await
+            .unwrap();
+        drop(src_store);
+
+        let backup_path = out_dir.path().join("proj-cli.json");
+        assert!(
+            run_project_export(src_dir.path(), "proj-cli", &backup_path, true)
+                .await
+                .expect("export")
+        );
+        assert!(backup_path.is_file());
+
+        let free_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(
+            run_project_restore(dst_dir.path(), &backup_path, free_port, true)
+                .await
+                .expect("restore")
+        );
+
+        let dst_store = Store::open_with_additive_migrations(&dst_dir.path().join("replica.db"))
+            .await
+            .unwrap();
+        let re_exported = dst_store.export_project_scope("proj-cli").await.unwrap();
+        assert_eq!(re_exported.payload.project.name, "CLI Project");
+        drop(dst_store);
+
+        // Tamper checksum and ensure restore fails closed.
+        let mut parsed: Value =
+            serde_json::from_slice(&std::fs::read(&backup_path).unwrap()).unwrap();
+        parsed["payload"]["project"]["name"] = json!("Tampered");
+        std::fs::write(&backup_path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        assert!(
+            run_project_restore(dst_dir.path(), &backup_path, free_port, true)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn runtime_config_rejects_unknown_schema_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("peerpact.toml");
+        std::fs::write(&cfg_path, "schema = 99\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(windows)]
+        peerpact_node::win_acl::harden_private_file(&cfg_path).unwrap();
+
+        let cli = Cli::try_parse_from(["peerpact-node", "status"]).unwrap();
+        let err = load_runtime_config(&cli, dir.path()).unwrap_err();
+        assert!(err.to_string().contains("schema"), "{err}");
     }
 }

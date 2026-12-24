@@ -464,6 +464,13 @@ pub fn control_router(state: ApiState) -> Router {
             post(graph_observation_policy_handler),
         )
         .route("/v1/members/tags", post(members_tags_handler))
+        .route("/v1/members/authority", post(members_authority_handler))
+        .route("/v1/members/record", post(members_record_handler))
+        .route("/v1/members/list", get(members_list_handler))
+        .route(
+            "/v1/members/revoke-local",
+            post(members_revoke_local_handler),
+        )
         .route(
             "/v1/node/profile",
             get(get_node_profile_handler).post(set_node_profile_handler),
@@ -1935,6 +1942,113 @@ async fn members_tags_handler(State(state): State<ApiState>, body: Bytes) -> imp
             }
             (StatusCode::OK, Json(mcp::err(err.code, err.detail)))
         }
+    }
+}
+
+fn membership_err_status(code: peerpact_proto::ErrorCode) -> StatusCode {
+    match code {
+        peerpact_proto::ErrorCode::ConsentRequired | peerpact_proto::ErrorCode::PathConflict => {
+            StatusCode::BAD_REQUEST
+        }
+        peerpact_proto::ErrorCode::NotPaired => StatusCode::NOT_FOUND,
+        peerpact_proto::ErrorCode::Killed => StatusCode::SERVICE_UNAVAILABLE,
+        peerpact_proto::ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn members_authority_handler(
+    State(state): State<ApiState>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let args: Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    format!("invalid membership authority payload: {err}"),
+                )),
+            );
+        }
+    };
+    let res = state.node.pin_project_authority_tool(&args).await;
+    if mcp::is_ok(&res) {
+        (StatusCode::OK, Json(res))
+    } else {
+        let code = mcp::error_code(&res).unwrap_or(peerpact_proto::ErrorCode::ConsentRequired);
+        (membership_err_status(code), Json(res))
+    }
+}
+
+async fn members_record_handler(State(state): State<ApiState>, body: Bytes) -> impl IntoResponse {
+    let args: Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    format!("invalid membership record payload: {err}"),
+                )),
+            );
+        }
+    };
+    let res = state.node.apply_membership_record_tool(&args).await;
+    if mcp::is_ok(&res) {
+        (StatusCode::OK, Json(res))
+    } else {
+        let code = mcp::error_code(&res).unwrap_or(peerpact_proto::ErrorCode::ConsentRequired);
+        (membership_err_status(code), Json(res))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MembersListQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn members_list_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<MembersListQuery>,
+) -> impl IntoResponse {
+    let project_id = query.project_id.unwrap_or_else(|| "default".to_owned());
+    let res = state
+        .node
+        .list_project_memberships_tool(&json!({"project_id": project_id}))
+        .await;
+    if mcp::is_ok(&res) {
+        (StatusCode::OK, Json(res))
+    } else {
+        let code = mcp::error_code(&res).unwrap_or(peerpact_proto::ErrorCode::ConsentRequired);
+        (membership_err_status(code), Json(res))
+    }
+}
+
+async fn members_revoke_local_handler(
+    State(state): State<ApiState>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let args: Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp::err(
+                    peerpact_proto::ErrorCode::ConsentRequired,
+                    format!("invalid revoke-local payload: {err}"),
+                )),
+            );
+        }
+    };
+    let res = state.node.revoke_local_trust_tool(&args).await;
+    if mcp::is_ok(&res) {
+        (StatusCode::OK, Json(res))
+    } else {
+        let code = mcp::error_code(&res).unwrap_or(peerpact_proto::ErrorCode::ConsentRequired);
+        (membership_err_status(code), Json(res))
     }
 }
 

@@ -363,7 +363,7 @@ fn private_regular(path: &Path, uid: u32) -> io::Result<()> {
 #[cfg(windows)]
 fn is_lower_hex(bytes: &[u8]) -> bool {
     !bytes.is_empty()
-        && bytes.len() % 2 == 0
+        && bytes.len().is_multiple_of(2)
         && bytes
             .iter()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
@@ -1188,7 +1188,7 @@ mod tests {
             .route("/n/:alias/v1/relay/register", post(register))
             .with_state(mock);
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _serve_res = axum::serve(listener, app).await;
         });
         let transport = RelayHttpWsTransport::new(
             scope.base_url.clone(),
@@ -1381,7 +1381,7 @@ mod tests {
             .route("/n/:alias/v1/relay/register", post(register_h))
             .with_state(Arc::clone(&shared));
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _serve_res = axum::serve(listener, app).await;
         });
         let transport = RelayHttpWsTransport::new(
             scope.base_url.clone(),
@@ -1412,7 +1412,7 @@ mod tests {
         authed.register().await.unwrap();
         assert_eq!(
             shared.lock().unwrap().register_hits.as_slice(),
-            &[rot1.clone()]
+            std::slice::from_ref(&rot1)
         );
         drop(authed);
         drop(manager);
@@ -1693,7 +1693,7 @@ mod tests {
             .route("/n/:alias/v1/relay/register", post(register_h))
             .with_state(Arc::clone(&shared));
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _serve_res = axum::serve(listener, app).await;
         });
 
         let manager = Manager::open_async(
@@ -1882,7 +1882,7 @@ mod tests {
             .route("/n/:alias/v1/relay/renew-rotate", post(rotate_h))
             .with_state(srv);
         let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _serve_res = axum::serve(listener, app).await;
         });
 
         let trace = Guard::start(dir.path());
