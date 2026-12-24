@@ -63,8 +63,25 @@ pub fn identity_path(data_dir: &Path) -> PathBuf {
 /// identity that quietly changes is worse than a node that refuses to start,
 /// because every existing pin would silently stop matching.
 pub fn load_or_create(path: &Path) -> Result<(Identity, String), IdentityFileError> {
-    if path.exists() {
-        return load(path);
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(IdentityFileError::Io(format!(
+                    "identity path is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(windows)]
+            crate::win_acl::reject_reparse_point(path)
+                .map_err(|err| IdentityFileError::Io(format!("identity path: {err}")))?;
+            return load(path);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(IdentityFileError::Io(format!(
+                "identity path metadata: {err}"
+            )));
+        }
     }
     let identity = Identity::generate();
     let fingerprint = identity.fingerprint().to_hex();
@@ -80,6 +97,24 @@ pub fn load_or_create(path: &Path) -> Result<(Identity, String), IdentityFileErr
 /// [`IdentityFileError::Malformed`] when it is not in the documented format, and
 /// [`IdentityFileError::Key`] when a key does not decode.
 pub fn load(path: &Path) -> Result<(Identity, String), IdentityFileError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(IdentityFileError::Io(format!(
+                    "identity path is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(windows)]
+            crate::win_acl::reject_reparse_point(path)
+                .map_err(|err| IdentityFileError::Io(format!("identity path: {err}")))?;
+        }
+        Err(err) => {
+            return Err(IdentityFileError::Io(format!(
+                "identity path metadata: {err}"
+            )));
+        }
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|err| IdentityFileError::Io(format!("{}: {err}", path.display())))?;
     parse(&text)
@@ -217,7 +252,35 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), IdentityFileError
             .map_err(|err| IdentityFileError::Io(format!("{}: {err}", path.display())))?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        let Some(parent) = path.parent() else {
+            return Err(IdentityFileError::Io(
+                "identity path has no parent directory".to_owned(),
+            ));
+        };
+        crate::win_acl::harden_private_dir(parent)
+            .map_err(|err| IdentityFileError::Io(format!("private identity directory: {err}")))?;
+        if std::fs::symlink_metadata(path).is_ok() {
+            crate::win_acl::reject_reparse_point(path)
+                .map_err(|err| IdentityFileError::Io(format!("identity path: {err}")))?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|err| IdentityFileError::Io(format!("{}: {err}", path.display())))?;
+        file.write_all(bytes)
+            .map_err(|err| IdentityFileError::Io(format!("{}: {err}", path.display())))?;
+        file.sync_all()
+            .map_err(|err| IdentityFileError::Io(format!("{}: {err}", path.display())))?;
+        crate::win_acl::harden_private_file(path)
+            .map_err(|err| IdentityFileError::Io(format!("private identity ACL: {err}")))?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::write(path, bytes)
             .map_err(|err| IdentityFileError::Io(format!("{}: {err}", path.display())))

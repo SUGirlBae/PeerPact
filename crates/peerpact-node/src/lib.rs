@@ -71,6 +71,8 @@ mod team_scope;
 pub mod tools;
 pub mod tunnel;
 pub mod version_check;
+#[cfg(windows)]
+pub mod win_acl;
 pub mod workflow;
 pub mod worktree_lease;
 

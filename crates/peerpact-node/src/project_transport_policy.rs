@@ -312,7 +312,7 @@ pub(crate) async fn load_runtime(
         .get_local(&key)
         .await
         .map_err(|_| PolicyError::Storage)?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     if raw.is_some() {
         return Err(PolicyError::Storage);
     }

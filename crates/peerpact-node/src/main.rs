@@ -865,8 +865,15 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             // Older binaries did not take the new lifecycle lock. Refuse if
             // the configured local control port is live; the operator must
             // stop all old node processes (including custom ports) first.
+            // Windows loopback retries TCP SYN for ~1–2s before reporting WSAECONNREFUSED,
+            // so a 500ms timeout spuriously times out even when nothing is listening.
+            // Give the connection refusal ~4s to arrive; an active port answers in <5ms.
+            #[cfg(windows)]
+            let control_probe_timeout = Duration::from_secs(4);
+            #[cfg(not(windows))]
+            let control_probe_timeout = Duration::from_millis(500);
             let control_probe = tokio::time::timeout(
-                Duration::from_millis(500),
+                control_probe_timeout,
                 tokio::net::TcpStream::connect(std::net::SocketAddr::from((
                     [127, 0, 0, 1],
                     ports.mcp,
@@ -1085,7 +1092,14 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             return print_control_result(&result, json_output);
         }
     }
-    std::fs::create_dir_all(&data_dir)?;
+    #[cfg(not(windows))]
+    {
+        std::fs::create_dir_all(&data_dir)?;
+    }
+    #[cfg(windows)]
+    {
+        peerpact_node::win_acl::harden_private_dir(&data_dir)?;
+    }
     // All actual local node/store processes in the new binary share this
     // lifetime lock; proxy CLI and connected MCP return before opening it.
     // A policy change is an offline operation, never a live un-fenced switch.
@@ -1356,29 +1370,55 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
 
 // Preserve concurrent legacy local readers/processes; they hold a shared
 // lifecycle fence. An explicit mode mutation requires exclusive ownership.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn lock_local_replica(data_dir: &Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
+    {
+        peerpact_node::win_acl::harden_private_dir(data_dir)?;
+    }
     let path = data_dir.join("peerpact.replica-mode.lock");
+    #[cfg(unix)]
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || meta.nlink() != 1) {
         return Err(std::io::Error::other("unsafe replica-mode lock path"));
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)?;
-    let opened = file.metadata()?;
-    let current = std::fs::symlink_metadata(&path)?;
-    if !current.is_file()
-        || current.nlink() != 1
-        || (opened.dev(), opened.ino()) != (current.dev(), current.ino())
+    #[cfg(windows)]
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.file_attributes() & 0x0400 != 0 {
+                return Err(std::io::Error::other("unsafe replica-mode lock path"));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    #[cfg(windows)]
+    options.share_mode(0x1 | 0x2);
+    let file = options.open(&path)?;
+    #[cfg(unix)]
     {
-        return Err(std::io::Error::other(
-            "replica-mode lock changed while opening",
-        ));
+        let opened = file.metadata()?;
+        let current = std::fs::symlink_metadata(&path)?;
+        if !current.is_file()
+            || current.nlink() != 1
+            || (opened.dev(), opened.ino()) != (current.dev(), current.ino())
+        {
+            return Err(std::io::Error::other(
+                "replica-mode lock changed while opening",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        peerpact_node::win_acl::reject_reparse_point(&path)?;
+        peerpact_node::win_acl::harden_private_file(&path)?;
     }
     let result = if exclusive {
         fs4::FileExt::try_lock(&file)
@@ -1389,7 +1429,7 @@ fn lock_local_replica(data_dir: &Path, exclusive: bool) -> std::io::Result<Optio
     Ok(Some(file))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn lock_local_replica(_data_dir: &Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
     if exclusive {
         return Err(std::io::Error::new(
@@ -2118,6 +2158,16 @@ fn control_token_path(data_dir: &Path) -> PathBuf {
 }
 
 fn read_nonempty_token_file(path: &Path) -> Option<String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return None;
+            }
+            #[cfg(windows)]
+            peerpact_node::win_acl::reject_reparse_point(path).ok()?;
+        }
+        Err(_) => return None,
+    }
     std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_owned())
@@ -2135,12 +2185,25 @@ fn resolve_control_token(data_dir: &Path) -> Option<String> {
 }
 
 fn resolve_or_create_control_token(data_dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let token_path = control_token_path(data_dir);
+    match std::fs::symlink_metadata(&token_path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err("control token path is not a regular file".into());
+            }
+            #[cfg(windows)]
+            peerpact_node::win_acl::reject_reparse_point(&token_path)
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        Err(_) => {}
+    }
     if let Some(existing) = resolve_control_token(data_dir) {
         return Ok(existing);
     }
     let bytes = peerpact_crypto::Identity::generate().signing_secret_bytes();
     let token = hex::encode(bytes);
-    write_private_token_atomic(&control_token_path(data_dir), &token)?;
+    write_private_token_atomic(&token_path, &token)?;
     Ok(token)
 }
 
@@ -2152,6 +2215,7 @@ fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<()> {
         ));
     };
     if !parent.as_os_str().is_empty() {
+        #[cfg(not(windows))]
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
@@ -2159,8 +2223,27 @@ fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<()> {
             let _narrowed =
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
+        #[cfg(windows)]
+        peerpact_node::win_acl::harden_private_dir(parent)?;
     }
     let tmp_path = parent.join(format!(".control.token.tmp.{}", std::process::id()));
+    #[cfg(windows)]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                peerpact_node::win_acl::reject_reparse_point(path)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        match std::fs::symlink_metadata(&tmp_path) {
+            Ok(_) => {
+                peerpact_node::win_acl::reject_reparse_point(&tmp_path)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
     let write_res: std::io::Result<()> = (|| {
         #[cfg(unix)]
         {
@@ -2186,7 +2269,11 @@ fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<()> {
             file.write_all(b"\n")?;
             file.sync_all()?;
         }
+        #[cfg(windows)]
+        peerpact_node::win_acl::harden_private_file(&tmp_path)?;
         std::fs::rename(&tmp_path, path)?;
+        #[cfg(windows)]
+        peerpact_node::win_acl::harden_private_file(path)?;
         Ok(())
     })();
     if write_res.is_err() {
@@ -2331,19 +2418,26 @@ mod tests {
         Cli::command().debug_assert();
     }
 
-    #[cfg(unix)]
     #[test]
     fn project_mode_cli_and_lifetime_replica_lock() {
         let temp = tempfile::tempdir().unwrap();
-        let a = lock_local_replica(temp.path(), false).unwrap();
-        let b = lock_local_replica(temp.path(), false).unwrap();
-        assert!(lock_local_replica(temp.path(), true).is_err());
-        drop(a);
-        drop(b);
-        let exclusive = lock_local_replica(temp.path(), true).unwrap();
-        assert!(lock_local_replica(temp.path(), false).is_err());
-        drop(exclusive);
-        assert!(lock_local_replica(temp.path(), false).is_ok());
+        #[cfg(any(unix, windows))]
+        {
+            let a = lock_local_replica(temp.path(), false).unwrap();
+            let b = lock_local_replica(temp.path(), false).unwrap();
+            assert!(lock_local_replica(temp.path(), true).is_err());
+            drop(a);
+            drop(b);
+            let exclusive = lock_local_replica(temp.path(), true).unwrap();
+            assert!(lock_local_replica(temp.path(), false).is_err());
+            drop(exclusive);
+            assert!(lock_local_replica(temp.path(), false).is_ok());
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            assert!(lock_local_replica(temp.path(), false).is_ok());
+            assert!(lock_local_replica(temp.path(), true).is_err());
+        }
         let parsed = Cli::try_parse_from([
             "peerpact-node",
             "project-mode",
@@ -2369,7 +2463,7 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn project_mode_cli_persists_only_after_stopped_confirmed_cas() {
         let temp = tempfile::tempdir().unwrap();
@@ -2880,5 +2974,37 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_control_token_overwrite_and_acl_are_owner_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_path = control_token_path(dir.path());
+
+        let token_a = hex::encode([0xabu8; 32]);
+        let token_b = hex::encode([0xcdu8; 32]);
+
+        // First write persists.
+        write_private_token_atomic(&token_path, &token_a).expect("first write");
+        assert_eq!(
+            read_nonempty_token_file(&token_path).expect("read first"),
+            token_a
+        );
+
+        // Second write replaces; token is not silently retained or appended.
+        write_private_token_atomic(&token_path, &token_b).expect("second write");
+        assert_eq!(
+            read_nonempty_token_file(&token_path).expect("read second"),
+            token_b
+        );
+        assert_ne!(token_a, token_b);
+
+        // Reparse-point rejection guards the existing control.token:
+        // reading it back must not follow a symlink/reparse.
+        let meta = std::fs::symlink_metadata(&token_path).expect("metadata");
+        assert!(meta.is_file());
+        peerpact_node::win_acl::reject_reparse_point(&token_path)
+            .expect("control.token is not a reparse point");
     }
 }

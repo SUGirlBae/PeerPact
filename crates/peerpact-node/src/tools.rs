@@ -2222,8 +2222,8 @@ impl Node {
                 .iter()
                 .any(|(f, p)| f.eq_ignore_ascii_case(&fp) && p == &row_pid);
             let (presence_state, last_verified_at_ms) = self.verified_presence(&row_pid, &fp);
-            let transport_path = self.peer_transport_path(&row_pid, &fp);
-            let route = self.peer_route(&row_pid, &fp);
+            let (transport_path, route) =
+                self.policy_fenced_transport_and_route(&row_pid, &fp).await;
             let endpoint_configured = self.peer.direct_sink.has_endpoint(&fp)
                 || endpoints.iter().any(|(f, _)| f.eq_ignore_ascii_case(&fp));
             let peer_pending: i64 = sqlx::query_scalar(
@@ -2885,6 +2885,79 @@ impl Node {
             TransportState::TunnelWsHttp => "direct_tcp",
             TransportState::RelayWsHttp => "relay_ws_http",
             TransportState::OfflineOutbox => "offline_outbox",
+        }
+    }
+
+    fn fence_display_path(
+        policy: &crate::project_transport_policy::ProjectTransportPolicy,
+        project_id: &str,
+        transport: &'static str,
+        configured_relay_url: Option<&str>,
+        has_relay_token: bool,
+    ) -> (&'static str, &'static str) {
+        use crate::project_transport_policy::{DeploymentMode, ResolvedPath};
+        let approved_shared_relay = has_relay_token
+            && configured_relay_url.is_some_and(|url| {
+                policy
+                    .require_path(
+                        project_id,
+                        policy.revision(),
+                        ResolvedPath::Relay { local_base: url },
+                    )
+                    .is_ok()
+            });
+        match policy.deployment() {
+            DeploymentMode::P2pOnly => {
+                if transport == "direct_tcp" {
+                    ("direct_tcp", "direct_tcp")
+                } else {
+                    ("offline_outbox", "offline_outbox")
+                }
+            }
+            DeploymentMode::ServerOnly { .. } => {
+                if transport != "offline_outbox" && approved_shared_relay {
+                    ("relay_ws_http", "shared_relay")
+                } else {
+                    ("offline_outbox", "offline_outbox")
+                }
+            }
+            DeploymentMode::Hybrid { .. } => {
+                if transport == "direct_tcp" {
+                    ("direct_tcp", "direct_tcp")
+                } else if transport == "relay_ws_http" && approved_shared_relay {
+                    ("relay_ws_http", "shared_relay")
+                } else {
+                    ("offline_outbox", "offline_outbox")
+                }
+            }
+        }
+    }
+
+    async fn policy_fenced_transport_and_route(
+        &self,
+        project_id: &str,
+        peer_fp: &str,
+    ) -> (&'static str, &'static str) {
+        let transport = self.peer_transport_path(project_id, peer_fp);
+        let route = self.peer_route(project_id, peer_fp);
+        match crate::project_transport_policy::load_runtime(&self.store, project_id).await {
+            Ok(None) => (transport, route),
+            Err(_) => ("offline_outbox", "offline_outbox"),
+            Ok(Some(policy)) => {
+                let relay_url = std::env::var("PEERPACT_RELAY_URL").ok();
+                let has_relay_token = std::env::var("PEERPACT_RELAY_TOKEN")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|t| !t.is_empty());
+                Self::fence_display_path(
+                    &policy,
+                    project_id,
+                    transport,
+                    relay_url.as_deref().map(str::trim),
+                    has_relay_token,
+                )
+            }
         }
     }
 
@@ -4692,7 +4765,9 @@ impl Node {
             };
             let endpoint = endpoint_map.get(&fp_low).cloned();
             let channels = channels_by_key.get(&proj_fp).cloned().unwrap_or_default();
-            let transport_path = self.peer_transport_path(&project_id, &fingerprint);
+            let (transport_path, _route) = self
+                .policy_fenced_transport_and_route(&project_id, &fingerprint)
+                .await;
             let mem_seen = self.mem_last_seen_at(&project_id, &fingerprint);
             let last_seen_at = match (db_last_seen, mem_seen) {
                 (Some(a), Some(b)) => Some(a.max(b)),
@@ -11679,6 +11754,9 @@ impl Node {
                 },
             );
         }
+        let (queued_transport_path, _) = self
+            .policy_fenced_transport_and_route(project_id, peer_fp)
+            .await;
         self.record_flow_event(
             project_id,
             "frame_queued",
@@ -11687,7 +11765,7 @@ impl Node {
             ch_opt.as_deref(),
             &format!("{summary_base} queued"),
             ref_opt.as_deref(),
-            self.peer_transport_path(project_id, peer_fp),
+            queued_transport_path,
             tags,
         );
         let _saved = self.save_peer_session(peer_fp).await;
@@ -22227,6 +22305,122 @@ mod tests {
         assert_eq!(
             voucher.claims.relay_url.as_deref(),
             Some("https://amber-tiger-42.trycloudflare.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_policy_fences_transport_and_route_display() {
+        use crate::project_transport_policy::{DeploymentMode, ProjectTransportPolicy};
+
+        let server = ProjectTransportPolicy::new(
+            "proj-srv",
+            1,
+            DeploymentMode::ServerOnly {
+                server_base: "http://127.0.0.1:48900".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            Node::fence_display_path(
+                &server,
+                "proj-srv",
+                "direct_tcp",
+                Some("http://127.0.0.1:48900"),
+                true
+            ),
+            ("relay_ws_http", "shared_relay")
+        );
+        assert_eq!(
+            Node::fence_display_path(
+                &server,
+                "proj-srv",
+                "direct_tcp",
+                Some("http://127.0.0.1:48901"),
+                true
+            ),
+            ("offline_outbox", "offline_outbox")
+        );
+        assert_eq!(
+            Node::fence_display_path(
+                &server,
+                "proj-srv",
+                "direct_tcp",
+                Some("http://127.0.0.1:48900"),
+                false
+            ),
+            ("offline_outbox", "offline_outbox")
+        );
+
+        let p2p = ProjectTransportPolicy::new("proj-p2p", 1, DeploymentMode::P2pOnly).unwrap();
+        assert_eq!(
+            Node::fence_display_path(
+                &p2p,
+                "proj-p2p",
+                "relay_ws_http",
+                Some("http://127.0.0.1:48900"),
+                true
+            ),
+            ("offline_outbox", "offline_outbox")
+        );
+        assert_eq!(
+            Node::fence_display_path(&p2p, "proj-p2p", "direct_tcp", None, false),
+            ("direct_tcp", "direct_tcp")
+        );
+
+        let hybrid = ProjectTransportPolicy::new(
+            "proj-hyb",
+            1,
+            DeploymentMode::Hybrid {
+                server_base: "http://127.0.0.1:48900".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            Node::fence_display_path(
+                &hybrid,
+                "proj-hyb",
+                "relay_ws_http",
+                Some("http://127.0.0.1:48901"),
+                true
+            ),
+            ("offline_outbox", "offline_outbox")
+        );
+        assert_eq!(
+            Node::fence_display_path(
+                &hybrid,
+                "proj-hyb",
+                "relay_ws_http",
+                Some("http://127.0.0.1:48900"),
+                true
+            ),
+            ("relay_ws_http", "shared_relay")
+        );
+
+        // Verify load_runtime fails closed for policy display when stored record is corrupt.
+        let store = Store::open_in_memory().await.unwrap();
+        store
+            .upsert_project("proj-bad", "proj-bad", None)
+            .await
+            .unwrap();
+        store
+            .set_local(
+                &format!("project.transport-policy.v1.{}", hex::encode("proj-bad")),
+                "{corrupt",
+            )
+            .await
+            .unwrap();
+        let node = Node::with_identity(
+            store,
+            Ports::default(),
+            Identity::generate(),
+            None,
+            tempfile::tempdir().unwrap().path().join("blobs"),
+        )
+        .unwrap();
+        assert_eq!(
+            node.policy_fenced_transport_and_route("proj-bad", "deadbeef")
+                .await,
+            ("offline_outbox", "offline_outbox")
         );
     }
 }
