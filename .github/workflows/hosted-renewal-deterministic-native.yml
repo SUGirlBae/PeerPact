@@ -1,0 +1,73 @@
+name: PeerPact deterministic hosted renewal native gate
+on:
+  push:
+    branches: [experiment/hosted-renewal-native-gate-20261224]
+permissions:
+  contents: read
+concurrency:
+  group: hosted-renewal-native-gate-20261224
+  cancel-in-progress: true
+jobs:
+  native:
+    name: renewal gate ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, macos-15-intel]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      PEERPACT_UPDATE_OFFLINE: '1'
+      PEERPACT_COLDSTART: 'off'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact source and canonical fresh temp
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/experiment/hosted-renewal-native-gate-20261224
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 480afa6ebcd28784f4282a657ad6261bf8247510
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 3e595ddf3f2879045105488fb4e860e2ccf731ef
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/hosted-renewal-deterministic-native.yml
+          test -z "$(git status --porcelain)"
+          case "$RUNNER_OS:$RUNNER_ARCH" in
+            Windows:X64) expected=x86_64-pc-windows-msvc ;;
+            macOS:ARM64) expected=aarch64-apple-darwin ;;
+            macOS:X64) expected=x86_64-apple-darwin ;;
+            *) exit 1 ;;
+          esac
+          if [ "$RUNNER_OS" = macOS ]; then
+            root="$(cd "$RUNNER_TEMP" && pwd -P)"
+            fixture_tmp="$(mktemp -d "$root/peerpact-renewal.XXXXXX")"
+            echo "TMPDIR=$fixture_tmp" >> "$GITHUB_ENV"
+          fi
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = "$expected"
+          git log -1 HEAD^ --format='source %H tree %T'
+          rustc -vV
+      - name: Exact deterministic off-runtime I/O test and inline negative control
+        run: |
+          set -euo pipefail
+          test_name=hosted_renewal::tests::open_async_and_ensure_do_not_block_tokio_runtime
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked -j 2 -p peerpact-node --lib "$test_name" -- --exact --test-threads=1 | tee "$log"
+          grep -F 'running 1 test' "$log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+      - name: Complete hosted renewal suite (including native Windows DPAPI)
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then expected=6; else expected=5; fi
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked -j 2 -p peerpact-node --lib hosted_renewal::tests:: -- --test-threads=1 | tee "$log"
+          grep -F "test result: ok. $expected passed; 0 failed; 0 ignored;" "$log"
