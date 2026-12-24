@@ -1,0 +1,142 @@
+name: WIN-05 exact source test packages and independent QA03
+on:
+  push:
+    branches: [experiment/rc-win05-qa03-packages-20261224]
+permissions:
+  contents: read
+concurrency:
+  group: win05-qa03-packages-20261224
+  cancel-in-progress: true
+jobs:
+  lab:
+    name: lab package ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      PEERPACT_UPDATE_OFFLINE: '1'
+      PEERPACT_COLDSTART: 'off'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 453504a3e0b4056d40af6fea61311a0a3353d714
+          path: qa03-original
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact source and unmodified donor harness
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD^)" = d665383a7886ac6344d842a2df9da5d9de5d5e63
+          test "$(git -C candidate rev-parse 'HEAD^1^{tree}')" = c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba
+          test "$(git -C candidate diff --name-only HEAD^ HEAD)" = .github/workflows/rc-win05-qa03-packages.yml
+          test "$(git -C qa03-original rev-parse HEAD)" = 453504a3e0b4056d40af6fea61311a0a3353d714
+          test -z "$(git -C candidate status --porcelain)"
+          test -z "$(git -C qa03-original status --porcelain)"
+          case "$RUNNER_OS:$RUNNER_ARCH" in
+            Windows:X64) host=x86_64-pc-windows-msvc ;;
+            Linux:X64) host=x86_64-unknown-linux-gnu ;;
+            *) exit 1 ;;
+          esac
+          cd candidate
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = "$host"
+          git log -1 HEAD^ --format='source %H tree %T'
+          rustc -vV
+      - name: Exact locked release build, not a release
+        working-directory: candidate
+        run: cargo build --locked --release -j 2 -p peerpact-node -p peerpact-relay --bins
+      - name: Generate lab-only package and adapt harness anchor
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os, shutil
+          root = Path.cwd()
+          package = root / 'lab-test-only'
+          evidence = root / 'qa03-evidence'
+          package.mkdir()
+          evidence.mkdir()
+          source = 'd665383a7886ac6344d842a2df9da5d9de5d5e63'
+          windows = os.name == 'nt'
+          manifest = dict(schema=1, kind='baseline', commit=source, os='windows' if windows else 'linux', arch='x86_64')
+          for kind in ('node','relay'):
+              name = 'peerpact-' + kind + ('.exe' if windows else '')
+              path = package / name
+              shutil.copy2(root/'candidate'/'target'/'release'/name, path)
+              manifest[kind] = dict(path=name, size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+          shutil.copy2(root/'candidate'/'plugin'/'scripts'/'wake-wait-mcp.mjs', package/'wake-wait-mcp.mjs')
+          mp = package/'LAB-TEST-CANDIDATE.json'
+          mp.write_text(json.dumps(manifest, indent=2)+'\n', encoding='utf-8')
+          sha = hashlib.sha256(mp.read_bytes()).hexdigest()
+          (evidence/'manifest.sha256').write_text(sha+'\n',encoding='utf-8')
+          shutil.copy2(mp, evidence/mp.name)
+          (package/'SHA256SUMS').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in sorted(package.iterdir()) if p.is_file()), encoding='utf-8')
+          shutil.copy2(package/'SHA256SUMS', evidence/'SHA256SUMS')
+          print(json.dumps(manifest))
+          src = root/'qa03-original'/'tests_e2e'/'live_acceptance_03'
+          harness = root/'qa03-harness'
+          harness.mkdir()
+          for name in ('gates.py','lab.py','run.py','test_acceptance.py'):
+              shutil.copy2(src/name,harness/name)
+          target = harness/'lab.py'
+          raw = target.read_bytes()
+          before = b'BASE = "fb8e8f4f32b71f421406d30cdbd41e1557c50383"'
+          after = ('BASE = "'+source+'"').encode()
+          assert raw.count(before) == 1
+          target.write_bytes(raw.replace(before,after))
+          assert target.read_bytes().replace(after,before) == raw
+          PY
+      - name: Independent harness offline tests
+        working-directory: qa03-harness
+        run: python -B -m unittest test_acceptance
+      - name: Four fresh local QA03 pairs
+        run: |
+          set -euo pipefail
+          sha="$(tr -d '\r\n' < qa03-evidence/manifest.sha256)"
+          extra=()
+          if [ "$RUNNER_OS" = Windows ]; then extra=(--volatile-relay); fi
+          for case_name in lost-peer-ack-warm lost-peer-ack lost-server-ack matrix; do
+            python -B qa03-harness/run.py --baseline --manifest lab-test-only/LAB-TEST-CANDIDATE.json --manifest-sha256 "$sha" "${extra[@]}" --case "$case_name" > "qa03-evidence/$case_name.json"
+          done
+      - name: Confirm evidence, no production approval
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import json
+          scores=[]
+          for path in Path('qa03-evidence').glob('*.json'):
+              if path.name == 'LAB-TEST-CANDIDATE.json': continue
+              j=json.loads(path.read_text(encoding='utf-8'))
+              assert j['status']=='PASS' and j['cleanup']=='PASS' and j['release_approval']=='BLOCKED' and j['model_invoked'] is False
+              scores.append(len(j['checks']))
+          assert len(scores)==4 and sum(scores)==52, scores
+          print('4/4 synthetic local QA03, 52/52 checks; test package only.')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: TEST-ONLY-d665383a-${{ runner.os }}-x64
+          path: lab-test-only/
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: QA03-EVIDENCE-d665383a-${{ runner.os }}-x64
+          path: qa03-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
