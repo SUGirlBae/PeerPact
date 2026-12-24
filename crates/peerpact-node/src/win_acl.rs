@@ -38,56 +38,56 @@ const POST_EXIT_DRAIN_MAX: Duration = Duration::from_secs(2);
 pub(crate) const HOSTED_RENEWAL_DPAPI_ENTROPY: &str = "peerpact-hosted-renewal-v1";
 
 const DPAPI_PROTECT_SCRIPT: &str = "\
-$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
-Add-Type -AssemblyName System.Security;\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$PSModuleAutoLoadingPreference='None';\
+[void][System.Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a');\
 $h=[Console]::In.ReadToEnd().Trim();\
 if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};\
-$b=New-Object byte[] ($h.Length/2);\
+$b=[byte[]]::new($h.Length/2);\
 for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
 $e=[System.Text.Encoding]::ASCII.GetBytes('peerpact-hosted-renewal-v1');\
 $o=[System.Security.Cryptography.ProtectedData]::Protect($b,$e,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);\
 [Console]::Out.Write([BitConverter]::ToString($o).Replace('-','').ToLowerInvariant())";
 
 const DPAPI_UNPROTECT_SCRIPT: &str = "\
-$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
-Add-Type -AssemblyName System.Security;\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$PSModuleAutoLoadingPreference='None';\
+[void][System.Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a');\
 $h=[Console]::In.ReadToEnd().Trim();\
 if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};\
-$b=New-Object byte[] ($h.Length/2);\
+$b=[byte[]]::new($h.Length/2);\
 for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
 $e=[System.Text.Encoding]::ASCII.GetBytes('peerpact-hosted-renewal-v1');\
 $o=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$e,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);\
 [Console]::Out.Write([BitConverter]::ToString($o).Replace('-','').ToLowerInvariant())";
 
 const ACL_QUERY_SCRIPT: &str = "\
-$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$PSModuleAutoLoadingPreference='None';\
 $h=[Console]::In.ReadToEnd().Trim();\
 if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};\
-$b=New-Object byte[] ($h.Length/2);\
+$b=[byte[]]::new($h.Length/2);\
 for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
 $p=[System.Text.Encoding]::UTF8.GetString($b);\
-$acl=Get-Acl -LiteralPath $p;\
+if([System.IO.Directory]::Exists($p)){$acl=[System.IO.Directory]::GetAccessControl($p)}elseif([System.IO.File]::Exists($p)){$acl=[System.IO.File]::GetAccessControl($p)}else{exit 4};\
 $owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;\
 $dacl=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);\
 [Console]::Out.Write($owner + [char]10 + $dacl)";
 
 const ACL_HARDEN_SCRIPT: &str = "\
-$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$PSModuleAutoLoadingPreference='None';\
 $lines=[Console]::In.ReadToEnd().Trim().Split([char]10);\
 if($lines.Length -ne 3){exit 2};\
 $h=$lines[0].Trim();$sid=$lines[1].Trim();$kind=$lines[2].Trim();\
 if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};\
 if($sid -cnotmatch '\\AS-1-[0-9]+-[0-9]+(?:-[0-9]+)+\\z'){exit 2};\
 if($kind -cne '0' -and $kind -cne '1'){exit 2};\
-$b=New-Object byte[] ($h.Length/2);\
+$b=[byte[]]::new($h.Length/2);\
 for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
 $p=[System.Text.Encoding]::UTF8.GetString($b);\
-$cur=Get-Acl -LiteralPath $p;\
+if($kind -eq '1'){$cur=[System.IO.Directory]::GetAccessControl($p)}else{$cur=[System.IO.File]::GetAccessControl($p)};\
 foreach($r in $cur.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])){if(-not $r.IsInherited -and ($r.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or $r.IdentityReference.Value -cne $sid)){exit 3}};\
-if($kind -eq '1'){$sec=New-Object System.Security.AccessControl.DirectorySecurity;$inh=[System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit}else{$sec=New-Object System.Security.AccessControl.FileSecurity;$inh=[System.Security.AccessControl.InheritanceFlags]::None};\
+if($kind -eq '1'){$sec=[System.Security.AccessControl.DirectorySecurity]::new();$inh=[System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit}else{$sec=[System.Security.AccessControl.FileSecurity]::new();$inh=[System.Security.AccessControl.InheritanceFlags]::None};\
 $sec.SetAccessRuleProtection($true,$false);\
-$id=New-Object System.Security.Principal.SecurityIdentifier($sid);\
-$rule=New-Object System.Security.AccessControl.FileSystemAccessRule($id,[System.Security.AccessControl.FileSystemRights]::FullControl,$inh,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow);\
+$id=[System.Security.Principal.SecurityIdentifier]::new($sid);\
+$rule=[System.Security.AccessControl.FileSystemAccessRule]::new($id,[System.Security.AccessControl.FileSystemRights]::FullControl,$inh,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow);\
 $sec.AddAccessRule($rule);\
 if($kind -eq '1'){[System.IO.Directory]::SetAccessControl($p,$sec)}else{[System.IO.File]::SetAccessControl($p,$sec)}";
 
@@ -241,6 +241,16 @@ fn powershell_exe() -> io::Result<PathBuf> {
     resolve_system_path(&["System32", "WindowsPowerShell", "v1.0", "powershell.exe"])
 }
 
+fn apply_powershell_env_isolation(cmd: &mut Command) {
+    // Set PSModulePath to an explicit empty string (NOT env_remove, which
+    // causes Windows PowerShell 5.1 to synthesize default module paths).
+    // Empty PSModulePath blocks pwsh 7 / external modules and avoids the ~22s
+    // module-analysis scan triggered on stripped environments that omit
+    // PSMODULEANALYSISCACHEPATH. Also drop any untrusted caller cache path.
+    cmd.env("PSModulePath", "");
+    cmd.env_remove("PSMODULEANALYSISCACHEPATH");
+}
+
 fn powershell_command() -> io::Result<Command> {
     let ps = powershell_exe()?;
     let modules_dir = ps
@@ -251,10 +261,7 @@ fn powershell_command() -> io::Result<Command> {
         return Err(invalid("WindowsPowerShell Modules is not a real directory"));
     }
     let mut cmd = crate::git_collab::no_window_command(ps);
-    // Isolate Windows PowerShell 5.1 from inherited PowerShell 7 / user
-    // PSModulePath entries (e.g. pwsh 7 modules break PS 5.1 Get-Acl autoload
-    // and would widen module resolution beyond validated SystemRoot).
-    cmd.env("PSModulePath", modules_dir);
+    apply_powershell_env_isolation(&mut cmd);
     Ok(cmd)
 }
 
@@ -1478,5 +1485,276 @@ mod tests {
         assert_eq!(file_owner_ba_after, file_owner_ba);
         assert_eq!(file_sddl_ba_after, file_sddl_ba);
         assert!(file_sddl_ba_after.contains("BA"));
+    }
+
+    #[test]
+    fn powershell_command_clears_module_path_and_works_on_stripped_qa03_env() {
+        let cmd = powershell_command().expect("powershell command");
+        let envs: Vec<_> = cmd.get_envs().collect();
+        let ps_mod = envs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PSModulePath"))
+            .map(|(_, v)| v.map(|s| s.to_os_string()));
+        assert_eq!(
+            ps_mod,
+            Some(Some(OsString::new())),
+            "PSModulePath must be explicitly empty string"
+        );
+        let cache_entry = envs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PSMODULEANALYSISCACHEPATH"))
+            .map(|(_, v)| *v);
+        assert_eq!(
+            cache_entry,
+            Some(None),
+            "PSMODULEANALYSISCACHEPATH must be explicitly removed"
+        );
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("stripped_dir");
+        fs::create_dir(&dir).expect("create dir");
+        let file = dir.join("stripped_file");
+        fs::write(&file, b"ok").expect("write file");
+        let sid = current_user_sid().expect("current user SID");
+
+        let make_stripped_ps = |script: &'static str| {
+            let ps = powershell_exe().expect("powershell.exe");
+            let mut c = crate::git_collab::no_window_command(ps);
+            c.env_clear();
+            for key in [
+                "SYSTEMROOT",
+                "WINDIR",
+                "PATH",
+                "PATHEXT",
+                "COMSPEC",
+                "LANG",
+                "LC_ALL",
+                "NUMBER_OF_PROCESSORS",
+                "PROCESSOR_ARCHITECTURE",
+                "USER",
+                "USERNAME",
+            ] {
+                if let Some(val) = std::env::var_os(key) {
+                    c.env(key, val);
+                }
+            }
+            for key in [
+                "HOME",
+                "USERPROFILE",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "XDG_CONFIG_HOME",
+            ] {
+                c.env(key, temp.path());
+            }
+            c.env("PEERPACT_DATA_DIR", &dir)
+                .env("PEERPACT_PEER_BIND", "127.0.0.1")
+                .env("PEERPACT_COLDSTART", "off")
+                .env("PEERPACT_PROBE_INTERVAL_S", "0")
+                .env("PEERPACT_TUNNEL_AUTO_RESTORE", "0")
+                .env("PEERPACT_AUTO_MESH", "0")
+                .env("PEERPACT_DIRECT_WAKE_ENABLED", "0")
+                .env("PEERPACT_AUTO_START", "0")
+                .env("NO_PROXY", "127.0.0.1,localhost,::1")
+                .env("RUST_LOG", "error");
+            apply_powershell_env_isolation(&mut c);
+            c.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            c
+        };
+
+        let parse_acl = |out: Vec<u8>| {
+            let text = String::from_utf8(out).expect("utf8");
+            let mut lines = text
+                .trim_matches(['\u{feff}', '\0', '\r', '\n', ' '])
+                .lines()
+                .filter(|l| !l.trim().is_empty());
+            (
+                lines.next().expect("owner").trim().to_owned(),
+                lines.next().expect("dacl").trim().to_owned(),
+            )
+        };
+
+        let dir_hex = hex::encode(dir.to_str().unwrap().as_bytes());
+        let file_hex = hex::encode(file.to_str().unwrap().as_bytes());
+        let missing_hex = hex::encode(temp.path().join("nonexistent").to_str().unwrap().as_bytes());
+
+        // Missing target must fail closed.
+        assert!(run_bounded_process(
+            make_stripped_ps(ACL_QUERY_SCRIPT),
+            Some(missing_hex.as_bytes()),
+            ACL_TIMEOUT,
+            MAX_OUTPUT,
+            MAX_OUTPUT,
+        )
+        .is_err());
+
+        // Harden dir + file and verify owner-only SDDL parity well below ACL_TIMEOUT.
+        let t_harden_dir = Instant::now();
+        run_bounded_process(
+            make_stripped_ps(ACL_HARDEN_SCRIPT),
+            Some(format!("{dir_hex}\n{sid}\n1").as_bytes()),
+            ACL_TIMEOUT,
+            MAX_OUTPUT,
+            MAX_OUTPUT,
+        )
+        .expect("stripped harden dir");
+        let harden_dir_elapsed = t_harden_dir.elapsed();
+        assert!(
+            harden_dir_elapsed < Duration::from_secs(5),
+            "stripped harden dir too slow: {harden_dir_elapsed:?}"
+        );
+
+        let t_query_dir = Instant::now();
+        let (d_owner, d_sddl) = parse_acl(
+            run_bounded_process(
+                make_stripped_ps(ACL_QUERY_SCRIPT),
+                Some(dir_hex.as_bytes()),
+                ACL_TIMEOUT,
+                MAX_OUTPUT,
+                MAX_OUTPUT,
+            )
+            .expect("stripped query dir"),
+        );
+        let query_dir_elapsed = t_query_dir.elapsed();
+        assert!(
+            query_dir_elapsed < Duration::from_secs(5),
+            "stripped query dir too slow: {query_dir_elapsed:?}"
+        );
+        assert!(
+            verify_sddl_owner_only(&d_sddl, sid, true),
+            "stripped dir owner={d_owner} sddl={d_sddl}"
+        );
+        if d_owner != sid {
+            run_tool(
+                "icacls.exe",
+                &[
+                    dir.as_os_str().to_owned(),
+                    OsString::from("/setowner"),
+                    OsString::from(format!("*{sid}")),
+                ],
+            )
+            .expect("setowner dir");
+            let (d_owner2, d_sddl2) = parse_acl(
+                run_bounded_process(
+                    make_stripped_ps(ACL_QUERY_SCRIPT),
+                    Some(dir_hex.as_bytes()),
+                    ACL_TIMEOUT,
+                    MAX_OUTPUT,
+                    MAX_OUTPUT,
+                )
+                .expect("stripped re-query dir"),
+            );
+            assert!(
+                verify_owner_and_sddl(&d_owner2, &d_sddl2, sid, true),
+                "stripped dir after setowner owner={d_owner2} sddl={d_sddl2}"
+            );
+        }
+
+        let t_harden_file = Instant::now();
+        run_bounded_process(
+            make_stripped_ps(ACL_HARDEN_SCRIPT),
+            Some(format!("{file_hex}\n{sid}\n0").as_bytes()),
+            ACL_TIMEOUT,
+            MAX_OUTPUT,
+            MAX_OUTPUT,
+        )
+        .expect("stripped harden file");
+        let harden_file_elapsed = t_harden_file.elapsed();
+        assert!(
+            harden_file_elapsed < Duration::from_secs(5),
+            "stripped harden file too slow: {harden_file_elapsed:?}"
+        );
+
+        let t_query_file = Instant::now();
+        let (f_owner, f_sddl) = parse_acl(
+            run_bounded_process(
+                make_stripped_ps(ACL_QUERY_SCRIPT),
+                Some(file_hex.as_bytes()),
+                ACL_TIMEOUT,
+                MAX_OUTPUT,
+                MAX_OUTPUT,
+            )
+            .expect("stripped query file"),
+        );
+        let query_file_elapsed = t_query_file.elapsed();
+        assert!(
+            query_file_elapsed < Duration::from_secs(5),
+            "stripped query file too slow: {query_file_elapsed:?}"
+        );
+        assert!(
+            verify_sddl_owner_only(&f_sddl, sid, false),
+            "stripped file owner={f_owner} sddl={f_sddl}"
+        );
+        if f_owner != sid {
+            run_tool(
+                "icacls.exe",
+                &[
+                    file.as_os_str().to_owned(),
+                    OsString::from("/setowner"),
+                    OsString::from(format!("*{sid}")),
+                ],
+            )
+            .expect("setowner file");
+            let (f_owner2, f_sddl2) = parse_acl(
+                run_bounded_process(
+                    make_stripped_ps(ACL_QUERY_SCRIPT),
+                    Some(file_hex.as_bytes()),
+                    ACL_TIMEOUT,
+                    MAX_OUTPUT,
+                    MAX_OUTPUT,
+                )
+                .expect("stripped re-query file"),
+            );
+            assert!(
+                verify_owner_and_sddl(&f_owner2, &f_sddl2, sid, false),
+                "stripped file after setowner owner={f_owner2} sddl={f_sddl2}"
+            );
+        }
+
+        // DPAPI roundtrip under stripped env (without PSMODULEANALYSISCACHEPATH).
+        let secret = b"stripped-env-dpapi-roundtrip";
+        let secret_hex = hex::encode(secret);
+        let t_prot = Instant::now();
+        let sealed_hex = run_bounded_process(
+            make_stripped_ps(DPAPI_PROTECT_SCRIPT),
+            Some(secret_hex.as_bytes()),
+            DPAPI_TIMEOUT,
+            MAX_DPAPI_HEX,
+            MAX_DPAPI_STDERR,
+        )
+        .expect("stripped dpapi protect");
+        let prot_elapsed = t_prot.elapsed();
+        assert!(
+            prot_elapsed < Duration::from_secs(5),
+            "stripped dpapi protect too slow: {prot_elapsed:?}"
+        );
+        let t_unprot = Instant::now();
+        let opened_hex = run_bounded_process(
+            make_stripped_ps(DPAPI_UNPROTECT_SCRIPT),
+            Some(sealed_hex.as_slice()),
+            DPAPI_TIMEOUT,
+            MAX_DPAPI_HEX,
+            MAX_DPAPI_STDERR,
+        )
+        .expect("stripped dpapi unprotect");
+        let unprot_elapsed = t_unprot.elapsed();
+        assert!(
+            unprot_elapsed < Duration::from_secs(5),
+            "stripped dpapi unprotect too slow: {unprot_elapsed:?}"
+        );
+        let opened = hex::decode(opened_hex).expect("decode opened hex");
+        assert_eq!(opened.as_slice(), secret);
+        eprintln!(
+            "stripped_timings_ms harden_dir={} query_dir={} harden_file={} query_file={} dpapi_protect={} dpapi_unprotect={}",
+            harden_dir_elapsed.as_millis(),
+            query_dir_elapsed.as_millis(),
+            harden_file_elapsed.as_millis(),
+            query_file_elapsed.as_millis(),
+            prot_elapsed.as_millis(),
+            unprot_elapsed.as_millis()
+        );
     }
 }
