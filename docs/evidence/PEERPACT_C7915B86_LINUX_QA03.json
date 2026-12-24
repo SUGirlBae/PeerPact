@@ -1,0 +1,704 @@
+{
+  "source": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+  "source_tree": "8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d",
+  "scope": "single host fresh synthetic localhost",
+  "release_approval": "BLOCKED",
+  "manifest": {
+    "schema": 1,
+    "kind": "baseline",
+    "commit": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+    "os": "linux",
+    "arch": "x86_64",
+    "node": {
+      "path": "peerpact-node",
+      "size": 44268536,
+      "sha256": "f48ca082feba4d75b556b0f05f7a6fcb9b150dfcfb4dfca711971a278a48747a"
+    },
+    "relay": {
+      "path": "peerpact-relay",
+      "size": 5309768,
+      "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f"
+    }
+  },
+  "manifest_sha256": "73a7c175adb17bc34e7cdc721aa626479e3b7e7ee5494521792288de65e3a061",
+  "cases": [
+    {
+      "original_sha256": "f34252f532e9564ec1a8e8b81a8945e67cebd9af2de33ace3252b96741318ae6",
+      "evidence": {
+        "schema": 1,
+        "case": "lost-peer-ack-warm",
+        "scope": "simulated-network-two-processes-one-machine",
+        "relay_storage": "durable",
+        "started_utc": "2026-12-24T15:24:16+00:00",
+        "checks": [
+          {
+            "check": "loopback daemons and authenticated relay",
+            "status": "PASS"
+          },
+          {
+            "check": "one code pairing, two pinned collaborators",
+            "status": "PASS",
+            "pairing": "short_code",
+            "bound_v2": false
+          },
+          {
+            "check": "initial bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "p2p-only bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "ACK lost after genuine acceptance, Board committed, sender pending",
+            "status": "PASS",
+            "route": "direct",
+            "board_exact_count": 1,
+            "message_id_sha256": "76ed973155fbcd8d8dda8c0dd21ec8c26471f8626d62ab6277b162577f7b15fc",
+            "frame_sha256": "dcb02aa21b51871360ed5731223c577aaf05d68739edae4d2fb85e65a4ac14a8",
+            "sender_acked_at_present": false,
+            "attempts": 1,
+            "mentions": 1,
+            "peer_reported_writes": 1
+          },
+          {
+            "check": "outage preserved pending frame and one receiver row",
+            "status": "PASS",
+            "both_restarted": false,
+            "attempts": 1,
+            "matching_events_before_reconnect": 1
+          },
+          {
+            "check": "same-frame automatic retry acknowledged, Board count still one",
+            "status": "PASS",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "post-loss restart retained one ID, ACK and pins",
+            "status": "PASS",
+            "ids_per_replica": 1,
+            "duplicates": 0,
+            "pending_per_replica": 0,
+            "matching_ack_rows": 1,
+            "same_identities_and_pins": true
+          }
+        ],
+        "probe_anomalies": [],
+        "model_invoked": false,
+        "two_machine": "NOT_RUN",
+        "wake_wait_live": "NOT_RUN_NO_APPROVAL",
+        "v2_recovery": "NOT_TESTED",
+        "signed_recipient_receipt": "NOT_VERIFIED",
+        "release_approval": "BLOCKED",
+        "cleanup": "PASS",
+        "status": "PASS",
+        "package": {
+          "wake_static_markers": {
+            "/v1/wake/register-wait": true,
+            "/v1/wake/wait": true,
+            "wake_wait.v1.": true
+          },
+          "kind": "baseline",
+          "commit": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+          "manifest_sha256": "73a7c175adb17bc34e7cdc721aa626479e3b7e7ee5494521792288de65e3a061",
+          "os": "linux",
+          "arch": "x86_64",
+          "artifact_sha256": {
+            "node": "f48ca082feba4d75b556b0f05f7a6fcb9b150dfcfb4dfca711971a278a48747a",
+            "relay": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f"
+          },
+          "bytes": {
+            "node": 44268536,
+            "relay": 5309768
+          }
+        },
+        "reconnect": {
+          "relay_http_statuses": [],
+          "peer_replies": [
+            "ok"
+          ],
+          "retry_writes": 0,
+          "same_frame_observations": 1,
+          "attempts": 2,
+          "outbox_acked_at_present": true,
+          "board_exact_count": 1,
+          "matching_events_after_reconnect": 1
+        },
+        "children_stopped": true,
+        "finished_utc": "2026-12-24T15:24:27+00:00",
+        "first_probe_reliability": "PASS"
+      }
+    },
+    {
+      "original_sha256": "21c4c0e1988fc956498ec54c654a377c7451c500b417906bb6036f995df0ff73",
+      "evidence": {
+        "schema": 1,
+        "case": "lost-peer-ack",
+        "scope": "simulated-network-two-processes-one-machine",
+        "relay_storage": "durable",
+        "started_utc": "2026-12-24T15:24:28+00:00",
+        "checks": [
+          {
+            "check": "loopback daemons and authenticated relay",
+            "status": "PASS"
+          },
+          {
+            "check": "one code pairing, two pinned collaborators",
+            "status": "PASS",
+            "pairing": "short_code",
+            "bound_v2": false
+          },
+          {
+            "check": "initial bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "p2p-only bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "ACK lost after genuine acceptance, Board committed, sender pending",
+            "status": "PASS",
+            "route": "direct",
+            "board_exact_count": 1,
+            "message_id_sha256": "6634854adcfb837b6b8d5c5450a9d54f3a7feba2a47b594ed9425673f645424d",
+            "frame_sha256": "9ebc684250b45f4d2606ff29cd2fc4a77d7189d62e1cf26dda2f02c7af05a9f5",
+            "sender_acked_at_present": false,
+            "attempts": 1,
+            "mentions": 1,
+            "peer_reported_writes": 1
+          },
+          {
+            "check": "outage preserved pending frame and one receiver row",
+            "status": "PASS",
+            "both_restarted": true,
+            "attempts": 2,
+            "matching_events_before_reconnect": 0
+          },
+          {
+            "check": "same-frame automatic retry acknowledged, Board count still one",
+            "status": "PASS",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "post-loss restart retained one ID, ACK and pins",
+            "status": "PASS",
+            "ids_per_replica": 1,
+            "duplicates": 0,
+            "pending_per_replica": 0,
+            "matching_ack_rows": 1,
+            "same_identities_and_pins": true
+          }
+        ],
+        "probe_anomalies": [],
+        "model_invoked": false,
+        "two_machine": "NOT_RUN",
+        "wake_wait_live": "NOT_RUN_NO_APPROVAL",
+        "v2_recovery": "NOT_TESTED",
+        "signed_recipient_receipt": "NOT_VERIFIED",
+        "release_approval": "BLOCKED",
+        "cleanup": "PASS",
+        "status": "PASS",
+        "package": {
+          "wake_static_markers": {
+            "/v1/wake/register-wait": true,
+            "/v1/wake/wait": true,
+            "wake_wait.v1.": true
+          },
+          "kind": "baseline",
+          "commit": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+          "manifest_sha256": "73a7c175adb17bc34e7cdc721aa626479e3b7e7ee5494521792288de65e3a061",
+          "os": "linux",
+          "arch": "x86_64",
+          "artifact_sha256": {
+            "node": "f48ca082feba4d75b556b0f05f7a6fcb9b150dfcfb4dfca711971a278a48747a",
+            "relay": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f"
+          },
+          "bytes": {
+            "node": 44268536,
+            "relay": 5309768
+          }
+        },
+        "reconnect": {
+          "relay_http_statuses": [],
+          "peer_replies": [
+            "ok"
+          ],
+          "retry_writes": 0,
+          "same_frame_observations": 1,
+          "attempts": 2,
+          "outbox_acked_at_present": true,
+          "board_exact_count": 1,
+          "matching_events_after_reconnect": 0
+        },
+        "children_stopped": true,
+        "finished_utc": "2026-12-24T15:24:38+00:00",
+        "first_probe_reliability": "PASS"
+      }
+    },
+    {
+      "original_sha256": "2ba25bd7122d6a9f903ebbe88e8580430426575f07c35b9acdc42d0cda994901",
+      "evidence": {
+        "schema": 1,
+        "case": "lost-server-ack",
+        "scope": "simulated-network-two-processes-one-machine",
+        "relay_storage": "durable",
+        "started_utc": "2026-12-24T15:24:38+00:00",
+        "checks": [
+          {
+            "check": "loopback daemons and authenticated relay",
+            "status": "PASS"
+          },
+          {
+            "check": "one code pairing, two pinned collaborators",
+            "status": "PASS",
+            "pairing": "short_code",
+            "bound_v2": false
+          },
+          {
+            "check": "initial bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "server-only bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "ACK lost after genuine acceptance, Board committed, sender pending",
+            "status": "PASS",
+            "route": "server",
+            "board_exact_count": 1,
+            "message_id_sha256": "2cb8838a5fc80ddbae219e9d302911597014b07b08d8df275feab0012f8698b3",
+            "frame_sha256": "f776f65767558c783fac6dec8587bbc139302b983be4a68a49a73788a833e05f",
+            "sender_acked_at_present": false,
+            "attempts": 1,
+            "mentions": 1,
+            "peer_reported_writes": null
+          },
+          {
+            "check": "outage preserved pending frame and one receiver row",
+            "status": "PASS",
+            "both_restarted": true,
+            "attempts": 2,
+            "matching_events_before_reconnect": 0
+          },
+          {
+            "check": "same-frame automatic retry acknowledged, Board count still one",
+            "status": "PASS",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "post-loss restart retained one ID, ACK and pins",
+            "status": "PASS",
+            "ids_per_replica": 1,
+            "duplicates": 0,
+            "pending_per_replica": 0,
+            "matching_ack_rows": 1,
+            "same_identities_and_pins": true
+          }
+        ],
+        "probe_anomalies": [],
+        "model_invoked": false,
+        "two_machine": "NOT_RUN",
+        "wake_wait_live": "NOT_RUN_NO_APPROVAL",
+        "v2_recovery": "NOT_TESTED",
+        "signed_recipient_receipt": "NOT_VERIFIED",
+        "release_approval": "BLOCKED",
+        "cleanup": "PASS",
+        "status": "PASS",
+        "package": {
+          "wake_static_markers": {
+            "/v1/wake/register-wait": true,
+            "/v1/wake/wait": true,
+            "wake_wait.v1.": true
+          },
+          "kind": "baseline",
+          "commit": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+          "manifest_sha256": "73a7c175adb17bc34e7cdc721aa626479e3b7e7ee5494521792288de65e3a061",
+          "os": "linux",
+          "arch": "x86_64",
+          "artifact_sha256": {
+            "node": "f48ca082feba4d75b556b0f05f7a6fcb9b150dfcfb4dfca711971a278a48747a",
+            "relay": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f"
+          },
+          "bytes": {
+            "node": 44268536,
+            "relay": 5309768
+          }
+        },
+        "reconnect": {
+          "relay_http_statuses": [
+            409,
+            200
+          ],
+          "peer_replies": [],
+          "retry_writes": 0,
+          "same_frame_observations": 2,
+          "attempts": 2,
+          "outbox_acked_at_present": true,
+          "board_exact_count": 1,
+          "matching_events_after_reconnect": 0
+        },
+        "children_stopped": true,
+        "finished_utc": "2026-12-24T15:24:53+00:00",
+        "first_probe_reliability": "PASS"
+      }
+    },
+    {
+      "original_sha256": "8b3693e49c93db7ea67a9bcf73cbc6cdd13d02d6973b77e2dd1ea1a2b6979eca",
+      "evidence": {
+        "schema": 1,
+        "case": "matrix",
+        "scope": "simulated-network-two-processes-one-machine",
+        "relay_storage": "durable",
+        "started_utc": "2026-12-24T15:24:53+00:00",
+        "checks": [
+          {
+            "check": "loopback daemons and authenticated relay",
+            "status": "PASS"
+          },
+          {
+            "check": "one code pairing, two pinned collaborators",
+            "status": "PASS",
+            "pairing": "short_code",
+            "bound_v2": false
+          },
+          {
+            "check": "initial bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "p2p-only bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "unmentioned control excluded from mentions",
+            "status": "PASS",
+            "message_id_sha256": "a21a007772a92b37b2ae7926ac92c50227af8edd0df68276f0e7d258f41da190",
+            "route": "direct",
+            "direction": "A->B",
+            "board_exact_count": 1,
+            "transport": "peer_ack",
+            "frame_sha256": "08440fe5bed5baecbe7be7eb55faa7f7247c158da67ba808b87c457215c46824",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "mention of A excluded from B inbox",
+            "status": "PASS",
+            "message_id_sha256": "629272b2489b55da2c9996e728f61d5db7de8a6fcf2d8bc79054bab0d92a3096",
+            "route": "direct",
+            "direction": "A->B",
+            "board_exact_count": 1,
+            "transport": "peer_ack",
+            "frame_sha256": "45e28761c9c8eb8a0fa599eecfb0ec4efc9be5f32eb3a63e017fadb4478d9570",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "A to B exact ID and targeted Board event",
+            "status": "PASS",
+            "message_id_sha256": "62cc319935eeb34251cdeff3bccb6c9c2eaaca64b7e153f9799bea2c73ecf99e",
+            "route": "direct",
+            "direction": "A->B",
+            "board_exact_count": 1,
+            "transport": "peer_ack",
+            "frame_sha256": "731dd042a5fe0c4fee30f21ecf4f8ac8bed760c5962ddee25e4c03edd7b83b29",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "peerpact_wait selected only B mention at timeout zero",
+            "status": "PASS",
+            "model_calls": 0
+          },
+          {
+            "check": "one repeated sealed frame, one Board row and one addressed event",
+            "status": "PASS",
+            "repeat_response": "ok",
+            "message_id_sha256": "62cc319935eeb34251cdeff3bccb6c9c2eaaca64b7e153f9799bea2c73ecf99e"
+          },
+          {
+            "check": "B to A reply resolves to the original ID",
+            "status": "PASS",
+            "message_id_sha256": "b156c346264d123fd9f835bab05b8e8e84d0c40a50d6afdfb24053197865b2b5",
+            "route": "direct",
+            "direction": "B->A",
+            "board_exact_count": 1,
+            "transport": "peer_ack",
+            "frame_sha256": "c9677722d4a476a9f3096fb568ded4da9d17daadb32b43ad66f6cba36caed3f7",
+            "recipient_receipt": "NOT_VERIFIED",
+            "reply_to_sha256": "62cc319935eeb34251cdeff3bccb6c9c2eaaca64b7e153f9799bea2c73ecf99e"
+          },
+          {
+            "check": "two-node restart retained conversation and pins",
+            "status": "PASS",
+            "ids_per_replica": 4,
+            "duplicates": 0,
+            "pending_per_replica": 0,
+            "matching_ack_rows": 4,
+            "same_identities_and_pins": true
+          },
+          {
+            "check": "P2P outage with server available",
+            "status": "PASS",
+            "pending": true,
+            "same_frame": true,
+            "board_on_peer": 0
+          },
+          {
+            "check": "P2P offline queue survived sender restart",
+            "status": "PASS",
+            "pending": true,
+            "same_frame": true,
+            "board_on_peer": 0
+          },
+          {
+            "check": "P2P automatic retry on restored link",
+            "status": "PASS",
+            "message_id_sha256": "1b84de0e2eb45f068f00297a771484941dae10dd7187efc3a796c0aeae3b46a9",
+            "route": "direct",
+            "direction": "A->B",
+            "board_exact_count": 1,
+            "transport": "peer_ack",
+            "frame_sha256": "062df7c772759c00b8ca01fb2869140801779f046723db41aa876f223409edd8",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "server-only bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "server ACK observed before recipient Board storage",
+            "status": "PASS",
+            "relay_http_status": 200,
+            "sender_acked_at_present": true,
+            "board_on_peer": 0,
+            "message_id_sha256": "2e3e241d7b263c91b1a157cd13a1480890403be556695045d77a976dc11e50e2"
+          },
+          {
+            "check": "server mailbox delivered once after restart",
+            "status": "PASS",
+            "message_id_sha256": "2e3e241d7b263c91b1a157cd13a1480890403be556695045d77a976dc11e50e2",
+            "route": "server",
+            "direction": "A->B",
+            "board_exact_count": 1,
+            "transport": "relay_accepted",
+            "frame_sha256": "402396cc6cd277eefbfb1d6f8e26e14a1d89a2f2f28e16136139325fe2b1a049",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "server disk persistence",
+            "status": "PASS"
+          },
+          {
+            "check": "server reply points to offline original",
+            "status": "PASS",
+            "message_id_sha256": "e1fcec983c55a7f799035be9d39ad2754d4707f999a3c879ed8b48b585f6989f",
+            "route": "server",
+            "direction": "B->A",
+            "board_exact_count": 1,
+            "transport": "relay_accepted",
+            "frame_sha256": "6b41303c8f978e619c6e16e7cf04b54ae2b240cdfeb932347d322c279fb9f98f",
+            "recipient_receipt": "NOT_VERIFIED",
+            "reply_to_sha256": "2e3e241d7b263c91b1a157cd13a1480890403be556695045d77a976dc11e50e2"
+          },
+          {
+            "check": "server-only outage with direct link available",
+            "status": "PASS",
+            "pending": true,
+            "same_frame": true,
+            "board_on_peer": 0
+          },
+          {
+            "check": "server-only recovered without a direct path",
+            "status": "PASS",
+            "message_id_sha256": "a77b6ea9b010a06ec7a476beba4acc865f3c1a77fc6ca6c79b1c71cd29470294",
+            "route": "server",
+            "direction": "A->B",
+            "board_exact_count": 1,
+            "transport": "relay_accepted",
+            "frame_sha256": "004ac54f7f89a14baf0be993dc4cf7cbc24c8d502c40053d09f3fd53bb769d9e",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "hybrid bidirectional probe 200",
+            "status": "PASS",
+            "attempts": {
+              "A": [
+                200
+              ],
+              "B": [
+                200
+              ]
+            }
+          },
+          {
+            "check": "hybrid prefers direct when healthy",
+            "status": "PASS",
+            "message_id_sha256": "5415c11e7e7bb583971055e72f5850c31070c6de77faa2d2e27410b2c1ce96b5",
+            "route": "direct",
+            "direction": "A->B",
+            "board_exact_count": 1,
+            "transport": "peer_ack",
+            "frame_sha256": "f5422d6b48b513add152d278770310f67f56c6f693cba77311785357b7c3203a",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "hybrid fallback to selected server",
+            "status": "PASS",
+            "message_id_sha256": "e9626ab9bbf40effaf8914819c1bd8bd8feca93269b5a716c65bbd44f9b346ee",
+            "route": "server",
+            "direction": "A->B",
+            "board_exact_count": 1,
+            "transport": "relay_accepted",
+            "frame_sha256": "bb74f5096712d6358e5513f624bc283335905598390f2eeb058b5552b555a8e2",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "hybrid reply to server-delivered original",
+            "status": "PASS",
+            "message_id_sha256": "8e0f88ba72223fe3e6e1f68bfd7d46a843c344f614f1ad44370382f3a285d4d8",
+            "route": "direct",
+            "direction": "B->A",
+            "board_exact_count": 1,
+            "transport": "peer_ack",
+            "frame_sha256": "f088c31d5ff091673586082ba78e7c54ecce5b17f5123ae47738ac1049ae9a08",
+            "recipient_receipt": "NOT_VERIFIED",
+            "reply_to_sha256": "e9626ab9bbf40effaf8914819c1bd8bd8feca93269b5a716c65bbd44f9b346ee"
+          },
+          {
+            "check": "hybrid total outage preserved the frame",
+            "status": "PASS",
+            "pending": true,
+            "same_frame": true,
+            "board_on_peer": 0
+          },
+          {
+            "check": "hybrid recovered over direct with server still down",
+            "status": "PASS",
+            "message_id_sha256": "3639f1d740c16ddc2a016a2ba9322c03230db6ecc50f609761574a07f61dd980",
+            "route": "direct",
+            "direction": "A->B",
+            "board_exact_count": 1,
+            "transport": "peer_ack",
+            "frame_sha256": "bd6853a6ca9e43ffd6dd3809cfacf94569ca1c0bed22fe9ac910625b07880736",
+            "recipient_receipt": "NOT_VERIFIED"
+          },
+          {
+            "check": "final restart, no loss or duplicate across all modes",
+            "status": "PASS",
+            "ids_per_replica": 12,
+            "duplicates": 0,
+            "pending_per_replica": 0,
+            "matching_ack_rows": 12,
+            "same_identities_and_pins": true
+          }
+        ],
+        "probe_anomalies": [],
+        "model_invoked": false,
+        "two_machine": "NOT_RUN",
+        "wake_wait_live": "NOT_RUN_NO_APPROVAL",
+        "v2_recovery": "NOT_TESTED",
+        "signed_recipient_receipt": "NOT_VERIFIED",
+        "release_approval": "BLOCKED",
+        "cleanup": "PASS",
+        "status": "PASS",
+        "package": {
+          "wake_static_markers": {
+            "/v1/wake/register-wait": true,
+            "/v1/wake/wait": true,
+            "wake_wait.v1.": true
+          },
+          "kind": "baseline",
+          "commit": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+          "manifest_sha256": "73a7c175adb17bc34e7cdc721aa626479e3b7e7ee5494521792288de65e3a061",
+          "os": "linux",
+          "arch": "x86_64",
+          "artifact_sha256": {
+            "node": "f48ca082feba4d75b556b0f05f7a6fcb9b150dfcfb4dfca711971a278a48747a",
+            "relay": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f"
+          },
+          "bytes": {
+            "node": 44268536,
+            "relay": 5309768
+          }
+        },
+        "children_stopped": true,
+        "finished_utc": "2026-12-24T15:25:22+00:00",
+        "first_probe_reliability": "PASS"
+      }
+    }
+  ],
+  "bound_ui_actual": "PASS",
+  "focused_writer_actual": "3/3 PASS"
+}
