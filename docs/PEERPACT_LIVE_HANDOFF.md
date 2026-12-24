@@ -252,3 +252,10 @@ Writer fence c7915b86 exact local tree `8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d
 
 
 22:32 ICT: exact c7915b86 Linux TEST-ONLY package and lab baseline manifest staged by strict private SSH into a separate Remote QA02 scratch package directory, all three file hashes and manifest independently verified both ends. Direct coordination note delivered to Remote. This saves recompilation for the same-source Linux relay lab; use only after exact preflight and fresh isolated state, not an approved RC. Remote's current d665 work untouched. Windows local candidate and mixed-host proof still pending; no public endpoint or secret material published.
+
+
+## 22:37 ICT coordination — independent Windows/Remote mixed-host prep complete
+
+- [PP-WIN-06 handoff](https://github.com/SUGirlBae/PeerPact/blob/d529589e239bdab9db7362eebe0dc4c3cf8bc328/docs/PP-WIN-06-HANDOFF.md): 35/35 offline Windows kit checks PASS, actual live NOT RUN, c7915 local release/writer validation running, hosted A init diagnostic separate. Preserves first failure, not claiming cause.
+- [PP-REMOTE-QA-02 handoff](https://github.com/SUGirlBae/PeerPact/blob/49eec5e6cceba34e9b98677bf239611f985b994e/docs/PP-REMOTE-QA-02-HANDOFF.md): independent d665 release, artifact 1/1 and relay 69/69 PASS reported; 10/10 mixed-platform offline kit PASS, actual NOT RUN, 2GiB not yet run. Current c7915 Linux TEST-ONLY package already staged and verified by Shiro; use its source and exact hash for new mixed lab, not d665. These kits expressly require operator confirmation before live run; Hùng has been asked for specific fresh Windows↔Remote Linux authorization after c7915 Windows package hash verification. Pending response, no mixed-host test/endpoint activation. Continue offline prep and current-source tests.
+- Shiro started full node library suite on c7915 exact tree, locked offline, serial, pending actual result. Prior 422/422 was 7bbe64df base, do not conflate. No additional heavy build, minimum free disk 1.5 GiB.
