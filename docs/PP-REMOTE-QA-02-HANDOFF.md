@@ -189,5 +189,3 @@ Observed read-only on `docs/peerpact-live-progress-20261224` at `7aa54a323aa1836
 - **Cross-host live gates:** `d665383a` kit (`QA02-M2`) `NOT RUN (AWAITING_SHIRO_ROUTE_PACKAGE_CONFIRMATION)`; `c7915b86` kit (`QA02-M2b`) **`NOT RUN (WINDOW_EXPIRED_2345_ICT_AND_WIN_WRITER_GATE_4_OF_5)`** (no unapproved extension, no relay launched).
 - **Routing to Shiro:** O(N²) `outbox` full-table scan (`schema.sql:121-130`, `lib.rs:1069`; `+2.88 ms/ch` per `1,000` chunks) + partial index proposal and `Pull` row compaction.
 - **Next:** Verifier audits this pre-deadline handoff update -> Builder commits & pushes `docs/PP-REMOTE-QA-02-HANDOFF.md` -> `adopt_2g.py` completes `QA02-M4` (`5400s` checkpoint + `32,768/32,768` under `6900s` cap) -> final QA02-M4 hash/materialize/cleanup audit & push.
-
-

@@ -1,12 +1,12 @@
 # PP-REMOTE-02 / QA02-M2b — Mixed-Platform Lab Checklist (`c7915b86`, P0 Writer Fence)
 
-**Target Pairing:** Windows Client (`peerpact-node.exe`, `c7915b86` local P0/P1 build pending hash confirmation) ↔ Linux Durable Relay (`peerpact-relay server` on `127.0.0.1:18888`, reached from Windows via SSH-forwarded local `127.0.0.1:19888`)  
-**Source Commit:** `c7915b86a68e35255ddd088d5663fb311f737dc6`  
-**Source Tree:** `8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d`  
-**Manifest Kind:** **`TEST-ONLY`** (`kind: "test-only"`, **never** relabeled as official `"rc"`)  
+**Target Pairing:** Windows Client (`peerpact-node.exe`, `c7915b86` local P0/P1 build pending hash confirmation) ↔ Linux Durable Relay (`peerpact-relay server` on `127.0.0.1:18888`, reached from Windows via SSH-forwarded local `127.0.0.1:19888`)
+**Source Commit:** `c7915b86a68e35255ddd088d5663fb311f737dc6`
+**Source Tree:** `8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d`
+**Manifest Kind:** **`TEST-ONLY`** (`kind: "test-only"`, **never** relabeled as official `"rc"`)
 **Status:** **`NOT RUN (AWAITING_HUNG_APPROVAL_WINDOWS_P0_HASH_AND_WINDOW)`** (`release_approval: "BLOCKED"`)
 
-> **Current Explicit Blocker:**  
+> **Current Explicit Blocker:**
 > Live mixed-platform execution across Windows and Linux has **not** been run (and neither `18888` nor `19888` listener has been started). It is blocked awaiting:
 > 1. **Hùng approval** for the dedicated mixed-platform lab window (`--shiro-route-ref` & `--approved-endpoint`).
 > 2. **Windows P0 (`c7915b86`) package hash confirmation** from Antigravity Windows / Shiro (do **not** substitute `d665383a` P1 `550f6b64...` or conflate toolchains).

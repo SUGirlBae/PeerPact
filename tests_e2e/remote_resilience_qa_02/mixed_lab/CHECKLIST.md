@@ -1,12 +1,12 @@
 # PP-REMOTE-02 / QA02-M2 — Mixed-Platform Lab Checklist (`d665383a`)
 
-**Target Pairing:** Windows Client (`peerpact-node.exe`, local P1 `d665383a`) ↔ Linux Durable Relay (`peerpact-relay server`, `127.0.0.1` ONLY via verified SSH loopback forward)  
-**Source Commit:** `d665383a7886ac6344d842a2df9da5d9de5d5e63`  
-**Source Tree:** `c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba`  
-**Manifest Kind:** **`TEST-ONLY`** (`kind: "test-only"`, **never** relabeled as official `"rc"`)  
+**Target Pairing:** Windows Client (`peerpact-node.exe`, local P1 `d665383a`) ↔ Linux Durable Relay (`peerpact-relay server`, `127.0.0.1` ONLY via verified SSH loopback forward)
+**Source Commit:** `d665383a7886ac6344d842a2df9da5d9de5d5e63`
+**Source Tree:** `c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba`
+**Manifest Kind:** **`TEST-ONLY`** (`kind: "test-only"`, **never** relabeled as official `"rc"`)
 **Status:** **`NOT RUN (AWAITING_SHIRO_ROUTE_PACKAGE_CONFIRMATION)`** (`release_approval: "BLOCKED"`)
 
-> **Current Explicit Blocker:**  
+> **Current Explicit Blocker:**
 > Live mixed-platform execution across Windows and Linux has **not** been run. It is blocked awaiting:
 > 1. **Shiro route confirmation** (`--shiro-route-ref` & `--approved-endpoint`): confirmation of the approved private SSH local port forward targeting Linux `127.0.0.1:<RELAY_PORT>`.
 > 2. **Shiro package confirmation**: confirmation of the exact `TEST-ONLY` binary SHA-256 digests for both participating hosts (never conflating toolchains and never substituting `TCP_NODELAY` `c2a3eaab` or baseline `fb8e8f4f`).
