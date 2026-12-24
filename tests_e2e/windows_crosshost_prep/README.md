@@ -1,16 +1,16 @@
 # PP-WIN-06 M4 — Windows <-> Linux Cross-Host Offline Prep Kit
 
-**Live execution status:** `NOT_RUN_AWAITING_SHIRO_LOCK`  
+**Live execution status:** `NOT_RUN_AWAITING_SHIRO_LOCK`
 **Storage scope separation:**
 - Linux relay: `"linux_relay_storage": "durable"` (separate durable `--state-dir` on approved Linux host)
 - Windows client: `"windows_local_storage": "volatile_test_only"` (brand-new isolated lab `--data-dir`; Windows `peerpact-relay.exe server` durable state is `Unsupported` and is **not** used here)
 - AI models: `"model_invoked": false` (mention test uses `wake_wait` mock only)
 
-> **Security & Hygiene:** This kit is strictly offline (`network_sockets_opened=0`, `processes_spawned=0`, Python 3.11+ stdlib only). It never connects to any host, opens ports, invokes models, touches production `~/.peerpact`, `D:\AI-Community`, or WakeTrial `2f72f9d1`, and never stores or prints tokens, private keys, raw SIDs, or URL userinfo.
+> **Security & Hygiene:** This kit is strictly offline (`network_sockets_opened=0`, `processes_spawned=0`, Python 3.11+ stdlib only). It never connects to any host, opens ports, invokes models, touches production `~/.peerpact`, external workspaces, or WakeTrial `2f72f9d1`, and never stores or prints tokens, private keys, raw SIDs, or URL userinfo.
 
 ## Convention Note (Offline Snapshot)
 
-In this offline workspace, `origin/test/remote-resilience-qa-01` was not present locally in `D:\PeerPact-TransportModes-1224-repo.git` (and no network fetch was executed). This kit follows the local repo's verified QA03 conventions (`tests_e2e/live_acceptance_03/` on `origin/test/peerpact-live-acceptance-03`: Python 3.11+ stdlib only, duplicate-key JSON rejection, pinned SHA-256 verification before use, PE `x86_64` header check, strict fixed-code redaction, stripped env guidance) plus `docs/PP-WIN-06-HANDOFF.md` and `docs/PEERPACT_LIVE_HANDOFF.md`. Cross-check any Remote M4 manifest field names once `test/remote-resilience-qa-01` is fetched locally.
+In this offline workspace, `origin/test/remote-resilience-qa-01` was not present locally in the local bare repository (and no network fetch was executed). This kit follows the local repo's verified QA03 conventions (`tests_e2e/live_acceptance_03/` on `origin/test/peerpact-live-acceptance-03`: Python 3.11+ stdlib only, duplicate-key JSON rejection, pinned SHA-256 verification before use, PE `x86_64` header check, strict fixed-code redaction, stripped env guidance) plus `docs/PP-WIN-06-HANDOFF.md` and `docs/PEERPACT_LIVE_HANDOFF.md`. Cross-check any Remote M4 manifest field names once `test/remote-resilience-qa-01` is fetched locally.
 
 ## Prerequisites From Shiro Before ANY Live Run
 
@@ -29,13 +29,13 @@ Do **not** run live cross-host commands until all four locks are received via an
 Run the offline unit self-test suite:
 
 ```powershell
-python -B D:\PeerPact-Win06-1224\tests_e2e\windows_crosshost_prep\prepare_win_client.py --mode self-test
+python -B tests_e2e/windows_crosshost_prep/prepare_win_client.py --mode self-test
 ```
 
 Run an offline dry-run preflight against concrete inputs (zero sockets, zero spawns, never creates `--data-dir`):
 
 ```powershell
-python -B D:\PeerPact-Win06-1224\tests_e2e\windows_crosshost_prep\prepare_win_client.py `
+python -B tests_e2e/windows_crosshost_prep/prepare_win_client.py `
   --mode dry-run `
   --source-commit <40-hex-locked-commit> `
   --node-bin <path-to-verified-peerpact-node.exe> `

@@ -1,14 +1,14 @@
 # PP-WIN-06 Handoff — Windows Reliability & Cross-host Acceptance
 
-**Status:** HANDOFF READY (NOT an approved release / NOT an approved RC manifest; live two-host acceptance `NOT_RUN` pending renewed integrated candidate & operator window)  
-**Branch:** `fix/windows-reliability-06`  
-**Base commit:** `d665383a7886ac6344d842a2df9da5d9de5d5e63` (`tree c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba`)  
-**M3 source fix commit:** `2d620d40b474293ca70042841b92b1ea2662ccee` (`tree 5877ea849a03e751b716a933cb3df03c14fc9850`)  
-**Shared live handoff (read-only anchor):** `docs/peerpact-live-progress-20261224` @ `0496ec9a0912c2f3a73540106bfe5b737b1ba4a4`  
-**Shiro single-writer lock branch (read-only verification target):** `fix/replica-exclusive-writer-20261224` @ `c7915b86a68e35255ddd088d5663fb311f737dc6` (`tree 8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d`)  
+**Status:** HANDOFF READY (NOT an approved release / NOT an approved RC manifest; live two-host acceptance `NOT_RUN` pending renewed integrated candidate & operator window)
+**Branch:** `fix/windows-reliability-06`
+**Base commit:** `d665383a7886ac6344d842a2df9da5d9de5d5e63` (`tree c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba`)
+**M3 source fix commit:** `2d620d40b474293ca70042841b92b1ea2662ccee` (`tree 5877ea849a03e751b716a933cb3df03c14fc9850`)
+**Shared live handoff (read-only anchor):** `docs/peerpact-live-progress-20261224` @ `0496ec9a0912c2f3a73540106bfe5b737b1ba4a4`
+**Shiro single-writer lock branch (read-only verification target):** `fix/replica-exclusive-writer-20261224` @ `c7915b86a68e35255ddd088d5663fb311f737dc6` (`tree 8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d`)
 **Prior handoff:** `docs/PP-WIN-05-HANDOFF.md` (`fix/windows-ci-acl-05` @ `91c8e4af89832bb49d5385fd5c8b1051fd993be6`)
 
-> Security & Hygiene: No credentials, tokens, private keys, raw SIDs, private usernames/paths, or chat payloads appear in this handoff. Production node, `D:\AI-Community`, `D:\PeerPact-WakeWait-1224-trial` (`2f72f9d1`), `main`, and prior milestone branches are untouched.
+> Security & Hygiene: No credentials, tokens, private keys, raw SIDs, private usernames/paths, or chat payloads appear in this handoff. Production node, external local workspaces, historical trial state (`2f72f9d1`), `main`, and prior milestone branches are untouched.
 
 ## Milestone Summary
 
@@ -162,10 +162,10 @@
 - **Leak scan on `git diff d665383a..HEAD`:** `REAL_SID_HITS: 0`, `ADMIN_PATH_HITS: 0`, `TOKEN_HITS: 0` real tokens (1 regex pattern literal in `prepare_win_client.py` redactor).
 - **Protected live assets verified untouched:**
   - Production `peerpact-node.exe` PID `34856`, `http://127.0.0.1:8790/health` = `200`, zero `peerpact-relay.exe`.
-  - `D:\AI-Community` HEAD `69e0afc52f8209d6c8222a1bd915ea1372a405d4`.
-  - `D:\PeerPact-WakeWait-1224-trial\state\replica.db` = `471,040` B.
-  - `mcp_config.json` SHA-256 = `913d76a5f3baae7fc622cc1c4dddfcf17624481493b1e2e80b0c4e748ae02d49`.
-- **Temporary merge worktree:** `D:\PeerPact-Win06-merge-check` removed cleanly after verification.
+  - External reference workspace HEAD `69e0afc52f8209d6c8222a1bd915ea1372a405d4`.
+  - Historical WakeTrial state `replica.db` (`2f72f9d1`) = `471,040` B (untouched).
+  - Local MCP client config SHA-256 = `913d76a5f3baae7fc622cc1c4dddfcf17624481493b1e2e80b0c4e748ae02d49`.
+- **Temporary merge worktree:** Temporary local merge-check worktree removed cleanly after verification.
 
 ## Next Steps (For Shiro & Remote)
 

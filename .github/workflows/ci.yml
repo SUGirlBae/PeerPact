@@ -254,7 +254,7 @@ jobs:
                 else if (st.isFile()) {
                   let content = fs.readFileSync(full);
                   if (forceFail && next === 'scripts/install-antigravity.mjs') {
-                    content = Buffer.from('process.exit(42);\n');
+                    content = Buffer.from("if (process.argv.includes('--apply')) process.exit(42);\n");
                   }
                   entries.push([`plugin/${next}`, content, 0o644, '0']);
                 }
