@@ -1,0 +1,13 @@
+test_default_2gib_guardrails (test_artifact_2g.TestGuardrailsAndValidators.test_default_2gib_guardrails) ... ok
+test_loopback_and_forbidden_paths (test_artifact_2g.TestGuardrailsAndValidators.test_loopback_and_forbidden_paths) ... ok
+test_rejects_oversize_and_weak_guards (test_artifact_2g.TestGuardrailsAndValidators.test_rejects_oversize_and_weak_guards) ... ok
+test_deterministic_nonzero_payload_invariant_to_chunk_size (test_artifact_2g.TestRedactionAndHelpers.test_deterministic_nonzero_payload_invariant_to_chunk_size) ... ok
+test_parse_b3sum_and_missing_rlib_fallback (test_artifact_2g.TestRedactionAndHelpers.test_parse_b3sum_and_missing_rlib_fallback) ... ok
+test_proc_rss_and_progress_sample (test_artifact_2g.TestRedactionAndHelpers.test_proc_rss_and_progress_sample) ... ok
+test_receipts_cap_and_binary_tamper (test_artifact_2g.TestRedactionAndHelpers.test_receipts_cap_and_binary_tamper) ... ok
+test_redaction_strips_secrets_tunnels_ssh_and_home (test_artifact_2g.TestRedactionAndHelpers.test_redaction_strips_secrets_tunnels_ssh_and_home) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.030s
+
+OK

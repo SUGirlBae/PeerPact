@@ -1,0 +1,25 @@
+[2026-12-24T17:02:21.744357+00:00] adopt_2g started: attaching to node-a/node-b after transient subagent MCP GOAWAY
+[2026-12-24T17:02:21.749136+00:00] node-b MCP authenticated OK fp=54e4de47 listening=True
+[2026-12-24T17:02:21.753338+00:00] sample t=4889.7s ch=28167/32768 (86.0%) win_ms=208.428 dbA=17.04MB dbB=24.59MB rssA=41.0M rssB=53.6M free=73.52G
+[2026-12-24T17:03:21.768515+00:00] sample t=4949.8s ch=28457/32768 (86.8%) win_ms=206.946 dbA=17.21MB dbB=24.84MB rssA=41.7M rssB=53.7M free=73.50G
+[2026-12-24T17:04:21.782861+00:00] sample t=5009.8s ch=28751/32768 (87.7%) win_ms=204.134 dbA=17.38MB dbB=25.10MB rssA=40.0M rssB=53.7M free=73.49G
+[2026-12-24T17:05:21.797901+00:00] sample t=5069.8s ch=29041/32768 (88.6%) win_ms=206.948 dbA=17.55MB dbB=25.36MB rssA=40.3M rssB=50.7M free=73.47G
+[2026-12-24T17:06:21.817917+00:00] sample t=5129.8s ch=29327/32768 (89.5%) win_ms=209.849 dbA=17.71MB dbB=25.61MB rssA=41.8M rssB=52.6M free=73.45G
+[2026-12-24T17:07:21.832621+00:00] sample t=5189.8s ch=29627/32768 (90.4%) win_ms=200.06 dbA=17.89MB dbB=25.86MB rssA=40.0M rssB=53.7M free=73.43G
+[2026-12-24T17:08:21.847831+00:00] sample t=5249.8s ch=29924/32768 (91.3%) win_ms=202.071 dbA=18.06MB dbB=26.12MB rssA=41.5M rssB=54.1M free=73.41G
+[2026-12-24T17:09:21.863633+00:00] sample t=5309.9s ch=30224/32768 (92.2%) win_ms=200.049 dbA=18.23MB dbB=26.37MB rssA=41.2M rssB=54.4M free=73.39G
+[2026-12-24T17:10:21.881551+00:00] sample t=5369.9s ch=30523/32768 (93.1%) win_ms=200.727 dbA=18.40MB dbB=26.62MB rssA=41.9M rssB=53.8M free=73.38G
+[2026-12-24T17:10:56.888659+00:00] 90m checkpoint (5400s): ch_b=30698/32768 (93.68%) st=sending/receiving free=73.36G
+[2026-12-24T17:11:21.897299+00:00] sample t=5429.9s ch=30813/32768 (94.0%) win_ms=206.957 dbA=18.57MB dbB=26.88MB rssA=41.5M rssB=53.6M free=73.36G
+[2026-12-24T17:12:21.916795+00:00] sample t=5489.9s ch=31095/32768 (94.9%) win_ms=212.835 dbA=18.73MB dbB=27.13MB rssA=41.7M rssB=53.7M free=73.34G
+[2026-12-24T17:13:21.935051+00:00] sample t=5549.9s ch=31391/32768 (95.8%) win_ms=202.751 dbA=18.90MB dbB=27.39MB rssA=40.4M rssB=53.2M free=73.32G
+[2026-12-24T17:14:21.949138+00:00] sample t=5609.9s ch=31689/32768 (96.7%) win_ms=201.402 dbA=19.08MB dbB=27.64MB rssA=40.8M rssB=53.3M free=73.30G
+[2026-12-24T17:15:21.966573+00:00] sample t=5670.0s ch=31978/32768 (97.6%) win_ms=207.664 dbA=19.24MB dbB=27.89MB rssA=41.1M rssB=54.1M free=73.28G
+[2026-12-24T17:16:21.982536+00:00] sample t=5730.0s ch=32263/32768 (98.5%) win_ms=210.587 dbA=19.40MB dbB=28.12MB rssA=40.5M rssB=53.6M free=73.27G
+[2026-12-24T17:17:21.998549+00:00] sample t=5790.0s ch=32538/32768 (99.3%) win_ms=218.244 dbA=19.57MB dbB=28.38MB rssA=40.8M rssB=54.0M free=73.25G
+[2026-12-24T17:18:17.014724+00:00] COMPLETE detected at elapsed=5845.01s ch_a=32768 ch_b=32768 free=75.24G
+[2026-12-24T17:18:17.014778+00:00] Waiting 2s for final ACK settlement, then materializing on node-b
+[2026-12-24T17:18:31.845197+00:00] materialize succeeded in 12.83s
+[2026-12-24T17:18:45.572371+00:00] integrity: size_match=True sha256_match=True blake3_match=True part_removed=True/True
+[2026-12-24T17:18:45.973116+00:00] stopped node-a=True node-b=True
+[2026-12-24T17:18:46.545465+00:00] node-a: 2026-12-24T16:00:37.536675Z  WARN slow statement: execution time exceeded alert threshold summary="INSERT INTO local_device (k, …" db.statement="\n\nINSERT INTO local_device (k, v) VALUES (?, ?)\n             ON CONFLICT(k) DO UPDATE SET v = excluded.v\n" rows_affected=1 rows_returned=0 elapsed=2.488126421s elapsed_secs=2.488126421 slow_threshold=1s

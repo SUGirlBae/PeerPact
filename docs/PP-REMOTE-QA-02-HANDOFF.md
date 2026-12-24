@@ -13,8 +13,8 @@
 | `TCP_NODELAY` experiment (`c2a3eaab`) | Excluded | **Not included** (`false`) |
 | Main repo checkout (untouched) | `main` | `332ad2cd9a9272a5b939fc1a89ff8f185b82757d` |
 | Prior QA branch (untouched) | `test/remote-resilience-qa-01` | `07f19ba8b2841f449d5e2ad0be75f1c89f084448` |
-| QA02 branch | `test/remote-resilience-qa-02` | QA02-M2 `493a5ab0b845c704f80a44825e07bfc0218794e3`, QA02-M1 `49eec5e6cceba34e9b98677bf239611f985b994e`, QA02-M3 `101296d66076ae31e8da9668c46e8f29e038aa4b`, handoff `f3aedfa0d6078fdbf20bb3b9a01b2b7ebcdd5009`, QA02-M2b `1eaf92df780a32f4bf317586b64dcb9e0e03c62c` |
-| Latest Shiro live handoff observed | `docs/peerpact-live-progress-20261224` | M1 start: `afd8dccf018a1ea9082aa2b072860c8ab6a3e3bf` (`22:09 ICT`); M3 update: `305f6c94a180cb0c069e8d14ae72ce3e6eb998fe` (`15:37:49Z`); pre-23:59 ICT checkpoint: `7aa54a323aa18369637e4fa64f18b0e3ed7daa57` (`2026-12-24T16:50:04Z`, deadline gate matrix / release blocked) |
+| QA02 branch | `test/remote-resilience-qa-02` | QA02-M2 `493a5ab0b845c704f80a44825e07bfc0218794e3`, QA02-M1 `49eec5e6cceba34e9b98677bf239611f985b994e`, QA02-M3 `101296d66076ae31e8da9668c46e8f29e038aa4b`, handoff `f3aedfa0d6078fdbf20bb3b9a01b2b7ebcdd5009`, QA02-M2b `1eaf92df780a32f4bf317586b64dcb9e0e03c62c`, pre-deadline `1a004fcad80a63e53a60e810d68865f03d842376` |
+| Latest Shiro live handoff observed | `docs/peerpact-live-progress-20261224` | M1 start: `afd8dccf018a1ea9082aa2b072860c8ab6a3e3bf` (`22:09 ICT`); M3 update: `305f6c94a180cb0c069e8d14ae72ce3e6eb998fe` (`15:37:49Z`); pre-23:59 ICT: `7aa54a323aa18369637e4fa64f18b0e3ed7daa57` (`16:50:04Z`); QA02-M4 closeout: `f5f1660a5c44d1e8ad10863d7f4f24e112d9174f` (`2026-12-24T16:54:56Z`, integration lead transferred to Antigravity Teamwork per owner's direction) |
 
 ## Milestone Status Table
 
@@ -24,7 +24,7 @@
 | **QA02-M2** | Mixed-platform lab kit for `d665383a` (Windows client ↔ Linux durable relay, fail-closed `TEST-ONLY`) | **KIT PUSHED / LIVE NOT RUN** (10/10 offline unit tests + preflight-only PASS; `live_cross_machine: "NOT RUN (AWAITING_SHIRO_ROUTE_PACKAGE_CONFIRMATION)"`) | Commit `493a5ab0b845c704f80a44825e07bfc0218794e3`; `tests_e2e/remote_resilience_qa_02/evidence/d665383a/mixed_lab/` |
 | **QA02-M2b** | Mixed-platform lab kit locked to `c7915b86` (`8432ffb9`), unmodified `LAB-TEST-CANDIDATE.json`, staged Linux package preflight | **KIT PUSHED / LIVE NOT RUN** (5/5 offline unit tests + real staged package read-only preflight PASS; **`NOT RUN (WINDOW_EXPIRED_2345_ICT_AND_WIN_WRITER_GATE_4_OF_5)`**) | Commit `1eaf92df780a32f4bf317586b64dcb9e0e03c62c`; `tests_e2e/remote_resilience_qa_02/evidence/c7915b86/mixed_lab/` |
 | **QA02-M3** | Single-host loopback durable E2E (`A/B/C/D`, 3-stage ACK separation, offline B + relay restart, lost-ACK replay, graph isolation, passive wake) | **PASS** (32/32 checks, `8.904s`, 0 defects; verified & pushed) | Commit `101296d66076ae31e8da9668c46e8f29e038aa4b`; `tests_e2e/remote_resilience_qa_02/evidence/d665383a/durable_e2e/` |
-| **QA02-M4** | `2048 MiB` (`32,768` chunks) artifact transfer endurance & ~60% resume on `d665383a` (`>= 10 GiB` disk, `< 2 GiB` RSS, `5400s` checkpoint + `6900s` cap) | **IN PROGRESS** (`~73%+` / `>23,976 / 32,768` ch; 60% kill+restart at `19,660` PASSED; adopted via scratch monitor; ETA `~00:17–00:20 ICT`) | `tests_e2e/remote_resilience_qa_02/artifact_2g/` |
+| **QA02-M4** | `2048 MiB` (`32,768` chunks) artifact transfer endurance & ~60% resume on `d665383a` (`>= 10 GiB` disk, `< 2 GiB` RSS, `5400s` checkpoint + `6900s` cap) | **`PASS_WITH_90M_CAP_OVERRUN`** (`integrity_and_resume_verdict: "PASS"`, `within_90m_cap: false`, `5845.01s` / `97.42 min`, pending verifier audit & push) | `tests_e2e/remote_resilience_qa_02/evidence/d665383a/artifact_2g/` |
 
 ## Sanitized SSH Readiness (Booleans Only)
 
@@ -132,62 +132,73 @@ Redacted logs saved in `tests_e2e/remote_resilience_qa_02/evidence/d665383a/m1/`
   - **Passive direct-wake (NO real models, NO live adapter):** plain `0`, prose `@` `0`, unauth `D` `0`, auth `A→B` `1` (`wake_next_api_count=1`, `wake_next_matches_msg_id=true`), replay `0`, revoked `0`, wrong-agent `0`.
   - **Resources:** node peak RSS `A=28,737,536 B` / `B=28,692,480 B` / `C=27,766,784 B` / `D=26,968,064 B`, relay `4,800,512 B`, ctrl+proxy `30,199,808 B`, aggregate **`140.35 MiB`** (`147,165,184 B`); min free disk **`79.29 GiB`** (`85,137,293,312 B`).
 
-## QA02-M4 `2048 MiB` Endurance Checkpoint (`d665383a` — `IN PROGRESS`)
+## QA02-M4 `2048 MiB` Endurance Result (`d665383a` — `PASS_WITH_90M_CAP_OVERRUN`)
 
-- **Status:** **`IN PROGRESS`** — NOT yet final `2 GiB PASS` (final hash, materialize verification, and cleanup pending).
-- **Progress (at pre-23:59 ICT checkpoint):** `~73%+` (`>23,976 / 32,768` chunks).
-- **60% interrupt & resume PASSED:** Receiver killed and restarted at **`19,660` chunks** (`1,288,437,760 B` `.part` file); **`receiver_cursor_after_restart == 19,660`**.
-- **Independent BLAKE3 check:** Standalone pure-Rust `blake3` helper compiled strictly in scratch (`5.79s`, not in repo); **`offer_hash == source_blake3 == 1b1ba5a1...`**.
-- **Driver continuity:** After a transient subagent MCP `GOAWAY`, live `node-a`/`node-b` processes were cleanly adopted via scratch-only `adopt_2g.py` (no transfer restart, no state mutation).
-- **Resources & caps:** `~74 GiB` free disk (`>= 10 GiB` floor; min free observed in `7aa54a32` check `73.8456 GiB`), RSS `41–58 MiB` (`< 2 GiB`), ETA `~00:17–00:20 ICT`. Recording exact `5400s` checkpoint AND completing to `32,768/32,768` under `6900s` cap.
+- **Scope:** `single_host_loopback_direct_2gib_d665383a`, `kind: "test-only"`, `release_approval: "BLOCKED"`. Exact `d665383a` release binaries verified unchanged before and after run (`peerpact-node` `44,196,712 B` / `0ce37e9f...`, `peerpact-relay` `5,060,584 B` / `e7327172...`). Offline unit tests: **8/8 PASS** (`0.030s`, `evidence/d665383a/artifact_2g/unittest.log`).
+- **Verdicts (`evidence/d665383a/artifact_2g/2gib-direct-d665383a.json`):**
+  - `integrity_and_resume_verdict`: **`PASS`**
+  - `within_90m_cap`: **`false`** (`5400s` checkpoint at `elapsed_s=5404.89`: **`30,698 / 32,768` chunks = `93.68%`**, `state_a=sending`, `state_b=receiving`, `free_disk_gib=73.364`)
+  - `overall_verdict`: **`PASS_WITH_90M_CAP_OVERRUN`**
+  - `driver_adopted_after_mcp_goaway`: **`true`** (live `node-a`/`node-b` adopted via scratch-only monitor after transient subagent MCP `GOAWAY`; transfer completed without restart or state mutation)
+- **60% interrupt & resume:** Receiver killed and restarted at **`19,660 / 32,768` chunks** (`1,288,437,760 B` `.part` file); `receiver_cursor_after_restart == 19,660`; `13,108` chunks remaining; auto-resumed to `32,768 / 32,768` on both nodes.
+- **Timings:**
+  - `offer_elapsed_s_est`: `246.0s`
+  - `pre_interrupt_elapsed_s`: `2973.1886s`
+  - `post_restart_elapsed_s`: `2592.66s`
+  - `total_elapsed_s`: **`5845.01s`** (`97.42 min`, **`0.3504 MiB/s`** effective; hard cap `6900.0s`)
+  - `materialize_elapsed_s`: `12.829s` (`159.6383 MiB/s`)
+- **Integrity & SQLite verification:**
+  - `size_match`: **`true`** (`2,147,483,648 B`)
+  - `sha256_match`: **`true`** (`a67b19c5de0c12b76d475a7e88d283843ec904e2f8b6e359eb2a1abb181510a0`)
+  - `blake3_match`: **`true`** (standalone pure-Rust `blake3` helper compiled strictly in scratch, self-tested against `empty`, `1025B_mod251`, `102400B_mod251`: `source == materialized == offer_hash == 1b1ba5a134fdec7802d9040fb3bf1cbb63edfc6451cfe7b8321f2ab906ff7f7a`; source `5.7935s`, materialized `6.1444s`)
+  - `part_removed_a`: `true`, `part_removed_b`: `true`
+  - `node_b.artifact_blobs_matching`: `[{complete: 1, size_bytes: 2147483648, hash: "1b1ba5a134fdec7802d9040fb3bf1cbb63edfc6451cfe7b8321f2ab906ff7f7a"}]`, `artifact_blobs_total: 1`, `duplicate_messages_count: 0` (note: `cleanup.blob_complete_flag_b_note=false` in the JSON reflects an unused dict-key lookup in the scratch adoption script; the actual SQLite record in `db_diagnostics.node_b.artifact_blobs_matching` shows `complete: 1`).
+- **Resources:** peak RSS HWM `node-a` `48,500 KiB` (`47.36 MiB`) / `node-b` `58,840 KiB` (`57.46 MiB`, guard `< 2 GiB`); peak scratch `6,504,376,484 B` (`6.06 GiB`); min free disk `73.235 GiB` (guard `>= 10.0 GiB`); free disk after cleanup **`79.293 GiB`**.
 
-## O(N²) SQLite `outbox` Full-Table Scan Root-Cause Finding (Routed to Shiro — Zero Runtime Edits)
+## O(N²) SQLite `outbox` Full-Table Scan Root-Cause Finding (Routed to Shiro / Integration Lead — Zero Runtime Edits)
 
-- **Observed linear per-chunk latency degradation during QA02-M4 (`d665383a`):**
-
-| Progress (chunks) | `window_ms_per_chunk` | `node-a` DB | `node-b` DB |
-|---:|---:|---:|---:|
-| `3,382` | `129.5 ms/ch` | `2.83 MB` | `3.29 MB` |
-| `9,683` | `147.6 ms/ch` | — | — |
-| `15,439` | `164.6 ms/ch` | — | — |
-| `22,949` | `186.0 ms/ch` | `14.05 MB` | `20.13 MB` |
-
-  Slope: **`~+2.88 ms/ch` per `1,000` chunks** (causing 32,768-chunk endurance wall time to exceed the earlier linear `64 MiB` extrapolation of `~75.6 min`).
+- **Full-run linear per-chunk latency degradation during `QA02-M4` (`d665383a`):**
+  - First window (`3,382` ch, `elapsed=437.82s`): **`129.457 ms/ch`** (`dbA=2,830,336 B`, `dbB=3,289,088 B`).
+  - Final window (`32,538` ch, `elapsed=5789.99s`): **`218.244 ms/ch`** (`dbA=19,570,688 B`, `dbB=28,381,184 B`).
+  - Linear regression slope: **`+2.794 ms/ch` per `1,000` chunks** (explaining why `32,768` chunks took `97.42 min`, overrunning the `90 min` cap vs the `64 MiB` linear extrapolation of `~75.6 min`).
 - **Root cause verified read-only:**
   - `crates/peerpact-store/src/schema.sql:121-130`: `outbox` defines **only `msg_id TEXT PRIMARY KEY`** and **zero secondary indexes**.
-  - `crates/peerpact-store/src/lib.rs:1069` (`pending_count`): `SELECT COUNT(*) FROM outbox WHERE acked_at IS NULL` — read-only `EXPLAIN QUERY PLAN` confirms **`SCAN outbox`**.
-  - Due-batch selection: read-only `EXPLAIN QUERY PLAN` confirms **`SCAN outbox` + `USE TEMP B-TREE FOR ORDER BY`**.
-- **Table growth at `23,772` chunks:**
-  - `node-a.local_device`: `23,772` `artifact.outbox.*` rows (`7.54 MB`) + `23,773` compacted `acked=1` rows in `outbox`.
-  - `node-b.outbox`: `23,772` uncompacted `Pull` `acked=1` rows + `1` pending row.
-  - Meanwhile, `inbound_commit.v1.<fp>` stayed strictly bounded at **`1` row (`105,755 B`)** — confirming committed-frame receipt storage is **not** the scaling bottleneck.
-- **Non-weakening fix proposal for Shiro (no runtime edits made in QA02):**
+  - `crates/peerpact-store/src/lib.rs:1069` (`pending_count`): `SELECT COUNT(*) FROM outbox WHERE acked_at IS NULL` — `EXPLAIN QUERY PLAN`: **`SCAN outbox`**.
+  - Due-batch selection — `EXPLAIN QUERY PLAN`: **`SCAN outbox` + `USE TEMP B-TREE FOR ORDER BY`**.
+- **Final SQLite state at `32,768/32,768` chunks:**
+  - `node-a`: **`19.70 MB`** DB (`19,701,760 B`), `32,777` `local_device` rows, `32,769` acked `outbox` rows (`0` pending, `899 B` total frame blobs), plus 1 slow-statement `WARN` (`INSERT INTO local_device ... elapsed=2.488126421s`, threshold `1s`).
+  - `node-b`: **`28.58 MB`** DB (`28,577,792 B`), `9` `local_device` rows, `32,769` acked `outbox` rows (`0` pending, **`22.26 MB` / `22,260,127 B` uncompacted `Pull` frame blobs**).
+  - `inbound_commit.v1.<peer_fp>` stayed strictly bounded at **`256` entries (`105,729 B` JSON / `105,755 B` raw value)** on both nodes — confirming committed-frame receipt storage is **not** the scaling bottleneck.
+- **Non-weakening fix proposal (no runtime edits made in QA02):**
   ```sql
   CREATE INDEX IF NOT EXISTS idx_outbox_pending
     ON outbox (next_attempt_at, created_at) WHERE acked_at IS NULL;
   ```
-  Plus optional compaction/pruning of already-acked `Pull` rows (preserving durability/ACK semantics).
+  Plus optional compaction/pruning of already-acked `Pull` frames (preserving durability and ACK semantics).
 
-## External Shiro Live-Handoff Context (Separate From Our `d665383a` Evidence)
+## External Live-Handoff Context (Separate From Our `d665383a` Evidence)
 
-Observed read-only on `docs/peerpact-live-progress-20261224` at `7aa54a323aa18369637e4fa64f18b0e3ed7daa57` (`2026-12-24T16:50:04Z`; not conflated with our `d665383a` builds/runs):
+Observed read-only on `docs/peerpact-live-progress-20261224` (latest at closeout: `f5f1660a5c44d1e8ad10863d7f4f24e112d9174f`, `2026-12-24T16:54:56Z` — `"docs: transfer integration lead to Antigravity Teamwork per owner's direction"`; prior deadline gate matrix: `7aa54a323aa18369637e4fa64f18b0e3ed7daa57`). Not conflated with our `d665383a` builds/runs:
 - `c7915b86` Linux core reported `421/422`; separate test-only deterministic renewal branch `480afa6e` reported `422/422` (native run `51622658629` green).
 - Windows `c7915b86` GNU binary (`50,104,589 B`, `c24852c7...`) local writer gate was `4/5` during the expired `23:45 ICT` window (distinct-dir second daemon timed out `45.304s`).
-- Newer integrated **source-only** checkpoint `0aed1929f997bba48b20e2fd32513961bb571758` (`integration/peerpact-win06-writer-renewal-20261224`, importing `win_acl.rs` donor `2d620d40`) exists on GitHub; it is **not** built or approved as RC, and old `c7915b86`/`d665383a` packages must not be relabeled.
+- Integrated **source-only** checkpoint `0aed1929f997bba48b20e2fd32513961bb571758` (`integration/peerpact-win06-writer-renewal-20261224`, importing `win_acl.rs` donor `2d620d40`) exists on GitHub; it is **not** built or approved as RC, and old `c7915b86`/`d665383a` packages must not be relabeled.
 
 ## Cleanup Proof & Hygiene
 
 - Product diff (`git diff d665383a7886ac6344d842a2df9da5d9de5d5e63 -- crates/ plugin/ Cargo.toml Cargo.lock`): **0 bytes**.
 - Main repo checkout (`332ad2cd`) and prior QA worktree (`test/remote-resilience-qa-01` at `07f19ba8`): **untouched**.
-- Processes: `0` lingering `QA02-M1/M2/M2b/M3` processes; **2 `peerpact-node` processes (`node-a`/`node-b`) + scratch monitor `adopt_2g.py` are intentionally active for `QA02-M4`** (plus outbound SSH tunnel daemon).
-- Scratch dir `<HOME>/pp-remote-qa-02-scratch` (mode `0700`): `m1/`, `mixed_lab/`, and `durable_e2e/` empty; `artifact_2g/` intentionally active for running `QA02-M4`.
+- Lingering `peerpact-node` / `peerpact-relay` processes: **0** (outbound SSH tunnel daemon left running as expected).
+- Scratch dir `<HOME>/pp-remote-qa-02-scratch` (mode `0700`): `m1/`, `mixed_lab/`, `durable_e2e/`, and `artifact_2g/` all cleaned (empty); `shiro-c7915-lab-package/` and coordination notes preserved as operator staging.
+- Free disk post-cleanup: **`79.293 GiB`** (`>= 10.0 GiB` guard OK).
+- Untracked local cache `tests_e2e/remote_resilience_qa_02/artifact_2g/__pycache__/` excluded from git (never staged/committed).
 - Secret, SSH, tunnel, and path scan across all committed QA02 files: **0 leaks** (0 tunnel hostnames, 0 host keys, 0 private keys, 0 tokens, 0 `<HOME>` literal paths).
 
-## Blockers & Next Steps
+## Blockers & Final Routing (Closeout)
 
-- **No QA02-M1 or QA02-M3 blockers.** **`release_approval` remains `BLOCKED`.**
+- **`release_approval` remains `BLOCKED`.** No product runtime edits, no `main` merge, no release tag, no official RC relabeling.
 - **Cross-host live gates:** `d665383a` kit (`QA02-M2`) `NOT RUN (AWAITING_SHIRO_ROUTE_PACKAGE_CONFIRMATION)`; `c7915b86` kit (`QA02-M2b`) **`NOT RUN (WINDOW_EXPIRED_2345_ICT_AND_WIN_WRITER_GATE_4_OF_5)`** (no unapproved extension, no relay launched).
-- **Routing to Shiro:** O(N²) `outbox` full-table scan (`schema.sql:121-130`, `lib.rs:1069`; `+2.88 ms/ch` per `1,000` chunks) + partial index proposal and `Pull` row compaction.
-- **Next:** Verifier audits this pre-deadline handoff update -> Builder commits & pushes `docs/PP-REMOTE-QA-02-HANDOFF.md` -> `adopt_2g.py` completes `QA02-M4` (`5400s` checkpoint + `32,768/32,768` under `6900s` cap) -> final QA02-M4 hash/materialize/cleanup audit & push.
+- **Routed to Shiro / Antigravity Teamwork integration lead (`f5f1660a`):** O(N²) SQLite `outbox` full-table scan (`schema.sql:121-130`, `lib.rs:1069`; `+2.794 ms/ch` per `1,000` chunks, `node-b` `22.26 MB` uncompacted `Pull` blobs, `node-a` `2.488s` slow `local_device` `INSERT`) + partial index proposal and `Pull` compaction; integrate & rebuild `0aed1929` across OS/arch when approved.
+- **Final step:** Verifier audits `QA02-M4` + closeout handoff -> Builder commits & pushes `docs/PP-REMOTE-QA-02-HANDOFF.md`, `tests_e2e/remote_resilience_qa_02/artifact_2g/` (excluding `__pycache__/`), and `tests_e2e/remote_resilience_qa_02/evidence/d665383a/artifact_2g/`.
+
 
 
