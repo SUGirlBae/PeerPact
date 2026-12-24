@@ -1,0 +1,117 @@
+# Isolated native source-candidate smoke. No release or artifact publishing.
+name: RC WIN-04 macOS-only gate (isolated)
+on:
+  push:
+    branches:
+      - experiment/rc-win04-macos-gate-20261224
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc-win04-macos-gate-20261224
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  native:
+    name: native ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify exact candidate, runner OS and Rust host
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/experiment/rc-win04-macos-gate-20261224
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 7bbe64df96850e4728c48aff3d2acc0e88d058b1
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 8b24fad9d71d55f146d0e34dc251883385fbd264
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/rc-win04-macos-gate.yml
+          test -z "$(git status --porcelain)"
+          case "$RUNNER_OS:$RUNNER_ARCH" in
+            Windows:X64) expected=x86_64-pc-windows-msvc ;;
+            macOS:ARM64)
+              expected=aarch64-apple-darwin
+              test "$(uname -s)" = Darwin
+              test "$(uname -m)" = arm64
+              # Canonical test temp paths keep the normal symlink policy.
+              root="$(cd "$RUNNER_TEMP" && pwd -P)"
+              fixture_tmp="$(mktemp -d "$root/peerpact-smoke.XXXXXX")"
+              echo "TMPDIR=$fixture_tmp" >> "$GITHUB_ENV"
+              ;;
+            *) exit 1 ;;
+          esac
+          echo "Native runner $RUNNER_OS:$RUNNER_ARCH"
+          git log -1 --format='workflow commit %H; tree %T'
+          git log -1 HEAD^ --format='source commit %H; tree %T'
+          rustc -vV
+          cargo -V
+          node -v
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = "$expected"
+          node --check plugin/scripts/wake-wait-mcp.mjs
+
+      - name: Build native node and relay binaries
+        id: native_build
+        run: cargo build --locked -p peerpact-node -p peerpact-relay --bins
+
+      - name: Exercise native explicit modes and signed WebSocket
+        run: |
+          set -euo pipefail
+          for case_name in explicit_project_modes_send_receive_and_preserve_pending_across_outage signed_relay_ws_initial_http_overlap_preserves_three_distinct_frames; do
+            test_name="peer::server::tests::$case_name"
+            log="$(mktemp)"
+            cargo test --locked -p peerpact-node --lib "$test_name" -- --exact --test-threads=1 | tee "$log"
+            grep -F "test $test_name ... ok" "$log"
+            rm -f "$log"
+          done
+
+      - name: Exercise authenticated pairing and two-node Board
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        run: cargo test --locked -p peerpact-node --test bound_auth --test two_node_e2e -- --test-threads=1
+
+      - name: Verify actual wait adapter with synthetic two-node mock only
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        env:
+          PEERPACT_TRUSTED_WAKE_MOCK_TEST: '1'
+        run: |
+          set -euo pipefail
+          test_name=direct_wake::tests::actual_two_node_authorized_wait_returns_one_opaque_mcp_notice
+          log="$(mktemp)"
+          cargo test --locked -p peerpact-node --lib "$test_name" -- --exact --test-threads=1 | tee "$log"
+          grep -F "test $test_name ... ok" "$log"
+          rm -f "$log"
+
+
+      - name: macOS native opaque private relay restart
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' && runner.os == 'macOS' }}
+        run: cargo test --locked -p peerpact-relay --test private_server -- --test-threads=1
+
+      - name: Native direct lost-ACK, V2 repair, signed receipt and graph regressions
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p peerpact-node --lib -- inbound_receipt bound_auth::repair_journal::tests board_receipt:: graph_observation:: --test-threads=1
+
+
+      - name: Git and previous-session replay integration checks
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' }}
+        run: cargo test --locked -p peerpact-node --test member_tags_and_graph --test git_collab -- --test-threads=1
