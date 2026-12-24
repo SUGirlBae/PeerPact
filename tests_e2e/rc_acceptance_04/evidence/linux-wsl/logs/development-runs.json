@@ -1,0 +1,206 @@
+{
+  "inventory_sha256": "c4e9a7f6e9aa77792368dffd264e79684ed92a61b3598df16e8914a1ce777329",
+  "scope": "Earlier harness revisions, for diagnosis only",
+  "cases": [
+    {
+      "development_run": "qa01",
+      "case": "lost-peer-ack-warm",
+      "started_utc": "2026-12-24T13:57:15+00:00",
+      "finished_utc": "2026-12-24T13:57:35+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa01",
+      "case": "lost-peer-ack",
+      "started_utc": "2026-12-24T13:57:36+00:00",
+      "finished_utc": "2026-12-24T13:57:53+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa01",
+      "case": "lost-server-ack",
+      "started_utc": "2026-12-24T13:57:54+00:00",
+      "finished_utc": "2026-12-24T13:58:15+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa01",
+      "case": "matrix",
+      "started_utc": "2026-12-24T13:58:16+00:00",
+      "finished_utc": "2026-12-24T13:58:54+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa02",
+      "case": "durable-guards",
+      "started_utc": "2026-12-24T14:09:05+00:00",
+      "finished_utc": "2026-12-24T14:09:25+00:00",
+      "status": "FAIL",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS",
+      "failure": "unexpected rejection code",
+      "last_pass": "altered replay"
+    },
+    {
+      "development_run": "qa02",
+      "case": "matrix",
+      "started_utc": "2026-12-24T14:09:51+00:00",
+      "finished_utc": "2026-12-24T14:10:40+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa02",
+      "case": "uncommitted",
+      "started_utc": "2026-12-24T14:09:28+00:00",
+      "finished_utc": "2026-12-24T14:09:50+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "FAIL",
+      "cleanup": "PASS",
+      "probe_anomalies": [
+        {
+          "phase": "initial",
+          "side": "B",
+          "status": 429,
+          "pending": {
+            "A": 0,
+            "B": 0
+          }
+        }
+      ],
+      "probe_results": [
+        {
+          "A": [
+            200
+          ],
+          "B": [
+            429,
+            200
+          ]
+        },
+        {
+          "A": [
+            200
+          ],
+          "B": [
+            200
+          ]
+        }
+      ]
+    },
+    {
+      "development_run": "qa03",
+      "case": "durable-guards",
+      "started_utc": "2026-12-24T14:10:04+00:00",
+      "finished_utc": "2026-12-24T14:10:23+00:00",
+      "status": "FAIL",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS",
+      "failure": "expected consent_required, observed not_paired",
+      "last_pass": "altered replay"
+    },
+    {
+      "development_run": "qa04",
+      "case": "durable-guards",
+      "started_utc": "2026-12-24T14:10:45+00:00",
+      "finished_utc": "2026-12-24T14:11:04+00:00",
+      "status": "FAIL",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS",
+      "failure": "expected peer_revoked, observed not_paired",
+      "last_pass": "intact frame, durable observer role"
+    },
+    {
+      "development_run": "qa05",
+      "case": "default-guards",
+      "started_utc": "2026-12-24T14:12:03+00:00",
+      "finished_utc": "2026-12-24T14:12:19+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa05",
+      "case": "durable-guards",
+      "started_utc": "2026-12-24T14:11:47+00:00",
+      "finished_utc": "2026-12-24T14:12:03+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa05",
+      "case": "uncommitted",
+      "started_utc": "2026-12-24T14:12:21+00:00",
+      "finished_utc": "2026-12-24T14:12:39+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa06",
+      "case": "lost-peer-ack-warm",
+      "started_utc": "2026-12-24T14:15:47+00:00",
+      "finished_utc": "2026-12-24T14:16:15+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa06",
+      "case": "matrix",
+      "started_utc": "2026-12-24T14:16:17+00:00",
+      "finished_utc": "2026-12-24T14:17:27+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa07",
+      "case": "denied-new",
+      "started_utc": "2026-12-24T14:19:28+00:00",
+      "finished_utc": "2026-12-24T14:20:14+00:00",
+      "status": "FAIL",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS",
+      "failure": "new message was not tested at receiver",
+      "last_pass": "new Board denied after durable observer"
+    },
+    {
+      "development_run": "qa08",
+      "case": "lost-peer-ack",
+      "started_utc": "2026-12-24T14:21:52+00:00",
+      "finished_utc": "2026-12-24T14:22:22+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa08",
+      "case": "observer-new",
+      "started_utc": "2026-12-24T14:20:54+00:00",
+      "finished_utc": "2026-12-24T14:21:23+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    },
+    {
+      "development_run": "qa08",
+      "case": "revoked-new",
+      "started_utc": "2026-12-24T14:21:24+00:00",
+      "finished_utc": "2026-12-24T14:21:48+00:00",
+      "status": "PASS",
+      "first_probe_reliability": "PASS",
+      "cleanup": "PASS"
+    }
+  ]
+}

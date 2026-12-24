@@ -1,0 +1,3 @@
+crates/peerpact-node/src/inbound_receipt.rs:361:9 E0063 missing field `wake_target` in initializer of `peer::frame::PeerFrame`
+crates/peerpact-node/src/tools.rs:23277:9 E0063 missing field `wake_target` in initializer of `peer::frame::PeerFrame`
+FAIL compile (unit tests), no peerpact-node lib test executed at this SHA

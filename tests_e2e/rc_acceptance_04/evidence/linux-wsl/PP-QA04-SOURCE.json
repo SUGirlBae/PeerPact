@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "kind": "source-candidate",
+  "commit": "13a7fb05de0a68be14d4c17b8e38f71402c8b7a8",
+  "os": "linux",
+  "arch": "x86_64",
+  "node": {
+    "path": "peerpact-node",
+    "size": 44568784,
+    "sha256": "f496bb912b9e7a2b99779c2307d7c2b5060f9e27b25302709e1671bb672b4a0c"
+  },
+  "relay": {
+    "path": "peerpact-relay",
+    "size": 5285464,
+    "sha256": "bf7b5f80c4771823da7b748db5c7c8cc77be711012233ae1b80f7952b1356790"
+  },
+  "wake_wait": {
+    "path": "wake-wait-mcp.mjs",
+    "size": 5748,
+    "sha256": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+  }
+}

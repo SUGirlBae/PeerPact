@@ -1,0 +1,6 @@
+test test_wake_wait_mock.WaitMock.test_call_cannot_change_recipient_or_bounds ... ok
+test test_wake_wait_mock.WaitMock.test_denied_or_extra_content_does_not_produce_notice ... ok
+test test_wake_wait_mock.WaitMock.test_one_bounded_notice_then_timeout_no_automatic_rearm ... ok
+test test_wake_wait_mock.WaitMock.test_only_one_active_wait ... ok
+Ran 4 tests in 2.939s
+OK

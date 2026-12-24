@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "case": "uncommitted",
+  "scope": "simulated-network-two-processes-one-machine",
+  "relay_storage": "durable",
+  "started_utc": "2026-12-24T14:26:40+00:00",
+  "checks": [
+    {
+      "check": "loopback daemons and authenticated relay",
+      "status": "PASS"
+    },
+    {
+      "check": "one code pairing, two pinned collaborators",
+      "status": "PASS",
+      "pairing": "short_code",
+      "bound_v2": false
+    },
+    {
+      "check": "initial bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "p2p-only bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "Board insert aborted, no success on same-frame automatic retry",
+      "status": "PASS",
+      "message_id_sha256": "dfab89aa26bab0f8eda3890a73c28fd180d6f99de5cc0c3c9dc017f64afa9c59",
+      "frame_sha256": "9ea19394aa5035cb88c0f400d63950055289d05bf1a4e7129aaf95d875219cc3",
+      "peer_replies": [
+        "hash_mismatch",
+        "hash_mismatch"
+      ],
+      "attempts": 2,
+      "sender_acked_at_present": false,
+      "board_exact_count": 0,
+      "commit_records": 0,
+      "mentions": 0,
+      "pins_unchanged": true
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN_NO_APPROVAL",
+  "v2_recovery": "NOT_TESTED",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "release_approval": "BLOCKED",
+  "cleanup": "PASS",
+  "status": "PASS",
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": true,
+      "/v1/wake/wait": true,
+      "wake_wait.v1.": true,
+      "adapter_name": true,
+      "adapter_wait_route": true
+    },
+    "kind": "source-candidate",
+    "commit": "13a7fb05de0a68be14d4c17b8e38f71402c8b7a8",
+    "manifest_sha256": "c4e9a7f6e9aa77792368dffd264e79684ed92a61b3598df16e8914a1ce777329",
+    "os": "linux",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "f496bb912b9e7a2b99779c2307d7c2b5060f9e27b25302709e1671bb672b4a0c",
+      "relay": "bf7b5f80c4771823da7b748db5c7c8cc77be711012233ae1b80f7952b1356790",
+      "wake_wait": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "bytes": {
+      "node": 44568784,
+      "relay": 5285464,
+      "wake_wait": 5748
+    }
+  },
+  "direct_wake": {
+    "enabled": false,
+    "grants_across_both": 0,
+    "projections_across_both": 0
+  },
+  "children_stopped": true,
+  "finished_utc": "2026-12-24T14:27:02+00:00",
+  "first_probe_reliability": "PASS"
+}

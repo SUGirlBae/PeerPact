@@ -1,0 +1,15 @@
+{
+  "summary": "Durable role remained collaborator. The two tests only downgraded the cached role.",
+  "sanitized_outcomes": [
+    {
+      "unwrap_err_observed_ok": true,
+      "written": 1,
+      "duplicate_already_committed": false
+    },
+    {
+      "unwrap_err_observed_ok": true,
+      "written": 0,
+      "duplicate_already_committed": true
+    }
+  ]
+}

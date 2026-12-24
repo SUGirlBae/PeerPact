@@ -1,0 +1,42 @@
+{
+  "commit": "13a7fb05de0a68be14d4c17b8e38f71402c8b7a8",
+  "tree": "93f6c3ff6941b8548ae41e294d930e1ae1e3ce91",
+  "harness_commit": "8a95cc8ba258313eca2b4a3901cfa96c5f7d3a1e",
+  "harness_origin": "453504a3e0b4056d40af6fea61311a0a3353d714",
+  "qa_harness_adapter_tar_sha256": "d9856fbfd29e9307eb04fac8db3d4a0b33617af1658673b32129c8ad5077845a",
+  "archives_sha256": {
+    "source.tar": "e95a6220662ea8cd1b91599df5d4f895bc18a2d6ab65578b695874e27206ee44",
+    "61c44116.tar": "e4cabf6389ad657cbc4d5a43940886181913c8dd6d194087d45e0d9ebbb50b94",
+    "c0f2e26e.tar": "336e24225f66dedec98053c4f82dce500e3e2a44a645fc0671a16da08f5d9ded"
+  },
+  "cargo_lock_sha256": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+  "checkpoint_sha256": "783ab79e56877ac53d8fda3d657cdd4e3c97c8fed62564de69471db12496ce8b",
+  "toolchain": [
+    "WSL Arch Linux x86_64",
+    "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "Python 3.14.8",
+    "Node.js v26.12.1"
+  ],
+  "profiles": {
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_PROFILE_TEST_DEBUG": "0"
+  },
+  "outcomes": {
+    "locked-build": "Finished `dev` profile [unoptimized] target(s) in 11m 25s",
+    "build-again": "Finished `dev` profile [unoptimized] target(s) in 15m 16s",
+    "graph-build": "Finished `test` profile [unoptimized] target(s) in 12m 04s",
+    "lib-61c44116": "Finished `test` profile [unoptimized] target(s) in 10m 51s",
+    "lib-c0f2e26e": "Finished `test` profile [unoptimized] target(s) in 8m 42s"
+  },
+  "inventory_sha256_first": "c4e9a7f6e9aa77792368dffd264e79684ed92a61b3598df16e8914a1ce777329",
+  "inventory_sha256_repeat": "c4e9a7f6e9aa77792368dffd264e79684ed92a61b3598df16e8914a1ce777329",
+  "test_executable_sha256": {
+    "graph-13a7fb05": "2ca341e716ede51b5e461aefe5620fb5498f36f1504e310ef0449a7d9bfa403f",
+    "node-61c44116": "39548ea3d0b7c87f35845b859276772e43c59deeadd27279c81d180ebbffd900",
+    "node-c0f2e26e": "e335297724f92317419e38dc36156fef93b4435c7f96c35df8f8309bfaadac5e",
+    "crypto-13a7fb05": "c2c5491ad51d9de8c6f5fb4ec23bef101b558459c9f14e40b7dd696633e639fb",
+    "store-13a7fb05": "45bb8f655bd0abbefb8ec16e922a9158c5011826a5fc73f4676f09b325ee80e6"
+  }
+}
