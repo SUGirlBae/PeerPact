@@ -15,8 +15,8 @@
 | --- | --- | --- | --- | --- |
 | M0 | Bootstrap isolated worktrees & preserve original `159508430563` failure evidence | DONE | `d665383a7886ac6344d842a2df9da5d9de5d5e63` | Branch `fix/windows-reliability-06` created |
 | M1 | Standalone Windows writer-lock suite + baseline (`d665383a`) + Shiro lock (`c7915b86`) verification | IN_PROGRESS | `c7915b86a68e35255ddd088d5663fb311f737dc6` | No edits to `main.rs` or `bound_auth_cli.rs` |
-| M2 | Hosted `windows-latest` redacted diagnostic for QA03 `A init failed` | DONE | `8323f2e3061b4c9501c192236081cce4b1fe5a40` | Run `51614788691` / Job `159535692727`: PS 5.1 `ACL_QUERY_SCRIPT` is **`45.9x` slower (`22.6s` vs `0.49s`)** under stripped QA03 env, hitting `ACL_TIMEOUT = 10s` |
-| M3 | Minimal root-cause fix + regression + review + local & hosted QA03 | PENDING | TBD | Wait for M2 verified root cause; no timeout masking or ACL weakening |
+| M2 | Hosted `windows-latest` redacted diagnostic for QA03 `A init failed` | DONE | `83685c98fa4ab4bd772e532a48777736b5b18e3c` | Run `51614788691` + Run `51616971506`: single culprit **`PSMODULEANALYSISCACHEPATH`** missing under stripped env triggers `22.1s–23.1s` PS 5.1 module-analysis scan (hitting `ACL_TIMEOUT = 10s`); `PSModulePath=""` drops it to **`298.0 ms`** |
+| M3 | Minimal root-cause fix + regression + review + local & hosted QA03 | IN_PROGRESS | TBD | Applying `PSModulePath=""` + direct .NET ACL calls in `win_acl.rs` (`#![forbid(unsafe_code)]`, zero timeout inflation, zero ACL weakening) |
 | M4 | Cross-host Windows client <-> Linux durable relay prep kit | DONE (OFFLINE PREP) | `d665383a7886ac6344d842a2df9da5d9de5d5e63` | `tests_e2e/windows_crosshost_prep/` (`35/35` self-test PASS); live `NOT_RUN` until Shiro locks source/endpoint/scope |
 
 ## Preserved Original Failure Evidence (Priority 1)
@@ -50,7 +50,15 @@
   - `icacls.exe`: `14.8–16.0 ms`
 - **Ruled out:** Cold PS 5.1 startup, 8.3 short paths, reparse points (0 found on all ancestors/tools), owner/ACL mismatch, `SystemRoot`, `whoami`, `fsutil`, `icacls`, `profile`, `temp`, and `probe_G` vars.
 - **Proven failure mechanism:** Under `qa03_lab.py`'s stripped env (26 of 163 keys), PowerShell 5.1 `ACL_QUERY_SCRIPT` (`Get-Acl`) slows down `45.9x` (`22.6s` vs `0.49s`), exceeding `win_acl.rs`'s hardcoded `ACL_TIMEOUT = 10s` on `harden_private_dir(&data_dir)`.
-- **Remaining narrow question:** Running a fast (~30s, no cargo build) env/API isolation probe on `windows-latest` to pinpoint (a) which stripped env key(s) cause the `22.6s` slowdown and (b) whether replacing `Get-Acl` with direct .NET `[System.IO.Directory]::GetAccessControl` / `[System.IO.File]::GetAccessControl` (avoiding `Microsoft.PowerShell.Security` module autoload) eliminates the `45.9x` slowdown without weakening ACL checks or inflating `ACL_TIMEOUT`. Note: `peerpact-node/src/lib.rs` enforces `#![forbid(unsafe_code)]`, so no unsafe Win32 FFI will be introduced there.
+- **M2b bisection & API parity run (no cargo build):** `experiment/windows-reliability-06-diag` @ `83685c98fa4ab4bd772e532a48777736b5b18e3c`, Run `51616971506` / Job `159543006116` (`win25-vs2026`, `conclusion: success`):
+  - **Single culprit env key (11 binary-search probes over 145 stripped keys):** **`PSMODULEANALYSISCACHEPATH`**.
+  - **Forward proof (add ONLY `PSMODULEANALYSISCACHEPATH` to stripped env):** `V0_exit0 = 173.3 ms`, `V1_get_acl_dir = 371.8 ms` (down from `23,111.0 ms`, `62.2x` faster), `V2_dotnet_static_dir = 330.7 ms` (down from `21,875.3 ms`, `66.1x` faster), `V3_dotnet_dirinfo = 334.6 ms` (down from `21,970.0 ms`, `65.7x` faster).
+  - **Reverse proof (remove ONLY `PSMODULEANALYSISCACHEPATH` from full runner env):** `V2_dotnet_static_dir = 22,118.3 ms` (reproduces the exact ~22s slowdown).
+  - **`PSModulePath` mode matrix (stripped env, without `PSMODULEANALYSISCACHEPATH`):**
+    - `PSModulePath=""` (explicit empty string): `V0 = 170.4 ms`, `V1_get_acl_dir = 921.6 ms`, **`V2_dotnet_static_dir = 298.0 ms`** (`rc=0`).
+    - `PSModulePath` absent (removed): `V1` timeout `10,024.5 ms`, `V2` timeout `10,022.6 ms`.
+    - `PSModulePath` full inherited: `V1` timeout `10,027.0 ms`, `V2` timeout `10,015.1 ms`.
+  - **Planned fix (no `unsafe`, no timeout inflation, no trusting caller `PSMODULEANALYSISCACHEPATH`):** In `crates/peerpact-node/src/win_acl.rs`, set `PSModulePath=""` explicitly (never remove it!) and switch `ACL_QUERY_SCRIPT` / `ACL_HARDEN_SCRIPT` from `Get-Acl` to direct .NET `[System.IO.Directory]::GetAccessControl` / `[System.IO.File]::GetAccessControl` (+ `SetAccessControl`), plus stripped-env regression tests. Verify DPAPI scripts (`Add-Type` / `System.Security`) and full SDDL parity under `PSModulePath=""`.
 
 ## Priority 2 — Single-Writer Per `data-dir` Verification Plan
 
