@@ -2064,6 +2064,10 @@ pub async fn serve_peer(node: SharedNode) -> std::io::Result<tokio::task::JoinHa
                 // stop serving the peers already connected.
                 continue;
             };
+            // ACKs are also length-prefixed; send small responses promptly.
+            if let Err(err) = stream.set_nodelay(true) {
+                tracing::debug!(error = %err, "TCP_NODELAY unavailable");
+            }
             if node.kill_switch.is_engaged() {
                 tokio::spawn(reject_killed_connection(stream));
                 continue;

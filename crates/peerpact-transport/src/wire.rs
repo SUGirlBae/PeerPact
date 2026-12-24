@@ -1319,6 +1319,11 @@ impl DirectTcpTransport {
         .await
         .map_err(|_| WireError::Io(format!("{} connect timed out", self.endpoint)))?;
         let stream = attempt.map_err(|err| WireError::Io(err.to_string()))?;
+        // Direct frames write their length and payload separately. Avoid Nagle
+        // delaying a small prefix or acknowledgement behind unacknowledged data.
+        if let Err(err) = stream.set_nodelay(true) {
+            tracing::debug!(error = %err, "TCP_NODELAY unavailable");
+        }
         *guard = Some(stream);
         let mut heartbeat = self.heartbeat.lock().await;
         heartbeat.on_datagram(now_ms());
@@ -2168,6 +2173,14 @@ mod tests {
 
         let transport = DirectTcpTransport::new(addr.to_string()).unwrap();
         transport.send(b"frame-bytes").await.expect("send");
+        assert!(transport
+            .stream
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .nodelay()
+            .unwrap());
         let received = transport.recv().await.expect("recv");
         let seen = peer.await.unwrap();
         assert_eq!(seen, b"frame-bytes");
