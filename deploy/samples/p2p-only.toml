@@ -1,0 +1,28 @@
+# PeerPact Sample Configuration — P2P-Only Mode (schema = 1)
+#
+# Direct authenticated peer-to-peer TCP transport only. Relay fallback and
+# external relay endpoints are disabled (`server_base` must remain unset).
+# Enforce 0600 / owner-only ACL permissions on the config file.
+
+schema = 1
+
+[runtime]
+log_level = "info"
+mcp_port = 8787
+peer_port = 8788
+metrics_port = 8790
+maintenance_interval_s = 30
+kill_switch = false
+
+[transport]
+mode = "p2p_only"
+direct_tcp_enabled = true
+wss_enabled = false
+skip_public_probe = true
+
+[storage]
+outbox_retention_days = 7
+acked_pull_retain_rows = 128
+
+[relay]
+require_peer_auth = true

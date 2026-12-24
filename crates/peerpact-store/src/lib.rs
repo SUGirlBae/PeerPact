@@ -25,10 +25,12 @@ pub mod projections;
 mod repair_journal_fixture;
 pub mod schema;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use peerpact_proto::ErrorCode;
+use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
@@ -313,6 +315,547 @@ pub struct NewMessage<'a> {
     pub ref_seq: Option<i64>,
     /// Creation time at the author.
     pub created_at: i64,
+}
+
+/// Result of compacting and pruning acknowledged artifact `Pull` outbox rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PullCompactionOutcome {
+    /// Number of acked `Pull` rows whose `frame_blob` was reclaimed in-place.
+    pub compacted_blobs: usize,
+    /// Number of oldest acked `Pull` rows pruned from `outbox` beyond the retention window.
+    pub pruned_rows: usize,
+    /// Number of acked `Pull` rows retained in `outbox` after compaction.
+    pub retained_rows: usize,
+    /// Cumulative count of pruned acked `Pull` rows recorded in `artifact.pull.compaction_receipt`.
+    pub receipt_total_pruned: u64,
+}
+
+/// Schema version for [`ScopedProjectBackup`].
+pub const SCOPED_BACKUP_SCHEMA: u32 = 1;
+
+/// Exported row from `projects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedProjectRow {
+    /// Project identifier.
+    pub project_id: String,
+    /// Human-readable name.
+    pub name: String,
+    /// Optional Git repository URL.
+    pub repo_url: Option<String>,
+    /// Optional Git repository owner.
+    pub repo_owner: Option<String>,
+    /// Optional Git repository name.
+    pub repo_name: Option<String>,
+    /// Wrapped project content key (project-scoped, never device private key).
+    pub content_key_wrapped: Option<Vec<u8>>,
+    /// Designated sequencer peer fingerprint.
+    pub sequencer_peer: Option<String>,
+    /// Last assigned sequence number.
+    pub last_seq: i64,
+    /// Creation timestamp (ms UTC).
+    pub created_at: i64,
+    /// Last update timestamp (ms UTC).
+    pub updated_at: i64,
+}
+
+/// Exported row from `peers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedPeerRow {
+    /// Project identifier.
+    pub project_id: String,
+    /// Peer short fingerprint.
+    pub fingerprint: String,
+    /// Display name.
+    pub display_name: String,
+    /// Optional GitHub username.
+    pub github_username: Option<String>,
+    /// OS/architecture triple.
+    pub os_arch: String,
+    /// Pinned role (`owner`, `collaborator`, `observer`).
+    pub role: String,
+    /// Ed25519 verifying public key bytes.
+    pub pubkey: Vec<u8>,
+    /// Pairing timestamp (ms UTC).
+    pub paired_at: i64,
+    /// Last seen timestamp (ms UTC).
+    pub last_seen_at: Option<i64>,
+    /// Trust state (`pinned`, `pending`, `revoked`).
+    pub trust_state: String,
+}
+
+/// Exported row from `channels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedChannelRow {
+    /// Channel identifier.
+    pub channel_id: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Channel name.
+    pub name: String,
+    /// Creation timestamp (ms UTC).
+    pub created_at: i64,
+}
+
+/// Exported row from `messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedMessageRow {
+    /// Message identifier.
+    pub msg_id: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Channel identifier.
+    pub channel_id: String,
+    /// Assigned sequence number.
+    pub seq: Option<i64>,
+    /// Author fingerprint.
+    pub author_fp: String,
+    /// Message kind.
+    pub kind: String,
+    /// Plaintext JSON body.
+    pub body_json: String,
+    /// Replied-to sequence number.
+    pub ref_seq: Option<i64>,
+    /// Creation timestamp (ms UTC).
+    pub created_at: i64,
+    /// Arrival timestamp (ms UTC).
+    pub received_at: i64,
+}
+
+/// Exported row from `tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedTaskRow {
+    /// Task identifier.
+    pub task_id: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Task title.
+    pub title: String,
+    /// Serialized contract JSON.
+    pub contract_json: String,
+    /// Lifecycle state.
+    pub state: String,
+    /// Author fingerprint.
+    pub author_fp: String,
+    /// Assignee fingerprint.
+    pub assignee_fp: Option<String>,
+    /// Verifier fingerprint.
+    pub verifier_fp: Option<String>,
+    /// Creation timestamp (ms UTC).
+    pub created_at: i64,
+    /// Update timestamp (ms UTC).
+    pub updated_at: i64,
+}
+
+/// Exported row from `boost_sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedBoostSessionRow {
+    /// Boost session identifier.
+    pub boost_id: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Requester fingerprint.
+    pub requester_fp: String,
+    /// Responder fingerprint.
+    pub responder_fp: String,
+    /// Escalated question.
+    pub question: String,
+    /// Max rounds allowed.
+    pub max_rounds: i64,
+    /// Turn budget.
+    pub turn_budget: i64,
+    /// Rounds used.
+    pub rounds_used: i64,
+    /// Session state.
+    pub state: String,
+    /// Optional conclusion text.
+    pub conclusion: Option<String>,
+    /// Creation timestamp (ms UTC).
+    pub created_at: i64,
+    /// Update timestamp (ms UTC).
+    pub updated_at: i64,
+}
+
+/// Exported row from `file_leases`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedFileLeaseRow {
+    /// Project identifier.
+    pub project_id: String,
+    /// POSIX relative path.
+    pub rel_path: String,
+    /// Holder fingerprint.
+    pub holder_fp: String,
+    /// Acquisition timestamp (ms UTC).
+    pub acquired_at: i64,
+    /// Expiry timestamp (ms UTC).
+    pub expires_at: i64,
+    /// Optional reason.
+    pub reason: Option<String>,
+}
+
+/// Exported row from `telemetry_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedTelemetryEventRow {
+    /// Event identifier.
+    pub event_id: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Telemetry kind.
+    pub kind: String,
+    /// Severity label.
+    pub severity: String,
+    /// Related peer fingerprint.
+    pub peer_fp: Option<String>,
+    /// Structured JSON detail.
+    pub detail_json: Option<String>,
+    /// Creation timestamp (ms UTC).
+    pub created_at: i64,
+}
+
+/// Exported row from `thread_projections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedThreadProjectionRow {
+    /// Owner fingerprint.
+    pub owner_fp: String,
+    /// Thread identifier.
+    pub thread_id: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Associated worktree identifier.
+    pub worktree_id: Option<String>,
+    /// Thread title.
+    pub title: String,
+    /// Thread state.
+    pub state: String,
+    /// Active turn identifier.
+    pub active_turn_id: Option<String>,
+    /// Last projected event sequence.
+    pub last_event_seq: i64,
+    /// Creation timestamp (ms UTC).
+    pub created_at: i64,
+    /// Update timestamp (ms UTC).
+    pub updated_at: i64,
+}
+
+/// Exported row from `turn_projections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedTurnProjectionRow {
+    /// Owner fingerprint.
+    pub owner_fp: String,
+    /// Thread identifier.
+    pub thread_id: String,
+    /// Turn identifier.
+    pub turn_id: String,
+    /// Provider session identifier.
+    pub provider_session_id: Option<String>,
+    /// Turn ordinal.
+    pub ordinal: i64,
+    /// Turn state.
+    pub state: String,
+    /// Baseline checkpoint identifier.
+    pub baseline_checkpoint: Option<String>,
+    /// Final checkpoint identifier.
+    pub final_checkpoint: Option<String>,
+    /// Start timestamp (ms UTC).
+    pub started_at: i64,
+    /// End timestamp (ms UTC).
+    pub ended_at: Option<i64>,
+    /// Last projected event sequence.
+    pub last_event_seq: i64,
+}
+
+/// Exported row from `turn_item_projections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedTurnItemProjectionRow {
+    /// Owner fingerprint.
+    pub owner_fp: String,
+    /// Thread identifier.
+    pub thread_id: String,
+    /// Turn identifier.
+    pub turn_id: String,
+    /// Item identifier.
+    pub item_id: String,
+    /// Item kind.
+    pub item_kind: String,
+    /// Redacted summary.
+    pub redacted_summary: String,
+    /// Optional native reference.
+    pub native_ref: Option<String>,
+    /// Item payload JSON.
+    pub payload_json: String,
+    /// Last projected event sequence.
+    pub last_event_seq: i64,
+    /// Creation timestamp (ms UTC).
+    pub created_at: i64,
+}
+
+/// Exported row from `checkpoint_projections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedCheckpointProjectionRow {
+    /// Owner fingerprint.
+    pub owner_fp: String,
+    /// Thread identifier.
+    pub thread_id: String,
+    /// Turn identifier.
+    pub turn_id: String,
+    /// Checkpoint identifier.
+    pub checkpoint_id: String,
+    /// Baseline turn identifier.
+    pub baseline_turn_id: Option<String>,
+    /// Final turn identifier.
+    pub final_turn_id: Option<String>,
+    /// Checkpoint state.
+    pub state: String,
+    /// Capture timestamp (ms UTC).
+    pub captured_at: i64,
+    /// Last projected event sequence.
+    pub last_event_seq: i64,
+}
+
+/// Exported row from `worktree_projections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedWorktreeProjectionRow {
+    /// Owner fingerprint.
+    pub owner_fp: String,
+    /// Project identifier.
+    pub project_id: String,
+    /// Worktree identifier.
+    pub worktree_id: String,
+    /// Git branch name.
+    pub branch: Option<String>,
+    /// Head checkpoint identifier.
+    pub head_checkpoint: Option<String>,
+    /// Worktree state.
+    pub state: String,
+    /// Last projected event sequence.
+    pub last_event_seq: i64,
+    /// Creation timestamp (ms UTC).
+    pub created_at: i64,
+    /// Update timestamp (ms UTC).
+    pub updated_at: i64,
+}
+
+/// Exported row from `project_memberships`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedProjectMembershipRow {
+    /// Project identifier.
+    pub project_id: String,
+    /// Full subject Ed25519 public key hex.
+    pub subject_pubkey: String,
+    /// Subject short fingerprint.
+    pub subject_fp: String,
+    /// Full authority Ed25519 public key hex.
+    pub authority_pubkey: String,
+    /// Monotonic membership generation.
+    pub generation: i64,
+    /// Membership operation (`grant`, `revoke`, `leave`).
+    pub op: String,
+    /// Membership role (`owner`, `collaborator`, `observer`).
+    pub role: String,
+    /// Issued-at timestamp (ms UTC).
+    pub issued_at_ms: i64,
+    /// Optional expiration timestamp (ms UTC).
+    pub expires_at_ms: Option<i64>,
+    /// Canonical signed record JSON.
+    pub record_json: String,
+    /// Signature hex.
+    pub signature_hex: String,
+    /// Local record timestamp (ms UTC).
+    pub recorded_at_ms: i64,
+}
+
+/// Exported row from `membership_watermarks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedMembershipWatermarkRow {
+    /// Project identifier.
+    pub project_id: String,
+    /// Full subject Ed25519 public key hex.
+    pub subject_pubkey: String,
+    /// Monotonic observed timestamp watermark (ms UTC).
+    pub max_observed_at_ms: i64,
+    /// Highest verified membership generation observed.
+    pub max_generation: i64,
+    /// Last update timestamp (ms UTC).
+    pub updated_at_ms: i64,
+}
+
+/// Exported channel sequence counter (`seq.<project_id>.<channel_id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedChannelSeq {
+    /// Full `local_device` key (`seq.<project_id>.<channel_id>`).
+    pub key: String,
+    /// Sequence counter string value.
+    pub value: String,
+}
+
+/// Integrity-checked canonical payload of [`ScopedProjectBackup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedProjectBackupPayload {
+    /// Backup format schema version (`1`).
+    pub schema: u32,
+    /// Target project identifier.
+    pub project_id: String,
+    /// Export timestamp (ms UTC).
+    pub exported_at_ms: i64,
+    /// Additive schema version of the source replica.
+    pub additive_schema_version: u32,
+    /// The single exported project row.
+    pub project: ExportedProjectRow,
+    /// Project peers.
+    pub peers: Vec<ExportedPeerRow>,
+    /// Project channels.
+    pub channels: Vec<ExportedChannelRow>,
+    /// Project board messages.
+    pub messages: Vec<ExportedMessageRow>,
+    /// Project tasks.
+    pub tasks: Vec<ExportedTaskRow>,
+    /// Project boost sessions.
+    pub boost_sessions: Vec<ExportedBoostSessionRow>,
+    /// Project file leases.
+    pub file_leases: Vec<ExportedFileLeaseRow>,
+    /// Project telemetry events.
+    pub telemetry_events: Vec<ExportedTelemetryEventRow>,
+    /// Project graph thread projections.
+    pub thread_projections: Vec<ExportedThreadProjectionRow>,
+    /// Project graph turn projections.
+    pub turn_projections: Vec<ExportedTurnProjectionRow>,
+    /// Project graph turn-item projections.
+    pub turn_item_projections: Vec<ExportedTurnItemProjectionRow>,
+    /// Project checkpoint projections.
+    pub checkpoint_projections: Vec<ExportedCheckpointProjectionRow>,
+    /// Project worktree projections.
+    pub worktree_projections: Vec<ExportedWorktreeProjectionRow>,
+    /// Project timed membership records.
+    pub project_memberships: Vec<ExportedProjectMembershipRow>,
+    /// Project membership clock watermarks.
+    pub membership_watermarks: Vec<ExportedMembershipWatermarkRow>,
+    /// Per-channel sequence counters scoped strictly to `project_id`.
+    pub channel_seqs: Vec<ExportedChannelSeq>,
+}
+
+/// Project-scoped replica backup bundle (excludes unrelated projects, private
+/// device keys, `workspace_bindings`, `outbox`, `audit_log`, and `direct_wake_*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedProjectBackup {
+    /// Canonical project-scoped payload.
+    pub payload: ScopedProjectBackupPayload,
+    /// BLAKE3 hex digest over the serialized canonical payload.
+    pub checksum_blake3: String,
+}
+
+impl ScopedProjectBackup {
+    /// Compute the canonical BLAKE3 digest of `payload` and construct a bundle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] if canonical serialization fails.
+    pub fn seal(payload: ScopedProjectBackupPayload) -> Result<Self, StoreError> {
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|err| StoreError::Corrupt(format!("backup serialize failed: {err}")))?;
+        let checksum_blake3 = blake3::hash(&bytes).to_hex().to_string();
+        Ok(Self {
+            payload,
+            checksum_blake3,
+        })
+    }
+
+    /// Verify schema version, BLAKE3 checksum, and strict project-scope isolation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::UnsupportedSchemaVersion`] on unknown backup schema,
+    /// or [`StoreError::Protocol`] / [`StoreError::Corrupt`] on checksum mismatch
+    /// or cross-project contamination.
+    pub fn verify_integrity(&self) -> Result<(), StoreError> {
+        if self.payload.schema != SCOPED_BACKUP_SCHEMA {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: self.payload.schema,
+                max_supported: SCOPED_BACKUP_SCHEMA,
+            });
+        }
+        let pid = self.payload.project_id.trim();
+        if pid.is_empty() || pid != self.payload.project_id {
+            return Err(StoreError::Corrupt("invalid backup project_id".to_owned()));
+        }
+        let bytes = serde_json::to_vec(&self.payload)
+            .map_err(|err| StoreError::Corrupt(format!("backup serialize failed: {err}")))?;
+        let expected = blake3::hash(&bytes).to_hex().to_string();
+        if expected != self.checksum_blake3 {
+            return Err(StoreError::Protocol(peerpact_proto::ProtoError::new(
+                ErrorCode::HashMismatch,
+                "scoped project backup checksum mismatch",
+            )));
+        }
+        if self.payload.project.project_id != pid
+            || self.payload.peers.iter().any(|r| r.project_id != pid)
+            || self.payload.channels.iter().any(|r| r.project_id != pid)
+            || self.payload.messages.iter().any(|r| r.project_id != pid)
+            || self.payload.tasks.iter().any(|r| r.project_id != pid)
+            || self
+                .payload
+                .boost_sessions
+                .iter()
+                .any(|r| r.project_id != pid)
+            || self.payload.file_leases.iter().any(|r| r.project_id != pid)
+            || self
+                .payload
+                .telemetry_events
+                .iter()
+                .any(|r| r.project_id != pid)
+            || self
+                .payload
+                .thread_projections
+                .iter()
+                .any(|r| r.project_id != pid)
+            || self
+                .payload
+                .worktree_projections
+                .iter()
+                .any(|r| r.project_id != pid)
+            || self
+                .payload
+                .project_memberships
+                .iter()
+                .any(|r| r.project_id != pid)
+            || self
+                .payload
+                .membership_watermarks
+                .iter()
+                .any(|r| r.project_id != pid)
+        {
+            return Err(StoreError::Corrupt(
+                "scoped project backup contains cross-project rows".to_owned(),
+            ));
+        }
+        let seq_prefix = format!("seq.{pid}.");
+        for seq in &self.payload.channel_seqs {
+            if !seq.key.starts_with(&seq_prefix) || seq.key.len() <= seq_prefix.len() {
+                return Err(StoreError::Corrupt(format!(
+                    "scoped project backup contains non-project local_device key: {}",
+                    seq.key
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Summary of rows restored by [`Store::restore_project_scope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRestoreReport {
+    /// Restored project identifier.
+    pub project_id: String,
+    /// Number of peer rows restored.
+    pub peers_restored: usize,
+    /// Number of channel rows restored.
+    pub channels_restored: usize,
+    /// Number of message rows restored.
+    pub messages_restored: usize,
+    /// Number of task rows restored.
+    pub tasks_restored: usize,
+    /// Number of checkpoint projection rows restored.
+    pub checkpoints_restored: usize,
+    /// Number of membership rows restored.
+    pub memberships_restored: usize,
 }
 
 /// The local replica.
@@ -994,14 +1537,72 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically enqueue an authenticated artifact `Pull` request frame and its
+    /// local durability marker (`artifact.pull.outbox.<msg_id>`). Once acknowledged,
+    /// its `frame_blob` is reclaimed in-place and oldest acked `Pull` rows may be
+    /// pruned beyond a retention window via [`Store::compact_acked_artifact_pulls`]
+    /// while preserving an aggregate ACK/compaction receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the transaction fails.
+    pub async fn enqueue_artifact_pull_to(
+        &self,
+        msg_id: &str,
+        project_id: &str,
+        peer_fp: &str,
+        frame: &[u8],
+        transfer_id: &str,
+        index: u32,
+    ) -> Result<(), StoreError> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO outbox (msg_id,project_id,peer_fp,frame_blob,attempts,next_attempt_at,acked_at,created_at)
+             VALUES (?,?,?,?,0,?,NULL,?) ON CONFLICT(msg_id) DO NOTHING",
+        )
+        .bind(msg_id)
+        .bind(project_id)
+        .bind(peer_fp)
+        .bind(frame)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 1 {
+            let marker = serde_json::json!({
+                "state": "pending",
+                "kind": "pull",
+                "transfer_id": transfer_id,
+                "index": index,
+                "project_id": project_id,
+                "peer_fp": peer_fp,
+            });
+            sqlx::query(
+                "INSERT INTO local_device(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            )
+            .bind(format!("artifact.pull.outbox.{msg_id}"))
+            .bind(marker.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Mark a frame as acknowledged by its peer.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlx`] when the update fails.
     pub async fn ack(&self, msg_id: &str) -> Result<(), StoreError> {
-        let key = format!("artifact.outbox.{msg_id}");
-        if self.get_local(&key).await?.is_none() {
+        let data_key = format!("artifact.outbox.{msg_id}");
+        let pull_key = format!("artifact.pull.outbox.{msg_id}");
+        let key = if self.get_local(&data_key).await?.is_some() {
+            data_key
+        } else if self.get_local(&pull_key).await?.is_some() {
+            pull_key
+        } else {
             // Ordinary outbox retains its exact old payload.
             sqlx::query("UPDATE outbox SET acked_at = ? WHERE msg_id = ? AND acked_at IS NULL")
                 .bind(now_ms())
@@ -1009,7 +1610,7 @@ impl Store {
                 .execute(&self.pool)
                 .await?;
             return Ok(());
-        }
+        };
         let at = now_ms();
         let mut tx = self.pool.begin().await?;
         // Acquire the write lock before reading the actual ACKed payload. A
@@ -1060,6 +1661,174 @@ impl Store {
         Ok(())
     }
 
+    /// Bounded, idempotent compaction of acknowledged artifact `Pull` outbox rows.
+    ///
+    /// - Never modifies or deletes unacknowledged (`acked_at IS NULL`) rows.
+    /// - Never modifies or deletes ordinary board/control/artifact-data rows.
+    /// - Retains the newest `retain_recent` acked `Pull` rows in `outbox`, pruning
+    ///   at most `max_prune` oldest acked `Pull` rows per call while recording a
+    ///   durable aggregate receipt under `artifact.pull.compaction_receipt` in
+    ///   `local_device`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Protocol`] if the
+    /// compaction transaction or receipt state is invalid.
+    pub async fn compact_acked_artifact_pulls(
+        &self,
+        retain_recent: usize,
+        max_prune: usize,
+    ) -> Result<PullCompactionOutcome, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+        let outcome = async {
+            // Step 1: reclaim any acked Pull rows that still hold non-empty blobs.
+            let uncompacted: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
+                "SELECT o.msg_id, o.frame_blob, o.acked_at
+                 FROM outbox o
+                 INNER JOIN local_device d ON d.k = 'artifact.pull.outbox.' || o.msg_id
+                 WHERE o.acked_at IS NOT NULL AND length(o.frame_blob) > 0",
+            )
+            .fetch_all(&mut *conn)
+            .await?;
+
+            let mut compacted_blobs = 0usize;
+            for (msg_id, payload, acked_at) in uncompacted {
+                let key = format!("artifact.pull.outbox.{msg_id}");
+                let value: String = sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                    .bind(&key)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                let mut marker: serde_json::Value = serde_json::from_str(&value).map_err(|_| {
+                    StoreError::Protocol(peerpact_proto::ProtoError::new(
+                        ErrorCode::HashMismatch,
+                        "artifact pull outbox marker malformed",
+                    ))
+                })?;
+                if marker.get("state").and_then(serde_json::Value::as_str) == Some("pending") {
+                    marker["state"] = serde_json::json!("acked");
+                    marker["sealed_blake3"] =
+                        serde_json::json!(blake3::hash(&payload).to_hex().to_string());
+                    marker["sealed_bytes"] = serde_json::json!(payload.len());
+                    marker["acked_at"] = serde_json::json!(acked_at);
+                    sqlx::query("UPDATE local_device SET v = ? WHERE k = ?")
+                        .bind(marker.to_string())
+                        .bind(&key)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                sqlx::query(
+                    "UPDATE outbox SET frame_blob = X'' WHERE msg_id = ? AND acked_at IS NOT NULL",
+                )
+                .bind(&msg_id)
+                .execute(&mut *conn)
+                .await?;
+                compacted_blobs += 1;
+            }
+
+            // Step 2: prune oldest acked Pull rows beyond `retain_recent`, bounded by `max_prune`.
+            let acked_pulls: Vec<(String, i64, String)> = sqlx::query_as(
+                "SELECT o.msg_id, o.acked_at, d.v
+                 FROM outbox o
+                 INNER JOIN local_device d ON d.k = 'artifact.pull.outbox.' || o.msg_id
+                 WHERE o.acked_at IS NOT NULL AND length(o.frame_blob) = 0
+                 ORDER BY o.acked_at ASC, o.rowid ASC",
+            )
+            .fetch_all(&mut *conn)
+            .await?;
+
+            let existing_receipt_raw: Option<String> =
+                sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                    .bind("artifact.pull.compaction_receipt")
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            let mut receipt: serde_json::Value = match existing_receipt_raw {
+                Some(raw) => serde_json::from_str(&raw).map_err(|_| {
+                    StoreError::Corrupt("artifact.pull.compaction_receipt malformed".to_owned())
+                })?,
+                None => serde_json::json!({"total_pruned": 0u64}),
+            };
+            let mut total_pruned = receipt
+                .get("total_pruned")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+
+            let excess = acked_pulls.len().saturating_sub(retain_recent);
+            let to_prune = excess.min(max_prune);
+            let mut pruned_rows = 0usize;
+            for (msg_id, acked_at, marker_raw) in acked_pulls.iter().take(to_prune) {
+                let marker: serde_json::Value = serde_json::from_str(marker_raw).map_err(|_| {
+                    StoreError::Protocol(peerpact_proto::ProtoError::new(
+                        ErrorCode::HashMismatch,
+                        "artifact pull outbox marker malformed",
+                    ))
+                })?;
+                if marker.get("state").and_then(serde_json::Value::as_str) != Some("acked") {
+                    continue;
+                }
+                let deleted =
+                    sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NOT NULL")
+                        .bind(msg_id)
+                        .execute(&mut *conn)
+                        .await?;
+                if deleted.rows_affected() == 1 {
+                    sqlx::query("DELETE FROM local_device WHERE k = ?")
+                        .bind(format!("artifact.pull.outbox.{msg_id}"))
+                        .execute(&mut *conn)
+                        .await?;
+                    total_pruned = total_pruned.saturating_add(1);
+                    pruned_rows += 1;
+                    receipt["total_pruned"] = serde_json::json!(total_pruned);
+                    receipt["last_msg_id"] = serde_json::json!(msg_id);
+                    receipt["last_acked_at"] = serde_json::json!(acked_at);
+                    receipt["last_transfer_id"] = marker
+                        .get("transfer_id")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    receipt["last_index"] = marker
+                        .get("index")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    receipt["last_sealed_blake3"] = marker
+                        .get("sealed_blake3")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    receipt["updated_at_ms"] = serde_json::json!(now_ms());
+                }
+            }
+            if pruned_rows > 0 {
+                sqlx::query(
+                    "INSERT INTO local_device (k, v) VALUES (?, ?)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                )
+                .bind("artifact.pull.compaction_receipt")
+                .bind(receipt.to_string())
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            Ok(PullCompactionOutcome {
+                compacted_blobs,
+                pruned_rows,
+                retained_rows: acked_pulls.len().saturating_sub(pruned_rows),
+                receipt_total_pruned: total_pruned,
+            })
+        }
+        .await;
+
+        match outcome {
+            Ok(res) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(res)
+            }
+            Err(err) => {
+                sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
+                Err(err)
+            }
+        }
+    }
+
     /// Count frames still waiting for an ack.
     ///
     /// # Errors
@@ -1099,10 +1868,15 @@ impl Store {
     ///
     /// Returns [`StoreError::Sqlx`] when the query fails.
     pub async fn outbox_frame(&self, msg_id: &str) -> Result<Option<(Vec<u8>, i64)>, StoreError> {
-        let row = sqlx::query("SELECT frame_blob, attempts FROM outbox WHERE msg_id = ? AND NOT (acked_at IS NOT NULL AND length(frame_blob)=0 AND EXISTS(SELECT 1 FROM local_device WHERE k='artifact.outbox.'||outbox.msg_id))")
-            .bind(msg_id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT frame_blob, attempts FROM outbox WHERE msg_id = ? \
+             AND NOT (acked_at IS NOT NULL AND length(frame_blob)=0 AND EXISTS(\
+               SELECT 1 FROM local_device WHERE k IN ('artifact.outbox.'||outbox.msg_id, 'artifact.pull.outbox.'||outbox.msg_id)\
+             ))",
+        )
+        .bind(msg_id)
+        .fetch_optional(&self.pool)
+        .await?;
         match row {
             None => Ok(None),
             Some(row) => {
@@ -1270,6 +2044,888 @@ impl Store {
             Some(text) => text
                 .parse()
                 .map_err(|_| StoreError::Corrupt(format!("sequence counter {text}"))),
+        }
+    }
+
+    /// Export all replica state strictly scoped to `project_id`.
+    ///
+    /// Never exports unrelated projects, private device keys, `outbox`,
+    /// `audit_log`, `workspace_bindings`, or `direct_wake_*` grants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Unknown`] if `project_id` does not exist, or
+    /// [`StoreError::Sqlx`] / [`StoreError::Corrupt`] on read or checksum failure.
+    pub async fn export_project_scope(
+        &self,
+        project_id: &str,
+    ) -> Result<ScopedProjectBackup, StoreError> {
+        let pid = project_id.trim();
+        if pid.is_empty() || pid != project_id {
+            return Err(StoreError::Unknown {
+                kind: "project",
+                id: project_id.to_owned(),
+            });
+        }
+        let additive_schema_version = self.additive_schema_version().await?;
+
+        let project_row = sqlx::query(
+            "SELECT project_id, name, repo_url, repo_owner, repo_name, content_key_wrapped,
+                    sequencer_peer, last_seq, created_at, updated_at
+             FROM projects WHERE project_id = ?",
+        )
+        .bind(pid)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::Unknown {
+            kind: "project",
+            id: pid.to_owned(),
+        })?;
+
+        let project = ExportedProjectRow {
+            project_id: project_row.try_get("project_id")?,
+            name: project_row.try_get("name")?,
+            repo_url: project_row.try_get("repo_url")?,
+            repo_owner: project_row.try_get("repo_owner")?,
+            repo_name: project_row.try_get("repo_name")?,
+            content_key_wrapped: project_row.try_get("content_key_wrapped")?,
+            sequencer_peer: project_row.try_get("sequencer_peer")?,
+            last_seq: project_row.try_get("last_seq")?,
+            created_at: project_row.try_get("created_at")?,
+            updated_at: project_row.try_get("updated_at")?,
+        };
+
+        let peer_rows = sqlx::query(
+            "SELECT project_id, fingerprint, display_name, github_username, os_arch, role, pubkey,
+                    paired_at, last_seen_at, trust_state
+             FROM peers WHERE project_id = ? ORDER BY fingerprint ASC",
+        )
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut peers = Vec::with_capacity(peer_rows.len());
+        for row in peer_rows {
+            peers.push(ExportedPeerRow {
+                project_id: row.try_get("project_id")?,
+                fingerprint: row.try_get("fingerprint")?,
+                display_name: row.try_get("display_name")?,
+                github_username: row.try_get("github_username")?,
+                os_arch: row.try_get("os_arch")?,
+                role: row.try_get("role")?,
+                pubkey: row.try_get("pubkey")?,
+                paired_at: row.try_get("paired_at")?,
+                last_seen_at: row.try_get("last_seen_at")?,
+                trust_state: row.try_get("trust_state")?,
+            });
+        }
+
+        let channel_rows = sqlx::query(
+            "SELECT channel_id, project_id, name, created_at
+             FROM channels WHERE project_id = ? ORDER BY channel_id ASC",
+        )
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut channels = Vec::with_capacity(channel_rows.len());
+        for row in channel_rows {
+            channels.push(ExportedChannelRow {
+                channel_id: row.try_get("channel_id")?,
+                project_id: row.try_get("project_id")?,
+                name: row.try_get("name")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+
+        let message_rows = sqlx::query(
+            "SELECT msg_id, project_id, channel_id, seq, author_fp, kind, body_json, ref_seq,
+                    created_at, received_at
+             FROM messages WHERE project_id = ? ORDER BY created_at ASC, msg_id ASC",
+        )
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut messages = Vec::with_capacity(message_rows.len());
+        for row in message_rows {
+            messages.push(ExportedMessageRow {
+                msg_id: row.try_get("msg_id")?,
+                project_id: row.try_get("project_id")?,
+                channel_id: row.try_get("channel_id")?,
+                seq: row.try_get("seq")?,
+                author_fp: row.try_get("author_fp")?,
+                kind: row.try_get("kind")?,
+                body_json: row.try_get("body_json")?,
+                ref_seq: row.try_get("ref_seq")?,
+                created_at: row.try_get("created_at")?,
+                received_at: row.try_get("received_at")?,
+            });
+        }
+
+        let task_rows = sqlx::query(
+            "SELECT task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
+                    verifier_fp, created_at, updated_at
+             FROM tasks WHERE project_id = ? ORDER BY created_at ASC, task_id ASC",
+        )
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut tasks = Vec::with_capacity(task_rows.len());
+        for row in task_rows {
+            tasks.push(ExportedTaskRow {
+                task_id: row.try_get("task_id")?,
+                project_id: row.try_get("project_id")?,
+                title: row.try_get("title")?,
+                contract_json: row.try_get("contract_json")?,
+                state: row.try_get("state")?,
+                author_fp: row.try_get("author_fp")?,
+                assignee_fp: row.try_get("assignee_fp")?,
+                verifier_fp: row.try_get("verifier_fp")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+
+        let boost_rows = sqlx::query(
+            "SELECT boost_id, project_id, requester_fp, responder_fp, question, max_rounds,
+                    turn_budget, rounds_used, state, conclusion, created_at, updated_at
+             FROM boost_sessions WHERE project_id = ? ORDER BY created_at ASC, boost_id ASC",
+        )
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut boost_sessions = Vec::with_capacity(boost_rows.len());
+        for row in boost_rows {
+            boost_sessions.push(ExportedBoostSessionRow {
+                boost_id: row.try_get("boost_id")?,
+                project_id: row.try_get("project_id")?,
+                requester_fp: row.try_get("requester_fp")?,
+                responder_fp: row.try_get("responder_fp")?,
+                question: row.try_get("question")?,
+                max_rounds: row.try_get("max_rounds")?,
+                turn_budget: row.try_get("turn_budget")?,
+                rounds_used: row.try_get("rounds_used")?,
+                state: row.try_get("state")?,
+                conclusion: row.try_get("conclusion")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+
+        let lease_rows = sqlx::query(
+            "SELECT project_id, rel_path, holder_fp, acquired_at, expires_at, reason
+             FROM file_leases WHERE project_id = ? ORDER BY rel_path ASC",
+        )
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut file_leases = Vec::with_capacity(lease_rows.len());
+        for row in lease_rows {
+            file_leases.push(ExportedFileLeaseRow {
+                project_id: row.try_get("project_id")?,
+                rel_path: row.try_get("rel_path")?,
+                holder_fp: row.try_get("holder_fp")?,
+                acquired_at: row.try_get("acquired_at")?,
+                expires_at: row.try_get("expires_at")?,
+                reason: row.try_get("reason")?,
+            });
+        }
+
+        let telemetry_rows = sqlx::query(
+            "SELECT event_id, project_id, kind, severity, peer_fp, detail_json, created_at
+             FROM telemetry_events WHERE project_id = ? ORDER BY created_at ASC, event_id ASC",
+        )
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut telemetry_events = Vec::with_capacity(telemetry_rows.len());
+        for row in telemetry_rows {
+            telemetry_events.push(ExportedTelemetryEventRow {
+                event_id: row.try_get("event_id")?,
+                project_id: row.try_get("project_id")?,
+                kind: row.try_get("kind")?,
+                severity: row.try_get("severity")?,
+                peer_fp: row.try_get("peer_fp")?,
+                detail_json: row.try_get("detail_json")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+
+        let mut thread_projections = Vec::new();
+        let mut turn_projections = Vec::new();
+        let mut turn_item_projections = Vec::new();
+        let mut checkpoint_projections = Vec::new();
+        let mut worktree_projections = Vec::new();
+        let mut project_memberships = Vec::new();
+        let mut membership_watermarks = Vec::new();
+
+        if additive_schema_version >= 3 {
+            let thr_rows = sqlx::query(
+                "SELECT owner_fp, thread_id, project_id, worktree_id, title, state,
+                        active_turn_id, last_event_seq, created_at, updated_at
+                 FROM thread_projections WHERE project_id = ?
+                 ORDER BY owner_fp ASC, thread_id ASC",
+            )
+            .bind(pid)
+            .fetch_all(&self.pool)
+            .await?;
+            for row in thr_rows {
+                thread_projections.push(ExportedThreadProjectionRow {
+                    owner_fp: row.try_get("owner_fp")?,
+                    thread_id: row.try_get("thread_id")?,
+                    project_id: row.try_get("project_id")?,
+                    worktree_id: row.try_get("worktree_id")?,
+                    title: row.try_get("title")?,
+                    state: row.try_get("state")?,
+                    active_turn_id: row.try_get("active_turn_id")?,
+                    last_event_seq: row.try_get("last_event_seq")?,
+                    created_at: row.try_get("created_at")?,
+                    updated_at: row.try_get("updated_at")?,
+                });
+            }
+
+            let thread_keys: BTreeSet<(String, String)> = thread_projections
+                .iter()
+                .map(|t| (t.owner_fp.clone(), t.thread_id.clone()))
+                .collect();
+
+            if !thread_keys.is_empty() {
+                let turn_rows = sqlx::query(
+                    "SELECT owner_fp, thread_id, turn_id, provider_session_id, ordinal, state,
+                            baseline_checkpoint, final_checkpoint, started_at, ended_at, last_event_seq
+                     FROM turn_projections
+                     ORDER BY owner_fp ASC, thread_id ASC, ordinal ASC",
+                )
+                .fetch_all(&self.pool)
+                .await?;
+                for row in turn_rows {
+                    let owner_fp: String = row.try_get("owner_fp")?;
+                    let thread_id: String = row.try_get("thread_id")?;
+                    if thread_keys.contains(&(owner_fp.clone(), thread_id.clone())) {
+                        turn_projections.push(ExportedTurnProjectionRow {
+                            owner_fp,
+                            thread_id,
+                            turn_id: row.try_get("turn_id")?,
+                            provider_session_id: row.try_get("provider_session_id")?,
+                            ordinal: row.try_get("ordinal")?,
+                            state: row.try_get("state")?,
+                            baseline_checkpoint: row.try_get("baseline_checkpoint")?,
+                            final_checkpoint: row.try_get("final_checkpoint")?,
+                            started_at: row.try_get("started_at")?,
+                            ended_at: row.try_get("ended_at")?,
+                            last_event_seq: row.try_get("last_event_seq")?,
+                        });
+                    }
+                }
+
+                let item_rows = sqlx::query(
+                    "SELECT owner_fp, thread_id, turn_id, item_id, item_kind, redacted_summary,
+                            native_ref, payload_json, last_event_seq, created_at
+                     FROM turn_item_projections
+                     ORDER BY owner_fp ASC, thread_id ASC, turn_id ASC, item_id ASC",
+                )
+                .fetch_all(&self.pool)
+                .await?;
+                for row in item_rows {
+                    let owner_fp: String = row.try_get("owner_fp")?;
+                    let thread_id: String = row.try_get("thread_id")?;
+                    if thread_keys.contains(&(owner_fp.clone(), thread_id.clone())) {
+                        turn_item_projections.push(ExportedTurnItemProjectionRow {
+                            owner_fp,
+                            thread_id,
+                            turn_id: row.try_get("turn_id")?,
+                            item_id: row.try_get("item_id")?,
+                            item_kind: row.try_get("item_kind")?,
+                            redacted_summary: row.try_get("redacted_summary")?,
+                            native_ref: row.try_get("native_ref")?,
+                            payload_json: row.try_get("payload_json")?,
+                            last_event_seq: row.try_get("last_event_seq")?,
+                            created_at: row.try_get("created_at")?,
+                        });
+                    }
+                }
+
+                if additive_schema_version >= 4 {
+                    let ck_rows = sqlx::query(
+                        "SELECT owner_fp, thread_id, turn_id, checkpoint_id, baseline_turn_id,
+                                final_turn_id, state, captured_at, last_event_seq
+                         FROM checkpoint_projections
+                         ORDER BY owner_fp ASC, thread_id ASC, turn_id ASC, checkpoint_id ASC",
+                    )
+                    .fetch_all(&self.pool)
+                    .await?;
+                    for row in ck_rows {
+                        let owner_fp: String = row.try_get("owner_fp")?;
+                        let thread_id: String = row.try_get("thread_id")?;
+                        if thread_keys.contains(&(owner_fp.clone(), thread_id.clone())) {
+                            checkpoint_projections.push(ExportedCheckpointProjectionRow {
+                                owner_fp,
+                                thread_id,
+                                turn_id: row.try_get("turn_id")?,
+                                checkpoint_id: row.try_get("checkpoint_id")?,
+                                baseline_turn_id: row.try_get("baseline_turn_id")?,
+                                final_turn_id: row.try_get("final_turn_id")?,
+                                state: row.try_get("state")?,
+                                captured_at: row.try_get("captured_at")?,
+                                last_event_seq: row.try_get("last_event_seq")?,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if additive_schema_version >= 4 {
+                let wt_rows = sqlx::query(
+                    "SELECT owner_fp, project_id, worktree_id, branch, head_checkpoint, state,
+                            last_event_seq, created_at, updated_at
+                     FROM worktree_projections WHERE project_id = ?
+                     ORDER BY owner_fp ASC, worktree_id ASC",
+                )
+                .bind(pid)
+                .fetch_all(&self.pool)
+                .await?;
+                for row in wt_rows {
+                    worktree_projections.push(ExportedWorktreeProjectionRow {
+                        owner_fp: row.try_get("owner_fp")?,
+                        project_id: row.try_get("project_id")?,
+                        worktree_id: row.try_get("worktree_id")?,
+                        branch: row.try_get("branch")?,
+                        head_checkpoint: row.try_get("head_checkpoint")?,
+                        state: row.try_get("state")?,
+                        last_event_seq: row.try_get("last_event_seq")?,
+                        created_at: row.try_get("created_at")?,
+                        updated_at: row.try_get("updated_at")?,
+                    });
+                }
+            }
+
+            if additive_schema_version >= 7 {
+                let mem_rows = sqlx::query(
+                    "SELECT project_id, subject_pubkey, subject_fp, authority_pubkey, generation,
+                            op, role, issued_at_ms, expires_at_ms, record_json, signature_hex,
+                            recorded_at_ms
+                     FROM project_memberships WHERE project_id = ?
+                     ORDER BY subject_pubkey ASC",
+                )
+                .bind(pid)
+                .fetch_all(&self.pool)
+                .await?;
+                for row in mem_rows {
+                    project_memberships.push(ExportedProjectMembershipRow {
+                        project_id: row.try_get("project_id")?,
+                        subject_pubkey: row.try_get("subject_pubkey")?,
+                        subject_fp: row.try_get("subject_fp")?,
+                        authority_pubkey: row.try_get("authority_pubkey")?,
+                        generation: row.try_get("generation")?,
+                        op: row.try_get("op")?,
+                        role: row.try_get("role")?,
+                        issued_at_ms: row.try_get("issued_at_ms")?,
+                        expires_at_ms: row.try_get("expires_at_ms")?,
+                        record_json: row.try_get("record_json")?,
+                        signature_hex: row.try_get("signature_hex")?,
+                        recorded_at_ms: row.try_get("recorded_at_ms")?,
+                    });
+                }
+
+                let wm_rows = sqlx::query(
+                    "SELECT project_id, subject_pubkey, max_observed_at_ms, max_generation, updated_at_ms
+                     FROM membership_watermarks WHERE project_id = ?
+                     ORDER BY subject_pubkey ASC",
+                )
+                .bind(pid)
+                .fetch_all(&self.pool)
+                .await?;
+                for row in wm_rows {
+                    membership_watermarks.push(ExportedMembershipWatermarkRow {
+                        project_id: row.try_get("project_id")?,
+                        subject_pubkey: row.try_get("subject_pubkey")?,
+                        max_observed_at_ms: row.try_get("max_observed_at_ms")?,
+                        max_generation: row.try_get("max_generation")?,
+                        updated_at_ms: row.try_get("updated_at_ms")?,
+                    });
+                }
+            }
+        }
+
+        // Export ONLY per-project channel sequence counters (`seq.<project_id>.<channel_id>`),
+        // filtering in Rust to avoid SQL LIKE wildcard surprises on project IDs.
+        let seq_prefix = format!("seq.{pid}.");
+        let seq_rows =
+            sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'seq.%' ORDER BY k ASC")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut channel_seqs = Vec::new();
+        for row in seq_rows {
+            let k: String = row.try_get("k")?;
+            if k.starts_with(&seq_prefix) && k.len() > seq_prefix.len() {
+                channel_seqs.push(ExportedChannelSeq {
+                    key: k,
+                    value: row.try_get("v")?,
+                });
+            }
+        }
+
+        ScopedProjectBackup::seal(ScopedProjectBackupPayload {
+            schema: SCOPED_BACKUP_SCHEMA,
+            project_id: pid.to_owned(),
+            exported_at_ms: now_ms(),
+            additive_schema_version,
+            project,
+            peers,
+            channels,
+            messages,
+            tasks,
+            boost_sessions,
+            file_leases,
+            telemetry_events,
+            thread_projections,
+            turn_projections,
+            turn_item_projections,
+            checkpoint_projections,
+            worktree_projections,
+            project_memberships,
+            membership_watermarks,
+            channel_seqs,
+        })
+    }
+
+    /// Restore a verified [`ScopedProjectBackup`] into this replica atomically.
+    ///
+    /// Preserves all unrelated projects and all private device keys in
+    /// `local_device`. Fails closed on integrity/checksum/scope mismatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on integrity failure, unsupported schema, or
+    /// database transaction failure.
+    pub async fn restore_project_scope(
+        &self,
+        backup: &ScopedProjectBackup,
+    ) -> Result<ProjectRestoreReport, StoreError> {
+        backup.verify_integrity()?;
+        let p = &backup.payload;
+        let target_ver = self.additive_schema_version().await?;
+        if p.additive_schema_version > target_ver {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: p.additive_schema_version,
+                max_supported: target_ver,
+            });
+        }
+
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+        let outcome = async {
+            sqlx::query(
+                "INSERT INTO projects (
+                    project_id, name, repo_url, repo_owner, repo_name, content_key_wrapped,
+                    sequencer_peer, last_seq, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                    name = excluded.name,
+                    repo_url = excluded.repo_url,
+                    repo_owner = excluded.repo_owner,
+                    repo_name = excluded.repo_name,
+                    content_key_wrapped = excluded.content_key_wrapped,
+                    sequencer_peer = excluded.sequencer_peer,
+                    last_seq = excluded.last_seq,
+                    updated_at = excluded.updated_at",
+            )
+            .bind(&p.project.project_id)
+            .bind(&p.project.name)
+            .bind(&p.project.repo_url)
+            .bind(&p.project.repo_owner)
+            .bind(&p.project.repo_name)
+            .bind(&p.project.content_key_wrapped)
+            .bind(&p.project.sequencer_peer)
+            .bind(p.project.last_seq)
+            .bind(p.project.created_at)
+            .bind(p.project.updated_at)
+            .execute(&mut *conn)
+            .await?;
+
+            for row in &p.peers {
+                sqlx::query(
+                    "INSERT INTO peers (
+                        project_id, fingerprint, display_name, github_username, os_arch, role,
+                        pubkey, paired_at, last_seen_at, trust_state
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(project_id, fingerprint) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        github_username = excluded.github_username,
+                        os_arch = excluded.os_arch,
+                        role = excluded.role,
+                        pubkey = excluded.pubkey,
+                        paired_at = excluded.paired_at,
+                        last_seen_at = excluded.last_seen_at,
+                        trust_state = excluded.trust_state",
+                )
+                .bind(&row.project_id)
+                .bind(&row.fingerprint)
+                .bind(&row.display_name)
+                .bind(&row.github_username)
+                .bind(&row.os_arch)
+                .bind(&row.role)
+                .bind(&row.pubkey)
+                .bind(row.paired_at)
+                .bind(row.last_seen_at)
+                .bind(&row.trust_state)
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            for row in &p.channels {
+                sqlx::query(
+                    "INSERT INTO channels (channel_id, project_id, name, created_at)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT(channel_id) DO UPDATE SET
+                        name = excluded.name",
+                )
+                .bind(&row.channel_id)
+                .bind(&row.project_id)
+                .bind(&row.name)
+                .bind(row.created_at)
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            for row in &p.messages {
+                sqlx::query(
+                    "INSERT INTO messages (
+                        msg_id, project_id, channel_id, seq, author_fp, kind, body_json,
+                        ref_seq, created_at, received_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(msg_id) DO NOTHING",
+                )
+                .bind(&row.msg_id)
+                .bind(&row.project_id)
+                .bind(&row.channel_id)
+                .bind(row.seq)
+                .bind(&row.author_fp)
+                .bind(&row.kind)
+                .bind(&row.body_json)
+                .bind(row.ref_seq)
+                .bind(row.created_at)
+                .bind(row.received_at)
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            for row in &p.tasks {
+                sqlx::query(
+                    "INSERT INTO tasks (
+                        task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
+                        verifier_fp, created_at, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(task_id) DO UPDATE SET
+                        title = excluded.title,
+                        contract_json = excluded.contract_json,
+                        state = excluded.state,
+                        assignee_fp = excluded.assignee_fp,
+                        verifier_fp = excluded.verifier_fp,
+                        updated_at = excluded.updated_at",
+                )
+                .bind(&row.task_id)
+                .bind(&row.project_id)
+                .bind(&row.title)
+                .bind(&row.contract_json)
+                .bind(&row.state)
+                .bind(&row.author_fp)
+                .bind(&row.assignee_fp)
+                .bind(&row.verifier_fp)
+                .bind(row.created_at)
+                .bind(row.updated_at)
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            for row in &p.boost_sessions {
+                sqlx::query(
+                    "INSERT INTO boost_sessions (
+                        boost_id, project_id, requester_fp, responder_fp, question, max_rounds,
+                        turn_budget, rounds_used, state, conclusion, created_at, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(boost_id) DO UPDATE SET
+                        rounds_used = excluded.rounds_used,
+                        state = excluded.state,
+                        conclusion = excluded.conclusion,
+                        updated_at = excluded.updated_at",
+                )
+                .bind(&row.boost_id)
+                .bind(&row.project_id)
+                .bind(&row.requester_fp)
+                .bind(&row.responder_fp)
+                .bind(&row.question)
+                .bind(row.max_rounds)
+                .bind(row.turn_budget)
+                .bind(row.rounds_used)
+                .bind(&row.state)
+                .bind(&row.conclusion)
+                .bind(row.created_at)
+                .bind(row.updated_at)
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            for row in &p.file_leases {
+                sqlx::query(
+                    "INSERT INTO file_leases (
+                        project_id, rel_path, holder_fp, acquired_at, expires_at, reason
+                     ) VALUES (?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(project_id, rel_path) DO UPDATE SET
+                        holder_fp = excluded.holder_fp,
+                        acquired_at = excluded.acquired_at,
+                        expires_at = excluded.expires_at,
+                        reason = excluded.reason",
+                )
+                .bind(&row.project_id)
+                .bind(&row.rel_path)
+                .bind(&row.holder_fp)
+                .bind(row.acquired_at)
+                .bind(row.expires_at)
+                .bind(&row.reason)
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            for row in &p.telemetry_events {
+                sqlx::query(
+                    "INSERT INTO telemetry_events (
+                        event_id, project_id, kind, severity, peer_fp, detail_json, created_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(event_id) DO NOTHING",
+                )
+                .bind(&row.event_id)
+                .bind(&row.project_id)
+                .bind(&row.kind)
+                .bind(&row.severity)
+                .bind(&row.peer_fp)
+                .bind(&row.detail_json)
+                .bind(row.created_at)
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            if target_ver >= 3 {
+                for row in &p.thread_projections {
+                    sqlx::query(
+                        "INSERT INTO thread_projections (
+                            owner_fp, thread_id, project_id, worktree_id, title, state,
+                            active_turn_id, last_event_seq, created_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(owner_fp, thread_id) DO UPDATE SET
+                            worktree_id = excluded.worktree_id,
+                            title = excluded.title,
+                            state = excluded.state,
+                            active_turn_id = excluded.active_turn_id,
+                            last_event_seq = excluded.last_event_seq,
+                            updated_at = excluded.updated_at",
+                    )
+                    .bind(&row.owner_fp)
+                    .bind(&row.thread_id)
+                    .bind(&row.project_id)
+                    .bind(&row.worktree_id)
+                    .bind(&row.title)
+                    .bind(&row.state)
+                    .bind(&row.active_turn_id)
+                    .bind(row.last_event_seq)
+                    .bind(row.created_at)
+                    .bind(row.updated_at)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+
+                for row in &p.turn_projections {
+                    sqlx::query(
+                        "INSERT INTO turn_projections (
+                            owner_fp, thread_id, turn_id, provider_session_id, ordinal, state,
+                            baseline_checkpoint, final_checkpoint, started_at, ended_at, last_event_seq
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(owner_fp, thread_id, turn_id) DO UPDATE SET
+                            state = excluded.state,
+                            baseline_checkpoint = excluded.baseline_checkpoint,
+                            final_checkpoint = excluded.final_checkpoint,
+                            ended_at = excluded.ended_at,
+                            last_event_seq = excluded.last_event_seq",
+                    )
+                    .bind(&row.owner_fp)
+                    .bind(&row.thread_id)
+                    .bind(&row.turn_id)
+                    .bind(&row.provider_session_id)
+                    .bind(row.ordinal)
+                    .bind(&row.state)
+                    .bind(&row.baseline_checkpoint)
+                    .bind(&row.final_checkpoint)
+                    .bind(row.started_at)
+                    .bind(row.ended_at)
+                    .bind(row.last_event_seq)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+
+                for row in &p.turn_item_projections {
+                    sqlx::query(
+                        "INSERT INTO turn_item_projections (
+                            owner_fp, thread_id, turn_id, item_id, item_kind, redacted_summary,
+                            native_ref, payload_json, last_event_seq, created_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(owner_fp, thread_id, turn_id, item_id) DO NOTHING",
+                    )
+                    .bind(&row.owner_fp)
+                    .bind(&row.thread_id)
+                    .bind(&row.turn_id)
+                    .bind(&row.item_id)
+                    .bind(&row.item_kind)
+                    .bind(&row.redacted_summary)
+                    .bind(&row.native_ref)
+                    .bind(&row.payload_json)
+                    .bind(row.last_event_seq)
+                    .bind(row.created_at)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+
+            if target_ver >= 4 {
+                for row in &p.checkpoint_projections {
+                    sqlx::query(
+                        "INSERT INTO checkpoint_projections (
+                            owner_fp, thread_id, turn_id, checkpoint_id, baseline_turn_id,
+                            final_turn_id, state, captured_at, last_event_seq
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(owner_fp, thread_id, turn_id, checkpoint_id) DO UPDATE SET
+                            baseline_turn_id = excluded.baseline_turn_id,
+                            final_turn_id = excluded.final_turn_id,
+                            state = excluded.state,
+                            last_event_seq = excluded.last_event_seq",
+                    )
+                    .bind(&row.owner_fp)
+                    .bind(&row.thread_id)
+                    .bind(&row.turn_id)
+                    .bind(&row.checkpoint_id)
+                    .bind(&row.baseline_turn_id)
+                    .bind(&row.final_turn_id)
+                    .bind(&row.state)
+                    .bind(row.captured_at)
+                    .bind(row.last_event_seq)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+
+                for row in &p.worktree_projections {
+                    sqlx::query(
+                        "INSERT INTO worktree_projections (
+                            owner_fp, project_id, worktree_id, branch, head_checkpoint, state,
+                            last_event_seq, created_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(owner_fp, project_id, worktree_id) DO UPDATE SET
+                            branch = excluded.branch,
+                            head_checkpoint = excluded.head_checkpoint,
+                            state = excluded.state,
+                            last_event_seq = excluded.last_event_seq,
+                            updated_at = excluded.updated_at",
+                    )
+                    .bind(&row.owner_fp)
+                    .bind(&row.project_id)
+                    .bind(&row.worktree_id)
+                    .bind(&row.branch)
+                    .bind(&row.head_checkpoint)
+                    .bind(&row.state)
+                    .bind(row.last_event_seq)
+                    .bind(row.created_at)
+                    .bind(row.updated_at)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+
+            if target_ver >= 7 {
+                for row in &p.project_memberships {
+                    sqlx::query(
+                        "INSERT INTO project_memberships (
+                            project_id, subject_pubkey, subject_fp, authority_pubkey, generation,
+                            op, role, issued_at_ms, expires_at_ms, record_json, signature_hex,
+                            recorded_at_ms
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(project_id, subject_pubkey) DO UPDATE SET
+                            subject_fp = excluded.subject_fp,
+                            authority_pubkey = excluded.authority_pubkey,
+                            generation = excluded.generation,
+                            op = excluded.op,
+                            role = excluded.role,
+                            issued_at_ms = excluded.issued_at_ms,
+                            expires_at_ms = excluded.expires_at_ms,
+                            record_json = excluded.record_json,
+                            signature_hex = excluded.signature_hex,
+                            recorded_at_ms = excluded.recorded_at_ms",
+                    )
+                    .bind(&row.project_id)
+                    .bind(&row.subject_pubkey)
+                    .bind(&row.subject_fp)
+                    .bind(&row.authority_pubkey)
+                    .bind(row.generation)
+                    .bind(&row.op)
+                    .bind(&row.role)
+                    .bind(row.issued_at_ms)
+                    .bind(row.expires_at_ms)
+                    .bind(&row.record_json)
+                    .bind(&row.signature_hex)
+                    .bind(row.recorded_at_ms)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+
+                for row in &p.membership_watermarks {
+                    sqlx::query(
+                        "INSERT INTO membership_watermarks (
+                            project_id, subject_pubkey, max_observed_at_ms, max_generation,
+                            updated_at_ms
+                         ) VALUES (?, ?, ?, ?, ?)
+                         ON CONFLICT(project_id, subject_pubkey) DO UPDATE SET
+                            max_observed_at_ms = MAX(membership_watermarks.max_observed_at_ms, excluded.max_observed_at_ms),
+                            max_generation = MAX(membership_watermarks.max_generation, excluded.max_generation),
+                            updated_at_ms = excluded.updated_at_ms",
+                    )
+                    .bind(&row.project_id)
+                    .bind(&row.subject_pubkey)
+                    .bind(row.max_observed_at_ms)
+                    .bind(row.max_generation)
+                    .bind(row.updated_at_ms)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+
+            for seq in &p.channel_seqs {
+                sqlx::query(
+                    "INSERT INTO local_device (k, v) VALUES (?, ?)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                )
+                .bind(&seq.key)
+                .bind(&seq.value)
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            Ok(ProjectRestoreReport {
+                project_id: p.project_id.clone(),
+                peers_restored: p.peers.len(),
+                channels_restored: p.channels.len(),
+                messages_restored: p.messages.len(),
+                tasks_restored: p.tasks.len(),
+                checkpoints_restored: p.checkpoint_projections.len(),
+                memberships_restored: p.project_memberships.len(),
+            })
+        }
+        .await;
+
+        match outcome {
+            Ok(report) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(report)
+            }
+            Err(err) => {
+                sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
+                Err(err)
+            }
         }
     }
 }

@@ -1,0 +1,32 @@
+# PeerPact Sample Configuration — Server-Only Mode (schema = 1)
+#
+# Routes all project traffic through an explicit self-hosted relay endpoint.
+# Direct peer TCP dialing is disabled. Placeholders only; replace with your
+# own HTTPS relay domain (or loopback SSH-forwarded URL) and enforce 0600 /
+# owner-only ACL permissions on the config file.
+
+schema = 1
+
+[runtime]
+log_level = "info"
+mcp_port = 8787
+peer_port = 8788
+metrics_port = 8790
+maintenance_interval_s = 30
+kill_switch = false
+
+[transport]
+mode = "server_only"
+server_base = "https://relay.example.com"
+direct_tcp_enabled = false
+wss_enabled = true
+skip_public_probe = false
+
+[storage]
+outbox_retention_days = 7
+acked_pull_retain_rows = 128
+
+[relay]
+listen_port = 8788
+require_peer_auth = true
+public_url = "https://relay.example.com"

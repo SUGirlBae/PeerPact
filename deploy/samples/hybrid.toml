@@ -1,0 +1,31 @@
+# PeerPact Sample Configuration — Hybrid Mode (schema = 1)
+#
+# Prefers direct authenticated TCP when reachable, and falls back seamlessly
+# to the configured self-hosted HTTPS/WSS relay without duplicating or dropping
+# frames. Placeholders only; replace `relay.example.com` with your own relay.
+
+schema = 1
+
+[runtime]
+log_level = "info"
+mcp_port = 8787
+peer_port = 8788
+metrics_port = 8790
+maintenance_interval_s = 30
+kill_switch = false
+
+[transport]
+mode = "hybrid"
+server_base = "https://relay.example.com"
+direct_tcp_enabled = true
+wss_enabled = true
+skip_public_probe = false
+
+[storage]
+outbox_retention_days = 7
+acked_pull_retain_rows = 128
+
+[relay]
+listen_port = 8788
+require_peer_auth = true
+public_url = "https://relay.example.com"

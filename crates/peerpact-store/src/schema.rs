@@ -59,6 +59,9 @@ pub const ADDITIVE_TABLES_V4: [&str; 2] = ["checkpoint_projections", "worktree_p
 /// Additive v5 private direct-wake tables.
 pub const ADDITIVE_TABLES_V5: [&str; 2] = ["direct_wake_grants", "direct_wake_projections"];
 
+/// Additive v7 project membership and clock-watermark tables.
+pub const ADDITIVE_TABLES_V7: [&str; 2] = ["project_memberships", "membership_watermarks"];
+
 /// Embedded additive v2 DDL (strict tables, ledger, event journal, cursors).
 pub const SCHEMA_V2_SQL: &str = include_str!("schema_v2.sql");
 
@@ -74,8 +77,11 @@ pub const SCHEMA_V5_SQL: &str = include_str!("schema_v5.sql");
 /// Embedded additive v6 DDL for conversation-scoped wake.
 pub const SCHEMA_V6_SQL: &str = include_str!("schema_v6.sql");
 
+/// Embedded additive v7 DDL for outbox pending index and timed memberships.
+pub const SCHEMA_V7_SQL: &str = include_str!("schema_v7.sql");
+
 /// Highest additive schema version understood by this binary.
-pub const CURRENT_ADDITIVE_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_ADDITIVE_SCHEMA_VERSION: u32 = 7;
 
 /// One sequentially applied additive migration step.
 #[derive(Debug, Clone, Copy)]
@@ -89,7 +95,7 @@ pub struct MigrationSpec {
 }
 
 /// The ordered additive migrations shipped by this binary.
-pub const ADDITIVE_MIGRATIONS: [MigrationSpec; 5] = [
+pub const ADDITIVE_MIGRATIONS: [MigrationSpec; 6] = [
     MigrationSpec {
         version: 2,
         name: "additive_v2_event_store_and_migrations",
@@ -114,6 +120,11 @@ pub const ADDITIVE_MIGRATIONS: [MigrationSpec; 5] = [
         version: 6,
         name: "additive_v6_conversation_wake",
         sql: SCHEMA_V6_SQL,
+    },
+    MigrationSpec {
+        version: 7,
+        name: "additive_v7_outbox_index_and_memberships",
+        sql: SCHEMA_V7_SQL,
     },
 ];
 

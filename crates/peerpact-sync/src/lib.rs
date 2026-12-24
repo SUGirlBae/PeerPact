@@ -30,7 +30,12 @@ pub mod manifest;
 pub mod path_policy;
 
 pub use chunk::{assemble, assemble_verified, assemble_with_chunk_hashes};
-pub use config::{load_config, SecretsPolicy, SyncConfig, SyncSection};
+pub use config::{
+    load_config, load_peerpact_config, load_peerpact_config_file, parse_peerpact_config,
+    validate_config_permissions, validate_unix_mode, ConfigAclHook, PeerPactConfig, RelaySection,
+    ResolvedPeerPactConfig, RuntimeConfig, SecretsPolicy, StorageSection, SyncConfig, SyncSection,
+    TransportMode, TransportSection, PEERPACT_CONFIG_FILE, PEERPACT_CONFIG_SCHEMA,
+};
 pub use conflict::{list_sidecars, parse_sidecar_name, sidecar_name, write_sidecar};
 pub use env::{
     compute_plan_sha256, detect_env_manifest, detect_rust_msrv_floor, doctor_for_manifest,
