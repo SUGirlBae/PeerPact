@@ -13390,6 +13390,7 @@ impl Node {
             }
             if apply_res.is_ok()
                 && frame.header.kind != peerpact_proto::FrameKind::Hello
+                && frame.header.kind == opened.body.kind()
                 && !is_hello_body
                 && !ignore_prev_hello
             {
@@ -22696,5 +22697,99 @@ mod tests {
                 .unwrap();
         assert_eq!(crash_msg_count, 1);
         assert_eq!(reopened.events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn inbound_receipt_rejects_mismatched_header_kind_spoofing_heartbeat() {
+        use crate::peer::frame::FrameHeader;
+
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        let body = receipt_test_board("p", "m-spoof", "spoofed board", 1);
+        let plaintext = body.encode().unwrap();
+        let header = FrameHeader {
+            version: peerpact_proto::PROTOCOL_VERSION,
+            sender: node_a.device_fp.clone(),
+            recipient: node_b.device_fp.clone(),
+            kind: peerpact_proto::FrameKind::Heartbeat,
+            seq: 1,
+            sent_at_ms: 1000,
+            project_id: "p".to_owned(),
+        };
+        let aad = header.aad().unwrap();
+        let mut signed = aad.clone();
+        signed.extend_from_slice(&plaintext);
+        let signature = hex::encode(node_a.identity.sign(&signed));
+        let (direction_tag, counter, ciphertext) = {
+            let mut st = node_a.peer.state.lock().unwrap();
+            let sess = st
+                .find_session_mut_untracked(&node_b.device_fp)
+                .unwrap()
+                .session
+                .as_mut()
+                .unwrap();
+            let dir = sess.send_direction().tag();
+            let ctr = sess.sent();
+            let ct = sess.seal_frame(&aad, &plaintext).unwrap();
+            (dir, ctr, ct)
+        };
+        let spoofed = SealedFrame {
+            header,
+            direction_tag,
+            counter,
+            signature,
+            ciphertext,
+        };
+
+        // Even if accepted as collaborator, mismatched header/body kind is never recorded.
+        let _initial = node_b.handle_inbound_frame(&spoofed).await.unwrap();
+        assert!(
+            crate::inbound_receipt::load_committed_receipts(&node_b.store, &node_a.device_fp)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Downgrade to observer and retry: must fail closed (never ACKed).
+        let (session_key_digest, peer_signing_key) = {
+            let mut st = node_b.peer.state.lock().unwrap();
+            let s = st.find_session_mut_untracked(&node_a.device_fp).unwrap();
+            s.role = "observer".to_owned();
+            (
+                crate::inbound_receipt::session_recv_key_commitment(s.session.as_ref().unwrap()),
+                s.identity.signing_key.trim().to_ascii_lowercase(),
+            )
+        };
+        assert_eq!(
+            node_b.handle_inbound_frame(&spoofed).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
+
+        // Defense-in-depth: even a pre-seeded mismatched receipt cannot bypass verify.
+        let forged_receipt = crate::inbound_receipt::CommittedFrameReceipt {
+            frame_digest: crate::inbound_receipt::committed_frame_digest(&spoofed).unwrap(),
+            sender_fp: node_a.device_fp.to_ascii_lowercase(),
+            recipient_fp: node_b.device_fp.to_ascii_lowercase(),
+            project_id: "p".to_owned(),
+            peer_signing_key,
+            session_key_digest,
+            counter: spoofed.counter,
+            kind: peerpact_proto::FrameKind::Heartbeat,
+            durable_board_msg_id: Some("m-spoof".to_owned()),
+            durable_task_id: None,
+            committed_at_ms: peerpact_store::now_ms(),
+        };
+        let encoded = serde_json::to_string(&vec![forged_receipt]).unwrap();
+        node_b
+            .store
+            .set_local(
+                &crate::inbound_receipt::receipt_storage_key(&node_a.device_fp),
+                &encoded,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            node_b.handle_inbound_frame(&spoofed).await.unwrap_err(),
+            ErrorCode::HashMismatch
+        );
     }
 }

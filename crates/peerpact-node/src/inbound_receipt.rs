@@ -187,7 +187,10 @@ pub(crate) async fn record_committed_receipt(
     store: &Store,
     receipt: CommittedFrameReceipt,
 ) -> Result<(), ErrorCode> {
-    if receipt.kind == FrameKind::Hello {
+    if receipt.kind == FrameKind::Hello
+        || (receipt.durable_board_msg_id.is_some() && receipt.kind != FrameKind::Board)
+        || (receipt.durable_task_id.is_some() && receipt.kind != FrameKind::Task)
+    {
         return Ok(());
     }
     let key = receipt_storage_key(&receipt.sender_fp);
@@ -302,8 +305,11 @@ pub(crate) async fn verify_committed_receipt(
     if receipt.counter != frame.counter {
         return Err(ErrorCode::HashMismatch);
     }
-    // (8) Exact wire frame kind.
-    if receipt.kind != frame.header.kind {
+    // (8) Exact wire frame kind, consistent with any durable row binding.
+    if receipt.kind != frame.header.kind
+        || (receipt.durable_board_msg_id.is_some() && receipt.kind != FrameKind::Board)
+        || (receipt.durable_task_id.is_some() && receipt.kind != FrameKind::Task)
+    {
         return Err(ErrorCode::HashMismatch);
     }
     // (9) Current role still authorizes this frame kind.
