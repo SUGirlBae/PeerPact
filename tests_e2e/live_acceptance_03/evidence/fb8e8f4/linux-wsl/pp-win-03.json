@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "kind": "baseline",
+  "commit": "fb8e8f4f32b71f421406d30cdbd41e1557c50383",
+  "os": "linux",
+  "arch": "x86_64",
+  "node": {
+    "path": "peerpact-node",
+    "size": 39703672,
+    "sha256": "c0dbd64c358befcb72d431f0ecec35991440e48d89c056d26c537baf623e5039"
+  },
+  "relay": {
+    "path": "peerpact-relay",
+    "size": 5285560,
+    "sha256": "e8a7ad04deba1e24ba464c3d62bcad0203798c27c1d7587d42242a5ef54a8925"
+  }
+}

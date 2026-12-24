@@ -1,0 +1,126 @@
+{
+  "schema": 1,
+  "case": "lost-peer-ack",
+  "scope": "simulated-network-two-processes-one-machine",
+  "relay_storage": "volatile",
+  "started_utc": "2026-12-24T09:11:13+00:00",
+  "checks": [
+    {
+      "check": "loopback daemons and authenticated relay",
+      "status": "PASS"
+    },
+    {
+      "check": "one code pairing, two pinned collaborators",
+      "status": "PASS",
+      "pairing": "short_code",
+      "bound_v2": false
+    },
+    {
+      "check": "initial bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "p2p-only bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "ACK lost after genuine acceptance, Board committed, sender pending",
+      "status": "PASS",
+      "route": "direct",
+      "board_exact_count": 1,
+      "message_id_sha256": "1ecbb6f91e3394a730f6e68c5168771dd83b18d17908c1f1d1c53c9003509cd0",
+      "frame_sha256": "a6b5aa6a98fd8edb73fad06c316b01c31f811e2aac43fa30f32915b726da8fbe",
+      "sender_acked_at_present": false,
+      "attempts": 1,
+      "mentions": 1,
+      "peer_reported_writes": 1
+    },
+    {
+      "check": "outage preserved pending frame and one receiver row",
+      "status": "PASS",
+      "both_restarted": true,
+      "attempts": 3,
+      "matching_events_before_reconnect": 0
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN_NO_APPROVAL",
+  "v2_recovery": "NOT_TESTED",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "release_approval": "BLOCKED",
+  "cleanup": "PASS",
+  "status": "FAIL",
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": false,
+      "/v1/wake/wait": false,
+      "wake_wait.v1.": false
+    },
+    "kind": "baseline",
+    "commit": "fb8e8f4f32b71f421406d30cdbd41e1557c50383",
+    "manifest_sha256": "5f7dd85c31c02fb9d3aa133f6fd3ca69d8aa53cad925f330e341b54c358cd9d0",
+    "os": "windows",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "bfde6cbcee25b4b169a779807465064407aa6a83ff7ca478dbd8699157e20e3d",
+      "relay": "9ac212da879b63c1124e0c1111c0ddd1204ace33ee10b27bdea7c75037a704bd"
+    },
+    "bytes": {
+      "node": 72692832,
+      "relay": 25863120
+    }
+  },
+  "reconnect": {
+    "relay_http_statuses": [],
+    "peer_replies": [
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch",
+      "hash_mismatch"
+    ],
+    "retry_writes": 0,
+    "same_frame_observations": 20,
+    "attempts": 23,
+    "outbox_acked_at_present": false,
+    "board_exact_count": 1,
+    "matching_events_after_reconnect": 0
+  },
+  "children_stopped": true,
+  "failure": "lost ACK did not converge on its own",
+  "finished_utc": "2026-12-24T09:12:00+00:00",
+  "first_probe_reliability": "PASS"
+}
