@@ -13,22 +13,20 @@ defaults:
     shell: bash
 
 env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: '0'
   PEERPACT_UPDATE_OFFLINE: '1'
   PEERPACT_COLDSTART: 'off'
 
 jobs:
-  diag:
-    name: Cold-PS init root-cause diag (windows-latest)
+  diag-fast:
+    name: Fast PS 5.1 .NET ACL & env bisection (windows-latest)
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - name: Checkout candidate
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Setup Python 3.12
@@ -36,44 +34,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Verify exact base, tree, diff, and MSVC host
-        run: |
-          set -euo pipefail
-          PARENT="$(git rev-parse HEAD^)"
-          PARENT_TREE="$(git rev-parse 'HEAD^1^{tree}')"
-          echo "head=$(git rev-parse HEAD)"
-          echo "parent=$PARENT"
-          echo "parent_tree=$PARENT_TREE"
-          test "$PARENT" = "d665383a7886ac6344d842a2df9da5d9de5d5e63"
-          test "$PARENT_TREE" = "c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba"
-          DIFF="$(git diff --name-only HEAD^ HEAD)"
-          echo "diff=$DIFF"
-          test "$DIFF" = ".github/workflows/windows-reliability-06-diag.yml"
-          rustc -vV
-          cargo --version
-          python --version
-          HOST="$(rustc -vV | awk '/^host: /{print $2}')"
-          test "$HOST" = "x86_64-pc-windows-msvc"
-          echo "image_os=${ImageOS:-unset} image_version=${ImageVersion:-unset}"
-
-      - name: Build locked release peerpact-node
-        run: |
-          set -euo pipefail
-          cargo build --locked --release -j 2 -p peerpact-node --bin peerpact-node
-          python -B - <<'PY'
-          import hashlib, json, os
-          p = os.path.abspath("target/release/peerpact-node.exe")
-          with open(p, "rb") as f:
-              data = f.read()
-          print(json.dumps({
-              "event": "build_artifact",
-              "name": "peerpact-node.exe",
-              "bytes": len(data),
-              "sha256": hashlib.sha256(data).hexdigest(),
-          }), flush=True)
-          PY
-
-      - name: Run strictly redacted cold-PS diagnostic
+      - name: Run fast redacted PS 5.1 .NET ACL & stripped-env bisection
         env:
           PYTHONIOENCODING: utf-8
         run: |
@@ -83,15 +44,13 @@ jobs:
           import os
           import re
           import subprocess
-          import sys
           import tempfile
           import time
           from pathlib import Path
 
           CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-          FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
-          ACL_QUERY_SCRIPT = (
+          ACL_QUERY_GET_ACL = (
               "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';"
               "$h=[Console]::In.ReadToEnd().Trim();"
               "if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};"
@@ -104,19 +63,67 @@ jobs:
               "[Console]::Out.Write($owner + [char]10 + $dacl)"
           )
 
-          GET_ACL_DETAIL_SCRIPT = (
+          ACL_QUERY_DOTNET_STATIC_DIR = (
               "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';"
               "$h=[Console]::In.ReadToEnd().Trim();"
               "if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};"
               "$b=New-Object byte[] ($h.Length/2);"
               "for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};"
               "$p=[System.Text.Encoding]::UTF8.GetString($b);"
-              "if(-not (Test-Path -LiteralPath $p)){[Console]::Out.Write('MISSING');exit 0};"
-              "$acl=Get-Acl -LiteralPath $p;"
+              "$acl=[System.IO.Directory]::GetAccessControl($p);"
               "$owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;"
               "$dacl=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);"
-              "$full=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access);"
-              "[Console]::Out.Write($owner + [char]10 + $dacl + [char]10 + $full)"
+              "[Console]::Out.Write($owner + [char]10 + $dacl)"
+          )
+
+          ACL_QUERY_DOTNET_STATIC_FILE = ACL_QUERY_DOTNET_STATIC_DIR.replace(
+              "[System.IO.Directory]::GetAccessControl($p)",
+              "[System.IO.File]::GetAccessControl($p)",
+          )
+
+          ACL_QUERY_DOTNET_DIRINFO = (
+              "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';"
+              "$h=[Console]::In.ReadToEnd().Trim();"
+              "if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};"
+              "$b=New-Object byte[] ($h.Length/2);"
+              "for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};"
+              "$p=[System.Text.Encoding]::UTF8.GetString($b);"
+              "$sec=[System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access;"
+              "$acl=[System.IO.DirectoryInfo]::new($p).GetAccessControl($sec);"
+              "$owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;"
+              "$dacl=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);"
+              "[Console]::Out.Write($owner + [char]10 + $dacl)"
+          )
+
+          ACL_QUERY_DOTNET_FILEINFO = ACL_QUERY_DOTNET_DIRINFO.replace(
+              "[System.IO.DirectoryInfo]::new($p)",
+              "[System.IO.FileInfo]::new($p)",
+          )
+
+          ACL_HARDEN_GET_ACL = (
+              "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';"
+              "$lines=[Console]::In.ReadToEnd().Trim().Split([char]10);"
+              "if($lines.Length -ne 3){exit 2};"
+              "$h=$lines[0].Trim();$sid=$lines[1].Trim();$kind=$lines[2].Trim();"
+              "if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};"
+              "if($sid -cnotmatch '\\AS-1-[0-9]+-[0-9]+(?:-[0-9]+)+\\z'){exit 2};"
+              "if($kind -cne '0' -and $kind -cne '1'){exit 2};"
+              "$b=New-Object byte[] ($h.Length/2);"
+              "for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};"
+              "$p=[System.Text.Encoding]::UTF8.GetString($b);"
+              "$cur=Get-Acl -LiteralPath $p;"
+              "foreach($r in $cur.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])){if(-not $r.IsInherited -and ($r.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or $r.IdentityReference.Value -cne $sid)){exit 3}};"
+              "if($kind -eq '1'){$sec=New-Object System.Security.AccessControl.DirectorySecurity;$inh=[System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit}else{$sec=New-Object System.Security.AccessControl.FileSecurity;$inh=[System.Security.AccessControl.InheritanceFlags]::None};"
+              "$sec.SetAccessRuleProtection($true,$false);"
+              "$id=New-Object System.Security.Principal.SecurityIdentifier($sid);"
+              "$rule=New-Object System.Security.AccessControl.FileSystemAccessRule($id,[System.Security.AccessControl.FileSystemRights]::FullControl,$inh,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow);"
+              "$sec.AddAccessRule($rule);"
+              "if($kind -eq '1'){[System.IO.Directory]::SetAccessControl($p,$sec)}else{[System.IO.File]::SetAccessControl($p,$sec)}"
+          )
+
+          ACL_HARDEN_DOTNET = ACL_HARDEN_GET_ACL.replace(
+              "$cur=Get-Acl -LiteralPath $p;",
+              "$cur=if($kind -eq '1'){[System.IO.Directory]::GetAccessControl($p)}else{[System.IO.File]::GetAccessControl($p)};",
           )
 
           ALLOWED_ENV_KEYS = {
@@ -132,6 +139,34 @@ jobs:
               "USER",
               "USERNAME",
           }
+
+          QA03_OVERRIDES_KEYS = (
+              "HOME",
+              "USERPROFILE",
+              "TEMP",
+              "TMP",
+              "TMPDIR",
+              "APPDATA",
+              "LOCALAPPDATA",
+              "XDG_CONFIG_HOME",
+              "PEERPACT_DATA_DIR",
+              "PEERPACT_PEER_BIND",
+              "PEERPACT_COLDSTART",
+              "PEERPACT_PROBE_INTERVAL_S",
+              "PEERPACT_TUNNEL_AUTO_RESTORE",
+              "PEERPACT_AUTO_MESH",
+              "PEERPACT_DIRECT_WAKE_ENABLED",
+              "PEERPACT_AUTO_START",
+              "NO_PROXY",
+              "RUST_LOG",
+          )
+
+          SENSITIVE_KEY_RX = re.compile(r"TOKEN|SECRET|PASS|AUTH|CRED|API_?KEY|COOKIE|PRIVATE|SIG", re.IGNORECASE)
+
+          def safe_key_name(k: str, idx: int | None = None) -> str:
+              if SENSITIVE_KEY_RX.search(k):
+                  return f"<SENSITIVE_KEY_{idx if idx is not None else 'X'}>"
+              return k
 
           def qa03_environment(root: Path, data: Path):
               env = {k: v for k, v in os.environ.items() if k.upper() in ALLOWED_ENV_KEYS}
@@ -160,17 +195,11 @@ jobs:
               )
               return env
 
-          def split_drive_rest(p: str):
-              drv, rest = os.path.splitdrive(p)
-              return drv, rest.lstrip("\\/")
-
           def make_path_patterns(raw_path: str, tag: str):
               if not raw_path:
                   return []
-              drv, rest = split_drive_rest(raw_path)
-              if not rest:
-                  return []
-              norm_rest = rest.replace("/", "\\").rstrip("\\")
+              drv, rest = os.path.splitdrive(raw_path)
+              norm_rest = rest.lstrip("\\/").replace("/", "\\").rstrip("\\")
               if not norm_rest:
                   return []
               parts = [seg for seg in norm_rest.split("\\") if seg]
@@ -181,7 +210,7 @@ jobs:
                   rx = re.compile(r"(?P<drv>" + re.escape(drv) + r")?" + sep_pat + sep_pat.join(re.escape(s) for s in parts), re.IGNORECASE)
                   rep = (lambda t: (lambda m: (m.group("drv") or "") + "\\" + t))(tag)
               else:
-                  rx = re.compile(sep_pat.join(re.escape(s) for s in parts), re.IGNORECASE)
+                  rx = re.compile(sep_pat + sep_pat.join(re.escape(s) for s in parts), re.IGNORECASE)
                   rep = (lambda t: (lambda m: t))(tag)
               return [(len(norm_rest), rx, rep)]
 
@@ -200,15 +229,11 @@ jobs:
                       (resolved_td, "<TEMP_ROOT>"),
                       (os.environ.get("TEMP", ""), "<TEMP_ROOT>"),
                       (os.environ.get("TMP", ""), "<TEMP_ROOT>"),
-                      (os.environ.get("TMPDIR", ""), "<TEMP_ROOT>"),
                       (os.environ.get("RUNNER_TEMP", ""), "<RUNNER_TEMP>"),
-                      (os.environ.get("LOCALAPPDATA", ""), "<LOCALAPPDATA>"),
-                      (os.environ.get("APPDATA", ""), "<APPDATA>"),
                       (os.environ.get("USERPROFILE", ""), "<USERPROFILE>"),
                       (os.environ.get("HOME", ""), "<HOME>"),
                   ]:
                       entries.extend(make_path_patterns(val, tag))
-                  # Longest paths first so DIAG_ROOT stays visible under TEMP_ROOT.
                   entries.sort(key=lambda t: t[0], reverse=True)
                   self.path_rules = [(rx, rep) for _, rx, rep in entries]
                   self.token_rules = []
@@ -216,19 +241,10 @@ jobs:
                       (self.computername, "<HOST>"),
                       (self.userdomain, "<DOMAIN>"),
                       (self.username, "<USER>"),
-                      (os.environ.get("USER", ""), "<USER>"),
                   ]:
                       if val and len(val) >= 3:
                           rx = re.compile(r"(?<![A-Za-z0-9])" + re.escape(val) + r"(?![A-Za-z0-9])", re.IGNORECASE)
                           self.token_rules.append((rx, tag))
-                  # Deduplicate identical patterns keeping first tag.
-                  seen = set()
-                  dedup = []
-                  for rx, tag in self.token_rules:
-                      if rx.pattern.lower() not in seen:
-                          seen.add(rx.pattern.lower())
-                          dedup.append((rx, tag))
-                  self.token_rules = dedup
 
               def set_self_sid(self, sid: str):
                   if sid and re.fullmatch(r"S-1-[0-9]+-[0-9]+(?:-[0-9]+)+", sid):
@@ -237,24 +253,12 @@ jobs:
               def sid_category(self, sid: str):
                   if not sid:
                       return "empty"
-                  if sid == "MISSING":
-                      return "missing"
                   if self.self_sid and sid == self.self_sid:
                       return "matches_self"
-                  well_known = {
+                  return {
                       "S-1-5-18": "SYSTEM(S-1-5-18)",
-                      "S-1-5-19": "LOCAL_SERVICE(S-1-5-19)",
-                      "S-1-5-20": "NETWORK_SERVICE(S-1-5-20)",
                       "S-1-5-32-544": "Administrators(S-1-5-32-544)",
-                      "S-1-5-32-545": "Users(S-1-5-32-545)",
-                      "S-1-1-0": "Everyone(S-1-1-0)",
-                  }
-                  if sid in well_known:
-                      return well_known[sid]
-                  m = re.fullmatch(r"S-1-5-21-\d+-\d+-\d+-(\d+)", sid)
-                  if m:
-                      return f"domain_sid_rid_{m.group(1)}"
-                  return "other_sid"
+                  }.get(sid, "other_sid")
 
               def redact(self, obj):
                   if isinstance(obj, dict):
@@ -278,35 +282,15 @@ jobs:
                   return s
 
           def emit(redactor: Redactor, event: str, payload: dict):
-              record = {"event": event}
-              record.update(payload)
-              print(json.dumps(redactor.redact(record), ensure_ascii=True), flush=True)
+              rec = {"event": event}
+              rec.update(payload)
+              print(json.dumps(redactor.redact(rec), ensure_ascii=True), flush=True)
 
-          def list_dir_meta(path: Path):
-              if not path.exists():
-                  return []
-              items = []
-              for entry in sorted(path.iterdir(), key=lambda p: p.name.lower()):
-                  try:
-                      st = os.lstat(entry)
-                      attrs = getattr(st, "st_file_attributes", 0)
-                      items.append({
-                          "name": entry.name,
-                          "size": st.st_size,
-                          "is_dir": entry.is_dir(),
-                          "is_symlink": entry.is_symlink(),
-                          "attrs_hex": hex(attrs),
-                          "is_reparse": bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT),
-                      })
-                  except OSError as exc:
-                      items.append({"name": entry.name, "error": type(exc).__name__})
-              return items
-
-          def run_proc(args, env=None, cwd=None, stdin_bytes=None, timeout=60):
+          def run_proc(args, env=None, cwd=None, stdin_bytes=None, timeout=40):
               t0 = time.perf_counter()
               try:
-                  stdin_kw = {"input": stdin_bytes} if stdin_bytes is not None else {"stdin": subprocess.DEVNULL}
-                  res = subprocess.run(
+                  kw = {"input": stdin_bytes} if stdin_bytes is not None else {"stdin": subprocess.DEVNULL}
+                  r = subprocess.run(
                       args,
                       cwd=str(cwd) if cwd else None,
                       env=env,
@@ -314,536 +298,359 @@ jobs:
                       stderr=subprocess.PIPE,
                       creationflags=CREATE_NO_WINDOW,
                       timeout=timeout,
-                      **stdin_kw,
+                      **kw,
                   )
-                  elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
                   return {
-                      "rc": res.returncode,
-                      "elapsed_ms": elapsed_ms,
+                      "rc": r.returncode,
+                      "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                       "timed_out": False,
-                      "stdout": res.stdout.decode("utf-8", errors="replace"),
-                      "stderr": res.stderr.decode("utf-8", errors="replace"),
+                      "stdout": r.stdout.decode("utf-8", errors="replace"),
+                      "stderr": r.stderr.decode("utf-8", errors="replace"),
                   }
-              except subprocess.TimeoutExpired as exc:
-                  elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-                  out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-                  err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+              except subprocess.TimeoutExpired:
                   return {
                       "rc": None,
-                      "elapsed_ms": elapsed_ms,
+                      "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                       "timed_out": True,
-                      "stdout": out,
-                      "stderr": err,
-                  }
-              except OSError as exc:
-                  elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-                  return {
-                      "rc": None,
-                      "elapsed_ms": elapsed_ms,
-                      "timed_out": False,
-                      "error_type": type(exc).__name__,
-                      "winerror": getattr(exc, "winerror", None),
                       "stdout": "",
-                      "stderr": str(exc),
+                      "stderr": "",
                   }
-
-          def safe_segment_label(seg: str, redactor: Redactor, root_name: str):
-              low = seg.lower()
-              safe_words = {
-                  "users", "appdata", "local", "roaming", "temp", "windows", "system32",
-                  "windowspowershell", "v1.0", "modules", "whoami.exe", "icacls.exe",
-                  "fsutil.exe", "powershell.exe", "state-a", "state-b", "state-c",
-                  "state-d", "state-e", "state-f", "state-g", "a", "_temp", "work",
-                  "peerpact", "target", "release", "peerpact-node.exe",
-              }
-              if seg == root_name:
-                  return "<DIAG_ROOT>"
-              if redactor.username and low == redactor.username.lower():
-                  return "<USER>"
-              if "~" in seg:
-                  suffix = seg.split("~", 1)[1]
-                  return f"<8DOT3~{suffix}>"
-              if low in safe_words:
-                  return seg
-              return f"<SEG_LEN_{len(seg)}>"
-
-          def ancestor_reparse_report(target: Path, redactor: Redactor, root_name: str):
-              rows = []
-              abs_p = Path(os.path.abspath(str(target)))
-              parts = list(abs_p.parts)
-              cur = None
-              for idx, part in enumerate(parts):
-                  cur = Path(part) if cur is None else cur / part
-                  drv = os.path.splitdrive(str(cur))[0]
-                  label = part if idx == 0 else safe_segment_label(part, redactor, root_name)
-                  try:
-                      st = os.lstat(cur)
-                      attrs = getattr(st, "st_file_attributes", 0)
-                      rows.append({
-                          "depth": idx,
-                          "drive": drv,
-                          "segment": label,
-                          "exists": True,
-                          "is_dir": cur.is_dir(),
-                          "is_symlink": cur.is_symlink(),
-                          "attrs_hex": hex(attrs),
-                          "is_reparse": bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT),
-                          "has_tilde": "~" in part,
-                      })
-                  except FileNotFoundError:
-                      rows.append({
-                          "depth": idx,
-                          "drive": drv,
-                          "segment": label,
-                          "exists": False,
-                      })
-                  except OSError as exc:
-                      rows.append({
-                          "depth": idx,
-                          "drive": drv,
-                          "segment": label,
-                          "exists": None,
-                          "error_type": type(exc).__name__,
-                          "winerror": getattr(exc, "winerror", None),
-                      })
-              return rows
-
-          def classify_psmodule_path(val: str, redactor: Redactor):
-              if not val:
-                  return {"count": 0, "entries": []}
-              entries = []
-              for raw in val.split(";"):
-                  if not raw:
-                      continue
-                  drv = os.path.splitdrive(raw)[0]
-                  low = raw.lower().replace("/", "\\")
-                  if "windowspowershell\\v1.0\\modules" in low and "\\system32\\" in low:
-                      cat = "system32_ps51"
-                  elif "\\program files\\powershell\\" in low:
-                      cat = "program_files_pwsh"
-                  elif "\\program files\\windowspowershell\\" in low:
-                      cat = "program_files_ps51"
-                  elif (redactor.username and redactor.username.lower() in low) or "\\users\\" in low:
-                      cat = "user_dir"
-                  elif "modules" in low:
-                      cat = "other_modules"
-                  else:
-                      cat = "other"
-                  entries.append({"drive": drv, "category": cat})
-              return {"count": len(entries), "entries": entries}
-
-          def diff_reason(raw: str, resolved: str):
-              if raw == resolved:
-                  return "identical"
-              if raw.lower() == resolved.lower():
-                  return "case_only"
-              if "~" in raw and "~" not in resolved:
-                  return "8dot3_tilde_expanded"
-              if os.path.splitdrive(raw)[0].lower() != os.path.splitdrive(resolved)[0].lower():
-                  return "drive_changed"
-              return "other_prefix_or_junction"
-
-          def parse_csv_sid(stdout: str):
-              for line in stdout.splitlines():
-                  line = line.strip()
-                  if not line:
-                      continue
-                  parts = [p.strip().strip('"') for p in line.split(",")]
-                  if len(parts) >= 2 and re.fullmatch(r"S-1-[0-9]+-[0-9]+(?:-[0-9]+)+", parts[1]):
-                      return parts[1]
-              return None
 
           def ps_stdin_hex(path: Path):
               return os.path.abspath(str(path)).encode("utf-8").hex().encode("ascii")
 
-          def system_tool_paths():
-              sysroot = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
-              base = Path(sysroot)
-              ps_exe = base / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-              return {
-                  "sysroot": base,
-                  "whoami": base / "System32" / "whoami.exe",
-                  "icacls": base / "System32" / "icacls.exe",
-                  "fsutil": base / "System32" / "fsutil.exe",
-                  "powershell": ps_exe,
-                  "ps_modules": ps_exe.parent / "Modules",
-              }
+          def ps_harden_stdin(path: Path, sid: str, is_dir: bool):
+              h = os.path.abspath(str(path)).encode("utf-8").hex()
+              return f"{h}\n{sid}\n{'1' if is_dir else '0'}".encode("ascii")
+
+          def parse_csv_sid(stdout: str):
+              for line in stdout.splitlines():
+                  parts = [p.strip().strip('"') for p in line.strip().split(",")]
+                  if len(parts) >= 2 and re.fullmatch(r"S-1-[0-9]+-[0-9]+(?:-[0-9]+)+", parts[1]):
+                      return parts[1]
+              return None
+
+          def parse_acl_out(stdout: str):
+              lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+              owner = lines[0] if lines else ""
+              dacl = lines[1] if len(lines) >= 2 else ""
+              return owner, dacl
+
+          def with_ps_modules(env: dict, mode: str, modules_dir: str):
+              out = {k: v for k, v in env.items() if k.upper() != "PSMODULEPATH"}
+              if mode == "isolated":
+                  out["PSModulePath"] = modules_dir
+              elif mode == "empty":
+                  out["PSModulePath"] = ""
+              elif mode == "absent":
+                  pass
+              elif mode == "full_inherited":
+                  if "PSModulePath" in os.environ:
+                      out["PSModulePath"] = os.environ["PSModulePath"]
+              return out
 
           def main():
-              binary = os.path.abspath("target/release/peerpact-node.exe")
+              sysroot = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+              ps_exe = sysroot / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+              modules_dir = str(ps_exe.parent / "Modules")
+              whoami_exe = sysroot / "System32" / "whoami.exe"
+              icacls_exe = sysroot / "System32" / "icacls.exe"
               raw_td = tempfile.gettempdir()
               resolved_td = str(Path(raw_td).resolve())
-              tools = system_tool_paths()
 
-              with tempfile.TemporaryDirectory(prefix="pp-diag-") as td:
+              with tempfile.TemporaryDirectory(prefix="pp-fast-") as td:
                   root = Path(td)
+                  dir_a = root / "state-A"
+                  dir_a.mkdir()
+                  file_a = dir_a / "probe.lock"
+                  file_a.write_bytes(b"")
                   redactor = Redactor(root, raw_td, resolved_td)
-                  buffered = []
-                  try:
-                      # (d) RUN FIRST while PowerShell 5.1 is completely cold!
-                      state_a = root / "state-A"
-                      env_a = qa03_environment(root, state_a)
-                      res_a = run_proc(
-                          [binary, "--data-dir", str(state_a), "--json", "init", "--name", "LabA"],
-                          env=env_a,
-                          cwd=root,
-                          timeout=60,
-                      )
-                      files_a = list_dir_meta(state_a)
-                      buffered.append(("state_A_cold_stripped", {
-                          "rc": res_a["rc"],
-                          "elapsed_ms": res_a["elapsed_ms"],
-                          "timed_out": res_a["timed_out"],
-                          "data_dir": str(state_a),
-                          "stdout": res_a["stdout"],
-                          "stderr": res_a["stderr"],
-                          "files": files_a,
-                      }))
 
-                      # Fetch SELF_SID via whoami.exe (still NOT warming PowerShell 5.1).
-                      whoami_stripped_env = qa03_environment(root, root / "state-A")
-                      w_stripped = run_proc(
-                          [str(tools["whoami"]), "/user", "/fo", "csv", "/nh"],
-                          env=whoami_stripped_env,
-                          cwd=root,
-                          timeout=30,
-                      )
-                      w_full = run_proc(
-                          [str(tools["whoami"]), "/user", "/fo", "csv", "/nh"],
-                          env=dict(os.environ),
-                          cwd=root,
-                          timeout=30,
-                      )
-                      sid = parse_csv_sid(w_full["stdout"]) or parse_csv_sid(w_stripped["stdout"])
-                      if sid:
-                          redactor.set_self_sid(sid)
-                      self_sid_present = bool(sid)
-                  finally:
-                      for ev, pl in buffered:
-                          emit(redactor, ev, pl)
-
-                  emit(redactor, "whoami_check", {
-                      "self_sid_acquired": self_sid_present,
-                      "stripped": {
-                          "rc": w_stripped["rc"],
-                          "elapsed_ms": w_stripped["elapsed_ms"],
-                          "timed_out": w_stripped["timed_out"],
-                          "stdout": w_stripped["stdout"],
-                          "stderr": w_stripped["stderr"],
-                      },
-                      "full": {
-                          "rc": w_full["rc"],
-                          "elapsed_ms": w_full["elapsed_ms"],
-                          "timed_out": w_full["timed_out"],
-                          "stdout": w_full["stdout"],
-                          "stderr": w_full["stderr"],
-                      },
+                  w = run_proc([str(whoami_exe), "/user", "/fo", "csv", "/nh"], env=dict(os.environ), cwd=root, timeout=15)
+                  sid = parse_csv_sid(w["stdout"])
+                  if sid:
+                      redactor.set_self_sid(sid)
+                  emit(redactor, "init_meta", {
+                      "image_os": os.environ.get("ImageOS", "unset"),
+                      "image_version": os.environ.get("ImageVersion", "unset"),
+                      "self_sid_acquired": bool(sid),
+                      "full_env_count": len(os.environ),
                   })
 
-                  # (b) Temp & environment metadata
-                  temp_env = os.environ.get("TEMP", "")
-                  tmp_env = os.environ.get("TMP", "")
-                  runner_temp = os.environ.get("RUNNER_TEMP", "")
-                  sysroot_keys = [k for k in os.environ if k.upper() == "SYSTEMROOT"]
-                  sysroot_val = os.environ.get("SystemRoot", "")
-                  emit(redactor, "meta_temp_env", {
-                      "python_version": sys.version.split()[0],
-                      "cwd_drive": os.path.splitdrive(os.getcwd())[0],
-                      "raw_td": raw_td,
-                      "raw_td_drive": os.path.splitdrive(raw_td)[0],
-                      "raw_td_has_tilde": "~" in raw_td,
-                      "resolved_td": resolved_td,
-                      "resolved_td_drive": os.path.splitdrive(resolved_td)[0],
-                      "raw_eq_resolved": raw_td == resolved_td,
-                      "raw_eq_resolved_ci": raw_td.lower() == resolved_td.lower(),
-                      "diff_reason": diff_reason(raw_td, resolved_td),
-                      "temp_val": temp_env,
-                      "temp_has_tilde": "~" in temp_env,
-                      "temp_drive": os.path.splitdrive(temp_env)[0],
-                      "tmp_val": tmp_env,
-                      "tmp_has_tilde": "~" in tmp_env,
-                      "tmp_drive": os.path.splitdrive(tmp_env)[0],
-                      "runner_temp_val": runner_temp,
-                      "runner_temp_drive": os.path.splitdrive(runner_temp)[0],
-                      "root_eq_resolved": str(root) == str(root.resolve()),
-                      "root_has_tilde": "~" in str(root),
-                      "root_drive": os.path.splitdrive(str(root))[0],
-                      "systemroot_keys_in_os_environ": sysroot_keys,
-                      "systemroot_value": sysroot_val,
-                      "systemroot_type": type(sysroot_val).__name__,
-                      "systemroot_exists": Path(sysroot_val).exists() if sysroot_val else False,
-                      "systemroot_is_dir": Path(sysroot_val).is_dir() if sysroot_val else False,
-                      "windir_eq_systemroot_ci": os.environ.get("WINDIR", "").lower() == sysroot_val.lower(),
-                      "comspec": os.environ.get("COMSPEC", ""),
-                      "pathext": os.environ.get("PATHEXT", ""),
-                      "lang": os.environ.get("LANG", "<UNSET>"),
-                      "lc_all": os.environ.get("LC_ALL", "<UNSET>"),
-                      "processor_architecture": os.environ.get("PROCESSOR_ARCHITECTURE", ""),
-                      "number_of_processors": os.environ.get("NUMBER_OF_PROCESSORS", ""),
-                      "psmodulepath_full": classify_psmodule_path(os.environ.get("PSModulePath", ""), redactor),
-                      "full_env_keys_count": len(os.environ),
-                      "stripped_env_keys": sorted(env_a.keys()),
-                      "username_in_raw_td": bool(redactor.username and redactor.username.lower() in raw_td.lower()),
-                      "username_eq_env_user": os.environ.get("USERNAME", "") == os.environ.get("USER", ""),
-                      "user_present": "USER" in os.environ,
-                      "username_present": "USERNAME" in os.environ,
-                      "computername_present": "COMPUTERNAME" in os.environ,
-                      "userdomain_present": "USERDOMAIN" in os.environ,
-                  })
+                  base_stripped = qa03_environment(root, dir_a)
+                  base_full = dict(os.environ)
 
-                  # (c) Reparse point checks on root, state-A, and system tool paths
-                  emit(redactor, "reparse_ancestors", {
-                      "root": ancestor_reparse_report(root, redactor, root.name),
-                      "state_A": ancestor_reparse_report(state_a, redactor, root.name),
-                      "powershell_exe": ancestor_reparse_report(tools["powershell"], redactor, root.name),
-                      "ps_modules": ancestor_reparse_report(tools["ps_modules"], redactor, root.name),
-                      "whoami_exe": ancestor_reparse_report(tools["whoami"], redactor, root.name),
-                      "icacls_exe": ancestor_reparse_report(tools["icacls"], redactor, root.name),
-                      "fsutil_exe": ancestor_reparse_report(tools["fsutil"], redactor, root.name),
-                  })
-
-                  # (e) Inspect raw_td, root, state-A and key files via Get-Acl (full env)
-                  def inspect_acl(label: str, path: Path):
-                      ps_env = dict(os.environ)
-                      ps_env["PSModulePath"] = str(tools["ps_modules"])
-                      r = run_proc(
-                          [str(tools["powershell"]), "-NoProfile", "-NonInteractive", "-Command", GET_ACL_DETAIL_SCRIPT],
-                          env=ps_env,
+                  def run_ps(script: str, env: dict, stdin_bytes=None, timeout=40):
+                      return run_proc(
+                          [str(ps_exe), "-NoProfile", "-NonInteractive", "-Command", script],
+                          env=env,
                           cwd=root,
-                          stdin_bytes=ps_stdin_hex(path),
-                          timeout=45,
+                          stdin_bytes=stdin_bytes,
+                          timeout=timeout,
                       )
-                      lines = [ln.strip() for ln in r["stdout"].splitlines() if ln.strip()]
-                      owner = lines[0] if lines else ""
-                      dacl = lines[1] if len(lines) >= 2 else ""
-                      full_sddl = lines[2] if len(lines) >= 3 else ""
-                      emit(redactor, "get_acl", {
-                          "label": label,
-                          "path": str(path),
-                          "exists": path.exists(),
+
+                  # Part 1: pass1 (all variants) & pass2 (core variants) under stripped vs full (PSModulePath isolated)
+                  all_variants = [
+                      ("V0_exit0", "exit 0", None),
+                      ("V1_get_acl_dir", ACL_QUERY_GET_ACL, ps_stdin_hex(dir_a)),
+                      ("V2_dotnet_static_dir", ACL_QUERY_DOTNET_STATIC_DIR, ps_stdin_hex(dir_a)),
+                      ("V2_dotnet_static_file", ACL_QUERY_DOTNET_STATIC_FILE, ps_stdin_hex(file_a)),
+                      ("V3_dotnet_dirinfo", ACL_QUERY_DOTNET_DIRINFO, ps_stdin_hex(dir_a)),
+                      ("V3_dotnet_fileinfo", ACL_QUERY_DOTNET_FILEINFO, ps_stdin_hex(file_a)),
+                  ]
+                  core_variants = [v for v in all_variants if not v[0].endswith(("static_file", "fileinfo"))]
+                  query_results = {}
+                  for pass_name, vlist in (("pass1", all_variants), ("pass2", core_variants)):
+                      for env_label, base_env in [("stripped", base_stripped), ("full", base_full)]:
+                          env = with_ps_modules(base_env, "isolated", modules_dir)
+                          if env_label == "stripped" and pass_name == "pass1":
+                              run_list = vlist
+                          elif env_label == "full" and pass_name == "pass2":
+                              run_list = all_variants
+                          else:
+                              run_list = vlist
+                          t_lim = 30 if env_label == "stripped" else 20
+                          for vname, script, inp in run_list:
+                              r = run_ps(script, env, stdin_bytes=inp, timeout=t_lim)
+                              owner, dacl = parse_acl_out(r["stdout"]) if inp is not None else ("", "")
+                              emit(redactor, "variant_query", {
+                                  "pass": pass_name,
+                                  "env": env_label,
+                                  "variant": vname,
+                                  "rc": r["rc"],
+                                  "elapsed_ms": r["elapsed_ms"],
+                                  "timed_out": r["timed_out"],
+                                  "owner_category": redactor.sid_category(owner) if inp else None,
+                                  "dacl_sddl": dacl if inp else None,
+                                  "stderr": r["stderr"],
+                              })
+                              if pass_name == "pass2" and env_label == "full" and inp is not None:
+                                  query_results[vname] = (owner, dacl)
+
+                  dir_parity = (
+                      query_results.get("V1_get_acl_dir")
+                      == query_results.get("V2_dotnet_static_dir")
+                      == query_results.get("V3_dotnet_dirinfo")
+                  )
+                  file_parity = (
+                      query_results.get("V2_dotnet_static_file")
+                      == query_results.get("V3_dotnet_fileinfo")
+                  )
+                  emit(redactor, "query_parity", {
+                      "dir_v1_eq_v2_eq_v3": dir_parity,
+                      "file_v2_eq_v3": file_parity,
+                  })
+
+                  # Part 1b: Harden parity & timing (Get-Acl vs direct .NET)
+                  if sid:
+                      for env_label, base_env in [("stripped", base_stripped), ("full", base_full)]:
+                          env = with_ps_modules(base_env, "isolated", modules_dir)
+                          for hname, hscript, qscript_d, qscript_f in [
+                              ("V4_harden_get_acl", ACL_HARDEN_GET_ACL, ACL_QUERY_GET_ACL, ACL_QUERY_GET_ACL),
+                              ("V5_harden_dotnet", ACL_HARDEN_DOTNET, ACL_QUERY_DOTNET_STATIC_DIR, ACL_QUERY_DOTNET_STATIC_FILE),
+                          ]:
+                              d = root / f"{hname}-{env_label}"
+                              d.mkdir()
+                              f = d / "probe.lock"
+                              f.write_bytes(b"")
+                              rd = run_ps(hscript, env, stdin_bytes=ps_harden_stdin(d, sid, True), timeout=30)
+                              rf = run_ps(hscript, env, stdin_bytes=ps_harden_stdin(f, sid, False), timeout=15) if env_label == "full" else {"rc": None, "elapsed_ms": 0.0, "timed_out": False, "stderr": "skipped_stripped_file"}
+                              qd = run_ps(qscript_d, with_ps_modules(base_full, "isolated", modules_dir), stdin_bytes=ps_stdin_hex(d), timeout=15)
+                              qf = run_ps(qscript_f, with_ps_modules(base_full, "isolated", modules_dir), stdin_bytes=ps_stdin_hex(f), timeout=15) if env_label == "full" else {"stdout": ""}
+                              od, dd = parse_acl_out(qd["stdout"])
+                              of, df = parse_acl_out(qf["stdout"])
+                              emit(redactor, "variant_harden", {
+                                  "env": env_label,
+                                  "variant": hname,
+                                  "dir_rc": rd["rc"],
+                                  "dir_ms": rd["elapsed_ms"],
+                                  "dir_timed_out": rd["timed_out"],
+                                  "dir_owner_cat": redactor.sid_category(od),
+                                  "dir_dacl_sddl": dd,
+                                  "dir_stderr": rd["stderr"],
+                                  "file_rc": rf["rc"],
+                                  "file_ms": rf["elapsed_ms"],
+                                  "file_timed_out": rf["timed_out"],
+                                  "file_owner_cat": redactor.sid_category(of),
+                                  "file_dacl_sddl": df,
+                                  "file_stderr": rf["stderr"],
+                              })
+
+                  # Part 2: PSModulePath modes (only isolated/empty/absent/full_inherited)
+                  for mode in ("isolated", "empty", "absent", "full_inherited"):
+                      for env_label, base_env in [("stripped", base_stripped), ("full", base_full)]:
+                          if mode == "isolated":
+                              # Already measured in Part 1 pass2; skip duplicate slow wait.
+                              continue
+                          env = with_ps_modules(base_env, mode, modules_dir)
+                          t_lim = 10 if env_label == "stripped" else 20
+                          for vname, script, inp in [
+                              ("V0_exit0", "exit 0", None),
+                              ("V1_get_acl_dir", ACL_QUERY_GET_ACL, ps_stdin_hex(dir_a)),
+                              ("V2_dotnet_static_dir", ACL_QUERY_DOTNET_STATIC_DIR, ps_stdin_hex(dir_a)),
+                          ]:
+                              r = run_ps(script, env, stdin_bytes=inp, timeout=t_lim)
+                              emit(redactor, "psmodulepath_probe", {
+                                  "mode": mode,
+                                  "env": env_label,
+                                  "variant": vname,
+                                  "rc": r["rc"],
+                                  "elapsed_ms": r["elapsed_ms"],
+                                  "timed_out": r["timed_out"],
+                                  "stderr": r["stderr"],
+                              })
+
+                  # Part 3: Binary search culprit env KEY name(s) — NEVER print env values!
+                  stripped_upper = {k.upper() for k in base_stripped}
+                  diff_keys = sorted(
+                      [k for k in base_full if k.upper() not in stripped_upper and k.upper() != "PSMODULEPATH"],
+                      key=lambda s: s.upper(),
+                  )
+                  safe_diff_keys = [{"i": i, "key": safe_key_name(k, i)} for i, k in enumerate(diff_keys)]
+                  emit(redactor, "env_diff_keys", {
+                      "count": len(diff_keys),
+                      "keys": safe_diff_keys,
+                  })
+
+                  # Choose fastest probe target that still reproduces slowdown under stripped env.
+                  bisect_script = ACL_QUERY_GET_ACL
+                  bisect_input = ps_stdin_hex(dir_a)
+                  bisect_name = "V1_get_acl_dir"
+                  # Check if V0_exit0 alone reproduces slowdown quickly!
+                  r_v0 = run_ps("exit 0", with_ps_modules(base_stripped, "isolated", modules_dir), stdin_bytes=None, timeout=6)
+                  r_v2 = run_ps(ACL_QUERY_DOTNET_STATIC_DIR, with_ps_modules(base_stripped, "isolated", modules_dir), stdin_bytes=bisect_input, timeout=6)
+                  if r_v0["timed_out"] or r_v0["elapsed_ms"] >= 3000:
+                      bisect_script, bisect_input, bisect_name = "exit 0", None, "V0_exit0"
+                  elif r_v2["timed_out"] or r_v2["elapsed_ms"] >= 3000:
+                      bisect_script, bisect_input, bisect_name = ACL_QUERY_DOTNET_STATIC_DIR, bisect_input, "V2_dotnet_static_dir"
+                  emit(redactor, "bisect_target", {
+                      "variant": bisect_name,
+                      "v0_6s_ms": r_v0["elapsed_ms"],
+                      "v0_6s_to": r_v0["timed_out"],
+                      "v2_6s_ms": r_v2["elapsed_ms"],
+                      "v2_6s_to": r_v2["timed_out"],
+                  })
+
+                  # Sanity checks: (a) stripped + ALL diff_keys, (b) full + qa03_overrides
+                  env_plus_all = dict(base_stripped)
+                  for k in diff_keys:
+                      env_plus_all[k] = base_full[k]
+                  r_all = run_ps(bisect_script, with_ps_modules(env_plus_all, "isolated", modules_dir), stdin_bytes=bisect_input, timeout=6)
+
+                  env_full_ovr = dict(base_full)
+                  for k in QA03_OVERRIDES_KEYS:
+                      if k in base_stripped:
+                          env_full_ovr[k] = base_stripped[k]
+                  r_ovr = run_ps(bisect_script, with_ps_modules(env_full_ovr, "isolated", modules_dir), stdin_bytes=bisect_input, timeout=6)
+                  emit(redactor, "bisect_anchors", {
+                      "stripped_plus_all_diff_ms": r_all["elapsed_ms"],
+                      "stripped_plus_all_diff_fast": (not r_all["timed_out"] and r_all["rc"] == 0 and r_all["elapsed_ms"] < 3000),
+                      "full_plus_qa03_overrides_ms": r_ovr["elapsed_ms"],
+                      "full_plus_qa03_overrides_fast": (not r_ovr["timed_out"] and r_ovr["rc"] == 0 and r_ovr["elapsed_ms"] < 3000),
+                  })
+
+                  probes_used = 0
+                  MAX_PROBES = 36
+
+                  def is_fast(keys_to_add, fixed_keys=()):
+                      nonlocal probes_used
+                      if probes_used >= MAX_PROBES:
+                          return None
+                      probes_used += 1
+                      env = dict(base_stripped)
+                      for k in fixed_keys:
+                          env[k] = base_full[k]
+                      for k in keys_to_add:
+                          env[k] = base_full[k]
+                      r = run_ps(bisect_script, with_ps_modules(env, "isolated", modules_dir), stdin_bytes=bisect_input, timeout=6)
+                      fast = (not r["timed_out"]) and (r["rc"] == 0) and (r["elapsed_ms"] < 3000)
+                      emit(redactor, "bisect_probe", {
+                          "probe": probes_used,
+                          "add_count": len(keys_to_add),
+                          "fixed_count": len(fixed_keys),
+                          "sample_first": safe_key_name(keys_to_add[0]) if keys_to_add else None,
+                          "sample_last": safe_key_name(keys_to_add[-1]) if keys_to_add else None,
                           "rc": r["rc"],
                           "elapsed_ms": r["elapsed_ms"],
                           "timed_out": r["timed_out"],
-                          "owner_category": redactor.sid_category(owner),
-                          "owner_redacted": owner,
-                          "dacl_sddl": dacl,
-                          "owner_dacl_sddl": full_sddl,
-                          "stderr": r["stderr"],
+                          "fast": fast,
                       })
+                      return fast
 
-                  for lbl, p in [
-                      ("raw_td", Path(raw_td)),
-                      ("resolved_td", Path(resolved_td)),
-                      ("root", root),
-                      ("state-A", state_a),
-                      ("state-A/peerpact.replica-mode.lock", state_a / "peerpact.replica-mode.lock"),
-                      ("state-A/identity.key", state_a / "identity.key"),
-                      ("state-A/replica.db", state_a / "replica.db"),
-                  ]:
-                      if lbl == "resolved_td" and raw_td.lower() == resolved_td.lower():
-                          continue
-                      inspect_acl(lbl, p)
+                  def isolate_min(candidates, fixed=()):
+                      if len(candidates) <= 1:
+                          return list(candidates)
+                      mid = len(candidates) // 2
+                      left, right = candidates[:mid], candidates[mid:]
+                      f_left = is_fast(left, fixed)
+                      if f_left is None:
+                          return list(candidates)
+                      if f_left:
+                          return isolate_min(left, fixed)
+                      f_right = is_fast(right, fixed)
+                      if f_right is None:
+                          return list(candidates)
+                      if f_right:
+                          return isolate_min(right, fixed)
+                      # Neither half alone suffices: shrink left with right fixed, then shrink right with shrunk_left fixed.
+                      sl = isolate_min(left, tuple(fixed) + tuple(right))
+                      sr = isolate_min(right, tuple(fixed) + tuple(sl))
+                      return sl + sr
 
-                  # (f) state-B under stripped environment(root) (warm PS 5.1)
-                  state_b = root / "state-B"
-                  env_b = qa03_environment(root, state_b)
-                  res_b = run_proc(
-                      [binary, "--data-dir", str(state_b), "--json", "init", "--name", "LabB"],
-                      env=env_b,
-                      cwd=root,
-                      timeout=60,
-                  )
-                  emit(redactor, "state_B_warm_stripped", {
-                      "rc": res_b["rc"],
-                      "elapsed_ms": res_b["elapsed_ms"],
-                      "timed_out": res_b["timed_out"],
-                      "data_dir": str(state_b),
-                      "stdout": res_b["stdout"],
-                      "stderr": res_b["stderr"],
-                      "files": list_dir_meta(state_b),
-                  })
-
-                  # (g) state-C under full runner env
-                  state_c = root / "state-C"
-                  env_c = dict(os.environ)
-                  env_c["PEERPACT_DATA_DIR"] = str(state_c)
-                  env_c["PEERPACT_COLDSTART"] = "off"
-                  env_c["RUST_LOG"] = "error"
-                  res_c = run_proc(
-                      [binary, "--data-dir", str(state_c), "--json", "init", "--name", "LabC"],
-                      env=env_c,
-                      cwd=root,
-                      timeout=60,
-                  )
-                  emit(redactor, "state_C_full_env", {
-                      "rc": res_c["rc"],
-                      "elapsed_ms": res_c["elapsed_ms"],
-                      "timed_out": res_c["timed_out"],
-                      "data_dir": str(state_c),
-                      "stdout": res_c["stdout"],
-                      "stderr": res_c["stderr"],
-                      "files": list_dir_meta(state_c),
-                  })
-
-                  inspect_acl("state-B", state_b)
-                  inspect_acl("state-C", state_c)
-
-                  # Conditional isolation probes only if state-A or state-B failed.
-                  if res_a["rc"] != 0 or res_b["rc"] != 0:
-                      if str(root) != str(root.resolve()):
-                          root_res = root.resolve()
-                          state_d = root_res / "state-D"
-                          env_d = qa03_environment(root_res, state_d)
-                          res_d = run_proc(
-                              [binary, "--data-dir", str(state_d), "--json", "init", "--name", "LabD"],
-                              env=env_d,
-                              cwd=root_res,
-                              timeout=60,
-                          )
-                          emit(redactor, "probe_D_resolved_root", {
-                              "rc": res_d["rc"],
-                              "elapsed_ms": res_d["elapsed_ms"],
-                              "stdout": res_d["stdout"],
-                              "stderr": res_d["stderr"],
-                              "files": list_dir_meta(state_d),
+                  culprit_keys = []
+                  if not r_all["timed_out"] and r_all["rc"] == 0 and r_all["elapsed_ms"] < 3000:
+                      culprit_keys = isolate_min(diff_keys)
+                      emit(redactor, "bisect_result", {
+                          "probes_used": probes_used,
+                          "culprit_count": len(culprit_keys),
+                          "culprit_keys": [safe_key_name(k) for k in culprit_keys],
+                      })
+                      if culprit_keys:
+                          env_fix = dict(base_stripped)
+                          for k in culprit_keys:
+                              env_fix[k] = base_full[k]
+                          env_fix_ps = with_ps_modules(env_fix, "isolated", modules_dir)
+                          for vname, script, inp in [
+                              ("V0_exit0", "exit 0", None),
+                              ("V1_get_acl_dir", ACL_QUERY_GET_ACL, ps_stdin_hex(dir_a)),
+                              ("V2_dotnet_static_dir", ACL_QUERY_DOTNET_STATIC_DIR, ps_stdin_hex(dir_a)),
+                              ("V3_dotnet_dirinfo", ACL_QUERY_DOTNET_DIRINFO, ps_stdin_hex(dir_a)),
+                          ]:
+                              rcf = run_ps(script, env_fix_ps, stdin_bytes=inp, timeout=35)
+                              emit(redactor, "culprit_confirm", {
+                                  "variant": vname,
+                                  "culprit_keys": [safe_key_name(k) for k in culprit_keys],
+                                  "rc": rcf["rc"],
+                                  "elapsed_ms": rcf["elapsed_ms"],
+                                  "timed_out": rcf["timed_out"],
+                              })
+                          # Also confirm removing ONLY culprit_keys from full env reproduces slowdown!
+                          env_rm = {k: v for k, v in base_full.items() if k not in culprit_keys}
+                          r_rm = run_ps(bisect_script, with_ps_modules(env_rm, "isolated", modules_dir), stdin_bytes=bisect_input, timeout=35)
+                          emit(redactor, "culprit_remove_from_full", {
+                              "variant": bisect_name,
+                              "removed_keys": [safe_key_name(k) for k in culprit_keys],
+                              "rc": r_rm["rc"],
+                              "elapsed_ms": r_rm["elapsed_ms"],
+                              "timed_out": r_rm["timed_out"],
                           })
-
-                      state_e = root / "state-E"
-                      env_e = qa03_environment(root, state_e)
-                      for k in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"):
-                          if k in os.environ:
-                              env_e[k] = os.environ[k]
-                      res_e = run_proc(
-                          [binary, "--data-dir", str(state_e), "--json", "init", "--name", "LabE"],
-                          env=env_e,
-                          cwd=root,
-                          timeout=60,
-                      )
-                      emit(redactor, "probe_E_keep_profile", {
-                          "rc": res_e["rc"],
-                          "elapsed_ms": res_e["elapsed_ms"],
-                          "stdout": res_e["stdout"],
-                          "stderr": res_e["stderr"],
-                          "files": list_dir_meta(state_e),
+                  else:
+                      emit(redactor, "bisect_result", {
+                          "skipped": "stripped_plus_all_diff_not_fast",
+                          "r_all_ms": r_all["elapsed_ms"],
                       })
 
-                      state_f = root / "state-F"
-                      env_f = qa03_environment(root, state_f)
-                      for k in ("TEMP", "TMP", "TMPDIR"):
-                          if k in os.environ:
-                              env_f[k] = os.environ[k]
-                      res_f = run_proc(
-                          [binary, "--data-dir", str(state_f), "--json", "init", "--name", "LabF"],
-                          env=env_f,
-                          cwd=root,
-                          timeout=60,
-                      )
-                      emit(redactor, "probe_F_keep_temp", {
-                          "rc": res_f["rc"],
-                          "elapsed_ms": res_f["elapsed_ms"],
-                          "stdout": res_f["stdout"],
-                          "stderr": res_f["stderr"],
-                          "files": list_dir_meta(state_f),
-                      })
-
-                      state_g = root / "state-G"
-                      env_g = qa03_environment(root, state_g)
-                      for k in ("SystemDrive", "COMPUTERNAME", "USERDOMAIN", "ALLUSERSPROFILE", "ProgramData", "PUBLIC"):
-                          for ek, ev in os.environ.items():
-                              if ek.upper() == k.upper():
-                                  env_g[ek] = ev
-                      res_g = run_proc(
-                          [binary, "--data-dir", str(state_g), "--json", "init", "--name", "LabG"],
-                          env=env_g,
-                          cwd=root,
-                          timeout=60,
-                      )
-                      emit(redactor, "probe_G_add_win_sys_vars", {
-                          "rc": res_g["rc"],
-                          "elapsed_ms": res_g["elapsed_ms"],
-                          "stdout": res_g["stdout"],
-                          "stderr": res_g["stderr"],
-                          "files": list_dir_meta(state_g),
-                      })
-
-                  # (h) Individual sub-tool timings under BOTH stripped env and full env
-                  for env_label, base_env in [("stripped", qa03_environment(root, state_b)), ("full", dict(os.environ))]:
-                      ps_env = dict(base_env)
-                      ps_env["PSModulePath"] = str(tools["ps_modules"])
-                      target_acl = state_b if state_b.exists() else root
-                      r_ps = run_proc(
-                          [str(tools["powershell"]), "-NoProfile", "-NonInteractive", "-Command", ACL_QUERY_SCRIPT],
-                          env=ps_env,
-                          cwd=root,
-                          stdin_bytes=ps_stdin_hex(target_acl),
-                          timeout=45,
-                      )
-                      ps_lines = [ln.strip() for ln in r_ps["stdout"].splitlines() if ln.strip()]
-                      emit(redactor, "subtool_acl_query", {
+                  # Part 4: icacls timing under stripped vs full
+                  for env_label, base_env in [("stripped", base_stripped), ("full", base_full)]:
+                      r_ic = run_proc([str(icacls_exe), str(dir_a)], env=base_env, cwd=root, timeout=15)
+                      emit(redactor, "icacls_probe", {
                           "env": env_label,
-                          "target": str(target_acl),
-                          "rc": r_ps["rc"],
-                          "elapsed_ms": r_ps["elapsed_ms"],
-                          "timed_out": r_ps["timed_out"],
-                          "line_count": len(ps_lines),
-                          "owner_category": redactor.sid_category(ps_lines[0]) if ps_lines else "empty",
-                          "dacl_sddl": ps_lines[1] if len(ps_lines) >= 2 else "",
-                          "stderr": r_ps["stderr"],
-                      })
-
-                      hl_target = None
-                      for cand in (
-                          state_b / "replica.db",
-                          state_c / "replica.db",
-                          state_a / "replica.db",
-                          state_b / "peerpact.replica-mode.lock",
-                          state_c / "peerpact.replica-mode.lock",
-                      ):
-                          if cand.exists():
-                              hl_target = cand
-                              break
-                      if hl_target is not None:
-                          r_fs = run_proc(
-                              [str(tools["fsutil"]), "hardlink", "list", os.path.abspath(str(hl_target))],
-                              env=dict(base_env),
-                              cwd=root,
-                              timeout=30,
-                          )
-                          fs_lines = [ln.strip() for ln in r_fs["stdout"].splitlines() if ln.strip()]
-                          emit(redactor, "subtool_fsutil_hardlink", {
-                              "env": env_label,
-                              "target": str(hl_target),
-                              "rc": r_fs["rc"],
-                              "elapsed_ms": r_fs["elapsed_ms"],
-                              "timed_out": r_fs["timed_out"],
-                              "line_count": len(fs_lines),
-                              "stdout": r_fs["stdout"],
-                              "stderr": r_fs["stderr"],
-                          })
-                      else:
-                          emit(redactor, "subtool_fsutil_hardlink", {
-                              "env": env_label,
-                              "target": None,
-                              "skipped": "no_candidate_file",
-                          })
-
-                  # (i) icacls on raw_td, root, and state-A (redacted)
-                  for lbl, p in [("raw_td", Path(raw_td)), ("root", root), ("state-A", state_a)]:
-                      if not p.exists():
-                          emit(redactor, "icacls", {"label": lbl, "exists": False})
-                          continue
-                      r_ic = run_proc([str(tools["icacls"]), str(p)], env=dict(os.environ), cwd=root, timeout=30)
-                      emit(redactor, "icacls", {
-                          "label": lbl,
-                          "exists": True,
                           "rc": r_ic["rc"],
                           "elapsed_ms": r_ic["elapsed_ms"],
                           "timed_out": r_ic["timed_out"],
-                          "stdout": r_ic["stdout"],
-                          "stderr": r_ic["stderr"],
                       })
 
-                  emit(redactor, "diag_complete", {"ok": True})
+                  emit(redactor, "diag_fast_complete", {"ok": True})
 
           try:
               main()
