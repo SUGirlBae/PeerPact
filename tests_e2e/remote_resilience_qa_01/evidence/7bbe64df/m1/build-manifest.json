@@ -1,0 +1,169 @@
+{
+  "milestone": "M1",
+  "plan_id": "PP-REMOTE-QA-01",
+  "release_approval": "BLOCKED",
+  "scope": "linux_x86_64_locked_release_build_and_baseline_sanity",
+  "source_commit": "7bbe64df96850e4728c48aff3d2acc0e88d058b1",
+  "source_tree": "8b24fad9d71d55f146d0e34dc251883385fbd264",
+  "source_branch_origin": "experiment/rc-win04-integration-20261224",
+  "qa_branch": "test/remote-resilience-qa-01",
+  "qa_head_commit_at_manifest": "4d6638711b002a73ea7a697608e0c9dff1ca149b",
+  "qa_head_tree_at_manifest": "d8d4449882d8de8d85d3e07fea4c7d4e6ff0baef",
+  "product_diff_vs_7bbe64df_bytes": 0,
+  "live_handoff_commit_observed": "34dec8154c5b166dd2225472f9ff0c280524f29b",
+  "master_plan_branch_commit_observed": "c0a14069b5252058cb7afbcdf4d13bbc3e8a4dc7",
+  "environment": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "Linux 6.18.65 x86_64",
+    "cpus": 4,
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.30GHz",
+    "ram_gib": 15,
+    "disk_free_bytes": 86179315712,
+    "disk_free_gib": 80.26,
+    "soft_nofile": 1024,
+    "hard_nofile": 4096,
+    "cargo_home": "/opt/cargo",
+    "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
+    "cargo": "1.100.0 (3acc79c0c 2026-11-05)",
+    "node": "v22.23.5",
+    "python3": "3.12.16",
+    "openssl": "3.0.13",
+    "b3sum_installed": false
+  },
+  "build": {
+    "command": "cargo build --release --locked -j 2 -p peerpact-node -p peerpact-relay",
+    "cargo_reported_elapsed": "10m 18s",
+    "verify_command": "cargo build --release --locked -j 2 -p peerpact-node -p peerpact-relay",
+    "verify_exit_code": 0,
+    "verify_elapsed_seconds": 0.39,
+    "target_dir_apparent_bytes": 830123542,
+    "min_free_gib_ok": true,
+    "note": "Initial background runner task reported exit code -1 at ~591s when terminal was reused, though build.log recorded Finished release profile [optimized] target(s) in 10m 18s; immediate rerun exited 0 in 0.39s confirming both binaries up to date."
+  },
+  "artifacts": {
+    "peerpact-node": {
+      "path": "target/release/peerpact-node",
+      "bytes": 44196712,
+      "sha256": "0ce37e9fa619f38052328a98959a5e18a12017fcc7a7b12286be07407fe1aff8",
+      "executed_in_m1": "compiled_only_or_via_cargo_test",
+      "wake_markers": {
+        "/v1/wake/register-wait": {
+          "present": true,
+          "count": 1
+        },
+        "/v1/wake/wait": {
+          "present": true,
+          "count": 1
+        },
+        "wake_wait.v1.": {
+          "present": true,
+          "count": 1
+        }
+      }
+    },
+    "peerpact-relay": {
+      "path": "target/release/peerpact-relay",
+      "bytes": 5060584,
+      "sha256": "e73271729a706a61dc33ab1f89fce541e70d2c2467abf6c893c127ac4e1f3b87",
+      "executed_in_m1": "compiled_only_or_via_cargo_test"
+    },
+    "wake-wait-mcp.mjs": {
+      "path": "plugin/scripts/wake-wait-mcp.mjs",
+      "bytes": 5748,
+      "sha256": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d",
+      "executed_in_m1": false,
+      "note": "Hashed and statically inspected only; NOT executed.",
+      "wake_markers": {
+        "wake_wait": {
+          "present": true,
+          "count": 2
+        },
+        "/v1/wake/wait": {
+          "present": true,
+          "count": 1
+        }
+      }
+    }
+  },
+  "baseline_tests": {
+    "two_node_e2e_artifact": {
+      "command": "cargo test --release --locked -j 2 -p peerpact-node --test two_node_e2e artifact -- --nocapture",
+      "exit_code": 0,
+      "elapsed_seconds": 96.171,
+      "targets": [
+        {
+          "target": "Running tests/two_node_e2e.rs (target/release/build/peerpact-node/20a9fb0377774b31/out/two_node_e2e-20a9fb0377774b31)",
+          "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 26.80s",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        }
+      ]
+    },
+    "peerpact_relay_all": {
+      "command": "cargo test --release --locked -j 2 -p peerpact-relay -- --nocapture",
+      "exit_code": 0,
+      "elapsed_seconds": 93.485,
+      "total_passed": 69,
+      "total_failed": 0,
+      "total_ignored": 0,
+      "targets": [
+        {
+          "target": "Running unittests src/lib.rs (target/release/build/peerpact-relay/6952c21de14f7ce3/out/peerpact_relay-6952c21de14f7ce3)",
+          "summary": "test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s",
+          "passed": 29,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running unittests src/main.rs (target/release/build/peerpact-relay/49458d19a92b9e54/out/peerpact_relay-49458d19a92b9e54)",
+          "summary": "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "passed": 11,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running tests/health.rs (target/release/build/peerpact-relay/a4ed6901729ab8dd/out/health-a4ed6901729ab8dd)",
+          "summary": "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running tests/private_server.rs (target/release/build/peerpact-relay/2edbb9034fc1d6d4/out/private_server-2edbb9034fc1d6d4)",
+          "summary": "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running tests/relay_opaque.rs (target/release/build/peerpact-relay/572d6a88f61a5441/out/relay_opaque-572d6a88f61a5441)",
+          "summary": "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running tests/wire.rs (target/release/build/peerpact-relay/5aa3c3e2612ea90c/out/wire-5aa3c3e2612ea90c)",
+          "summary": "test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s",
+          "passed": 18,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Doc-tests peerpact_relay",
+          "summary": "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        }
+      ]
+    }
+  },
+  "logs": [
+    "build.log",
+    "build-verify.log",
+    "two_node_e2e_artifact.log",
+    "peerpact_relay_all.log"
+  ]
+}
