@@ -29,6 +29,10 @@ impl RepairCommitBinding {
     /// Recheck the exact signed public confirmation cached with this binding.
     /// This does not recreate candidate secrets or verify its AEAD tag by itself;
     /// the protected stage already checked the tag before returning a candidate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when transcript, digest, or signature fails.
     pub fn verify_confirmation(
         &self,
         confirmation: &RepairConfirmation,
@@ -110,6 +114,10 @@ pub struct RepairCommitReceipt {
 impl RepairCommitReceipt {
     /// Verify the exact expected agreement and independently pinned issuer.
     /// This verifies issuance, not storage without the durable journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when binding, issuer, or signature does not match.
     pub fn verify_from(
         &self,
         expected: &RepairCommitBinding,
@@ -146,17 +154,29 @@ impl RepairCandidate {
         Ok(self)
     }
     /// Only the protected, exact-bound agreement creates this metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when no protected commit binding is attached.
     pub fn commit_binding(&self) -> Result<&RepairCommitBinding, RepairRejected> {
         self.commit_binding.as_ref().ok_or(RepairRejected)
     }
 
     /// Exact public authenticated confirmation for durable retransmission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when no protected commit confirmation is attached.
     pub fn commit_confirmation(&self) -> Result<&RepairConfirmation, RepairRejected> {
         self.commit_confirmation.as_ref().ok_or(RepairRejected)
     }
 
     /// Create a receipt for the candidate's matching local direction only.
     /// This must be held private until atomic FULL persistence completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when commit binding, direction, or issuer mismatches.
     pub fn prepare_commit_receipt(
         &self,
         own: &Identity,

@@ -17,6 +17,7 @@
 
 pub mod code;
 pub mod identity;
+pub mod membership;
 pub mod pairing;
 pub mod repair;
 pub mod session;
@@ -28,6 +29,9 @@ pub use code::{
 pub use identity::{
     fingerprint_of, Fingerprint, Identity, IdentityError, PublicIdentity, FINGERPRINT_BYTES,
     FINGERPRINT_HEX_LEN,
+};
+pub use membership::{
+    MembershipError, MembershipOp, MembershipRole, MembershipTerm, SignedMembershipRecord,
 };
 pub use pairing::{PairingError, PairingOffer, PairingTicket};
 pub use session::{Session, SessionError, SessionKeys};

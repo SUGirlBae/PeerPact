@@ -47,6 +47,10 @@ pub struct RepairScope {
 impl RepairScope {
     /// Construct scope from independently verified existing local pin and pairing data.
     /// Does not itself grant any permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when scope identifiers, identities, or digest are invalid.
     pub fn new(
         project: String,
         initiator: PublicIdentity,
@@ -239,6 +243,12 @@ pub struct RepairInitiator {
     secret: EphemeralSecret,
 }
 
+impl std::fmt::Debug for RepairInitiator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RepairInitiator(<redacted>)")
+    }
+}
+
 /// Volatile responder staging state. Never serialize or log confirmation keys.
 pub struct RepairResponder {
     scope: RepairScope,
@@ -249,12 +259,24 @@ pub struct RepairResponder {
     candidate: RepairCandidate,
 }
 
+impl std::fmt::Debug for RepairResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RepairResponder(<redacted>)")
+    }
+}
+
 /// Authenticated *candidate* traffic state. It is not an active session.
 /// The caller must commit it through a future durable fenced repair protocol.
 pub struct RepairCandidate {
     snapshot: SessionSnapshot,
     commit_binding: Option<RepairCommitBinding>,
     commit_confirmation: Option<RepairConfirmation>,
+}
+
+impl std::fmt::Debug for RepairCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RepairCandidate(<redacted>)")
+    }
 }
 
 impl RepairCandidate {
@@ -354,6 +376,10 @@ fn candidate(keys: SessionKeys, own: &PublicIdentity, other: &PublicIdentity) ->
 impl RepairInitiator {
     /// Start a volatile proposal for an explicitly authorized existing pair.
     /// The caller reserves generation durably before export. Expiry is at most ten minutes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when scope, identity, generation, or lifetime is invalid.
     pub fn propose(
         own: &Identity,
         scope: RepairScope,
@@ -388,6 +414,10 @@ impl RepairInitiator {
 
     /// Authenticate reply and generate initiator key confirmation.
     /// The caller supplies the durable responder generation high-water mark.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when authentication, generation floor, or expiry fails.
     pub fn confirm(
         self,
         own: &Identity,
@@ -428,6 +458,10 @@ impl RepairInitiator {
 impl RepairResponder {
     /// Respond only after separately authenticated local operator consent.
     /// Scope and the remote generation high-water mark come from durable local state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when proposal verification or local identity fails.
     pub fn respond(
         own: &Identity,
         expected_scope: &RepairScope,
@@ -471,6 +505,10 @@ impl RepairResponder {
 
     /// Authenticate initiator confirmation and obtain a staged candidate.
     /// This volatile phase must not be used as a durable commit decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when confirmation signature, tag, or expiry fails.
     pub fn finish(
         self,
         confirmation: &RepairConfirmation,

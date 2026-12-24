@@ -687,6 +687,7 @@ impl StandalonePolicySink {
 #[async_trait::async_trait]
 impl FrameSink for StandalonePolicySink {
     async fn submit(&self, project: &str, to: &str, frame: &[u8]) -> Result<(), ErrorCode> {
+        crate::roster::enforce_peer_fp_membership(&self.store, project, to).await?;
         if !crate::project_transport_policy::direct_peer_allowed(&self.store, project, to).await {
             return Err(ErrorCode::NotPaired);
         }
@@ -1322,6 +1323,10 @@ impl FrameSink for CompositeSink {
         to: &str,
         frame: &[u8],
     ) -> Result<SubmitReceipt, ErrorCode> {
+        if let Some(store) = &self.store {
+            crate::roster::enforce_peer_fp_membership(store, project_id, &self.local_fp).await?;
+            crate::roster::enforce_peer_fp_membership(store, project_id, to).await?;
+        }
         if let Some(store) = &self.store {
             if let Some(policy) = crate::project_transport_policy::load_runtime(store, project_id)
                 .await

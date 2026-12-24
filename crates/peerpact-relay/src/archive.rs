@@ -2,9 +2,9 @@
 //! project-event backup or fresh-device restore protocol. Never decrypt,
 //! reinterpret, replay or log archived payloads.
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, io};
+use std::io;
 
-use crate::{validate_ident, Forwarded, RelayError, RelayInner};
+use crate::{validate_ident, Forwarded, RelayError};
 
 const DAY_MS: u64 = 86_400_000;
 const MAX_DAYS: u8 = 30;
@@ -61,6 +61,7 @@ impl ArchivePolicy {
         &self.project_id
     }
 
+    #[cfg(any(unix, test))]
     fn validate(&self) -> io::Result<()> {
         Self::new(
             &self.project_id,
@@ -103,6 +104,7 @@ pub(crate) struct ArchiveJournal {
 }
 
 impl ArchiveJournal {
+    #[cfg(any(unix, test))]
     pub(crate) fn new(policy: ArchivePolicy, now: u64) -> io::Result<Self> {
         policy.validate()?;
         Ok(Self {
@@ -113,14 +115,15 @@ impl ArchiveJournal {
     }
 
     // Only used after read and validation of the complete durable snapshot.
-    pub(crate) fn validate_against(&self, inner: &RelayInner) -> io::Result<()> {
+    #[cfg(unix)]
+    pub(crate) fn validate_against(&self, inner: &crate::RelayInner) -> io::Result<()> {
         self.policy.validate()?;
         if self.records.len() > self.policy.max_frames {
             return Err(invalid("archive frame quota violated"));
         }
-        let mut sender_ids = HashSet::new();
-        let mut deliveries = HashSet::new();
-        let mut content_ids = HashSet::new();
+        let mut sender_ids = std::collections::HashSet::new();
+        let mut deliveries = std::collections::HashSet::new();
+        let mut content_ids = std::collections::HashSet::new();
         let mut prior_ts = 0;
         let mut bytes = 0usize;
         for record in &self.records {

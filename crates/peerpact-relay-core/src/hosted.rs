@@ -41,6 +41,7 @@ struct Ack {
     watermark: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check(
     action: &str,
     body: &str,
@@ -143,6 +144,7 @@ fn check(
 
 /// Validate and decode one hosted relay HTTP request using the native proof.
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn inspect_wire(
     action: &str,
     body: &str,
@@ -287,6 +289,7 @@ fn lower_hex64(v: &str) -> bool {
         && v.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+#[allow(clippy::too_many_arguments)]
 fn renewal_check(
     action: &str,
     body: &str,
@@ -353,6 +356,7 @@ fn renewal_check(
     }
 }
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn inspect_renewal(
     action: &str,
     body: &str,

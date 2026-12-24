@@ -372,6 +372,17 @@ pub async fn reply_bound_auth(
     {
         return Err(invalid("opening project or identity mismatch"));
     }
+    crate::roster::enforce_re_admission_allowed_at(&node.store, &opts.project_id, &peer, now)
+        .await
+        .map_err(|_| invalid("membership revoked, expired, or unauthorized for project"))?;
+    crate::roster::enforce_re_admission_allowed_at(
+        &node.store,
+        &opts.project_id,
+        &node.public_identity(),
+        now,
+    )
+    .await
+    .map_err(|_| invalid("local node membership revoked, expired, or unauthorized for project"))?;
     let responder = fresh_card(
         node,
         opts,
@@ -410,10 +421,22 @@ pub async fn import_bound_reply(
     project_id: &str,
     local_role: &str,
 ) -> Result<(), AuthError> {
-    let (opener, peer) = reply.verify(peerpact_store::now_ms())?;
+    let now = peerpact_store::now_ms();
+    let (opener, peer) = reply.verify(now)?;
     if opener != node.public_identity() || project_id != reply.responder.project_id {
         return Err(invalid("reply addressed to another identity or project"));
     }
+    crate::roster::enforce_re_admission_allowed_at(&node.store, project_id, &peer, now)
+        .await
+        .map_err(|_| invalid("membership revoked, expired, or unauthorized for project"))?;
+    crate::roster::enforce_re_admission_allowed_at(
+        &node.store,
+        project_id,
+        &node.public_identity(),
+        now,
+    )
+    .await
+    .map_err(|_| invalid("local node membership revoked, expired, or unauthorized for project"))?;
     let session = Session::establish_salted_static(node.identity(), &peer, &reply.session_salt()?)
         .map_err(|_| invalid("bound session setup failed"))?;
     node.commit_bound_fresh(&peer, &reply.responder, local_role, reply, session, true)
