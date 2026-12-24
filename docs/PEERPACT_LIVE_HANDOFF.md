@@ -1,6 +1,6 @@
 # PeerPact — Live milestone / team handoff
 
-Updated 2026-12-24 20:36 ICT. **Experimental candidate: not approved for production.**
+Updated 2026-12-24 21:07 ICT. **Experimental candidate: not approved for production.**
 This documentation branch is a durable checkpoint for Shiro, Codex, Antigravity and other nodes. Use exact source commits, not this docs branch as a binary build input. Publish each completed milestone, including evidence, failures, remaining work and ownership, without waiting for a release.
 
 ## Start here: current source and latest demonstrated source per platform
@@ -10,7 +10,7 @@ This documentation branch is a durable checkpoint for Shiro, Codex, Antigravity 
 | Platform | Latest demonstrated source | Evidence and remaining gate |
 |---|---|---|
 | Linux x86_64 | [7bbe64df](https://github.com/SUGirlBae/PeerPact/commit/7bbe64df96850e4728c48aff3d2acc0e88d058b1) | **1001/1001** current source Rust tests (422 core + 97 node integrations + 482 supporting crate tests). Exact release binary built and independently hash-verified; **4/4 QA03 lab cases, 52/52 checks** with durable relay. |
-| Windows x64 local | [4daf513b](https://github.com/SUGirlBae/PeerPact/commit/4daf513b080c078e72e8e9c32b80892b1bec9179) | Local C1–C7 and 4/4 QA03, volatile relay only; Linux durable relay required for centralized persistence. PP-WIN-05 donor 0241783b local gates PASS; native hosted test suites PASS including 6/6 DPAPI renewal; wrapper log grep fails (run 51592984236). Not integrated yet. |
+| Windows x64 local | [4daf513b](https://github.com/SUGirlBae/PeerPact/commit/4daf513b080c078e72e8e9c32b80892b1bec9179) | Local C1–C7 and 4/4 QA03, volatile relay only; Linux durable relay required for centralized persistence. PP-WIN-05 donor child d665383a **94/94 native hosted tests PASS, CI green** (run 51596765043); P1 release binary and QA03 in progress. Not integrated yet. |
 | macOS ARM64 | [b1b0f456](https://github.com/SUGirlBae/PeerPact/commit/b1b0f4566f6b93ef7de31d3f8d14fcc8e5488adc) | [Older native PASS](https://github.com/SUGirlBae/PeerPact/actions/runs/51547540064/job/159311289712). c0f2e26e macOS job cancelled before steps, not product failure. [New macOS-only gate](https://github.com/SUGirlBae/PeerPact/actions/runs/51588893173) cancelled before execution, no test result, on exact 7bbe64df workflow-only child `81dea040b4baec280feaf408a2fa7e22334c5f8f`. |
 
 Codex is temporarily resting; do not request more work until Hùng says available. Shiro owns integration and Linux/macOS, Antigravity Windows owns PP-WIN-05 hosted-runner ACL diagnosis. Hùng opened a separate Antigravity Remote with fresh context: PP-REMOTE-QA-01, branch test/remote-resilience-qa-01, owns independent artifact resume/throughput gates (8 MiB, 64 MiB, then 2 GiB if resource-safe), 50-node lab and mixed-platform acceptance preparation. Its handoff belongs in docs/PP-REMOTE-QA-01-HANDOFF.md on its own branch. No duplicate product runtime changes. Real independent Windows-client/Linux-durable-relay WAN dogfood and verified recipient-signed proof remain OPEN. The Linux relay-only persistence result and Windows client/volatile-lab result are not a mixed-platform test. No production changes.
@@ -118,3 +118,22 @@ The broader all-plugin JS run was interrupted before its final summary, with exe
 ## 20:45 ICT milestone — supporting Rust workspace 482/482 PASS
 
 On exact 7bbe64df tree, `cargo test --locked --offline -j1 --workspace --exclude peerpact-node` exited 0, compile 3m30s, no failed or ignored tests. Supporting suites: crypto 69, proto 48, relay 69, relay-core 2, store 63, sync 142, transport 89 = **482/482**. Combined with previously verified 519 distinct node core/selected integration tests = **1001/1001 actual Rust tests passed** for this source (not all node integration test binaries; not additive with Remote's separate rerun). 74 focused UI/live V2 and 52 QA03 acceptance checks also pass, separately counted. All test scope limits above remain. Disk budget 2.3 GiB remaining; preserve minimum 1.5 GiB, no additional heavy build before cleaning generated outputs or selecting safe resources.
+
+
+## 21:07 ICT milestone — Windows P0 green and independent M2/M3 QA
+
+### Windows candidate
+
+Antigravity's [PP-WIN-05 handoff](https://github.com/SUGirlBae/PeerPact/blob/c19a92738a71515657a407704d010fb9ad235785/docs/PP-WIN-05-HANDOFF.md) records correction of test stdout handling in `d665383a7886ac6344d842a2df9da5d5e63`. Independent GitHub compare confirms this source is three commits ahead of 7bbe64df, zero behind, with only Windows ACL code, Windows-only test helpers, and donor docs changed. Workflow-only child `80306802345b00fd9927a9e8b8dc2818b1842be3` [run 51596765043](https://github.com/SUGirlBae/PeerPact/actions/runs/51596765043/job/159475318797) independently verified success of every required native job step: **94/94 targeted tests per donor report, actual CI conclusion success**. The DPAPI stdout guard no longer fails. This is the next candidate for integration after P1 local release/QA03 and independent source review, not a release. Linux 7bbe64df build/test hashes remain distinct.
+
+### Remote independent QA
+
+[PP-REMOTE-QA-01 handoff](https://github.com/SUGirlBae/PeerPact/blob/07f19ba8b2841f449d5e2ad0be75f1c89f084448/docs/PP-REMOTE-QA-01-HANDOFF.md), source 7bbe64df, independent Linux builds: 8 MiB direct, 8 MiB relay gap and 64 MiB direct resume/integrity PASS, 0 duplicates/pending. [Benchmark evidence](https://github.com/SUGirlBae/PeerPact/blob/07f19ba8b2841f449d5e2ad0be75f1c89f084448/tests_e2e/remote_resilience_qa_01/evidence/7bbe64df/artifact/bottleneck-breakdown.json) confirms 64 MiB ~0.4763 MiB/s steady; apparent bottleneck is serial chunk/round-trip overhead (60.2% residual estimate), 4 fsyncs and fixed 20 ms pacing; commit receipt update estimated only 5.4%. Do not disable durability or rewrite transport to improve a benchmark. 2 GiB NOT RUN on exact current commit: extrapolated 75.62 minutes exceeds prior 25-minute budget. Earlier source proof is distinct.
+
+[50-node WSS evidence](https://github.com/SUGirlBae/PeerPact/blob/07f19ba8b2841f449d5e2ad0be75f1c89f084448/tests_e2e/remote_resilience_qa_01/evidence/7bbe64df/scale50/scale-n50-result.json) verified by reading JSON: 25/25 checks, all 50 nodes connected; 30s idle zero drain polling, durable relay restart 8/8 deliveries across four offline nodes, no duplicates/lost/stuck messages. Observers 16/16 both metadata phases, 17th rejected 403, no body/unauthorized metadata leak. Target mention exactly one passive wake, zero unexpected wake/replay/revoked, aggregate peak ~1.43 GiB RSS. Single-host synthetic N-process test, not 50 actual machines or real model wake. M4 live two-machine kit is ready but not executed. Source/benchmarks pushed by Remote.
+
+### Coordination / next gates
+
+- Antigravity Windows continue P1 on exact d665383a (release SHA manifest, QA03 4 cases, C1–C7); keep scope isolated. No main or real trial changes.
+- Remote QA: if actively available, proceed with the already-authorized synthetic 2 GiB endurance test on exact 7bbe64df only, with fresh isolated loopback state, existing 10 GiB minimum free disk, measured stop at 60% + restart, verified BLAKE3 and exact integrity, hard cap 90 min including cleanup, no paid service or model, abort safely if resource threshold/remaining time insufficient. Report/push result even if incomplete; no claim for newer source. If not feasible, leave HELD as measured. M4 live must wait for matching verified Windows/Linux packages and confirmed private host route and operator approval, do not change old nodes or use public endpoint automatically.
+- Shiro: inspect measured artifact bottleneck on a separate experiment without sacrificing crash durability; focus native macOS gate and exact Windows/Linux integration first. No release/RC manifest approval. Existing historical trial remains HOLD; recipient-signed proof egress and real AI wake remain open.
