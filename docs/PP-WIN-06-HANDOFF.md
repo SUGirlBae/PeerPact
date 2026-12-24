@@ -1,9 +1,10 @@
 # PP-WIN-06 Handoff — Windows Reliability & Cross-host Acceptance
 
-**Status:** IN PROGRESS (NOT an approved release / NOT an approved RC manifest)  
+**Status:** HANDOFF READY (NOT an approved release / NOT an approved RC manifest; live two-host acceptance `NOT_RUN` pending renewed integrated candidate & operator window)  
 **Branch:** `fix/windows-reliability-06`  
 **Base commit:** `d665383a7886ac6344d842a2df9da5d9de5d5e63` (`tree c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba`)  
-**Shared live handoff (read-only anchor):** `docs/peerpact-live-progress-20261224` @ `33951b11a4a195368a49beb05739501793bc580b`  
+**M3 source fix commit:** `2d620d40b474293ca70042841b92b1ea2662ccee` (`tree 5877ea849a03e751b716a933cb3df03c14fc9850`)  
+**Shared live handoff (read-only anchor):** `docs/peerpact-live-progress-20261224` @ `0496ec9a0912c2f3a73540106bfe5b737b1ba4a4`  
 **Shiro single-writer lock branch (read-only verification target):** `fix/replica-exclusive-writer-20261224` @ `c7915b86a68e35255ddd088d5663fb311f737dc6` (`tree 8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d`)  
 **Prior handoff:** `docs/PP-WIN-05-HANDOFF.md` (`fix/windows-ci-acl-05` @ `91c8e4af89832bb49d5385fd5c8b1051fd993be6`)
 
@@ -16,7 +17,7 @@
 | M0 | Bootstrap isolated worktrees & preserve original `159508430563` failure evidence | DONE | `d665383a7886ac6344d842a2df9da5d9de5d5e63` | Branch `fix/windows-reliability-06` created |
 | M1 | Standalone Windows writer-lock suite + baseline (`d665383a`) + Shiro lock (`c7915b86`) verification | DONE | `c7915b86a68e35255ddd088d5663fb311f737dc6` | 6/6 Rust suites PASS (`32/32` tests); E2E: `d665383a` reproduces C6b (`dual_daemon: FAIL`), `c7915b86` passes 4/5 gates (45s startup timeout on `distinct_data_dirs` under unpatched `win_acl.rs`; 90s probe PASS cleanly) |
 | M2 | Hosted `windows-latest` redacted diagnostic for QA03 `A init failed` | DONE | `83685c98fa4ab4bd772e532a48777736b5b18e3c` | Run `51614788691` + Run `51616971506`: single culprit **`PSMODULEANALYSISCACHEPATH`** missing under stripped env triggers `22.1s–23.1s` PS 5.1 module-analysis scan (hitting `ACL_TIMEOUT = 10s`); `PSModulePath=""` drops it to **`298.0 ms`** |
-| M3 | Minimal root-cause fix + regression + review + local & hosted QA03 | IN_PROGRESS | TBD | Applying `PSModulePath=""` + direct .NET ACL calls in `win_acl.rs` (`#![forbid(unsafe_code)]`, zero timeout inflation, zero ACL weakening) |
+| M3 | Minimal root-cause fix + regression + review + local & hosted QA03 | DONE | `2d620d40b474293ca70042841b92b1ea2662ccee` | `REVIEW CLEAR`; hosted MSVC Run `51623302570` / Job `159564240158` (`41/41` P0 + `4/4` QA03, `0` retries) & local GNU `4/4` QA03 (`0` retries, `init` `4.06s` vs `17.51s`); `c7915b86` + `2d620d40` merge-check `5/5 PASS` (`3.61x` faster) |
 | M4 | Cross-host Windows client <-> Linux durable relay prep kit | DONE (OFFLINE PREP) | `d665383a7886ac6344d842a2df9da5d9de5d5e63` | `tests_e2e/windows_crosshost_prep/` (`35/35` self-test PASS); live `NOT_RUN` until Shiro locks source/endpoint/scope |
 
 ## Preserved Original Failure Evidence (Priority 1)
@@ -60,6 +61,53 @@
     - `PSModulePath` full inherited: `V1` timeout `10,027.0 ms`, `V2` timeout `10,015.1 ms`.
   - **Planned fix (no `unsafe`, no timeout inflation, no trusting caller `PSMODULEANALYSISCACHEPATH`):** In `crates/peerpact-node/src/win_acl.rs`, set `PSModulePath=""` explicitly (never remove it!) and switch `ACL_QUERY_SCRIPT` / `ACL_HARDEN_SCRIPT` from `Get-Acl` to direct .NET `[System.IO.Directory]::GetAccessControl` / `[System.IO.File]::GetAccessControl` (+ `SetAccessControl`), plus stripped-env regression tests. Verify DPAPI scripts (`Add-Type` / `System.Security`) and full SDDL parity under `PSModulePath=""`.
 
+## M3 Root-Cause Fix, Independent Review & Local/Hosted QA03 Verification
+
+- **Source fix commit:** `2d620d40b474293ca70042841b92b1ea2662ccee` (`tree 5877ea849a03e751b716a933cb3df03c14fc9850`) — modifies **ONLY** `crates/peerpact-node/src/win_acl.rs` (`+297 / -19`):
+  - `apply_powershell_env_isolation`: sets explicit `PSModulePath=""` (NOT `env_remove`) and `env_remove("PSMODULEANALYSISCACHEPATH")` so PS 5.1 never runs the 22s module-analysis scan or consults an untrusted caller cache path.
+  - Prepends `$PSModuleAutoLoadingPreference='None';` and switches `ACL_QUERY_SCRIPT` / `ACL_HARDEN_SCRIPT` from `Get-Acl` / `New-Object` to direct .NET `[System.IO.Directory]`/`[System.IO.File]::GetAccessControl` + `SetAccessControl` (`exit 4` if neither exists), and switches DPAPI scripts from `Add-Type` to strong-named GAC `[System.Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')` with `HOSTED_RENEWAL_DPAPI_ENTROPY` unchanged.
+  - Preserves `#![forbid(unsafe_code)]`, `ACL_TIMEOUT = 10s`, `DPAPI_TIMEOUT = 15s`, exact-2 `fn no_window_command` helpers, reparse/hardlink/owner-only guards, and zero ACL weakening.
+  - Adds `powershell_command_clears_module_path_and_works_on_stripped_qa03_env` regression test (dir/file SDDL parity + DPAPI roundtrip under stripped env missing `PSMODULEANALYSISCACHEPATH`, all `< 5s`).
+- **Independent security review (`win06-reviewer`):** **`REVIEW CLEAR`** (checked `#![forbid(unsafe_code)]`, Alibaba AST invariants, special-char/`\\?\`/362-char long paths, IL `AccessControlSections = 14`, GAC `Assembly::Load`, zero leaks).
+  - Non-blocking LOW pre-existing defense-in-depth note: `ACL_HARDEN_SCRIPT` dispatches on `$kind` without checking `Directory::Exists`/`File::Exists` (same as prior code; optional 1-line check noted for future hardening).
+- **Hosted MSVC `windows-latest` (`win25-vs2026` `20261213.340.1`, `x86_64-pc-windows-msvc`, `rustc 1.100.1`):**
+  - Branch: `experiment/windows-reliability-06-qa03` @ `e7d4533d5d83ad52796cf4857eede99cff644407` (parent `2d620d40b474293ca70042841b92b1ea2662ccee`, donor `453504a3e0b4056d40af6fea61311a0a3353d714`, workflow-only diff).
+  - Run: <https://github.com/SUGirlBae/PeerPact/actions/runs/51623302570> / Job: <https://github.com/SUGirlBae/PeerPact/actions/runs/51623302570/job/159564240158> (**`conclusion: success`**, `16:18:55Z -> 16:39:38Z`).
+  - *(Note: first workflow attempt `51621289240` passed `win_acl::` `13/13` and `hosted_renewal::` `6/6`, then tripped `tos_guard` only because `qa03-original/` was checked out nested inside the workspace before Step A; fixed in workflow YAML by moving donor checkout after Step A.)*
+  - **Step A — P0 native tests (`41/41 PASS`):**
+    - `win_acl::` (`--test-threads=1`): **13/13 PASS** (`24.29s`; `stripped_timings_ms`: `harden_dir=246`, `query_dir=233`, `harden_file=246`, `query_file=233`, `dpapi_protect=217`, `dpapi_unprotect=217` — down from `22,641.5 ms`!)
+    - `hosted_renewal::` (`--test-threads=1`): **6/6 PASS** (`69.65s`)
+    - `tos_guard`: **11/11 PASS** (`0.41s`)
+    - `win_subprocess_git_cache`: **11/11 PASS** (`15.67s`)
+  - **Step B — Hosted MSVC release binaries (lab test only, NOT approved RC):**
+    - `peerpact-node.exe`: `44,435,456` B, SHA-256 `92e645cbcbef7577169422f9712bc2bf2f8e4b5f26c72c8844532275f634e5df`
+    - `peerpact-relay.exe`: `3,911,168` B, SHA-256 `3e6514781406529c51215906f4533da16516ceec7556a6b2f1674263f1f9b25a`
+    - `wake-wait-mcp.mjs`: `5,748` B, SHA-256 `446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d`
+    - `LAB-TEST-CANDIDATE.json` SHA-256: `f3af369abbe5a97dcd593b386c1a95853b78a526e505fa4fe843d9a302c17e75`
+    - Artifacts: `QA03-EVIDENCE-2d620d40-Windows-x64` (ID `17784841122`, `9,733` B), `TEST-ONLY-2d620d40-Windows-x64` (ID `17783738146`, `17,348,345` B)
+  - **Hosted QA03 (`--volatile-relay`, `0` retries):** `unittest` **18/18 OK** (`0.200s`); **`4/4 PASS`**, `52` checks (`51` PASS + `1` intentional `NOT_RUN` volatile server disk persistence), `first_probe_reliability: PASS`, `probe_anomalies: 0`, `cleanup: PASS`, `children_stopped: true`, `model_invoked: false`, `release_approval: BLOCKED`:
+    - `lost-peer-ack-warm`: **PASS 8/8** (`40s`)
+    - `lost-peer-ack`: **PASS 8/8** (`44s`)
+    - `lost-server-ack`: **PASS 8/8** (`47s`)
+    - `matrix`: **PASS 27/28** (`1` `NOT_RUN`, `93s`)
+- **Local GNU `2d620d40` verification (`rustc 1.100.1` `x86_64-pc-windows-gnu`):**
+  - `cargo fmt --check`: **PASS**
+  - `win_acl::`: **13/13 PASS** (`24.04s`; `stripped_timings_ms`: `202–310 ms`)
+  - `hosted_renewal::`: **6/6 PASS** (`96.32s`)
+  - `tos_guard`: **11/11 PASS** (`0.30s`)
+  - `win_subprocess_git_cache`: **11/11 PASS** (`27.46s`)
+  - Local GNU release binaries (lab test only):
+    - `peerpact-node.exe`: `50,097,429` B, SHA-256 `368d98de257e96bc7f8011746ae6daa283ab7caa73f6739e0631e662a42f31b6`
+    - `peerpact-relay.exe`: `11,337,221` B, SHA-256 `53ad47fab93758b2e2985f8749c7a3e358a9d8b42adac54caa5c47d7ac3a5f41`
+    - `wake-wait-mcp.mjs`: `5,748` B, SHA-256 `446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d`
+    - `LAB-TEST-CANDIDATE.json` SHA-256: `66eeafe6526ac7a28318a96d237c9f2a055c4f0021b1dbbbb16088924cea99b4`
+  - **Stripped-env fresh `init --name LabA`:** **`4,058.4 ms` (`4.06s`)** vs old `17.51s` (**`4.31x` faster**).
+  - **Local QA03 (`--volatile-relay`, `0` retries):** `unittest` **18/18 OK** (`0.170s`); **`4/4 PASS`**, `52` checks (`51` PASS + `1` `NOT_RUN`), `first_probe_reliability: PASS`, `cleanup: PASS`, `children_stopped: true`:
+    - `lost-peer-ack-warm`: **PASS 8/8** (`45.2s`)
+    - `lost-peer-ack`: **PASS 8/8** (`46.0s`)
+    - `lost-server-ack`: **PASS 8/8** (`47.7s`)
+    - `matrix`: **PASS 27/28** (`1` `NOT_RUN`, `93.3s`)
+
 ## Priority 2 — Single-Writer Per `data-dir` Verification Results (Exact Commit-Bound)
 
 - **Suite:** `tests_e2e/windows_writer_lock/test_writer_lock.py` (Python 3.11+ stdlib only, zero edits to `main.rs` or `bound_auth_cli.rs`).
@@ -101,13 +149,26 @@
 
 ## Priority 3 — Cross-Host Two-Machine Acceptance
 
-- **Status:** `OFFLINE PREP DONE` / live two-host `NOT_RUN` — waiting for Shiro's lock validation and explicit source commit, verified private endpoint, scope approval ref, and operator OK before executing live Windows client <-> Linux durable relay acceptance.
+- **Status:** `OFFLINE PREP DONE` / live two-host **`NOT_RUN`** (aligned with `docs/peerpact-live-progress-20261224` @ `0496ec9a`).
+- **Live window note:** Operator approval `HUNG-20261224-2239-PP-MIXED-C7915` (`pp-mixed-c7915-1224`, window expiring `23:45 ICT`) remained **`NOT_RUN`** per Shiro's `23:15 ICT` hold: (1) unpatched `c7915b86` missed the `45s` distinct-dir readiness budget on `win_acl.rs` before M3 landed, and (2) Remote QA02-M4 2 GiB endurance (`d665383a`) was actively running resource-exclusively. Neither the `23:45 ICT` window nor binary provenance was bypassed.
+- **Unblocked path forward:** Zero-conflict local merge check (`c7915b86` + `2d620d40`) passed **`5/5`** writer-lock gates (`daemon2_start = 10.1s`, `3.61x` faster overall), enabling Shiro to integrate `c7915b86` + `2d620d40` (and `480afa6e` deterministic renewal test if desired) into the next unified candidate for a renewed two-host acceptance window.
 - **Prepared kit:** `tests_e2e/windows_crosshost_prep/prepare_win_client.py` (`48,834` B, SHA-256 `70e7ae74222b65224f2ee91090c6d30d1c36cbba0a3c9b970683046f0f7f7473`) and `tests_e2e/windows_crosshost_prep/README.md` (`6,913` B, SHA-256 `23dc43d65dfd0a70380a76801fbe55c05fbcc72e5f751ec2eeaf7c4399daf375`).
 - **Offline self-test:** `python -B tests_e2e/windows_crosshost_prep/prepare_win_client.py --mode self-test` -> **`35/35 PASS`** (exit `0`, zero network sockets, zero node spawns, zero AI model calls).
-- **Note for Shiro / Remote:** `origin/test/remote-resilience-qa-01` was not yet fetched locally during offline prep; cross-checking Remote's `tests_e2e/remote_resilience_qa_01/` manifest/report field names is queued for final reconciliation once fetched.
+- **Remote QA branch reconciliation:** `origin/test/remote-resilience-qa-01` (`07f19ba8`) and `origin/test/remote-resilience-qa-02` (`1eaf92df`) are now fetched locally for follow-up manifest-field alignment when Shiro opens the next cross-host window.
 
-## Next Steps
+## Cleanliness, Scope Boundaries & Protected Assets
 
-1. Run M2 redacted hosted Windows diagnostic on `experiment/windows-reliability-06-diag` (exact `d665383a` parent).
-2. Complete M1 standalone Windows writer-lock suite and test exact `d665383a` + `c7915b86`.
-3. Update and push this handoff immediately after each milestone completes.
+- **Diff scope (`d665383a..HEAD`):** Only `crates/peerpact-node/src/win_acl.rs`, `tests_e2e/windows_writer_lock/test_writer_lock.py`, `tests_e2e/windows_crosshost_prep/{prepare_win_client.py,README.md}`, and `docs/PP-WIN-06-HANDOFF.md`. Zero edits to `main`, `crates/peerpact-node/src/main.rs`, `crates/peerpact-node/tests/bound_auth_cli.rs`, `docs/PEERPACT_LIVE_HANDOFF.md`, `fix/replica-exclusive-writer-20261224`, or `fix/windows-ci-acl-05`.
+- **Leak scan on `git diff d665383a..HEAD`:** `REAL_SID_HITS: 0`, `ADMIN_PATH_HITS: 0`, `TOKEN_HITS: 0` real tokens (1 regex pattern literal in `prepare_win_client.py` redactor).
+- **Protected live assets verified untouched:**
+  - Production `peerpact-node.exe` PID `34856`, `http://127.0.0.1:8790/health` = `200`, zero `peerpact-relay.exe`.
+  - `D:\AI-Community` HEAD `69e0afc52f8209d6c8222a1bd915ea1372a405d4`.
+  - `D:\PeerPact-WakeWait-1224-trial\state\replica.db` = `471,040` B.
+  - `mcp_config.json` SHA-256 = `913d76a5f3baae7fc622cc1c4dddfcf17624481493b1e2e80b0c4e748ae02d49`.
+- **Temporary merge worktree:** `D:\PeerPact-Win06-merge-check` removed cleanly after verification.
+
+## Next Steps (For Shiro & Remote)
+
+1. Integrate `2d620d40b474293ca70042841b92b1ea2662ccee` (`win_acl.rs` only) together with `c7915b86a68e35255ddd088d5663fb311f737dc6` (and optionally `480afa6e` deterministic `hosted_renewal` test) on Shiro's next integration branch.
+2. Optionally add the 1-line pre-existing defense-in-depth `$kind` vs `Exists` check noted by `win06-reviewer` inside `ACL_HARDEN_SCRIPT`.
+3. Once Remote QA02-M4 finishes and Shiro publishes the renewed unified source commit, private endpoint, and operator approval window, execute live cross-host Windows client <-> Linux durable relay acceptance using `tests_e2e/windows_crosshost_prep/prepare_win_client.py` (keeping Linux durable vs Windows volatile strictly distinct).
