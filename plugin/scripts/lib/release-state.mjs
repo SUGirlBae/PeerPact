@@ -112,14 +112,28 @@ function validateGeneration(value, field) {
   for (const name of ['binaryManifest', 'pluginManifest']) {
     if (value[name] === undefined || value[name] === null) continue;
     const manifest = value[name];
-    if (typeof manifest !== 'object' || Array.isArray(manifest) || !Array.isArray(manifest.entries)
-      || (manifest.sha256 !== undefined && !/^[a-f0-9]{64}$/.test(manifest.sha256))) {
+    if (typeof manifest !== 'object' || Array.isArray(manifest)) {
       throw coded('invalid_release_state', `${field}.${name} is malformed`);
     }
-    for (const entry of manifest.entries) {
-      if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string' || !entry.path
-        || !/^[a-f0-9]{64}$/.test(entry.sha256) || !Number.isSafeInteger(entry.size) || entry.size < 0) {
-        throw coded('invalid_release_state', `${field}.${name} has an invalid entry`);
+    if (Array.isArray(manifest.entries)) {
+      if (manifest.sha256 !== undefined && !/^[a-f0-9]{64}$/.test(manifest.sha256)) {
+        throw coded('invalid_release_state', `${field}.${name} is malformed`);
+      }
+      for (const entry of manifest.entries) {
+        if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string' || !entry.path
+          || !/^[a-f0-9]{64}$/.test(entry.sha256) || !Number.isSafeInteger(entry.size) || entry.size < 0) {
+          throw coded('invalid_release_state', `${field}.${name} has an invalid entry`);
+        }
+      }
+    } else {
+      const entries = Object.entries(manifest);
+      if (entries.length === 0) {
+        throw coded('invalid_release_state', `${field}.${name} is malformed`);
+      }
+      for (const [entryPath, entryHash] of entries) {
+        if (!entryPath || typeof entryHash !== 'string' || !/^[a-f0-9]{64}$/.test(entryHash)) {
+          throw coded('invalid_release_state', `${field}.${name} is malformed`);
+        }
       }
     }
   }

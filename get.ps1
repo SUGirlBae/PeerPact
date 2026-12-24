@@ -636,11 +636,15 @@ function workingStateBase(stateFile) {
   try { const existing = JSON.parse(fs.readFileSync(stateFile, 'utf8')); if (existing && typeof existing === 'object' && existing.schemaVersion === 1) return existing; } catch {}
   return { schemaVersion: 1, channel: 'stable', installedTag: null, installedVersion: null, installedCommit: null, installedDigest: null, lastKnownGood: null, pendingTransaction: null, allowDowngrade: false, updatedAt: null };
 }
+function manifestFileSet(entries) {
+  const manifest = { schemaVersion: 1, entries };
+  return { ...manifest, sha256: digestBuffer(Buffer.from(JSON.stringify(manifest), 'utf8')) };
+}
 function manifestFor(root) {
-  const out = {};
-  function visit(dir, rel) { for (const name of fs.readdirSync(dir).sort()) { const full = path.join(dir, name); const info = fs.lstatSync(full); const next = rel ? `${rel}/${name}` : name; if (info.isSymbolicLink()) { out[next] = 'symlink'; continue; } if (info.isDirectory()) visit(full, next); else if (info.isFile()) out[next] = digestFile(full); } }
+  const entries = [];
+  function visit(dir, rel) { for (const name of fs.readdirSync(dir).sort()) { const full = path.join(dir, name); const info = fs.lstatSync(full); const next = rel ? `${rel}/${name}` : name; if (info.isSymbolicLink()) throw coded('unsafe_transaction_target', `Plugin manifest encountered symbolic link: ${next}`); if (info.isDirectory()) visit(full, next); else if (info.isFile()) entries.push({ path: next, sha256: digestFile(full), size: info.size }); } }
   if (lstat(root)) visit(root, '');
-  return out;
+  return manifestFileSet(entries);
 }
 function verifyRestoredHealth(journal) {
   const manifest = journal.snapshotManifest ?? {};
@@ -739,7 +743,10 @@ function commit() {
   if (!journal || journal.txId !== opts.tx) throw coded('invalid_transaction_journal', 'Transaction ID mismatch during commit');
   assertLockOwnership(opts.state, journal);
   const now = new Date().toISOString(); const version = opts.tag ? opts.tag.replace(/^[vV]/, '') : null;
-  const binaryManifest = {}; for (const binaryPath of opts.bin) if (lstat(binaryPath)?.isFile()) binaryManifest[path.basename(binaryPath)] = digestFile(binaryPath);
+  const binaryEntries = [];
+  const binTargets = opts.bin.length ? opts.bin : journal.binaries.map((item) => item.path);
+  for (const binaryPath of binTargets) { const info = lstat(binaryPath); if (info?.isFile()) binaryEntries.push({ path: path.resolve(binaryPath), sha256: digestFile(binaryPath), size: info.size }); }
+  const binaryManifest = manifestFileSet(binaryEntries);
   const pluginManifest = manifestFor(opts.plugin);
   let attestationRef = null;
   if (opts.attestationRefFile) {
@@ -1000,7 +1007,7 @@ fs.writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`, { flag: "wx" 
 ' $HostRefFile $PluginRefFile $AttestRefFileArg
         if ($LASTEXITCODE -ne 0) { throw 'Could not assemble verified attestation reference.' }
     }
-    & node $TxHelper commit --state $TxState --statefile $StateFile --plugin $PluginTarget --tx $TxId --tag $TagArg --channel $Channel --digest $DigestArg --commit $CommitArg --platform $Platform --arch 'x86_64' --attestation-ref-file $AttestRefFileArg | Out-Null
+    & node $TxHelper commit --state $TxState --statefile $StateFile --plugin $PluginTarget --bin $NodeBin --bin $RelayBin --tx $TxId --tag $TagArg --channel $Channel --digest $DigestArg --commit $CommitArg --platform $Platform --arch 'x86_64' --attestation-ref-file $AttestRefFileArg | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not commit durable install transaction.' }
     $TransactionActive = $false
     $Committed = $true
@@ -1030,6 +1037,9 @@ fs.writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`, { flag: "wx" 
     }
     throw $Failure
 } finally {
+    if ($Committed) {
+        foreach ($Old in $script:CreatedOld) { if (Test-Path -LiteralPath $Old) { Remove-Item -LiteralPath $Old -Force -ErrorAction SilentlyContinue } }
+    }
     if ($Staging) { Remove-Item -LiteralPath $Staging -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $WorkDir) { Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue }
 }

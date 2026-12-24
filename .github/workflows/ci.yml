@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,14 +56,27 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Canonicalize macOS temp root for symlink-strict tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(cd "$RUNNER_TEMP" && pwd -P)"
+          fixture_tmp="$(mktemp -d "$root/peerpact-ci.XXXXXX")"
+          echo "TMPDIR=$fixture_tmp" >> "$GITHUB_ENV"
       - run: cargo test --workspace --all-features --locked
       - name: M0 subprocess/cache and safety integration tests
         run: cargo test -p peerpact-node --test win_subprocess_git_cache --test safety_rules_r1_r8 --locked
+      - name: Windows ACL & DPAPI stripped-env regression checks
+        if: runner.os == 'Windows'
+        run: 'cargo test -p peerpact-node --lib win_acl:: --locked -- --test-threads=1'
 
   e2e:
     name: e2e (two-node + hardening + dogfood)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      PEERPACT_UPDATE_OFFLINE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -116,8 +129,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
+    env:
+      PEERPACT_UPDATE_OFFLINE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -130,6 +145,232 @@ jobs:
         run: node --test plugin/scripts/release-trust-and-transaction.test.mjs
       - name: M0 public installer end-to-end tests
         run: node --test plugin/scripts/public-installers-e2e.test.mjs
+
+  installer-migration-rollback:
+    name: installer, migration & rollback (${{ matrix.os }})
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify SQLite v1-v7 migrations and unified config schema
+        run: cargo test -p peerpact-store -p peerpact-sync --all-features --locked
+      - name: Verify offline installer, updater, and release-trust test suites
+        env:
+          PEERPACT_UPDATE_OFFLINE: '1'
+        run: node --test plugin/scripts/install-antigravity.test.mjs plugin/scripts/installers-atomic.test.mjs plugin/scripts/updater.test.mjs plugin/scripts/release-trust-and-transaction.test.mjs plugin/scripts/public-installers-e2e.test.mjs
+      - name: Build release binaries for real installer/upgrade/rollback drill
+        run: cargo build --release --locked -p peerpact-node -p peerpact-relay --bins
+      - name: Exercise real binary install -> downgrade refusal -> upgrade -> rollback drill
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import http from 'node:http';
+          import os from 'node:os';
+          import path from 'node:path';
+          import { spawn } from 'node:child_process';
+          import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+          import { gzipSync } from 'node:zlib';
+          import { loadReleaseState } from './plugin/scripts/lib/release-state.mjs';
+
+          const isWin = process.platform === 'win32';
+          const ext = isWin ? '.exe' : '';
+          const platform = isWin ? 'windows-x86_64' : 'linux-x86_64';
+          const hostAsset = isWin ? `peerpact-${platform}.zip` : `peerpact-${platform}.tar.gz`;
+          const nodeSrc = path.resolve(`target/release/peerpact-node${ext}`);
+          const relaySrc = path.resolve(`target/release/peerpact-relay${ext}`);
+          const nodeBytes = fs.readFileSync(nodeSrc);
+          const relayBytes = fs.readFileSync(relaySrc);
+          const nodeSha = createHash('sha256').update(nodeBytes).digest('hex');
+          const relaySha = createHash('sha256').update(relayBytes).digest('hex');
+
+          const root = fs.mkdtempSync(path.join(os.tmpdir(), 'peerpact-ci-drill-'));
+          const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+          const pubFile = path.join(root, 'pub.pem');
+          fs.writeFileSync(pubFile, publicKey.export({ type: 'spki', format: 'pem' }));
+
+          function octal(val, len) { return `${val.toString(8).padStart(len - 1, '0')}\0`; }
+          function tarEntry(name, data = Buffer.alloc(0), mode = 0o644, type = '0') {
+            const body = Buffer.isBuffer(data) ? data : Buffer.from(data);
+            const h = Buffer.alloc(512);
+            h.write(name, 0, 100, 'utf8');
+            h.write(octal(mode, 8), 100);
+            h.write(octal(0, 8), 108);
+            h.write(octal(0, 8), 116);
+            h.write(octal(type === '0' ? body.length : 0, 12), 124);
+            h.write(octal(0, 12), 136);
+            h.write('        ', 148);
+            h.write(type, 156);
+            h.write('ustar\0', 257, 'ascii');
+            h.write('00', 263, 'ascii');
+            const csum = h.reduce((s, b) => s + b, 0);
+            h.write(`${octal(csum, 7)} `, 148, 'ascii');
+            return Buffer.concat([h, ...(type === '0' ? [body, Buffer.alloc((512 - (body.length % 512)) % 512)] : [])]);
+          }
+          function makeTar(entries) {
+            return gzipSync(Buffer.concat([...entries.map((e) => tarEntry(...e)), Buffer.alloc(1024)]));
+          }
+          const CRC_TABLE = new Uint32Array(256);
+          for (let i = 0; i < 256; i += 1) {
+            let c = i;
+            for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+            CRC_TABLE[i] = c >>> 0;
+          }
+          function crc32(buf) {
+            let c = 0xffffffff;
+            for (let i = 0; i < buf.length; i += 1) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+            return (c ^ 0xffffffff) >>> 0;
+          }
+          function makeZip(files) {
+            const locals = []; const centrals = []; let offset = 0;
+            for (const [name, data] of files) {
+              const nb = Buffer.from(name); const crc = crc32(data);
+              const l = Buffer.alloc(30); l.writeUInt32LE(0x04034b50, 0); l.writeUInt16LE(20, 4);
+              l.writeUInt32LE(crc, 14); l.writeUInt32LE(data.length, 18); l.writeUInt32LE(data.length, 22); l.writeUInt16LE(nb.length, 26);
+              locals.push(l, nb, data);
+              const c = Buffer.alloc(46); c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6);
+              c.writeUInt32LE(crc, 16); c.writeUInt32LE(data.length, 20); c.writeUInt32LE(data.length, 24); c.writeUInt16LE(nb.length, 28); c.writeUInt32LE(offset, 42);
+              centrals.push(Buffer.concat([c, nb])); offset += l.length + nb.length + data.length;
+            }
+            const cd = Buffer.concat(centrals); const e = Buffer.alloc(22);
+            e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(files.length, 8); e.writeUInt16LE(files.length, 10);
+            e.writeUInt32LE(cd.length, 12); e.writeUInt32LE(offset, 16);
+            return Buffer.concat([...locals, cd, e]);
+          }
+          function buildPluginTar(tag, forceFail = false) {
+            const entries = [['plugin/', Buffer.alloc(0), 0o755, '5']];
+            const visit = (dir, rel = '') => {
+              for (const name of fs.readdirSync(dir).sort()) {
+                if (name.endsWith('.test.mjs')) continue;
+                const full = path.join(dir, name);
+                const next = rel ? `${rel}/${name}` : name;
+                const st = fs.lstatSync(full);
+                if (st.isDirectory()) { entries.push([`plugin/${next}/`, Buffer.alloc(0), 0o755, '5']); visit(full, next); }
+                else if (st.isFile()) {
+                  let content = fs.readFileSync(full);
+                  if (forceFail && next === 'scripts/install-antigravity.mjs') {
+                    content = Buffer.from("if (process.argv.includes('--apply')) process.exit(42);\n");
+                  }
+                  entries.push([`plugin/${next}`, content, 0o644, '0']);
+                }
+              }
+            };
+            visit(path.resolve('plugin'));
+            return makeTar(entries);
+          }
+          function signRelease(tag, { failPlugin = false, suffixBytes = '' } = {}) {
+            const nb = suffixBytes ? Buffer.concat([nodeBytes, Buffer.from(suffixBytes)]) : nodeBytes;
+            const rb = suffixBytes ? Buffer.concat([relayBytes, Buffer.from(suffixBytes)]) : relayBytes;
+            const hostBuf = isWin
+              ? makeZip([[`bin/peerpact-node${ext}`, nb], [`bin/peerpact-relay${ext}`, rb]])
+              : makeTar([['bin/', Buffer.alloc(0), 0o755, '5'], [`bin/peerpact-node${ext}`, nb, 0o755], [`bin/peerpact-relay${ext}`, rb, 0o755]]);
+            const pluginBuf = buildPluginTar(tag, failPlugin);
+            const assets = {
+              'peerpact-darwin-arm64.tar.gz': Buffer.from('stub\n'),
+              'peerpact-darwin-x86_64.tar.gz': Buffer.from('stub\n'),
+              'peerpact-linux-aarch64.tar.gz': Buffer.from('stub\n'),
+              'peerpact-linux-x86_64.tar.gz': Buffer.from('stub\n'),
+              'peerpact-windows-x86_64.zip': Buffer.from('stub\n'),
+              'get.sh': fs.readFileSync('get.sh'),
+              'get.ps1': fs.readFileSync('get.ps1'),
+              [hostAsset]: hostBuf,
+              'peerpact-plugin.tar.gz': pluginBuf,
+            };
+            const sums = Object.keys(assets).sort().map((k) => `${createHash('sha256').update(assets[k]).digest('hex')}  ${k}\n`).join('');
+            const env = { schemaVersion: 1, repo: 'SUGirlBae/PeerPact', tag, sha256sumsSha256: createHash('sha256').update(sums).digest('hex'), signature: '' };
+            const msg = `peerpact-release-v1\nrepo=${env.repo}\ntag=${tag}\nsha256sums=${env.sha256sumsSha256}\n${sums}`;
+            env.signature = sign(null, Buffer.from(msg, 'utf8'), privateKey).toString('base64');
+            return { assets, sums, sig: `${JSON.stringify(env)}\n` };
+          }
+          const releases = new Map([
+            ['v0.0.9', signRelease('v0.0.9')],
+            ['v0.1.0', signRelease('v0.1.0')],
+            ['v0.2.0', signRelease('v0.2.0', { failPlugin: true, suffixBytes: '\n' })],
+          ]);
+          const srv = http.createServer((req, res) => {
+            const u = new URL(req.url, 'http://127.0.0.1');
+            const m = u.pathname.match(/^\/releases\/download\/([^/]+)\/([^/]+)$/);
+            const r = m && releases.get(m[1]);
+            const name = m && decodeURIComponent(m[2]);
+            if (r && name === 'SHA256SUMS') return res.end(r.sums);
+            if (r && name === 'SHA256SUMS.sig') return res.end(r.sig);
+            if (r && r.assets[name]) { res.setHeader('content-length', r.assets[name].length); return res.end(r.assets[name]); }
+            res.writeHead(404).end('not found');
+          });
+          await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+          const origin = `http://127.0.0.1:${srv.address().port}`;
+          const home = path.join(root, 'home');
+          const binDir = path.join(home, isWin ? 'bin' : '.local/bin');
+          const temp = path.join(root, 'tmp');
+          fs.mkdirSync(home, { recursive: true });
+          fs.mkdirSync(temp, { recursive: true });
+          const runInstall = (tag) => new Promise((resolve, reject) => {
+            const cmd = isWin ? 'pwsh' : 'bash';
+            const args = isWin
+              ? ['-NoProfile', '-File', path.resolve('get.ps1'), '-BinDir', binDir, '-Version', tag]
+              : [path.resolve('get.sh'), '--bin-dir', binDir, '--version', tag];
+            const child = spawn(cmd, args, {
+              stdio: ['ignore', 'pipe', 'pipe'],
+              env: {
+                ...process.env, HOME: home, USERPROFILE: home, TEMP: temp, TMP: temp, TMPDIR: temp,
+                PEERPACT_API_BASE_URL: origin, PEERPACT_RELEASE_BASE_URL: `${origin}/releases/download`,
+                PEERPACT_RELEASE_PUBKEY_FILE: pubFile, PEERPACT_ALLOW_LOOPBACK_TEST_HTTP: '1',
+                PEERPACT_REQUIRE_ATTESTATION: '0', PEERPACT_NO_PATH_UPDATE: '1',
+                NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+              },
+            });
+            let stdout = '';
+            let stderr = '';
+            child.stdout.on('data', (chunk) => { stdout += chunk; });
+            child.stderr.on('data', (chunk) => { stderr += chunk; });
+            child.once('error', reject);
+            child.once('close', (status) => resolve({ status, stdout, stderr }));
+          });
+          try {
+            // 1. Fresh install v0.1.0 with real binaries
+            const r1 = await runInstall('v0.1.0');
+            assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+            const installedNode = path.join(binDir, `peerpact-node${ext}`);
+            const installedRelay = path.join(binDir, `peerpact-relay${ext}`);
+            assert.equal(createHash('sha256').update(fs.readFileSync(installedNode)).digest('hex'), nodeSha);
+            assert.equal(createHash('sha256').update(fs.readFileSync(installedRelay)).digest('hex'), relaySha);
+            const state1 = loadReleaseState(path.join(binDir, '.peerpact-release.json'));
+            assert.equal(state1.installedTag, 'v0.1.0');
+            assert.equal(state1.lastKnownGood.binaryManifest.entries.length, 2);
+
+            // 2. Downgrade v0.0.9 must be refused without --allow-downgrade
+            const rDown = await runInstall('v0.0.9');
+            assert.notEqual(rDown.status, 0);
+            assert.equal(loadReleaseState(path.join(binDir, '.peerpact-release.json')).installedTag, 'v0.1.0');
+
+            // 3. Upgrade v0.2.0 fails in plugin apply -> atomic rollback restores v0.1.0 binaries & state
+            const rUp = await runInstall('v0.2.0');
+            assert.notEqual(rUp.status, 0);
+            assert.equal(createHash('sha256').update(fs.readFileSync(installedNode)).digest('hex'), nodeSha);
+            assert.equal(createHash('sha256').update(fs.readFileSync(installedRelay)).digest('hex'), relaySha);
+            const stateAfter = loadReleaseState(path.join(binDir, '.peerpact-release.json'));
+            assert.equal(stateAfter.installedTag, 'v0.1.0');
+            assert.equal(stateAfter.pendingTransaction, null);
+            const tx = JSON.parse(fs.readFileSync(path.join(binDir, '.peerpact-tx', 'transaction.json'), 'utf8'));
+            assert.equal(tx.phase, 'rolled_back');
+            console.log('Real binary install -> downgrade refusal -> upgrade failure rollback drill: PASS');
+          } finally {
+            srv.closeAllConnections();
+            srv.close();
+            fs.rmSync(root, { recursive: true, force: true });
+          }
+          NODE
 
   installer-syntax:
     name: installer syntax
@@ -165,7 +406,7 @@ jobs:
   # invalid `depends_on` targets, and syntax regressions without running
   # `docker compose up`.
   container:
-    name: container (compose)
+    name: container (compose + dockerfile + scripts)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -174,10 +415,35 @@ jobs:
         run: docker compose -f container/docker-compose.yml config --quiet
       - name: Validate the two-node compose file
         run: docker compose -f container/docker-compose.dev-pair.yml config --quiet
-      - name: Check the shell scripts parse
+      - name: Check Dockerfile and .dockerignore invariants
         run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          df = Path('container/Dockerfile').read_text(encoding='utf-8')
+          for required in ('FROM rust:1.88-bookworm', 'cargo build --release --locked', 'USER 10001', 'HEALTHCHECK', 'ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]'):
+              assert required in df, f'Dockerfile missing {required}'
+          di = Path('container/.dockerignore').read_text(encoding='utf-8')
+          for excl in ('.git', 'target', '*.db', '*.db-wal', '*.db-shm'):
+              assert excl in di, f'.dockerignore missing {excl}'
+          print('Dockerfile and .dockerignore invariants verified.')
+          PY
+      - name: Check the shell scripts parse, have LF line endings, and fail closed
+        run: |
+          set -eu
           sh -n container/entrypoint.sh
+          bash -n container/entrypoint.sh
           sh -n container/healthcheck.sh
+          bash -n container/healthcheck.sh
+          ! grep -q $'\r' container/entrypoint.sh
+          ! grep -q $'\r' container/healthcheck.sh
+          set +e
+          PEERPACT_ROLE=bogus sh container/entrypoint.sh >/dev/null 2>&1
+          rc_role=$?
+          PEERPACT_ROLE=node PEERPACT_DATA_DIR=/nonexistent-peerpact-data sh container/entrypoint.sh >/dev/null 2>&1
+          rc_dir=$?
+          set -e
+          test "$rc_role" -eq 64
+          test "$rc_dir" -eq 78
 
   # History + tracked-tree secret scan. Patterns are constructed dynamically so
   # this workflow file does not embed literal strings checked by tos_guard.
