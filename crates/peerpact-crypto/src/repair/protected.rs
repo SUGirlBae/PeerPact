@@ -52,6 +52,10 @@ impl RepairProposal {
 
     /// Compute metadata for the exact proposal journal record.
     /// Does not verify signature, consent, membership, or generation freshness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when proposal encoding or validation fails.
     pub fn protected_binding(&self) -> Result<ProtectedProposalBinding, RepairRejected> {
         Ok(ProtectedProposalBinding {
             digest: self.digest()?,
@@ -79,6 +83,12 @@ impl RepairReply {
 /// It may be borrowed only by a separately reviewed protected storage adapter.
 pub struct ProtectedRepairBytes {
     bytes: Zeroizing<[u8; STAGE_BYTES]>,
+}
+
+impl std::fmt::Debug for ProtectedRepairBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProtectedRepairBytes(<redacted>)")
+    }
 }
 
 impl ProtectedRepairBytes {
@@ -208,17 +218,27 @@ fn derive_protected(
     derive_shared(shared.as_bytes(), proposal, reply)
 }
 
-/// Initiator's protected one-attempt ephemeral stage. Not Clone or Debug.
+/// Initiator's protected one-attempt ephemeral stage. Not Clone; redacted Debug.
 /// Must be exported/consumed exactly once per durable phase.
 pub struct ProtectedInitiatorStage {
     proposal: RepairProposal,
     secret: StaticSecret,
 }
 
+impl std::fmt::Debug for ProtectedInitiatorStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProtectedInitiatorStage(<redacted>)")
+    }
+}
+
 impl ProtectedInitiatorStage {
     /// Create a fresh proposal and protected ephemeral stage. The caller must
     /// have reserved this generation; persist exact proposal and stage blob
     /// atomically BEFORE sending the proposal. Never repeat for the same attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when scope, identity, generation, or lifetime is invalid.
     pub fn propose(
         own: &Identity,
         scope: RepairScope,
@@ -257,6 +277,10 @@ impl ProtectedInitiatorStage {
 
     /// Consume this phase's stage and return its secret protected blob.
     /// No ordinary JSON serialization or raw secret accessor is provided.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when stage validation or encoding fails.
     pub fn into_protected_bytes(self) -> Result<ProtectedRepairBytes, RepairRejected> {
         encode_stage(
             INITIATOR,
@@ -269,6 +293,10 @@ impl ProtectedInitiatorStage {
     /// Restore an exact still-authorized proposal stage using authoritative
     /// scoped pins and durable binding, not fields supplied by an incoming message.
     /// The reconstructed scalar must match the signed ephemeral public key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when identity, proposal, binding, or blob fails verification.
     pub fn restore(
         own: &Identity,
         expected_scope: &RepairScope,
@@ -295,6 +323,10 @@ impl ProtectedInitiatorStage {
     /// The floor is the prior responder high-water before that accepted reply.
     /// Persist candidate and exact confirmation atomically before export.
     /// Do not restore this stage against a different reply after consumption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when reply verification, confirmation tag, or expiry fails.
     pub fn confirm(
         self,
         own: &Identity,
@@ -343,10 +375,20 @@ pub struct ProtectedResponderStage {
     secret: StaticSecret,
 }
 
+impl std::fmt::Debug for ProtectedResponderStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProtectedResponderStage(<redacted>)")
+    }
+}
+
 impl ProtectedResponderStage {
     /// Generate one responder stage after verified local consent and generation
     /// reservation. Atomically persist the exact reply and protected stage before
     /// export; duplicate proposals must return the cached signed reply, not rerun.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when identity, proposal, floor, or generation fails.
     pub fn respond(
         own: &Identity,
         expected_scope: &RepairScope,
@@ -388,6 +430,10 @@ impl ProtectedResponderStage {
     }
 
     /// Consume the exact responder stage into its protected blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when stage encoding or validation fails.
     pub fn into_protected_bytes(self) -> Result<ProtectedRepairBytes, RepairRejected> {
         encode_stage(
             RESPONDER,
@@ -400,6 +446,10 @@ impl ProtectedResponderStage {
     /// Restore the responder phase from exact authoritative durable bindings.
     /// The caller must have reserved both generations and persisted exactly this
     /// proposal/reply before export. No other reply/transcript may use this scalar.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when identity, bindings, or stage blob fails verification.
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
         own: &Identity,
@@ -429,6 +479,10 @@ impl ProtectedResponderStage {
     /// confirmation. A duplicate after commitment must return cached durable
     /// receipt from journal, NOT rerun this method. Expiry before commitment
     /// rejects; unknown remote commit outcome remains fenced at the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairRejected`] when confirmation, tag, or expiry fails.
     pub fn finish(
         self,
         confirmation: &RepairConfirmation,

@@ -137,6 +137,30 @@ pub(crate) async fn apply_with_prev_hello_locked(
     enqueue_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
     wake_auth: Option<&crate::direct_wake::AuthenticatedBoard>,
 ) -> Result<InboundOutcome, ErrorCode> {
+    if let PeerFrame::Telemetry {
+        project_id,
+        kind,
+        detail_json,
+        ..
+    } = body
+    {
+        if kind == crate::roster::MEMBERSHIP_RECORD_KIND {
+            return crate::roster::apply_membership_telemetry(
+                node,
+                author_fp,
+                project_id,
+                detail_json,
+            )
+            .await;
+        }
+    }
+    crate::roster::enforce_node_peer_fp_boundary_at(
+        node,
+        body.project_id(),
+        author_fp,
+        peerpact_store::now_ms(),
+    )
+    .await?;
     match body {
         PeerFrame::Probe {
             project_id,

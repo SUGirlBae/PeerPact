@@ -386,6 +386,84 @@ async fn opening_and_bound_session_survive_restart_without_counter_reset() {
 }
 
 #[tokio::test]
+async fn established_membership_outlives_invitation_and_restart() {
+    let relay = Relay::new();
+    let mut opener = make(&relay).await;
+    let mut issuer = make(&relay).await;
+    let mut short = opts();
+    short.ttl_secs = 2;
+    let opening = open_bound_auth(&opener.node, short).await.unwrap();
+    let reply = reply_bound_auth(&issuer.node, &opening, opts(), "collaborator")
+        .await
+        .unwrap();
+    import_bound_reply(&opener.node, &reply, PROJECT, "collaborator")
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&relay, &issuer, &opener, "before-expiry")
+            .await
+            .unwrap(),
+        "before-expiry"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert!(opening.verify(peerpact_store::now_ms()).is_err());
+    restart(&mut opener).await;
+    restart(&mut issuer).await;
+    assert!(
+        import_bound_reply(&opener.node, &reply, PROJECT, "collaborator")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        send(&relay, &issuer, &opener, "after-expiry")
+            .await
+            .unwrap(),
+        "after-expiry"
+    );
+    assert_eq!(
+        send(&relay, &opener, &issuer, "after-restart-reply")
+            .await
+            .unwrap(),
+        "after-restart-reply"
+    );
+    for node in [&opener, &issuer] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM peers WHERE project_id = ? AND trust_state = 'pinned'",
+        )
+        .bind(PROJECT)
+        .fetch_one(node.node.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+    let revoke = opener
+        .node
+        .call(
+            "peerpact_pair_revoke",
+            &json!({"fingerprint":issuer.node.device_fp}),
+        )
+        .await;
+    assert_eq!(revoke["ok"], true);
+    restart(&mut opener).await;
+    assert!(opener
+        .node
+        .pinned_peer_identity(&issuer.node.device_fp)
+        .is_err());
+    assert!(send(&relay, &issuer, &opener, "after-manual-revoke")
+        .await
+        .is_err());
+    let state: String = sqlx::query_scalar(
+        "SELECT trust_state FROM peers WHERE project_id = ? AND fingerprint = ?",
+    )
+    .bind(PROJECT)
+    .bind(&issuer.node.device_fp)
+    .fetch_one(opener.node.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, "revoked");
+}
+
+#[tokio::test]
 async fn failed_atomic_commit_does_not_consume_opening_or_create_partial_peer() {
     let relay = Relay::new();
     let issuer = make(&relay).await;
