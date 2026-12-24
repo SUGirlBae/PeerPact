@@ -17,7 +17,7 @@
 | M1 | Standalone Windows writer-lock suite + baseline (`d665383a`) + Shiro lock (`c7915b86`) verification | IN_PROGRESS | `c7915b86a68e35255ddd088d5663fb311f737dc6` | No edits to `main.rs` or `bound_auth_cli.rs` |
 | M2 | Hosted `windows-latest` redacted diagnostic for QA03 `A init failed` | IN_PROGRESS | `d665383a7886ac6344d842a2df9da5d9de5d5e63` | Separate workflow-only branch `experiment/windows-reliability-06-diag` |
 | M3 | Minimal root-cause fix + regression + review + local & hosted QA03 | PENDING | TBD | Wait for M2 verified root cause; no timeout masking or ACL weakening |
-| M4 | Cross-host Windows client <-> Linux durable relay prep kit | PENDING | TBD | Live cross-host `NOT_RUN` until Shiro locks source/endpoint/scope |
+| M4 | Cross-host Windows client <-> Linux durable relay prep kit | DONE (OFFLINE PREP) | `d665383a7886ac6344d842a2df9da5d9de5d5e63` | `tests_e2e/windows_crosshost_prep/` (`35/35` self-test PASS); live `NOT_RUN` until Shiro locks source/endpoint/scope |
 
 ## Preserved Original Failure Evidence (Priority 1)
 
@@ -43,7 +43,10 @@
 
 ## Priority 3 — Cross-Host Two-Machine Acceptance
 
-- **Status:** `NOT_RUN` — waiting for Shiro's lock validation and explicit source commit, private endpoint, and scope authorization before executing live Windows client <-> Linux durable relay acceptance.
+- **Status:** `OFFLINE PREP DONE` / live two-host `NOT_RUN` — waiting for Shiro's lock validation and explicit source commit, verified private endpoint, scope approval ref, and operator OK before executing live Windows client <-> Linux durable relay acceptance.
+- **Prepared kit:** `tests_e2e/windows_crosshost_prep/prepare_win_client.py` (`48,834` B, SHA-256 `70e7ae74222b65224f2ee91090c6d30d1c36cbba0a3c9b970683046f0f7f7473`) and `tests_e2e/windows_crosshost_prep/README.md` (`6,913` B, SHA-256 `23dc43d65dfd0a70380a76801fbe55c05fbcc72e5f751ec2eeaf7c4399daf375`).
+- **Offline self-test:** `python -B tests_e2e/windows_crosshost_prep/prepare_win_client.py --mode self-test` -> **`35/35 PASS`** (exit `0`, zero network sockets, zero node spawns, zero AI model calls).
+- **Note for Shiro / Remote:** `origin/test/remote-resilience-qa-01` was not yet fetched locally during offline prep; cross-checking Remote's `tests_e2e/remote_resilience_qa_01/` manifest/report field names is queued for final reconciliation once fetched.
 
 ## Next Steps
 
