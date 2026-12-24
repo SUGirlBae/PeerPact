@@ -1,0 +1,62 @@
+warning: type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+   --> crates/peerpact-crypto/src/repair.rs:237:1
+    |
+237 | / pub struct RepairInitiator {
+238 | |     proposal: RepairProposal,
+239 | |     secret: EphemeralSecret,
+240 | | }
+    | |_^
+    |
+    = note: requested on the command line with `-W missing-debug-implementations`
+
+warning: type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+   --> crates/peerpact-crypto/src/repair.rs:243:1
+    |
+243 | / pub struct RepairResponder {
+244 | |     scope: RepairScope,
+245 | |     transcript: [u8; 32],
+246 | |     created_ms: u64,
+...   |
+249 | |     candidate: RepairCandidate,
+250 | | }
+    | |_^
+
+warning: type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+   --> crates/peerpact-crypto/src/repair.rs:254:1
+    |
+254 | / pub struct RepairCandidate {
+255 | |     snapshot: SessionSnapshot,
+256 | |     commit_binding: Option<RepairCommitBinding>,
+257 | |     commit_confirmation: Option<RepairConfirmation>,
+258 | | }
+    | |_^
+
+warning: type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+  --> crates/peerpact-crypto/src/repair/protected.rs:80:1
+   |
+80 | / pub struct ProtectedRepairBytes {
+81 | |     bytes: Zeroizing<[u8; STAGE_BYTES]>,
+82 | | }
+   | |_^
+
+warning: type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+   --> crates/peerpact-crypto/src/repair/protected.rs:213:1
+    |
+213 | / pub struct ProtectedInitiatorStage {
+214 | |     proposal: RepairProposal,
+215 | |     secret: StaticSecret,
+216 | | }
+    | |_^
+
+warning: type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+   --> crates/peerpact-crypto/src/repair/protected.rs:340:1
+    |
+340 | / pub struct ProtectedResponderStage {
+341 | |     proposal: RepairProposal,
+342 | |     reply: RepairReply,
+343 | |     secret: StaticSecret,
+344 | | }
+    | |_^
+
+warning: `peerpact-crypto` (lib) generated 6 warnings
+    Finished `release` profile [optimized] target(s) in 0.32s

@@ -1,0 +1,151 @@
+   Compiling syn v2.0.119
+   Compiling zeroize v1.9.2
+   Compiling serde_core v1.0.230
+   Compiling crypto-common v0.1.7
+   Compiling futures-util v0.3.34
+   Compiling digest v0.10.7
+   Compiling tracing-attributes v0.1.31
+   Compiling tracing v0.1.44
+   Compiling serde v1.0.230
+   Compiling rustls-pki-types v1.16.0
+   Compiling curve25519-dalek v4.1.3
+   Compiling thiserror-impl v1.0.69
+   Compiling futures-channel v0.3.34
+   Compiling hyper-util v0.1.21
+   Compiling thiserror v1.0.69
+   Compiling serde_json v1.0.157
+   Compiling tower v0.5.3
+   Compiling sha1 v0.10.7
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling serde_urlencoded v0.7.1
+   Compiling tungstenite v0.24.0
+   Compiling rustls-webpki v0.103.17
+   Compiling sha2 v0.10.9
+   Compiling axum-core v0.4.5
+   Compiling rustls v0.23.48
+   Compiling ed25519-dalek v2.2.0
+   Compiling tokio-tungstenite v0.24.0
+   Compiling tracing-serde v0.2.0
+   Compiling serde_path_to_error v0.1.20
+   Compiling peerpact-relay-core v0.1.0 (<HOME>/peerpact-qa-02/crates/peerpact-relay-core)
+   Compiling tracing-subscriber v0.3.23
+   Compiling tokio-rustls v0.26.6
+   Compiling axum v0.7.9
+   Compiling rustls-native-certs v0.8.5
+   Compiling webpki-roots v1.0.12
+   Compiling hyper-rustls v0.27.10
+   Compiling tower-http v0.6.11
+   Compiling reqwest v0.12.28
+   Compiling peerpact-relay v0.1.0 (<HOME>/peerpact-qa-02/crates/peerpact-relay)
+    Finished `release` profile [optimized] target(s) in 1m 27s
+     Running unittests src/lib.rs (target/release/build/peerpact-relay/6952c21de14f7ce3/out/peerpact_relay-6952c21de14f7ce3)
+
+running 29 tests
+test archive::tests::archive_expiry_and_quota_are_bounded_and_clock_rollback_refused ... ok
+test archive::tests::archive_same_sealed_ciphertext_retry_retains_first_record ... ok
+test durable::tests::bounded_writer_rejects_without_consuming_remaining_space ... ok
+test durable::tests::checksummed_but_invalid_mailbox_state_is_refused ... ok
+test durable::tests::corrupt_or_missing_snapshot_fails_closed_without_overwrite ... ok
+test durable::tests::durable_lock_excludes_second_writer_and_reopens_after_drop ... ok
+test tests::a_full_mailbox_preserves_unacked_frames_and_accepts_retry_after_ack ... ok
+test tests::a_non_advancing_watermark_is_a_replay ... ok
+test tests::a_submit_wakes_the_subscriber_for_that_mailbox ... ok
+test tests::an_empty_frame_is_refused_and_logged ... ok
+test tests::an_unregistered_recipient_is_refused ... ok
+test tests::drain_is_non_destructive_until_ack_advances_watermark ... ok
+test tests::embedded_relay_refuses_explicit_project_and_keeps_legacy ... ok
+test tests::forwarded_serialize_and_deserialize_enforce_ciphertext_len ... ok
+test tests::forwards_ciphertext_unchanged ... ok
+test tests::identifiers_with_separators_are_refused ... ok
+test tests::metadata_carries_the_digest_and_never_the_bytes ... ok
+test tests::the_log_is_bounded ... ok
+test tests::the_log_never_contains_the_ciphertext ... ok
+test tests::watermarks_and_mailboxes_are_per_project_and_per_peer ... ok
+test watermark::tests::a_refused_value_does_not_move_the_mark ... ok
+test watermark::tests::forget_resets_one_sender ... ok
+test watermark::tests::only_advancing_values_are_accepted ... ok
+test watermark::tests::senders_and_projects_are_independent ... ok
+test watermark::tests::the_first_frame_is_always_accepted ... ok
+test watermark::tests::zero_is_the_initial_mark ... ok
+test durable::tests::missing_lock_and_symlinked_state_directory_are_refused ... ok
+test durable::tests::durable_capacity_refusal_preserves_state_and_allows_retry_after_ack ... ok
+test durable::tests::io_failure_refuses_mutation_and_prevents_further_reads_or_writes ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running unittests src/main.rs (target/release/build/peerpact-relay/49458d19a92b9e54/out/peerpact_relay-49458d19a92b9e54)
+
+running 11 tests
+test tests::empty_bearer_token_is_treated_as_none ... ok
+test tests::legacy_serve_accepts_loopback_bind ... ok
+test tests::archive_requires_explicit_project_and_confirmation ... ok
+test tests::no_arguments_parses_to_no_subcommand ... ok
+test tests::an_explicit_port_beats_the_default ... ok
+test tests::port_zero_falls_back_to_the_default ... ok
+test tests::serve_accepts_a_port ... ok
+test tests::serve_without_a_port_is_fine ... ok
+test tests::private_server_profile_requires_explicit_directory_and_loopback ... ok
+test tests::the_cli_definition_is_valid ... ok
+test tests::server_profile_does_not_write_to_unknown_state_or_without_token ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/health.rs (target/release/build/peerpact-relay/a4ed6901729ab8dd/out/health-a4ed6901729ab8dd)
+
+running 3 tests
+test health_needs_a_get ... ok
+test an_unknown_path_is_a_404 ... ok
+test health_returns_ok ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/private_server.rs (target/release/build/peerpact-relay/2edbb9034fc1d6d4/out/private_server-2edbb9034fc1d6d4)
+
+running 2 tests
+test private_server_process_retains_opaque_unacked_frame_through_restart ... ok
+test private_archive_retains_after_ack_and_restart_and_refuses_quota_atomically ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests/relay_opaque.rs (target/release/build/peerpact-relay/572d6a88f61a5441/out/relay_opaque-572d6a88f61a5441)
+
+running 6 tests
+test an_empty_payload_is_refused_before_it_reaches_a_mailbox ... ok
+test the_log_is_populated_by_real_traffic ... ok
+test relay_never_sees_plaintext ... ok
+test replay_rejected ... ok
+test a_forwarded_frame_carries_no_identity_beyond_routing ... ok
+test watermarks_and_mailboxes_do_not_leak_across_projects ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wire.rs (target/release/build/peerpact-relay/5aa3c3e2612ea90c/out/wire-5aa3c3e2612ea90c)
+
+running 18 tests
+test an_empty_ciphertext_is_a_bad_request ... ok
+test a_replay_over_http_is_a_conflict ... ok
+test drain_returns_the_sealed_bytes_to_their_owner ... ok
+test bearer_token_protects_relay_routes_while_health_stays_open ... ok
+test draining_an_unregistered_mailbox_is_a_404 ... ok
+test health_still_answers_ok_and_names_the_relay ... ok
+test peer_auth_rejects_unauthenticated_and_forged_requests_and_allows_valid_flow ... ok
+test register_creates_a_mailbox ... ok
+test register_refuses_a_separator ... ok
+test submit_response_never_echoes_the_ciphertext ... ok
+test full_mailbox_http_refusal_preserves_ciphertext_and_allows_retry ... ok
+test register_and_replay_conflict_report_last_watermark ... ok
+test submitting_to_an_unregistered_mailbox_is_a_404 ... ok
+test submit_then_drain_round_trips_the_frame ... ok
+test the_relay_log_never_holds_the_payload ... ok
+test the_replay_refusal_is_logged ... ok
+test websocket_pushes_a_frame_without_polling ... ok
+test durable_relay_retains_signed_pins_mailbox_ack_and_replay_across_restart ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+   Doc-tests peerpact_relay
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

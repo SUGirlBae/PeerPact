@@ -1,0 +1,212 @@
+{
+  "schema": "pp-remote-qa-02.test-only-manifest.v1",
+  "milestone": "QA02-M1",
+  "plan_id": "PP-REMOTE-02",
+  "kind": "test-only",
+  "release_approval": "BLOCKED",
+  "scope": "linux_x86_64_locked_offline_release_build_and_baseline_sanity",
+  "source_commit": "d665383a7886ac6344d842a2df9da5d9de5d5e63",
+  "source_tree": "c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba",
+  "tcp_nodelay_experiment_c2a3eaab_included": false,
+  "qa_branch": "test/remote-resilience-qa-02",
+  "qa_head_commit_at_manifest": "493a5ab0b845c704f80a44825e07bfc0218794e3",
+  "qa_head_tree_at_manifest": "739335963329c71f20a078e7cf7b23c078afdc87",
+  "product_diff_vs_d665383a_bytes": 0,
+  "live_handoff_commit_observed": "afd8dccf018a1ea9082aa2b072860c8ab6a3e3bf",
+  "ssh_readiness_sanitized_booleans_only": {
+    "loopback_sshd_active": true,
+    "sshd_running": true,
+    "key_only_password_auth_disabled": true,
+    "dedicated_collaborator_pubkey_authorized": true,
+    "active_outbound_tunnel_ready": true,
+    "note": "Booleans only; no hostname, endpoint, host key, pubkey, private key, or token recorded."
+  },
+  "environment": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "Linux 6.18.65 x86_64",
+    "cpus": 4,
+    "ram_gib": 15,
+    "disk_free_bytes": 85140111360,
+    "disk_free_gib": 79.29,
+    "soft_nofile": 1024,
+    "hard_nofile": 4096,
+    "cargo_home": "/opt/cargo",
+    "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
+    "cargo": "1.100.0 (3acc79c0c 2026-11-05)",
+    "node": "v22.23.5",
+    "python3": "3.12.16",
+    "openssl": "3.0.13"
+  },
+  "build": {
+    "command": "cargo build --release --locked --offline -j 2 -p peerpact-node -p peerpact-relay",
+    "cargo_reported_elapsed": "10m 14s",
+    "verify_exit_code": 0,
+    "verify_elapsed_seconds": 0.409,
+    "target_dir_apparent_bytes": 830123560,
+    "min_free_gib_ok": true,
+    "note": "Background runner wrapper exited -1 at ~591s while rustc continued compiling peerpact-node; build.log finished cleanly in 10m 14s and immediate offline rerun exited 0 in 0.409s."
+  },
+  "artifacts": {
+    "peerpact-node": {
+      "path": "target/release/peerpact-node",
+      "bytes": 44196712,
+      "sha256": "0ce37e9fa619f38052328a98959a5e18a12017fcc7a7b12286be07407fe1aff8",
+      "toolchain": "remote_devbox_linux_x86_64_rustc_1.100.0_debuginfo_default",
+      "executed_in_m1": "compiled_only_baseline_used_cargo_test_harness",
+      "wake_markers": {
+        "/v1/wake/register-wait": {
+          "present": true,
+          "count": 1
+        },
+        "/v1/wake/wait": {
+          "present": true,
+          "count": 1
+        },
+        "wake_wait.v1.": {
+          "present": true,
+          "count": 1
+        }
+      }
+    },
+    "peerpact-relay": {
+      "path": "target/release/peerpact-relay",
+      "bytes": 5060584,
+      "sha256": "e73271729a706a61dc33ab1f89fce541e70d2c2467abf6c893c127ac4e1f3b87",
+      "toolchain": "remote_devbox_linux_x86_64_rustc_1.100.0_post_cargo_test_relink",
+      "executed_in_m1": "compiled_only_baseline_used_cargo_test_harness"
+    },
+    "wake-wait-mcp.mjs": {
+      "path": "plugin/scripts/wake-wait-mcp.mjs",
+      "bytes": 5748,
+      "sha256": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d",
+      "executed_in_m1": false,
+      "note": "Hashed and statically inspected only; NOT executed.",
+      "wake_markers": {
+        "wake_wait": {
+          "present": true,
+          "count": 2
+        },
+        "/v1/wake/wait": {
+          "present": true,
+          "count": 1
+        }
+      }
+    }
+  },
+  "external_reference_digests_afd8dccf_separate_toolchains": {
+    "note": "Reference hashes from Shiro live handoff afd8dccf (2026-12-24 22:09 ICT) recorded separately; NOT conflated with this devbox build.",
+    "shiro_local_linux_x86_64_d665383a": {
+      "manifest_sha256": "803cc8cb2d4671ff5b155f36c81aa020a233cae5126acb2872c03090228bc6cb",
+      "peerpact-node": {
+        "bytes": 44272112,
+        "sha256": "9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9"
+      },
+      "peerpact-relay": {
+        "bytes": 5309768,
+        "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f"
+      },
+      "wake-wait-mcp.mjs": {
+        "bytes": 5748,
+        "sha256": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+      }
+    },
+    "windows_p1_gnu_x64_d665383a": {
+      "node.exe": {
+        "bytes": 50099679,
+        "sha256": "550f6b643a7629fa4e69cf6a3748fb4452f8f2b77ea52969db008864803bbc52"
+      },
+      "relay.exe": {
+        "bytes": 11337101,
+        "sha256": "dda38fe741a351b6f152fff4755b27196fa5c8806bab3d38962090628d83f0a8"
+      },
+      "wake-wait-mcp.mjs": {
+        "bytes": 5748,
+        "sha256": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+      }
+    }
+  },
+  "baseline_tests": {
+    "two_node_e2e_artifact": {
+      "command": "cargo test --release --locked --offline -j 2 -p peerpact-node --test two_node_e2e artifact -- --nocapture",
+      "exit_code": 0,
+      "elapsed_seconds": 93.181,
+      "test_names_passed": [
+        "test artifact_transfer_resumes_at_sixty_percent_after_receiver_restart ... ok"
+      ],
+      "targets": [
+        {
+          "target": "Running tests/two_node_e2e.rs (target/release/build/peerpact-node/20a9fb0377774b31/out/two_node_e2e-20a9fb0377774b31)",
+          "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 26.32s",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        }
+      ]
+    },
+    "peerpact_relay_all": {
+      "command": "cargo test --release --locked --offline -j 2 -p peerpact-relay -- --nocapture",
+      "exit_code": 0,
+      "elapsed_seconds": 88.78,
+      "total_passed": 69,
+      "total_failed": 0,
+      "total_ignored": 0,
+      "targets": [
+        {
+          "target": "Running unittests src/lib.rs (target/release/build/peerpact-relay/6952c21de14f7ce3/out/peerpact_relay-6952c21de14f7ce3)",
+          "summary": "test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s",
+          "passed": 29,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running unittests src/main.rs (target/release/build/peerpact-relay/49458d19a92b9e54/out/peerpact_relay-49458d19a92b9e54)",
+          "summary": "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "passed": 11,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running tests/health.rs (target/release/build/peerpact-relay/a4ed6901729ab8dd/out/health-a4ed6901729ab8dd)",
+          "summary": "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running tests/private_server.rs (target/release/build/peerpact-relay/2edbb9034fc1d6d4/out/private_server-2edbb9034fc1d6d4)",
+          "summary": "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running tests/relay_opaque.rs (target/release/build/peerpact-relay/572d6a88f61a5441/out/relay_opaque-572d6a88f61a5441)",
+          "summary": "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Running tests/wire.rs (target/release/build/peerpact-relay/5aa3c3e2612ea90c/out/wire-5aa3c3e2612ea90c)",
+          "summary": "test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s",
+          "passed": 18,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "target": "Doc-tests peerpact_relay",
+          "summary": "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        }
+      ]
+    }
+  },
+  "logs": [
+    "build.log",
+    "build-verify.log",
+    "two_node_e2e_artifact.log",
+    "peerpact_relay_all.log"
+  ]
+}
