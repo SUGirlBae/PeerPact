@@ -71,6 +71,26 @@ $owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;\
 $dacl=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);\
 [Console]::Out.Write($owner + [char]10 + $dacl)";
 
+const ACL_HARDEN_SCRIPT: &str = "\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+$lines=[Console]::In.ReadToEnd().Trim().Split([char]10);\
+if($lines.Length -ne 3){exit 2};\
+$h=$lines[0].Trim();$sid=$lines[1].Trim();$kind=$lines[2].Trim();\
+if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};\
+if($sid -cnotmatch '\\AS-1-[0-9]+-[0-9]+(?:-[0-9]+)+\\z'){exit 2};\
+if($kind -cne '0' -and $kind -cne '1'){exit 2};\
+$b=New-Object byte[] ($h.Length/2);\
+for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
+$p=[System.Text.Encoding]::UTF8.GetString($b);\
+$cur=Get-Acl -LiteralPath $p;\
+foreach($r in $cur.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])){if(-not $r.IsInherited -and ($r.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or $r.IdentityReference.Value -cne $sid)){exit 3}};\
+if($kind -eq '1'){$sec=New-Object System.Security.AccessControl.DirectorySecurity;$inh=[System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit}else{$sec=New-Object System.Security.AccessControl.FileSecurity;$inh=[System.Security.AccessControl.InheritanceFlags]::None};\
+$sec.SetAccessRuleProtection($true,$false);\
+$id=New-Object System.Security.Principal.SecurityIdentifier($sid);\
+$rule=New-Object System.Security.AccessControl.FileSystemAccessRule($id,[System.Security.AccessControl.FileSystemRights]::FullControl,$inh,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow);\
+$sec.AddAccessRule($rule);\
+if($kind -eq '1'){[System.IO.Directory]::SetAccessControl($p,$sec)}else{[System.IO.File]::SetAccessControl($p,$sec)}";
+
 static CURRENT_SID: OnceLock<String> = OnceLock::new();
 
 fn invalid(message: &'static str) -> io::Error {
@@ -489,6 +509,56 @@ fn alias_matches(alias: &str, sid: &str) -> bool {
     }
 }
 
+fn dacl_allows_harden(dacl_sddl: &str, expected_sid: &str) -> bool {
+    if !valid_sid(expected_sid) {
+        return false;
+    }
+    let sddl = dacl_sddl.trim_matches(['\u{feff}', '\0', '\r', '\n', ' ']);
+    let Some(rest) = sddl.strip_prefix("D:") else {
+        return false;
+    };
+    let (dacl_flags, aces_rest) = match rest.find('(') {
+        Some(open) => (&rest[..open], &rest[open..]),
+        None => (rest, ""),
+    };
+    if !matches!(
+        dacl_flags,
+        "" | "P" | "AI" | "AR" | "PAI" | "PAR" | "ARAI" | "PARAI"
+    ) {
+        return false;
+    }
+    if aces_rest.is_empty() {
+        return true;
+    }
+    let mut cursor = aces_rest;
+    while let Some(after_open) = cursor.strip_prefix('(') {
+        let Some(end) = after_open.find(')') else {
+            return false;
+        };
+        let ace = &after_open[..end];
+        if ace.contains('(') {
+            return false;
+        }
+        let fields: Vec<&str> = ace.split(';').collect();
+        if fields.len() != 6 {
+            return false;
+        }
+        let ace_flags = fields[1];
+        let is_inherited =
+            ace_flags.len() % 2 == 0 && ace_flags.as_bytes().chunks_exact(2).any(|c| c == b"ID");
+        if !is_inherited
+            && (fields[0] != "A"
+                || !fields[3].is_empty()
+                || !fields[4].is_empty()
+                || !(fields[5] == expected_sid || alias_matches(fields[5], expected_sid)))
+        {
+            return false;
+        }
+        cursor = &after_open[end + 1..];
+    }
+    cursor.is_empty()
+}
+
 fn verify_sddl_owner_only(sddl: &str, sid: &str, is_dir: bool) -> bool {
     let sddl = sddl.trim_matches(['\u{feff}', '\0', '\r', '\n', ' ']);
     let Some(rest) = sddl.strip_prefix("D:") else {
@@ -648,35 +718,58 @@ fn apply(path: &Path, is_dir: bool) -> io::Result<()> {
     if !is_dir {
         verify_single_hardlink(path)?;
     }
-    let (owner_sid, _dacl_sddl) = owner_and_dacl_sddl(path)?;
-    // Strip inherited ACEs and grant owner-only full control BEFORE changing
-    // owner: Windows `icacls /setowner` converts inherited ACEs into explicit
-    // ACEs, which would otherwise survive a subsequent `/inheritance:r` call.
-    let grant = if is_dir {
-        format!("*{sid}:(OI)(CI)F")
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        format!("*{sid}:F")
+        std::env::current_dir()?.join(path)
     };
-    let _output = run_tool(
-        "icacls.exe",
-        &[
-            path.as_os_str().to_owned(),
-            OsString::from("/inheritance:r"),
-            OsString::from("/grant:r"),
-            OsString::from(grant),
-        ],
+    let (owner_sid, dacl_sddl) = owner_and_dacl_sddl(&absolute)?;
+    if !dacl_allows_harden(&dacl_sddl, &sid) {
+        return Err(remediation_error(
+            path,
+            &sid,
+            is_dir,
+            "private ACL verification failed",
+        ));
+    }
+    let path_str = absolute
+        .to_str()
+        .ok_or_else(|| invalid("ACL path is not valid UTF-8"))?;
+    let path_hex = hex::encode(path_str.as_bytes());
+    if path_hex.is_empty() || path_hex.len() > MAX_PATH_HEX {
+        return Err(invalid("ACL path length out of bounds"));
+    }
+    let kind = if is_dir { "1" } else { "0" };
+    let payload = format!("{path_hex}\n{sid}\n{kind}");
+    // Replace the DACL atomically with a protected owner-only DACL BEFORE
+    // changing owner: avoids both `icacls /inheritance:r /grant:r` converting
+    // inherited non-AI ACEs into explicit ACEs and `icacls /setowner`
+    // converting inherited ACEs into explicit ACEs.
+    let mut cmd = powershell_command()?;
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        ACL_HARDEN_SCRIPT,
+    ]);
+    let _output = run_bounded_process(
+        cmd,
+        Some(payload.as_bytes()),
+        ACL_TIMEOUT,
+        MAX_OUTPUT,
+        MAX_OUTPUT,
     )?;
     if owner_sid != sid {
         let _output = run_tool(
             "icacls.exe",
             &[
-                path.as_os_str().to_owned(),
+                absolute.as_os_str().to_owned(),
                 OsString::from("/setowner"),
                 OsString::from(format!("*{sid}")),
             ],
         )?;
     }
-    let (verified_owner, verified_dacl) = owner_and_dacl_sddl(path)?;
+    let (verified_owner, verified_dacl) = owner_and_dacl_sddl(&absolute)?;
     if !verify_owner_and_sddl(&verified_owner, &verified_dacl, &sid, is_dir) {
         return Err(remediation_error(
             path,
@@ -1229,5 +1322,161 @@ mod tests {
             verify_private_dir(&explicit_child).is_err(),
             "explicit Everyone ACE must fail closed on verify_private_dir"
         );
+    }
+
+    #[test]
+    fn dacl_allows_harden_accepts_inherited_and_rejects_explicit_non_owner() {
+        let la = "S-1-5-21-1-2-3-500";
+        let user = "S-1-5-21-1-2-3-1001";
+        for allowed in [
+            "D:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;LA)",
+            "D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;LA)",
+            "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;LA)",
+            "D:AI(A;OICI;FA;;;LA)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)",
+            "D:PAI(A;OICI;FA;;;LA)",
+            "D:PAI(A;OICI;FA;;;S-1-5-21-1-2-3-500)",
+            "D:P(A;;FA;;;LA)",
+            "D:PAI",
+            "D:",
+            "D:PAR",
+            "D:AR",
+            "D:ARAI",
+            "D:PARAI",
+            "\u{feff}D:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;LA)\r\n",
+        ] {
+            assert!(
+                dacl_allows_harden(allowed, la),
+                "expected allowed for {allowed:?}"
+            );
+        }
+        assert!(dacl_allows_harden(
+            "D:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;LA)",
+            user
+        ));
+        assert!(!dacl_allows_harden("D:PAI(A;OICI;FA;;;LA)", user));
+        for rejected in [
+            "D:AI(A;OICI;FA;;;LA)(A;OICI;FA;;;WD)",
+            "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)",
+            "D:PAI(A;OICI;FA;;;SY)",
+            "D:PAI(A;OICI;FA;;;BA)",
+            "D:PAI(A;OICI;FA;;;CO)",
+            "D:PAI(A;OICI;FA;;;OW)",
+            "D:PAI(A;OICI;FA;;;AU)",
+            "D:PAI(A;OICI;FA;;;BU)",
+            "D:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;S-1-5-5-0-12345)",
+            "D:PAI(D;OICI;FA;;;LA)(A;OICI;FA;;;LA)",
+            "D:PAI(XA;OICI;FA;;;LA)",
+            "D:PAI(XD;OICI;FA;;;LA)",
+            "D:(A;OICIOI;FA;;;WD)",
+            "D:(A;CID;FA;;;WD)",
+            "D:(A;XIDA;FA;;;WD)",
+            "",
+            "O:SY",
+            "D:(A;;FA;;;LA",
+            "D:(A;;FA;;;LA)junk",
+            "D:(A;;FA;;;WD;extra)",
+            "D:BAD(A;ID;FA;;;SY)",
+            "D:((A;ID;FA;;;SY))",
+        ] {
+            assert!(
+                !dacl_allows_harden(rejected, la),
+                "expected rejected for {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn harden_rejects_explicit_everyone_and_admin_without_mutating_acl() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("target_dir");
+        fs::create_dir(&dir).expect("create target dir");
+        let file = temp.path().join("target_file");
+        fs::write(&file, b"secret").expect("write target file");
+
+        // Directory: explicit Everyone then explicit Administrators.
+        assert!(icacls_raw(&[
+            dir.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new("*S-1-1-0:(OI)(CI)RX"),
+        ])
+        .success());
+        let (dir_owner_wd, dir_sddl_wd) = owner_and_dacl_sddl(&dir).expect("read dir WD ACL");
+        assert!(dir_sddl_wd.contains("WD"), "expected WD in {dir_sddl_wd}");
+        assert!(
+            harden_private_dir(&dir).is_err(),
+            "explicit Everyone ACE must fail harden_private_dir"
+        );
+        let (dir_owner_wd_after, dir_sddl_wd_after) =
+            owner_and_dacl_sddl(&dir).expect("re-read dir WD ACL");
+        assert_eq!(dir_owner_wd_after, dir_owner_wd);
+        assert_eq!(dir_sddl_wd_after, dir_sddl_wd);
+        assert!(dir_sddl_wd_after.contains("WD"));
+
+        assert!(icacls_raw(&[
+            dir.as_os_str(),
+            std::ffi::OsStr::new("/remove"),
+            std::ffi::OsStr::new("*S-1-1-0"),
+        ])
+        .success());
+        assert!(icacls_raw(&[
+            dir.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
+        ])
+        .success());
+        let (dir_owner_ba, dir_sddl_ba) = owner_and_dacl_sddl(&dir).expect("read dir BA ACL");
+        assert!(dir_sddl_ba.contains("BA"), "expected BA in {dir_sddl_ba}");
+        assert!(
+            harden_private_dir(&dir).is_err(),
+            "explicit Administrators ACE must fail harden_private_dir"
+        );
+        let (dir_owner_ba_after, dir_sddl_ba_after) =
+            owner_and_dacl_sddl(&dir).expect("re-read dir BA ACL");
+        assert_eq!(dir_owner_ba_after, dir_owner_ba);
+        assert_eq!(dir_sddl_ba_after, dir_sddl_ba);
+        assert!(dir_sddl_ba_after.contains("BA"));
+
+        // File: explicit Everyone then explicit Administrators.
+        assert!(icacls_raw(&[
+            file.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new("*S-1-1-0:RX"),
+        ])
+        .success());
+        let (file_owner_wd, file_sddl_wd) = owner_and_dacl_sddl(&file).expect("read file WD ACL");
+        assert!(file_sddl_wd.contains("WD"), "expected WD in {file_sddl_wd}");
+        assert!(
+            harden_private_file(&file).is_err(),
+            "explicit Everyone ACE must fail harden_private_file"
+        );
+        let (file_owner_wd_after, file_sddl_wd_after) =
+            owner_and_dacl_sddl(&file).expect("re-read file WD ACL");
+        assert_eq!(file_owner_wd_after, file_owner_wd);
+        assert_eq!(file_sddl_wd_after, file_sddl_wd);
+        assert!(file_sddl_wd_after.contains("WD"));
+
+        assert!(icacls_raw(&[
+            file.as_os_str(),
+            std::ffi::OsStr::new("/remove"),
+            std::ffi::OsStr::new("*S-1-1-0"),
+        ])
+        .success());
+        assert!(icacls_raw(&[
+            file.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new("*S-1-5-32-544:F"),
+        ])
+        .success());
+        let (file_owner_ba, file_sddl_ba) = owner_and_dacl_sddl(&file).expect("read file BA ACL");
+        assert!(file_sddl_ba.contains("BA"), "expected BA in {file_sddl_ba}");
+        assert!(
+            harden_private_file(&file).is_err(),
+            "explicit Administrators ACE must fail harden_private_file"
+        );
+        let (file_owner_ba_after, file_sddl_ba_after) =
+            owner_and_dacl_sddl(&file).expect("re-read file BA ACL");
+        assert_eq!(file_owner_ba_after, file_owner_ba);
+        assert_eq!(file_sddl_ba_after, file_sddl_ba);
+        assert!(file_sddl_ba_after.contains("BA"));
     }
 }
