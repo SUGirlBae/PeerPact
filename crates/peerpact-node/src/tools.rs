@@ -2079,8 +2079,66 @@ impl Node {
                     Some(TransportKind::RelayWsHttp),
                 );
             }
+        } else if state == TransportState::from_kind(TransportKind::RelayWsHttp) {
+            let all_relays_down = self.relay_telemetry.lock().ok().is_some_and(|guard| {
+                !guard.is_empty()
+                    && !guard
+                        .iter()
+                        .any(|e| matches!(e.mode.as_str(), "ws" | "wss" | "http_drain"))
+            });
+            if all_relays_down {
+                return (TransportState::OfflineOutbox, None);
+            }
         }
         (state, kind)
+    }
+
+    pub(crate) fn project_relay_is_offline(&self, project_id: &str) -> bool {
+        self.relay_telemetry.lock().ok().is_some_and(|guard| {
+            let mut saw_project = false;
+            let mut any_live = false;
+            for entry in guard.iter().filter(|e| e.project_id == project_id) {
+                saw_project = true;
+                if matches!(entry.mode.as_str(), "ws" | "wss" | "http_drain") {
+                    any_live = true;
+                }
+            }
+            saw_project && !any_live
+        })
+    }
+
+    pub(crate) async fn project_transport_summary(&self, project_id: &str) -> serde_json::Value {
+        use crate::project_transport_policy::DeploymentMode;
+        match crate::project_transport_policy::load_runtime(&self.store, project_id).await {
+            Ok(None) => serde_json::json!({
+                "project_id": project_id,
+                "mode": "legacy_auto_route",
+                "revision": serde_json::Value::Null,
+                "approved_relays": [],
+            }),
+            Ok(Some(policy)) => {
+                let mode = match policy.deployment() {
+                    DeploymentMode::P2pOnly => "p2p_only",
+                    DeploymentMode::ServerOnly { .. } => "server_only",
+                    DeploymentMode::Hybrid { .. } => "hybrid",
+                };
+                let server_base = policy.deployment().server_base();
+                let approved_relays: Vec<&str> = server_base.into_iter().collect();
+                serde_json::json!({
+                    "project_id": project_id,
+                    "mode": mode,
+                    "revision": policy.revision(),
+                    "server_base": server_base,
+                    "approved_relays": approved_relays,
+                })
+            }
+            Err(_) => serde_json::json!({
+                "project_id": project_id,
+                "mode": "policy_error",
+                "revision": serde_json::Value::Null,
+                "approved_relays": [],
+            }),
+        }
     }
 
     /// Resolve granular active route label (`direct_tcp`, `peer_relay`,
@@ -2141,6 +2199,16 @@ impl Node {
         let (state, kind) = self.effective_transport_state();
         let pending = self.pending_for_project(project_filter).await;
         let now = peerpact_store::now_ms();
+        let mut policy_cache: std::collections::HashMap<String, serde_json::Value> =
+            std::collections::HashMap::new();
+        let scoped_policy = match project_filter {
+            Some(pid) => {
+                let summary = self.project_transport_summary(pid).await;
+                policy_cache.insert(pid.to_owned(), summary.clone());
+                Some(summary)
+            }
+            None => None,
+        };
         let mut peers = Vec::new();
         let mut scoped_peer_fps = HashSet::new();
         let rows = if let Some(pid) = project_filter {
@@ -2214,6 +2282,13 @@ impl Node {
                 .ok()
                 .flatten()
                 .and_then(|v| v.trim().parse::<i64>().ok());
+            let peer_policy = if let Some(existing) = policy_cache.get(&row_pid) {
+                existing.clone()
+            } else {
+                let summary = self.project_transport_summary(&row_pid).await;
+                policy_cache.insert(row_pid.clone(), summary.clone());
+                summary
+            };
             peers.push(serde_json::json!({
                 "project_id": row_pid,
                 "fingerprint": fp,
@@ -2224,6 +2299,9 @@ impl Node {
                 "presence_state":presence_state,"last_verified_at_ms":last_verified_at_ms,
                 "transport_path": transport_path,
                 "route": route,
+                "transport_mode": peer_policy["mode"],
+                "policy_revision": peer_policy["revision"],
+                "approved_relays": peer_policy["approved_relays"],
                 "endpoint_configured": endpoint_configured,
                 "relay_configured": self.peer_relay_url_cached(&fp).is_some(),
                 "outbox_pending": usize::try_from(peer_pending.max(0)).unwrap_or(0),
@@ -2295,9 +2373,22 @@ impl Node {
             .filter(|ev| ev.delivery_evidence.is_some())
             .take(64)
             .collect();
+        let scoped_offline_server_only = project_filter.is_some_and(|pid| {
+            self.project_relay_is_offline(pid)
+                && scoped_policy
+                    .as_ref()
+                    .and_then(|p| p.get("mode").and_then(serde_json::Value::as_str))
+                    == Some("server_only")
+        });
+        let report_transport_state = if scoped_offline_server_only {
+            "offline_outbox"
+        } else {
+            transport_name(state)
+        };
         serde_json::json!({
             "project_id": project_filter,
-            "transport_state": transport_name(state),
+            "transport_state": report_transport_state,
+            "transport_policy": scoped_policy,
             "relay_inbound_evidence": relay_inbound_evidence,
             "recent_delivery_evidence": recent_delivery_evidence,
             "delivery_evidence_scope": "node_local_observations_not_end_to_end_receipts",
@@ -2785,17 +2876,28 @@ impl Node {
         }
     }
 
-    async fn policy_fenced_transport_and_route(
+    pub(crate) async fn policy_fenced_transport_and_route(
         &self,
         project_id: &str,
         peer_fp: &str,
     ) -> (&'static str, &'static str) {
-        let transport = self.peer_transport_path(project_id, peer_fp);
+        let mut transport = self.peer_transport_path(project_id, peer_fp);
         let route = self.peer_route(project_id, peer_fp);
+        let relay_offline = self.project_relay_is_offline(project_id);
+        if transport == "relay_ws_http" && relay_offline {
+            transport = "offline_outbox";
+        }
         match crate::project_transport_policy::load_runtime(&self.store, project_id).await {
             Ok(None) => (transport, route),
             Err(_) => ("offline_outbox", "offline_outbox"),
             Ok(Some(policy)) => {
+                if matches!(
+                    policy.deployment(),
+                    crate::project_transport_policy::DeploymentMode::ServerOnly { .. }
+                ) && relay_offline
+                {
+                    return ("offline_outbox", "offline_outbox");
+                }
                 let relay_url = std::env::var("PEERPACT_RELAY_URL").ok();
                 let has_relay_token = std::env::var("PEERPACT_RELAY_TOKEN")
                     .ok()
@@ -13510,13 +13612,31 @@ impl Node {
                 ref_id: None,
                 is_hello_init: false,
             });
+        let deferred_reason = if code == ErrorCode::NotPaired {
+            let pinned: Option<String> = sqlx::query_scalar(
+                "SELECT trust_state FROM peers WHERE project_id = ? AND LOWER(fingerprint) = LOWER(?) LIMIT 1",
+            )
+            .bind(project_id)
+            .bind(to)
+            .fetch_optional(self.store.pool())
+            .await
+            .ok()
+            .flatten();
+            if pinned.as_deref() == Some("pinned") {
+                "transport_unavailable"
+            } else {
+                code.as_str()
+            }
+        } else {
+            code.as_str()
+        };
         self.record_flow_event(
             project_id,
             "frame_deferred",
             &self.device_fp,
             Some(to),
             meta.channel.as_deref(),
-            &format!("{} deferred ({})", meta.kind, code.as_str()),
+            &format!("{} deferred ({deferred_reason})", meta.kind),
             meta.ref_id.as_deref(),
             "offline_outbox",
             Vec::new(),
@@ -21829,5 +21949,62 @@ mod tests {
                 .await,
             ("offline_outbox", "offline_outbox")
         );
+    }
+
+    #[tokio::test]
+    async fn deck_graph_and_report_surface_policy_and_backoff_outage() {
+        use crate::project_transport_policy::{
+            replace_after_local_confirmation, DeploymentMode,
+        };
+        let (node, other, _dir, _dir2) = paired_probe_nodes().await;
+        replace_after_local_confirmation(
+            &node.store,
+            "p",
+            None,
+            DeploymentMode::ServerOnly {
+                server_base: "http://127.0.0.1:49920".into(),
+            },
+        )
+        .await
+        .unwrap();
+        node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
+        node.record_relay_telemetry("p", "shared_relay", None, "backoff", 0, 0, 2);
+
+        let report = node.connection_report(Some("p")).await;
+        assert_eq!(report["transport_state"], "offline_outbox");
+        assert_eq!(report["transport_policy"]["mode"], "server_only");
+        assert_eq!(report["transport_policy"]["revision"], 1);
+        assert_eq!(
+            report["transport_policy"]["approved_relays"],
+            serde_json::json!(["http://127.0.0.1:49920"])
+        );
+        assert_eq!(report["peers"][0]["route"], "offline_outbox");
+        assert_eq!(report["peers"][0]["transport_path"], "offline_outbox");
+        assert_eq!(report["peers"][0]["transport_mode"], "server_only");
+        assert_eq!(report["peers"][0]["policy_revision"], 1);
+
+        let deck = crate::graph::load_deck_and_graph(&node, Some("p"), None, 50).await;
+        assert_eq!(deck.transport_state, "offline_outbox");
+        assert_eq!(deck.transport_policy["mode"], "server_only");
+        assert_eq!(deck.transport_policy["revision"], 1);
+        assert_eq!(deck.peers[0]["transport_path"], "offline_outbox");
+        assert_eq!(deck.peers[0]["transport_mode"], "server_only");
+        let transport_edge = deck
+            .graph
+            .edges
+            .iter()
+            .find(|e| e.kind == "transport" && e.to == other.device_fp)
+            .expect("transport edge");
+        assert_eq!(transport_edge.label, "offline_outbox");
+        assert_eq!(transport_edge.transport_path.as_deref(), Some("offline_outbox"));
+
+        // Relay comes back live -> report and deck both show relay_ws_http / shared_relay (never direct_tcp).
+        node.record_relay_telemetry("p", "shared_relay", None, "wss", 1, 0, 2);
+        let live_report = node.connection_report(Some("p")).await;
+        assert_eq!(live_report["transport_state"], "relay_ws_http");
+        assert_eq!(live_report["peers"][0]["transport_path"], "offline_outbox");
+        let live_deck = crate::graph::load_deck_and_graph(&node, Some("p"), None, 50).await;
+        assert_eq!(live_deck.transport_state, "relay_ws_http");
+        let _ = live_deck;
     }
 }

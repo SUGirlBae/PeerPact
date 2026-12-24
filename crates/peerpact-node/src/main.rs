@@ -846,7 +846,71 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             return Ok(true);
         }
         Command::ProjectMode { project_id, mode, server_base, expected_revision, confirm } => {
-            if !data_dir.join("replica.db").is_file() { return Err("project-mode requires an existing local replica".into()); }
+            use peerpact_node::project_transport_policy::{
+                load, load_read_only, replace_after_local_confirmation, DeploymentMode, PolicyError,
+            };
+            let db_path = data_dir.join("replica.db");
+            let Some(mode) = mode else {
+                if server_base.is_some() || expected_revision.is_some() || *confirm {
+                    return Err("show mode takes only --project-id".into());
+                }
+                if !db_path.is_file() {
+                    return Err(format!(
+                        "project-mode requires an existing local replica at {}; run `peerpact-node init` or `peerpact-node serve` first",
+                        data_dir.display()
+                    )
+                    .into());
+                }
+                let _lock = lock_local_replica(&data_dir, false)?;
+                let value = match load_read_only(&db_path, project_id).await {
+                    Ok(Some(policy)) => serde_json::to_value(policy)?,
+                    Ok(None) => json!({
+                        "project_id": project_id,
+                        "mode": "legacy_auto_route",
+                        "revision": serde_json::Value::Null,
+                        "deployment": {"mode": "legacy_auto_route"},
+                    }),
+                    Err(PolicyError::UnknownProject) => {
+                        return Err(format!(
+                            "project '{project_id}' does not exist in this local replica; pair or create the project first"
+                        )
+                        .into());
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                emit_json(&value, json_output)?;
+                return Ok(true);
+            };
+            if !confirm {
+                return Err("project-mode change requires --confirm and stopped daemon".into());
+            }
+            let deployment = match (mode, server_base.as_ref()) {
+                (ProjectModeValue::P2pOnly, None) => DeploymentMode::P2pOnly,
+                (ProjectModeValue::P2pOnly, Some(_)) => {
+                    return Err("--server-base is not allowed for p2p-only".into());
+                }
+                (ProjectModeValue::ServerOnly, Some(base)) => {
+                    DeploymentMode::ServerOnly { server_base: base.clone() }
+                }
+                (ProjectModeValue::Hybrid, Some(base)) => {
+                    DeploymentMode::Hybrid { server_base: base.clone() }
+                }
+                (ProjectModeValue::ServerOnly | ProjectModeValue::Hybrid, None) => {
+                    return Err("--server-base <url> is required for server-only and hybrid".into());
+                }
+            };
+            if let Err(PolicyError::Invalid) = deployment.validate() {
+                return Err(
+                    "invalid --server-base (use https:// for remote relays or http://127.0.0.1:<port> for loopback only, without query/fragment/credentials)".into(),
+                );
+            }
+            if !db_path.is_file() {
+                return Err(format!(
+                    "project-mode requires an existing local replica at {}; run `peerpact-node init` or `peerpact-node serve` first",
+                    data_dir.display()
+                )
+                .into());
+            }
             let _lock = lock_local_replica(&data_dir, true)?;
             // Older binaries did not take the new lifecycle lock. Refuse if
             // the configured local control port is live; the operator must
@@ -857,28 +921,36 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             let control_probe = tokio::time::timeout(Duration::from_secs(4),
                 tokio::net::TcpStream::connect(std::net::SocketAddr::from(([127,0,0,1], ports.mcp)))).await;
             if !matches!(control_probe, Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused) {
-                return Err("configured local control port is active or could not be confirmed stopped; stop the previous daemon first".into());
+                return Err(format!(
+                    "configured local control port {} is active or could not be confirmed stopped; stop the daemon on port {} or pass --mcp-port <port> to match this --data-dir",
+                    ports.mcp, ports.mcp
+                )
+                .into());
             }
-            let store = Store::open_with_additive_migrations(&data_dir.join("replica.db")).await?;
-            use peerpact_node::project_transport_policy::{DeploymentMode, load, replace_after_local_confirmation};
-            if let Some(mode) = mode {
-                if !confirm { return Err("project-mode change requires --confirm and stopped daemon".into()); }
-                let deployment = match (mode, server_base.as_ref()) {
-                    (ProjectModeValue::P2pOnly, None) => DeploymentMode::P2pOnly,
-                    (ProjectModeValue::ServerOnly, Some(base)) => DeploymentMode::ServerOnly { server_base: base.clone() },
-                    (ProjectModeValue::Hybrid, Some(base)) => DeploymentMode::Hybrid { server_base: base.clone() },
-                    _ => return Err("provide the exact --server-base only for server-only or hybrid".into()),
-                };
-                let policy = replace_after_local_confirmation(&store, project_id, *expected_revision, deployment).await?;
-                emit_json(&serde_json::to_value(policy)?, json_output)?;
-            } else {
-                if server_base.is_some() || expected_revision.is_some() || *confirm { return Err("show mode takes only --project-id".into()); }
-                let value = match load(&store, project_id).await? {
-                    Some(policy) => serde_json::to_value(policy)?,
-                    None => json!({"project_id": project_id, "mode":"legacy_auto_route"}),
-                };
-                emit_json(&value, json_output)?;
-            }
+            let store = Store::open_with_additive_migrations(&db_path).await?;
+            let policy = match replace_after_local_confirmation(&store, project_id, *expected_revision, deployment).await {
+                Ok(policy) => policy,
+                Err(PolicyError::UnknownProject) => {
+                    return Err(format!(
+                        "project '{project_id}' does not exist in this local replica; pair or create the project first"
+                    )
+                    .into());
+                }
+                Err(PolicyError::Stale) => {
+                    let hint = match load(&store, project_id).await {
+                        Ok(Some(cur)) => format!(
+                            "stale project transport policy: current revision is {}; re-run with --expected-revision {}",
+                            cur.revision(),
+                            cur.revision()
+                        ),
+                        Ok(None) => "stale project transport policy: no policy is currently set; omit --expected-revision to create revision 1".to_owned(),
+                        Err(_) => "stale project transport policy".to_owned(),
+                    };
+                    return Err(hint.into());
+                }
+                Err(err) => return Err(err.into()),
+            };
+            emit_json(&serde_json::to_value(policy)?, json_output)?;
             return Ok(true);
         }
         Command::Status => Some(("peerpact_status", json!({}))),
@@ -2327,6 +2399,31 @@ mod tests {
         let policy = peerpact_node::project_transport_policy::load(&store,"p1").await.unwrap().unwrap();
         assert_eq!(policy.revision(),1);
         assert_eq!(policy.deployment(),&peerpact_node::project_transport_policy::DeploymentMode::P2pOnly);
+        // Show mode works while a shared lock is held (read-only) and stale CAS error names revision 1.
+        let shared = lock_local_replica(dir, false).unwrap();
+        let show = Cli::try_parse_from([
+            "peerpact-node", "--data-dir", dir.to_str().unwrap(), "project-mode", "--project-id", "p1"
+        ]).unwrap();
+        assert!(run_cli(show).await.unwrap());
+        drop(shared);
+        let err = run_cli(cmd()).await.unwrap_err().to_string();
+        assert!(err.contains("current revision is 1"), "unexpected stale CAS error: {err}");
+        assert!(err.contains("--expected-revision 1"), "missing hint: {err}");
+        let bad_p2p = Cli::try_parse_from([
+            "peerpact-node", "--data-dir", dir.to_str().unwrap(), "--mcp-port",
+            &port.to_string(), "project-mode", "--project-id", "p1", "--mode", "p2p-only",
+            "--server-base", "http://127.0.0.1:49920", "--confirm"
+        ]).unwrap();
+        assert!(run_cli(bad_p2p).await.unwrap_err().to_string().contains("not allowed for p2p-only"));
+        let missing_base = Cli::try_parse_from([
+            "peerpact-node", "--data-dir", dir.to_str().unwrap(), "--mcp-port",
+            &port.to_string(), "project-mode", "--project-id", "p1", "--mode", "server-only", "--confirm"
+        ]).unwrap();
+        assert!(run_cli(missing_base).await.unwrap_err().to_string().contains("required for server-only and hybrid"));
+        // Unset project returns unified shape via read-only show.
+        store.upsert_project("p2", "p2", None).await.unwrap();
+        let unset = peerpact_node::project_transport_policy::load_read_only(&dir.join("replica.db"), "p2").await.unwrap();
+        assert!(unset.is_none());
     }
 
     #[test]

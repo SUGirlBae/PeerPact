@@ -1803,8 +1803,16 @@
     }
     $('device-fp').textContent = deck?.device_fp || '---';
     const transportEl = $('transport-state');
-    transportEl.textContent = deck?.transport_state || 'unknown';
-    transportEl.className = `badge ${deck?.transport_state === 'online' ? 'ok' : ''}`;
+    const deckTransport = String(deck?.transport_state || 'unknown').trim() || 'unknown';
+    transportEl.textContent = deckTransport;
+    transportEl.className = `badge ${transportBadgeClass(deckTransport)}`;
+    const modeEl = $('transport-mode');
+    if (modeEl) {
+      const policyLabel = formatTransportPolicy(deck?.transport_policy);
+      modeEl.textContent = policyLabel;
+      modeEl.classList.toggle('hidden', !policyLabel);
+      modeEl.className = `badge mono ${policyLabel ? (deck?.transport_policy?.mode === 'policy_error' ? 'error' : '') : 'hidden'}`;
+    }
 
     const killed = Boolean(deck?.killed);
     $('kill-banner').classList.toggle('hidden', !killed);
@@ -2769,7 +2777,7 @@
     const tunnel = uiState.tunnel || deck.tunnel || {};
     const rows = [
       [tr('Local node', 'Nút cục bộ'), $('live-label')?.textContent === 'Live', $('live-label')?.textContent || 'Waiting for node'],
-      [tr('Peer transport', 'Kết nối ngang hàng'), String(deck.transport_state || '').toLowerCase() === 'online', deck.transport_state || 'unknown'],
+      [tr('Peer transport', 'Kết nối ngang hàng'), transportBadgeClass(deck.transport_state) === 'ok', deck.transport_state || 'unknown'],
       [tr('Public tunnel', 'Đường hầm công khai'), Boolean(activeUrl(tunnel)), tunnel.enabled ? String(tunnel.status || 'checking') : tr('not enabled', 'chưa bật')],
       [tr('Operational telemetry', 'Dữ liệu hoạt động'), Boolean(Object.keys(statsData).length), Object.keys(statsData).length ? tr('available', 'có sẵn') : tr('unavailable', 'không có')],
     ];
@@ -3422,6 +3430,26 @@
 
   // ---- Connection Diagnostics ----------------------------------------------
 
+  function transportBadgeClass(rawState) {
+    const state = String(rawState || '').trim().toLowerCase();
+    if (['online', 'direct_tcp', 'relay_ws_http', 'tunnel_ws_http'].includes(state)) return 'ok';
+    if (['degraded', 'offline_outbox', 'backoff'].includes(state)) return 'warning';
+    if (['killed', 'error'].includes(state)) return 'error';
+    return 'stale';
+  }
+
+  function formatTransportPolicy(policy) {
+    if (!policy || typeof policy !== 'object') return '';
+    const mode = String(policy.mode || '').trim();
+    if (!mode) return '';
+    const rev = policy.revision != null ? ` rev ${policy.revision}` : '';
+    const relays = Array.isArray(policy.approved_relays)
+      ? policy.approved_relays.map((r) => String(r || '').trim()).filter(Boolean)
+      : [];
+    const relayText = relays.length ? ` · ${relays.join(', ')}` : '';
+    return `${mode}${rev}${relayText}`;
+  }
+
   function diagStatusPill(report) {
     const pill = $('diag-status-pill');
     if (!pill) return;
@@ -3432,10 +3460,7 @@
     }
     const state = String(report.transport_state || 'unknown').trim() || 'unknown';
     const online = Number(report.peers_online || 0);
-    if (state === 'online') pill.classList.add('ok');
-    else if (state === 'degraded' || state === 'offline_outbox') pill.classList.add('warning');
-    else if (state === 'killed' || state === 'error') pill.classList.add('error');
-    else pill.classList.add('stale');
+    pill.classList.add(transportBadgeClass(state));
     pill.textContent = `${state} · ${online} online`;
   }
 
@@ -3474,6 +3499,10 @@
         `${online} online`,
         `${pending} outbox pending`,
       ];
+      const policyLabel = formatTransportPolicy(report?.transport_policy);
+      if (policyLabel) {
+        parts.push(`mode ${policyLabel}`);
+      }
       if (relays.length > 0) {
         const modes = [...new Set(relays.map((r) => String(r?.mode || '')).filter(Boolean))];
         parts.push(`${relays.length} relay${relays.length === 1 ? '' : 's'}${modes.length ? ` (${modes.join('/')})` : ''}`);
@@ -3519,7 +3548,20 @@
       const trEl = el('tr');
       const peerLabel = peer.display_name && fp ? `${peer.display_name} (${fp.slice(0, 8)})` : (peer.display_name || fp || '—');
       trEl.appendChild(el('td', 'mono', peerLabel));
-      trEl.appendChild(el('td', 'mono', peer.route || peer.transport_path || 'offline_outbox'));
+      const routeText = peer.route || peer.transport_path || 'offline_outbox';
+      const peerMode = peer.transport_mode ? String(peer.transport_mode) : '';
+      const peerRev = peer.policy_revision != null ? ` r${peer.policy_revision}` : '';
+      const peerRelays = Array.isArray(peer.approved_relays)
+        ? peer.approved_relays.map((r) => String(r || '').trim()).filter(Boolean)
+        : [];
+      const routeCell = el('td', 'mono', routeText);
+      if (peerMode) {
+        routeCell.appendChild(el('span', 'meta-text', ` · ${peerMode}${peerRev}`));
+      }
+      if (peerRelays.length) {
+        routeCell.appendChild(el('span', 'meta-text', ` (${peerRelays.join(', ')})`));
+      }
+      trEl.appendChild(routeCell);
       const status = peer.last_probe_status ?? peer.status;
       const statusCell = el('td');
       statusCell.appendChild(el('span', `badge ${probeStatusClass(status)}`, status == null ? '—' : String(status)));

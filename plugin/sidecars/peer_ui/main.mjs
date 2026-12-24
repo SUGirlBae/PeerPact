@@ -97,7 +97,20 @@ export function registerPeerUiRoutes(app, handler, ResponseType) {
 }
 
 export async function startPeerUiSidecar(options = {}) {
-  const sdk = options.sdk ?? await import('sidecar_sdk');
+  let sdk = options.sdk;
+  if (!sdk) {
+    try {
+      sdk = await import('sidecar_sdk');
+    } catch (err) {
+      if (err?.code === 'ERR_MODULE_NOT_FOUND' && String(err?.message || '').includes('sidecar_sdk')) {
+        throw new Error(
+          "sidecar_sdk is provided by Antigravity's sidecar host; launch PeerUI inside Antigravity instead of running main.mjs directly.",
+          { cause: err },
+        );
+      }
+      throw err;
+    }
+  }
   const app = options.app ?? new sdk.SidecarApp();
   const nodeClient = options.nodeClient ?? createNodeClient(options);
   const handler = options.handler ?? createPeerUiHandler({ nodeClient, env: options.env });

@@ -645,6 +645,8 @@ pub struct DeckSnapshot {
     pub killed: bool,
     /// Node-level transport state name (`"tunnel_ws_http"`, `"relay_ws_http"`, `"offline_outbox"`).
     pub transport_state: &'static str,
+    /// Effective project transport policy summary (`mode`, `revision`, `approved_relays`).
+    pub transport_policy: Value,
     /// Local self-node metadata.
     pub local_node: LocalNodeInfo,
     /// Known projects in the local replica.
@@ -863,8 +865,16 @@ pub async fn load_deck_and_graph(
     let flow_limit = limit.clamp(1, MAX_FLOW_LIMIT);
     let cutoff_ms = window_ms.filter(|&w| w > 0).map(|w| now.saturating_sub(w));
 
-    let (transport, _) = node.transport_state();
-    let transport_state = transport_name(transport);
+    let transport_policy = node.project_transport_summary(&effective_project_id).await;
+    let (transport, _) = node.effective_transport_state();
+    let transport_state = if filter_trimmed.as_deref().is_some_and(|pid| {
+        node.project_relay_is_offline(pid)
+            && transport_policy.get("mode").and_then(Value::as_str) == Some("server_only")
+    }) {
+        "offline_outbox"
+    } else {
+        transport_name(transport)
+    };
     let killed = node.kill_switch.is_engaged();
     let listening = node.is_listening();
 
@@ -1518,6 +1528,8 @@ pub async fn load_deck_and_graph(
     let mut deck_peers: Vec<Value> = Vec::with_capacity(raw_peers.len());
     let mut graph_peers_by_fp: BTreeMap<String, GraphNode> = BTreeMap::new();
     let mut project_peers_map: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut policy_cache: HashMap<String, Value> = HashMap::new();
+    policy_cache.insert(effective_project_id.clone(), transport_policy.clone());
 
     for p in &raw_peers {
         let fp_low = p.fingerprint.to_ascii_lowercase();
@@ -1552,7 +1564,16 @@ pub async fn load_deck_and_graph(
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
         let endpoint = endpoint_map.get(&fp_low).cloned();
-        let transport_path = node.peer_transport_path(&p.project_id, &p.fingerprint);
+        let (transport_path, _route) = node
+            .policy_fenced_transport_and_route(&p.project_id, &p.fingerprint)
+            .await;
+        let peer_policy = if let Some(cached) = policy_cache.get(&p.project_id) {
+            cached.clone()
+        } else {
+            let summary = node.project_transport_summary(&p.project_id).await;
+            policy_cache.insert(p.project_id.clone(), summary.clone());
+            summary
+        };
         let mem_seen = node.mem_last_seen_at(&p.project_id, &p.fingerprint);
         let last_seen_at = match (p.last_seen_at, mem_seen) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -1589,6 +1610,9 @@ pub async fn load_deck_and_graph(
             "active_tasks_count": active_tasks_count,
             "active_leases_count": active_leases_count,
             "transport_path": transport_path,
+            "transport_mode": peer_policy["mode"],
+            "policy_revision": peer_policy["revision"],
+            "approved_relays": peer_policy["approved_relays"],
             "stalled": stalled,
             "ai_model": peer_model,
             "ai_provider": peer_provider,
@@ -1878,7 +1902,9 @@ pub async fn load_deck_and_graph(
                 None
             } else {
                 Some(
-                    node.peer_transport_path(&msg.project_id, &target)
+                    node.policy_fenced_transport_and_route(&msg.project_id, &target)
+                        .await
+                        .0
                         .to_owned(),
                 )
             };
@@ -1938,7 +1964,9 @@ pub async fn load_deck_and_graph(
                                 None
                             } else {
                                 Some(
-                                    node.peer_transport_path(&msg.project_id, &peer_id)
+                                    node.policy_fenced_transport_and_route(&msg.project_id, &peer_id)
+                                        .await
+                                        .0
                                         .to_owned(),
                                 )
                             };
@@ -2862,6 +2890,7 @@ pub async fn load_deck_and_graph(
         device_fp: node.device_fp.clone(),
         killed,
         transport_state,
+        transport_policy,
         local_node,
         projects,
         peers: deck_peers,
