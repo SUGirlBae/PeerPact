@@ -2552,44 +2552,37 @@ fn apply_in_temp_worktree(
 
     let wt_holder = TempWorktreeHolder::new()?;
     let wt_path = wt_holder.path().join("wt");
-    let wt_str = wt_path.to_str().ok_or_else(|| {
-        ProtoError::new(
-            ErrorCode::PathConflict,
-            "temporary worktree path is not valid UTF-8",
-        )
-    })?;
-    let patch_str = patch_abs
-        .to_str()
-        .ok_or_else(|| ProtoError::new(ErrorCode::PathConflict, "patch path is not valid UTF-8"))?;
+    let wt_str = git_cli_path_str(&wt_path)?;
+    let patch_str = git_cli_path_str(patch_abs)?;
 
     let add_out = if branch_exists {
-        run_git(root, &["worktree", "add", wt_str, peer_branch])?
+        run_git(root, &["worktree", "add", &wt_str, peer_branch])?
     } else if let Some(base) = base_commit {
         validate_rev_expr(base)?;
         let base_spec = format!("{base}^{{commit}}");
         let has_base = run_git(root, &["cat-file", "-e", &base_spec])?.status_ok;
         if has_base {
-            run_git(root, &["worktree", "add", "-b", peer_branch, wt_str, base])?
+            run_git(root, &["worktree", "add", "-b", peer_branch, &wt_str, base])?
         } else if run_git(root, &["rev-parse", "--verify", "HEAD"])?.status_ok {
             run_git(
                 root,
-                &["worktree", "add", "-b", peer_branch, wt_str, "HEAD"],
+                &["worktree", "add", "-b", peer_branch, &wt_str, "HEAD"],
             )?
         } else {
             run_git(
                 root,
-                &["worktree", "add", "--orphan", "-b", peer_branch, wt_str],
+                &["worktree", "add", "--orphan", "-b", peer_branch, &wt_str],
             )?
         }
     } else if run_git(root, &["rev-parse", "--verify", "HEAD"])?.status_ok {
         run_git(
             root,
-            &["worktree", "add", "-b", peer_branch, wt_str, "HEAD"],
+            &["worktree", "add", "-b", peer_branch, &wt_str, "HEAD"],
         )?
     } else {
         run_git(
             root,
-            &["worktree", "add", "--orphan", "-b", peer_branch, wt_str],
+            &["worktree", "add", "--orphan", "-b", peer_branch, &wt_str],
         )?
     };
 
@@ -2628,7 +2621,7 @@ fn apply_in_temp_worktree(
         });
     }
 
-    let registration = TempWorktreeRegistration::new(root, wt_str, peer_branch, !branch_exists);
+    let registration = TempWorktreeRegistration::new(root, &wt_str, peer_branch, !branch_exists);
     let am_result = run_git(
         &wt_path,
         &[
@@ -2637,7 +2630,7 @@ fn apply_in_temp_worktree(
             "-c",
             "user.email=peerpact-sync@local",
             "am",
-            patch_str,
+            &patch_str,
         ],
     );
 
@@ -4429,10 +4422,18 @@ pub async fn git_harness_integrate_validated(
     // stale epoch means the lease was renewed or released since review; abort
     // with zero Git mutation.
     if expected_lease_epoch != 0 {
-        let worktree_id =
+        let canon_id =
+            hex::encode(&blake3::hash(abs_canon.to_string_lossy().as_bytes()).as_bytes()[..8]);
+        let raw_id =
             hex::encode(&blake3::hash(abs_path.to_string_lossy().as_bytes()).as_bytes()[..8]);
-        let key = format!("worktree.lease.{worktree_id}");
-        let current_epoch = match store.get_local(&key).await {
+        let stored = match store.get_local(&format!("worktree.lease.{canon_id}")).await {
+            Ok(Some(raw)) => Ok(Some(raw)),
+            Ok(None) if raw_id != canon_id => {
+                store.get_local(&format!("worktree.lease.{raw_id}")).await
+            }
+            other => other,
+        };
+        let current_epoch = match stored {
             Ok(Some(raw)) => serde_json::from_str::<serde_json::Value>(&raw)
                 .ok()
                 .and_then(|v| v["lease_epoch"].as_u64())

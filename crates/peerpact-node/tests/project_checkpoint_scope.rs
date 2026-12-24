@@ -52,6 +52,7 @@ fn repo() -> tempfile::TempDir {
             "checkpoint@example.invalid",
         ],
     );
+    git(r.path(), &["config", "--local", "core.autocrlf", "false"]);
     std::fs::write(r.path().join("README.md"), "base\n").unwrap();
     git(r.path(), &["add", "README.md"]);
     git(r.path(), &["commit", "-m", "base"]);

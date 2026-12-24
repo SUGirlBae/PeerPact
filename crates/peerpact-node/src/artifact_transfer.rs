@@ -27,6 +27,9 @@ const PEER_BYTES_PER_SECOND: u64 = 8 * 1024 * 1024;
 const NODE_BYTES_PER_SECOND: u64 = 16 * 1024 * 1024;
 const REQUEST_RETRY_MS: i64 = 15_000;
 const MAX_RETRIES: u8 = 5;
+const PULL_COMPACT_RETAIN_RECENT: usize = 64;
+const PULL_COMPACT_MAX_PRUNE: usize = 256;
+const MIN_DISK_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
 // A local status/read or durable file write can briefly hold the artifact
 // mutex. Give authenticated inbound Pull/Data a bounded event-driven wait
 // for that local contention, rather than treating it as actual byte quota
@@ -427,6 +430,10 @@ fn reserve_blob_capacity(node: &Node, root: &Path, size: u64) -> Result<()> {
         .saturating_add(size)
         > MAX_BLOB_STORAGE
     {
+        return Err(ErrorCode::RateLimited);
+    }
+    let available = fs4::available_space(root).map_err(|_| ErrorCode::RateLimited)?;
+    if available < size.saturating_add(MIN_DISK_HEADROOM_BYTES) {
         return Err(ErrorCode::RateLimited);
     }
     Ok(())
@@ -1178,6 +1185,13 @@ pub(crate) async fn reconcile(node: &Node) {
     let Ok(root) = dir(node) else { return };
     node.artifact_due_ms
         .store(i64::MAX, std::sync::atomic::Ordering::Release);
+    if let Err(err) = node
+        .store
+        .compact_acked_artifact_pulls(PULL_COMPACT_RETAIN_RECENT, PULL_COMPACT_MAX_PRUNE)
+        .await
+    {
+        tracing::warn!(error = %err, "artifact pull outbox compaction failed");
+    }
     let candidates = {
         let Ok(_guard) = node.artifact_lock.try_lock() else {
             mark_due(node);
@@ -1457,5 +1471,62 @@ mod tests {
         assert!(offer.validate().is_err());
         offer.name = ".env".into();
         assert!(offer.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn reconcile_compacts_acked_artifact_pulls_when_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            peerpact_store::Store::open_with_additive_migrations(&dir.path().join("replica.db"))
+                .await
+                .unwrap();
+        let node = Node::new(
+            store,
+            crate::Ports::default(),
+            "local",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+
+        let total_acked = PULL_COMPACT_RETAIN_RECENT as u32 + 5;
+        for idx in 0..total_acked {
+            let msg_id = format!("pull-ack-{idx:03}");
+            node.store
+                .enqueue_artifact_pull_to(&msg_id, "proj", "peer1", b"pull-bytes", "xfer-1", idx)
+                .await
+                .unwrap();
+            node.store.ack(&msg_id).await.unwrap();
+        }
+        node.store
+            .enqueue_artifact_pull_to(
+                "pull-pending",
+                "proj",
+                "peer1",
+                b"pending-bytes",
+                "xfer-1",
+                total_acked,
+            )
+            .await
+            .unwrap();
+
+        mark_due(&node);
+        reconcile(&node).await;
+
+        assert_eq!(node.store.pending_count().await.unwrap(), 1);
+        assert!(node
+            .store
+            .outbox_frame("pull-pending")
+            .await
+            .unwrap()
+            .is_some());
+        let receipt_raw = node
+            .store
+            .get_local("artifact.pull.compaction_receipt")
+            .await
+            .unwrap()
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&receipt_raw).unwrap();
+        assert_eq!(receipt["total_pruned"], 5);
     }
 }
