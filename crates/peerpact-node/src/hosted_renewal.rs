@@ -18,7 +18,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 const MAX_STATE: u64 = 16384;
@@ -272,6 +275,8 @@ struct PrivateState {
     directory: PathBuf,
     _lock: File,
     failed: AtomicBool,
+    #[cfg(all(windows, test))]
+    fail_next_dpapi_protect: AtomicBool,
 }
 #[cfg(unix)]
 fn private_regular(path: &Path, uid: u32) -> io::Result<()> {
@@ -493,6 +498,8 @@ impl PrivateState {
             directory,
             _lock: lock,
             failed: AtomicBool::new(false),
+            #[cfg(all(windows, test))]
+            fail_next_dpapi_protect: AtomicBool::new(false),
         };
         let state = match fs::symlink_metadata(&state_path) {
             Ok(_) => {
@@ -515,7 +522,8 @@ impl PrivateState {
                     return Err(error());
                 }
                 let ciphertext = hex::decode(ciphertext_hex).map_err(|_| error())?;
-                let payload = crate::win_acl::dpapi_unprotect(&ciphertext).map_err(|_| error())?;
+                let payload = crate::win_acl::dpapi_unprotect_hosted_renewal(&ciphertext)
+                    .map_err(|_| error())?;
                 serde_json::from_slice(&payload).map_err(|_| error())?
             }
             Err(e) if first && e.kind() == io::ErrorKind::NotFound => {
@@ -544,19 +552,29 @@ impl PrivateState {
         if self.failed.load(Ordering::Acquire) {
             return Err(error());
         }
+        // Perform serialization, DPAPI sealing, and size checks before touching
+        // disk so transient DPAPI/pre-persist errors never poison `self.failed`.
+        let payload = serde_json::to_vec(state).map_err(|_| error())?;
+        #[cfg(test)]
+        let ciphertext = if self.fail_next_dpapi_protect.swap(false, Ordering::AcqRel) {
+            return Err(error());
+        } else {
+            crate::win_acl::dpapi_protect_hosted_renewal(&payload).map_err(|_| error())?
+        };
+        #[cfg(not(test))]
+        let ciphertext =
+            crate::win_acl::dpapi_protect_hosted_renewal(&payload).map_err(|_| error())?;
+        let ciphertext_hex = hex::encode(ciphertext);
+        let sum = blake3::hash(ciphertext_hex.as_bytes()).to_hex();
+        let envelope_len = (WIN_DPAPI_HEADER.len() as u64)
+            .saturating_add(1)
+            .saturating_add(sum.as_str().len() as u64)
+            .saturating_add(1)
+            .saturating_add(ciphertext_hex.len() as u64);
+        if envelope_len > MAX_STATE {
+            return Err(error());
+        }
         let result = (|| {
-            let payload = serde_json::to_vec(state).map_err(|_| error())?;
-            let ciphertext = crate::win_acl::dpapi_protect(&payload).map_err(|_| error())?;
-            let ciphertext_hex = hex::encode(ciphertext);
-            let sum = blake3::hash(ciphertext_hex.as_bytes()).to_hex();
-            let envelope_len = (WIN_DPAPI_HEADER.len() as u64)
-                .saturating_add(1)
-                .saturating_add(sum.as_str().len() as u64)
-                .saturating_add(1)
-                .saturating_add(ciphertext_hex.len() as u64);
-            if envelope_len > MAX_STATE {
-                return Err(error());
-            }
             let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
             crate::win_acl::harden_private_file(file.path())?;
             file.write_all(WIN_DPAPI_HEADER)?;
@@ -607,7 +625,7 @@ struct RotateReply {
     retry: bool,
 }
 pub(crate) struct Manager {
-    disk: PrivateState,
+    disk: Arc<PrivateState>,
     state: tokio::sync::Mutex<State>,
     signing: SigningKey,
     source: ManagedBearer,
@@ -628,16 +646,32 @@ impl Manager {
                 .map_err(|_| error())?;
         }
         Ok(Self {
-            disk,
+            disk: Arc::new(disk),
             state: tokio::sync::Mutex::new(state),
             signing,
             source,
         })
     }
+    pub(crate) async fn open_async(
+        data_dir: PathBuf,
+        scope: Scope,
+        signing: SigningKey,
+        initial: Option<String>,
+    ) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || Self::open(&data_dir, scope, signing, initial))
+            .await
+            .map_err(|_| error())?
+    }
+    async fn save_async(&self, state: State) -> io::Result<()> {
+        let disk = Arc::clone(&self.disk);
+        tokio::task::spawn_blocking(move || disk.save(&state))
+            .await
+            .map_err(|_| error())?
+    }
     pub(crate) fn source(&self) -> ManagedBearer {
         self.source.clone()
     }
-    fn promote(
+    async fn promote(
         &self,
         state: &mut State,
         credential: String,
@@ -655,7 +689,7 @@ impl Manager {
             return Err(error());
         }
         self.source.clear();
-        self.disk.save(&updated)?;
+        self.save_async(updated.clone()).await?;
         *state = updated;
         if expires > now() {
             self.source
@@ -744,17 +778,17 @@ impl Manager {
         }
         if at - p.proof.ts_ms < PROOF_MS {
             if let Some(r) = self.try_rotation(t, state, &p, &state.current).await? {
-                return self.promote(state, p.credential, r.serial, r.expires);
+                return self.promote(state, p.credential, r.serial, r.expires).await;
             }
             if let Some(r) = self.try_rotation(t, state, &p, &p.credential).await? {
-                return self.promote(state, p.credential, r.serial, r.expires);
+                return self.promote(state, p.credential, r.serial, r.expires).await;
             }
         }
         // Grace may have elapsed during offline restart. A signed challenge
         // on the pending token at the next serial proves it was committed.
         // Only a positive signed challenge can choose a generation.
         if let Some(r) = self.challenge(t, state, serial, &p.credential).await? {
-            return self.promote(state, p.credential, serial, r.expires);
+            return self.promote(state, p.credential, serial, r.expires).await;
         }
         if let Some(r) = self
             .challenge(t, state, state.serial, &state.current)
@@ -767,7 +801,9 @@ impl Manager {
             if p.proof.nonce.as_deref() == Some(r.challenge.as_str()) {
                 return Err(error());
             }
-            return self.promote(state, state.current.clone(), state.serial, r.expires);
+            return self
+                .promote(state, state.current.clone(), state.serial, r.expires)
+                .await;
         }
         Err(error())
     }
@@ -812,7 +848,7 @@ impl Manager {
             return Err(error());
         }
         self.source.clear();
-        self.disk.save(&updated)?;
+        self.save_async(updated.clone()).await?;
         *state = updated;
         self.recover(t, &mut state).await
     }
@@ -1446,5 +1482,340 @@ mod tests {
             assert_eq!(shared.lock().unwrap().register_hits.len(), hits_before);
         }
         task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn transient_dpapi_failure_preserves_pending_and_recovers() {
+        use axum::{
+            extract::State as AxumState,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+        struct ServerState {
+            current: String,
+            expected_next: Option<String>,
+            serial: u32,
+            audience: String,
+            epoch: u32,
+            horizon: u64,
+            expiry: u64,
+        }
+        async fn rotate_h(
+            AxumState(st): AxumState<Arc<Mutex<ServerState>>>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            let auth = headers
+                .get("authorization")
+                .and_then(|x| x.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned);
+            let req_serial = body.get("serial").and_then(Value::as_u64);
+            let mut s = st.lock().unwrap();
+            // First commit on current generation.
+            if req_serial == Some(u64::from(s.serial))
+                && auth.as_deref() == Some(s.current.as_str())
+            {
+                if let Some(next_tok) = s.expected_next.take() {
+                    let next_serial = s.serial + 1;
+                    s.current = next_tok;
+                    s.serial = next_serial;
+                    s.expiry = now() + ACCESS_MS;
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "status": 200,
+                            "audience": s.audience,
+                            "epoch": s.epoch,
+                            "serial": next_serial,
+                            "expires": s.expiry,
+                            "renewable_until": s.horizon,
+                            "retry": false
+                        })),
+                    );
+                }
+            }
+            // Idempotent replay on already-committed generation: reject old token,
+            // accept committed pending token with retry=true.
+            if s.serial > 0
+                && req_serial == Some(u64::from(s.serial - 1))
+                && auth.as_deref() == Some(s.current.as_str())
+            {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "status": 200,
+                        "audience": s.audience,
+                        "epoch": s.epoch,
+                        "serial": s.serial,
+                        "expires": s.expiry,
+                        "renewable_until": s.horizon,
+                        "retry": true
+                    })),
+                );
+            }
+            (StatusCode::UNAUTHORIZED, Json(json!({"ok":false})))
+        }
+        async fn register_h(
+            AxumState(st): AxumState<Arc<Mutex<ServerState>>>,
+            headers: HeaderMap,
+        ) -> impl IntoResponse {
+            let auth = headers
+                .get("authorization")
+                .and_then(|x| x.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned);
+            let s = st.lock().unwrap();
+            if auth.as_deref() != Some(s.current.as_str()) {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"ok":false})));
+            }
+            (StatusCode::OK, Json(json!({"ok":true,"last_watermark":0})))
+        }
+
+        let (dir, key, mut scope, initial_tok) = fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        scope.base_url = format!(
+            "http://{}/n/{}",
+            listener.local_addr().unwrap(),
+            scope.alias
+        );
+        let shared = Arc::new(Mutex::new(ServerState {
+            current: initial_tok.clone(),
+            expected_next: None,
+            serial: 0,
+            audience: scope.audience.clone(),
+            epoch: scope.epoch,
+            horizon: scope.renewable_until,
+            expiry: scope.initial_expires,
+        }));
+        let app = Router::new()
+            .route("/n/:alias/v1/relay/renew-rotate", post(rotate_h))
+            .route("/n/:alias/v1/relay/register", post(register_h))
+            .with_state(Arc::clone(&shared));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let manager = Manager::open_async(
+            dir.path().to_path_buf(),
+            scope.clone(),
+            key.clone(),
+            Some(initial_tok),
+        )
+        .await
+        .unwrap();
+        let pending_tok = fresh();
+        shared.lock().unwrap().expected_next = Some(pending_tok.clone());
+        let state_path = manager.disk.directory.join(STATE);
+        {
+            let mut s = manager.state.lock().await;
+            let p = Proof::create(
+                &scope,
+                &manager.signing,
+                0,
+                Some(("c".repeat(64), digest(&pending_tok))),
+                now(),
+            )
+            .unwrap();
+            s.pending = Some(Pending {
+                credential: pending_tok.clone(),
+                challenge_until: p.ts_ms + 120_000,
+                proof: p,
+            });
+            manager.disk.save(&s).unwrap();
+        }
+        let disk_before = fs::read(&state_path).unwrap();
+        manager
+            .source
+            .replace("0".repeat(64), now() + 60_000)
+            .unwrap();
+        manager
+            .disk
+            .fail_next_dpapi_protect
+            .store(true, Ordering::Release);
+
+        let mk_transport = || {
+            RelayHttpWsTransport::new(
+                scope.base_url.clone(),
+                scope.project.clone(),
+                scope.peer.clone(),
+                scope.peer.clone(),
+            )
+            .unwrap()
+        };
+        assert!(manager.ensure(&mk_transport()).await.is_err());
+        assert!(!manager.disk.failed.load(Ordering::Acquire));
+        assert!(manager.state.lock().await.pending.is_some());
+        assert_eq!(fs::read(&state_path).unwrap(), disk_before);
+        let authed = mk_transport().with_managed_bearer(manager.source());
+        assert!(authed.register().await.is_err());
+        drop(authed);
+
+        // Retry on the same manager recovers cleanly without poisoning.
+        manager.ensure(&mk_transport()).await.unwrap();
+        {
+            let s = manager.state.lock().await;
+            assert_eq!(s.serial, 1);
+            assert!(s.pending.is_none());
+            assert_eq!(s.current, pending_tok);
+        }
+        let authed = mk_transport().with_managed_bearer(manager.source());
+        authed.register().await.unwrap();
+        drop(authed);
+
+        // Second transient failure followed by full restart also preserves pending and recovers.
+        let pending_tok_2 = fresh();
+        shared.lock().unwrap().expected_next = Some(pending_tok_2.clone());
+        {
+            let mut s = manager.state.lock().await;
+            let p = Proof::create(
+                &scope,
+                &manager.signing,
+                1,
+                Some(("d".repeat(64), digest(&pending_tok_2))),
+                now(),
+            )
+            .unwrap();
+            s.pending = Some(Pending {
+                credential: pending_tok_2.clone(),
+                challenge_until: p.ts_ms + 120_000,
+                proof: p,
+            });
+            manager.disk.save(&s).unwrap();
+        }
+        let disk_before_2 = fs::read(&state_path).unwrap();
+        manager
+            .disk
+            .fail_next_dpapi_protect
+            .store(true, Ordering::Release);
+        assert!(manager.ensure(&mk_transport()).await.is_err());
+        assert_eq!(fs::read(&state_path).unwrap(), disk_before_2);
+        drop(manager);
+
+        let reopened =
+            Manager::open_async(dir.path().to_path_buf(), scope.clone(), key, None)
+                .await
+                .unwrap();
+        assert_eq!(
+            reopened.state.lock().await.pending.as_ref().unwrap().credential,
+            pending_tok_2
+        );
+        reopened.ensure(&mk_transport()).await.unwrap();
+        {
+            let s = reopened.state.lock().await;
+            assert_eq!(s.serial, 2);
+            assert!(s.pending.is_none());
+            assert_eq!(s.current, pending_tok_2);
+        }
+        let authed = mk_transport().with_managed_bearer(reopened.source());
+        authed.register().await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn open_async_and_ensure_do_not_block_tokio_runtime() {
+        use axum::{
+            extract::State as AxumState,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::{atomic::AtomicUsize, Arc, Mutex};
+        struct Srv {
+            audience: String,
+            epoch: u32,
+            horizon: u64,
+        }
+        async fn challenge_h(AxumState(srv): AxumState<Arc<Mutex<Srv>>>) -> impl IntoResponse {
+            let s = srv.lock().unwrap();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "status": 200,
+                    "audience": s.audience,
+                    "challenge": "b".repeat(64),
+                    "challenge_until": now() + 120_000,
+                    "epoch": s.epoch,
+                    "serial": 0,
+                    "expires": now() + ACCESS_MS,
+                    "renewable_until": s.horizon
+                })),
+            )
+        }
+        async fn rotate_h(AxumState(srv): AxumState<Arc<Mutex<Srv>>>) -> impl IntoResponse {
+            let s = srv.lock().unwrap();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "status": 200,
+                    "audience": s.audience,
+                    "epoch": s.epoch,
+                    "serial": 1,
+                    "expires": now() + ACCESS_MS,
+                    "renewable_until": s.horizon,
+                    "retry": false
+                })),
+            )
+        }
+
+        let (dir, key, mut scope, initial_tok) = fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        scope.base_url = format!(
+            "http://{}/n/{}",
+            listener.local_addr().unwrap(),
+            scope.alias
+        );
+        let srv = Arc::new(Mutex::new(Srv {
+            audience: scope.audience.clone(),
+            epoch: scope.epoch,
+            horizon: scope.renewable_until,
+        }));
+        let app = Router::new()
+            .route("/n/:alias/v1/relay/renew-challenge", post(challenge_h))
+            .route("/n/:alias/v1/relay/renew-rotate", post(rotate_h))
+            .with_state(srv);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let tick_counter = Arc::clone(&ticks);
+        let heartbeat = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(15));
+            loop {
+                interval.tick().await;
+                tick_counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let manager =
+            Manager::open_async(dir.path().to_path_buf(), scope.clone(), key, Some(initial_tok))
+                .await
+                .unwrap();
+        let transport = RelayHttpWsTransport::new(
+            scope.base_url.clone(),
+            scope.project.clone(),
+            scope.peer.clone(),
+            scope.peer.clone(),
+        )
+        .unwrap();
+        manager.ensure(&transport).await.unwrap();
+        heartbeat.abort();
+        server_task.abort();
+        let observed_ticks = ticks.load(Ordering::Relaxed);
+        assert!(
+            observed_ticks >= 5,
+            "expected Tokio heartbeat to tick concurrently during DPAPI, got {observed_ticks}"
+        );
+        assert_eq!(manager.state.lock().await.serial, 1);
     }
 }

@@ -1786,13 +1786,16 @@ pub async fn spawn_with_ingress(node: SharedNode, ingress: Option<Relay>) -> Pee
         }
     }
     let renewal = if requested_renewal {
-        base.as_deref().and_then(|url| {
-            if !hosted_ws_only() {
-                return None;
+        match base.as_deref() {
+            Some(url) if hosted_ws_only() => {
+                if let Some(project) = hosted_configuration(url) {
+                    open_managed_renewal(&node, url, &project).await
+                } else {
+                    None
+                }
             }
-            let project = hosted_configuration(url)?;
-            open_managed_renewal(&node, url, &project)
-        })
+            _ => None,
+        }
     } else {
         None
     };
@@ -2320,15 +2323,16 @@ type HostedRenewal = Arc<crate::hosted_renewal::Manager>;
 struct HostedRenewal;
 
 #[cfg(any(unix, windows))]
-fn open_managed_renewal(node: &SharedNode, url: &str, project: &str) -> Option<HostedRenewal> {
+async fn open_managed_renewal(node: &SharedNode, url: &str, project: &str) -> Option<HostedRenewal> {
     let signing = ed25519_dalek::SigningKey::from_bytes(&node.signing_secret_bytes());
     let scope = crate::hosted_renewal::Scope::configured(url, project, &node.device_fp, &signing)?;
-    crate::hosted_renewal::Manager::open(&node.data_dir(), scope, signing, relay_token())
+    crate::hosted_renewal::Manager::open_async(node.data_dir(), scope, signing, relay_token())
+        .await
         .ok()
         .map(Arc::new)
 }
 #[cfg(not(any(unix, windows)))]
-fn open_managed_renewal(_node: &SharedNode, _url: &str, _project: &str) -> Option<HostedRenewal> {
+async fn open_managed_renewal(_node: &SharedNode, _url: &str, _project: &str) -> Option<HostedRenewal> {
     None
 }
 #[cfg(any(unix, windows))]

@@ -1,16 +1,19 @@
 //! Windows private-directory and private-file ACL hardening.
 //!
-//! This module deliberately uses only the documented `whoami.exe` and
-//! `icacls.exe` system tools.  It never invokes a shell or searches `PATH`.
+//! This module deliberately uses only validated `%SystemRoot%` system tools
+//! (`whoami.exe`, `icacls.exe`, `fsutil.exe`, and PowerShell 5.1). It never
+//! invokes a shell or searches `PATH`, and its read-only verification entry
+//! points never mutate ACLs or create temporary files.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
@@ -19,6 +22,21 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const MAX_OUTPUT: usize = 128 * 1024;
 const MAX_DPAPI_HEX: usize = 65_536;
+const MAX_DPAPI_STDERR: usize = 8_192;
+const MAX_PATH_HEX: usize = 65_536;
+const DPAPI_TIMEOUT: Duration = Duration::from_secs(15);
+const ACL_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(15);
+const POST_KILL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const POST_EXIT_DRAIN_MIN: Duration = Duration::from_millis(250);
+const POST_EXIT_DRAIN_MAX: Duration = Duration::from_secs(2);
+
+/// Fixed DPAPI entropy domain dedicated exclusively to hosted renewal state.
+///
+/// Do NOT reuse this constant or the `dpapi_*_hosted_renewal` helpers for any
+/// repair vault, identity key, control token, or other secret domain.
+pub(crate) const HOSTED_RENEWAL_DPAPI_ENTROPY: &str = "peerpact-hosted-renewal-v1";
+
 const DPAPI_PROTECT_SCRIPT: &str = "\
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
 Add-Type -AssemblyName System.Security;\
@@ -29,6 +47,7 @@ for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16
 $e=[System.Text.Encoding]::ASCII.GetBytes('peerpact-hosted-renewal-v1');\
 $o=[System.Security.Cryptography.ProtectedData]::Protect($b,$e,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);\
 [Console]::Out.Write([BitConverter]::ToString($o).Replace('-','').ToLowerInvariant())";
+
 const DPAPI_UNPROTECT_SCRIPT: &str = "\
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
 Add-Type -AssemblyName System.Security;\
@@ -39,6 +58,19 @@ for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16
 $e=[System.Text.Encoding]::ASCII.GetBytes('peerpact-hosted-renewal-v1');\
 $o=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$e,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);\
 [Console]::Out.Write([BitConverter]::ToString($o).Replace('-','').ToLowerInvariant())";
+
+const ACL_QUERY_SCRIPT: &str = "\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+$h=[Console]::In.ReadToEnd().Trim();\
+if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};\
+$b=New-Object byte[] ($h.Length/2);\
+for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
+$p=[System.Text.Encoding]::UTF8.GetString($b);\
+$acl=Get-Acl -LiteralPath $p;\
+$owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;\
+$dacl=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);\
+[Console]::Out.Write($owner + [char]10 + $dacl)";
+
 static CURRENT_SID: OnceLock<String> = OnceLock::new();
 
 fn invalid(message: &'static str) -> io::Error {
@@ -56,15 +88,28 @@ pub fn reject_reparse_point(path: &Path) -> io::Result<fs::Metadata> {
     Ok(metadata)
 }
 
-fn harden_existing_ancestors(path: &Path) -> io::Result<()> {
-    let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+/// Verify that every existing ancestor component (and the target itself, if it
+/// exists) is neither a symlink nor an NTFS reparse point.
+pub fn verify_no_reparse_ancestors(path: &Path) -> io::Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
     let mut current = PathBuf::new();
     for component in absolute.components() {
         current.push(component.as_os_str());
-        if current.as_os_str().is_empty() { continue; }
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
+        if current.as_os_str().is_empty() {
+            continue;
+        }
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                if metadata.file_type().is_symlink()
+                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                {
                     return Err(invalid("reparse ancestor refused"));
                 }
             }
@@ -75,37 +120,281 @@ fn harden_existing_ancestors(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn system_tool(name: &str) -> io::Result<PathBuf> {
-    let root = std::env::var_os("SystemRoot").ok_or_else(|| invalid("SystemRoot missing"))?;
-    let root = PathBuf::from(root);
-    if !root.is_absolute() || reject_reparse_point(&root)?.is_dir() == false {
+fn validate_system_root_path(root: &Path) -> io::Result<PathBuf> {
+    if root.as_os_str().is_empty() {
+        return Err(invalid("SystemRoot empty"));
+    }
+    let raw = root
+        .to_str()
+        .ok_or_else(|| invalid("SystemRoot is not valid UTF-8"))?;
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return Err(invalid("SystemRoot must start with a local disk drive root"));
+    }
+    if raw[3..]
+        .split(['\\', '/'])
+        .any(|seg| seg == "." || seg == "..")
+    {
+        return Err(invalid("SystemRoot must not contain relative segments"));
+    }
+    let mut components = root.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Err(invalid("SystemRoot must start with a disk drive prefix"));
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_)) {
+        return Err(invalid("SystemRoot must use a local disk drive prefix"));
+    }
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(invalid("SystemRoot must be rooted"));
+    }
+    let mut normalized = PathBuf::new();
+    normalized.push(Component::Prefix(prefix).as_os_str());
+    normalized.push(Component::RootDir.as_os_str());
+    let mut normal_count = 0usize;
+    for component in components {
+        match component {
+            Component::Normal(part) => {
+                normalized.push(part);
+                normal_count += 1;
+            }
+            Component::ParentDir | Component::CurDir => {
+                return Err(invalid("SystemRoot must not contain relative segments"));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(invalid("SystemRoot has invalid path components"));
+            }
+        }
+    }
+    if normal_count == 0 {
+        return Err(invalid("SystemRoot must not be a bare drive root"));
+    }
+    verify_no_reparse_ancestors(&normalized)?;
+    let metadata = reject_reparse_point(&normalized)?;
+    if !metadata.is_dir() {
         return Err(invalid("SystemRoot is not a real directory"));
     }
-    let system32 = root.join("System32");
-    if !reject_reparse_point(&system32)?.is_dir() {
-        return Err(invalid("SystemRoot System32 is not a real directory"));
-    }
-    let tool = system32.join(name);
-    let metadata = reject_reparse_point(&tool)?;
-    if !metadata.is_file() {
-        return Err(invalid("system tool is not a regular file"));
-    }
-    Ok(tool)
+    Ok(normalized)
 }
 
-fn run_tool(name: &str, args: &[OsString]) -> io::Result<Output> {
-    let tool = system_tool(name)?;
-    let output = Command::new(tool)
+fn validated_system_root() -> io::Result<PathBuf> {
+    let root = std::env::var_os("SystemRoot").ok_or_else(|| invalid("SystemRoot missing"))?;
+    if root.is_empty() {
+        return Err(invalid("SystemRoot empty"));
+    }
+    validate_system_root_path(Path::new(&root))
+}
+
+fn resolve_system_path(segments: &[&str]) -> io::Result<PathBuf> {
+    if segments.is_empty() {
+        return Err(invalid("system tool path empty"));
+    }
+    let mut path = validated_system_root()?;
+    let last_idx = segments.len() - 1;
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() || *seg == "." || *seg == ".." || seg.contains(['\\', '/']) {
+            return Err(invalid("invalid system tool segment"));
+        }
+        path.push(seg);
+        let metadata = reject_reparse_point(&path)?;
+        if idx < last_idx {
+            if !metadata.is_dir() {
+                return Err(invalid("system tool directory is not a real directory"));
+            }
+        } else if !metadata.is_file() {
+            return Err(invalid("system tool is not a regular file"));
+        }
+    }
+    Ok(path)
+}
+
+fn system_tool(name: &str) -> io::Result<PathBuf> {
+    resolve_system_path(&["System32", name])
+}
+
+fn powershell_exe() -> io::Result<PathBuf> {
+    resolve_system_path(&["System32", "WindowsPowerShell", "v1.0", "powershell.exe"])
+}
+
+fn powershell_command() -> io::Result<Command> {
+    let ps = powershell_exe()?;
+    let modules_dir = ps
+        .parent()
+        .ok_or_else(|| invalid("powershell.exe has no parent directory"))?
+        .join("Modules");
+    if !reject_reparse_point(&modules_dir)?.is_dir() {
+        return Err(invalid("WindowsPowerShell Modules is not a real directory"));
+    }
+    let mut cmd = Command::new(ps);
+    // Isolate Windows PowerShell 5.1 from inherited PowerShell 7 / user
+    // PSModulePath entries (e.g. pwsh 7 modules break PS 5.1 Get-Acl autoload
+    // and would widen module resolution beyond validated SystemRoot).
+    cmd.env("PSModulePath", modules_dir);
+    Ok(cmd)
+}
+
+fn read_bounded_stream<R: Read>(
+    mut reader: R,
+    limit: usize,
+    oversize: &AtomicBool,
+    label: &'static str,
+) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if oversize.load(Ordering::Acquire) {
+            return Err(invalid("helper output exceeded limit"));
+        }
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        if buf.len().checked_add(n).is_none_or(|total| total > limit) {
+            oversize.store(true, Ordering::Release);
+            drop(reader);
+            return Err(invalid(label));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn run_bounded_process(
+    mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> io::Result<Vec<u8>> {
+    let mut child = cmd
         .creation_flags(CREATE_NO_WINDOW)
-        .args(args)
-        .output()?;
-    if output.stdout.len() > MAX_OUTPUT || output.stderr.len() > MAX_OUTPUT {
-        return Err(invalid("system tool output too large"));
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(invalid("helper stdin unavailable"));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(invalid("helper stdout unavailable"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        drop(stdin);
+        drop(stdout);
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(invalid("helper stderr unavailable"));
+    };
+
+    let oversize = Arc::new(AtomicBool::new(false));
+    let (write_tx, write_rx) = mpsc::channel();
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+
+    let stdin_owned = stdin_bytes.map(<[u8]>::to_vec);
+    thread::spawn(move || {
+        let res = match stdin_owned {
+            Some(bytes) => stdin.write_all(&bytes),
+            None => Ok(()),
+        };
+        drop(stdin);
+        let _sent = write_tx.send(res);
+    });
+
+    let stdout_oversize = Arc::clone(&oversize);
+    thread::spawn(move || {
+        let res = read_bounded_stream(
+            stdout,
+            max_stdout,
+            &stdout_oversize,
+            "helper stdout exceeded limit",
+        );
+        let _sent = stdout_tx.send(res);
+    });
+
+    let stderr_oversize = Arc::clone(&oversize);
+    thread::spawn(move || {
+        let res = read_bounded_stream(
+            stderr,
+            max_stderr,
+            &stderr_oversize,
+            "helper stderr exceeded limit",
+        );
+        let _sent = stderr_tx.send(res);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if oversize.load(Ordering::Acquire) {
+            let _killed = child.kill();
+            let _waited = child.wait();
+            let stdout_res = stdout_rx.recv_timeout(POST_KILL_DRAIN_TIMEOUT);
+            let stderr_res = stderr_rx.recv_timeout(POST_KILL_DRAIN_TIMEOUT);
+            let _write_res = write_rx.recv_timeout(POST_KILL_DRAIN_TIMEOUT);
+            if let Ok(Err(err)) = stdout_res {
+                return Err(err);
+            }
+            if let Ok(Err(err)) = stderr_res {
+                return Err(err);
+            }
+            return Err(invalid("helper output exceeded limit"));
+        }
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _killed = child.kill();
+                    let _waited = child.wait();
+                    let _stdout_res = stdout_rx.recv_timeout(POST_KILL_DRAIN_TIMEOUT);
+                    let _stderr_res = stderr_rx.recv_timeout(POST_KILL_DRAIN_TIMEOUT);
+                    let _write_res = write_rx.recv_timeout(POST_KILL_DRAIN_TIMEOUT);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "helper process timed out",
+                    ));
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+        }
+    };
+
+    let drain_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .clamp(POST_EXIT_DRAIN_MIN, POST_EXIT_DRAIN_MAX);
+    let stdout_res = stdout_rx
+        .recv_timeout(drain_wait)
+        .map_err(|_| invalid("helper stdout reader timed out"))?;
+    let stderr_res = stderr_rx
+        .recv_timeout(drain_wait)
+        .map_err(|_| invalid("helper stderr reader timed out"))?;
+    let write_res = write_rx
+        .recv_timeout(drain_wait)
+        .map_err(|_| invalid("helper stdin writer timed out"))?;
+
+    let stdout_bytes = stdout_res?;
+    let _stderr_bytes = stderr_res?;
+    if oversize.load(Ordering::Acquire) {
+        return Err(invalid("helper output exceeded limit"));
     }
-    if !output.status.success() {
-        return Err(invalid("system ACL tool failed"));
+    if !status.success() {
+        return Err(invalid("helper process failed"));
     }
-    Ok(output)
+    write_res.map_err(|_| invalid("helper stdin write failed"))?;
+    Ok(stdout_bytes)
+}
+
+fn run_tool(name: &str, args: &[OsString]) -> io::Result<Vec<u8>> {
+    let tool = system_tool(name)?;
+    let mut cmd = Command::new(tool);
+    cmd.args(args);
+    run_bounded_process(cmd, None, ACL_TIMEOUT, MAX_OUTPUT, MAX_OUTPUT)
 }
 
 fn parse_csv_fields(line: &str) -> Option<Vec<String>> {
@@ -139,26 +428,42 @@ fn valid_sid(sid: &str) -> bool {
     parts.len() >= 5
         && parts[0] == "S"
         && parts[1] == "1"
-        && parts[2..].iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        && parts[2..]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn current_user_sid() -> io::Result<&'static str> {
     if let Some(sid) = CURRENT_SID.get() {
         return Ok(sid.as_str());
     }
-    let output = run_tool(
+    let stdout = run_tool(
         "whoami.exe",
-        &[OsString::from("/user"), OsString::from("/fo"), OsString::from("csv"), OsString::from("/nh")],
+        &[
+            OsString::from("/user"),
+            OsString::from("/fo"),
+            OsString::from("csv"),
+            OsString::from("/nh"),
+        ],
     )?;
-    let text = String::from_utf8(output.stdout).map_err(|_| invalid("whoami output is not UTF-8"))?;
-    let line = text.lines().find(|line| !line.trim().is_empty()).ok_or_else(|| invalid("whoami returned no identity"))?;
+    let text = String::from_utf8(stdout).map_err(|_| invalid("whoami output is not UTF-8"))?;
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| invalid("whoami returned no identity"))?;
     let fields = parse_csv_fields(line).ok_or_else(|| invalid("invalid whoami CSV"))?;
-    let sid = fields.get(1).ok_or_else(|| invalid("whoami CSV missing SID"))?.trim();
+    let sid = fields
+        .get(1)
+        .ok_or_else(|| invalid("whoami CSV missing SID"))?
+        .trim();
     if !valid_sid(sid) {
         return Err(invalid("invalid current user SID"));
     }
     let _first = CURRENT_SID.set(sid.to_owned());
-    CURRENT_SID.get().map(String::as_str).ok_or_else(|| invalid("current user SID cache unavailable"))
+    CURRENT_SID
+        .get()
+        .map(String::as_str)
+        .ok_or_else(|| invalid("current user SID cache unavailable"))
 }
 
 fn alias_matches(alias: &str, sid: &str) -> bool {
@@ -173,178 +478,268 @@ fn alias_matches(alias: &str, sid: &str) -> bool {
                 && parts[1] == "1"
                 && parts[2] == "5"
                 && parts[3] == "21"
-                && parts[4..7].iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                && parts[4..7]
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
                 && parts[7] == if alias == "LA" { "500" } else { "501" }
         }
         _ => false,
     }
 }
 
-fn decode_utf16le(bytes: &[u8]) -> io::Result<String> {
-    if bytes.len() % 2 != 0 {
-        return Err(invalid("icacls SDDL is not UTF-16LE"));
-    }
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        units.push(u16::from_le_bytes([pair[0], pair[1]]));
-    }
-    if units.first() == Some(&0xfeff) {
-        units.remove(0);
-    }
-    String::from_utf16(&units).map_err(|_| invalid("invalid UTF-16LE SDDL"))
-}
-
 fn verify_sddl_owner_only(sddl: &str, sid: &str, is_dir: bool) -> bool {
     let sddl = sddl.trim_matches(['\u{feff}', '\0', '\r', '\n', ' ']);
-    let Some(rest) = sddl.strip_prefix("D:") else { return false; };
-    let Some(open) = rest.find('(') else { return false; };
+    let Some(rest) = sddl.strip_prefix("D:") else {
+        return false;
+    };
+    let Some(open) = rest.find('(') else {
+        return false;
+    };
     let dacl_flags = &rest[..open];
-    if dacl_flags != "PAI" { return false; }
+    if dacl_flags != "PAI" {
+        return false;
+    }
     let rest = &rest[open..];
     let mut aces = Vec::new();
     let mut cursor = rest;
     while let Some(after_open) = cursor.strip_prefix('(') {
-        let Some(end) = after_open.find(')') else { return false; };
+        let Some(end) = after_open.find(')') else {
+            return false;
+        };
         aces.push(&after_open[..end]);
         cursor = &after_open[end + 1..];
     }
-    if !cursor.is_empty() || aces.len() != 1 { return false; }
+    if !cursor.is_empty() || aces.len() != 1 {
+        return false;
+    }
     let fields: Vec<&str> = aces[0].split(';').collect();
-    if fields.len() != 6 || fields[0] != "A" || !fields[3].is_empty() || !fields[4].is_empty() { return false; }
+    if fields.len() != 6 || fields[0] != "A" || !fields[3].is_empty() || !fields[4].is_empty() {
+        return false;
+    }
     let flags = fields[1];
     let flags_ok = if is_dir {
         flags == "OICI" || flags == "CIOI"
     } else {
         flags.is_empty()
     };
-    if !flags_ok { return false; }
-    if fields[2] != "FA" && fields[2].to_ascii_lowercase() != "0x1f01ff" { return false; }
+    if !flags_ok {
+        return false;
+    }
+    if fields[2] != "FA" && fields[2].to_ascii_lowercase() != "0x1f01ff" {
+        return false;
+    }
     fields[5] == sid || alias_matches(fields[5], sid)
 }
 
-struct TempPath(PathBuf);
-impl Drop for TempPath {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+/// Verify that the owner SID matches `expected_sid` exactly and that the DACL
+/// SDDL grants protected full control exclusively to `expected_sid`.
+pub fn verify_owner_and_sddl(
+    owner_sid: &str,
+    dacl_sddl: &str,
+    expected_sid: &str,
+    is_dir: bool,
+) -> bool {
+    valid_sid(expected_sid)
+        && valid_sid(owner_sid)
+        && owner_sid == expected_sid
+        && verify_sddl_owner_only(dacl_sddl, expected_sid, is_dir)
 }
 
-fn sddl_for(path: &Path) -> io::Result<String> {
-    let parent = path.parent().ok_or_else(|| invalid("ACL path has no parent"))?;
-    reject_reparse_point(parent)?;
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let temp = parent.join(format!(".peerpact-acl-{}-{nonce}.tmp", std::process::id()));
-    let _created = OpenOptions::new().write(true).create_new(true).open(&temp)?;
-    let _temp = TempPath(temp.clone());
-    let output = run_tool("icacls.exe", &[path.as_os_str().to_owned(), OsString::from("/save"), temp.as_os_str().to_owned()])?;
-    if !output.stdout.is_empty() && output.stdout.len() > MAX_OUTPUT { return Err(invalid("icacls output too large")); }
-    let mut file = File::open(temp)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let text = decode_utf16le(&bytes)?;
-    text.lines().find(|line| line.trim_start().starts_with("D:")).map(str::to_owned).ok_or_else(|| invalid("icacls save has no SDDL"))
+/// Verify (read-only) that a regular file has exactly one NTFS hardlink.
+pub fn verify_single_hardlink(path: &Path) -> io::Result<()> {
+    let metadata = reject_reparse_point(path)?;
+    if !metadata.is_file() {
+        return Err(invalid("hardlink check target is not a regular file"));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let stdout = run_tool(
+        "fsutil.exe",
+        &[
+            OsString::from("hardlink"),
+            OsString::from("list"),
+            absolute.into_os_string(),
+        ],
+    )?;
+    let text = String::from_utf8(stdout).map_err(|_| invalid("fsutil output is not UTF-8"))?;
+    if text.contains('\0') {
+        return Err(invalid("fsutil output contained NUL byte"));
+    }
+    let count = text.lines().filter(|line| !line.trim().is_empty()).count();
+    if count != 1 {
+        return Err(invalid("private file must have exactly one hardlink"));
+    }
+    Ok(())
+}
+
+fn owner_and_dacl_sddl(path: &Path) -> io::Result<(String, String)> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let path_str = absolute
+        .to_str()
+        .ok_or_else(|| invalid("ACL path is not valid UTF-8"))?;
+    let path_hex = hex::encode(path_str.as_bytes());
+    if path_hex.is_empty() || path_hex.len() > MAX_PATH_HEX {
+        return Err(invalid("ACL path length out of bounds"));
+    }
+    let mut cmd = powershell_command()?;
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ACL_QUERY_SCRIPT]);
+    let stdout = run_bounded_process(
+        cmd,
+        Some(path_hex.as_bytes()),
+        ACL_TIMEOUT,
+        MAX_OUTPUT,
+        MAX_OUTPUT,
+    )?;
+    let text = String::from_utf8(stdout).map_err(|_| invalid("ACL query output is not UTF-8"))?;
+    let trimmed = text.trim_matches(['\u{feff}', '\0', '\r', '\n', ' ']);
+    let mut lines = trimmed.lines().filter(|line| !line.trim().is_empty());
+    let owner = lines
+        .next()
+        .ok_or_else(|| invalid("ACL query missing owner SID"))?
+        .trim();
+    let dacl = lines
+        .next()
+        .ok_or_else(|| invalid("ACL query missing DACL SDDL"))?
+        .trim();
+    if lines.next().is_some() {
+        return Err(invalid("ACL query returned unexpected extra lines"));
+    }
+    if !valid_sid(owner) {
+        return Err(invalid("ACL query returned invalid owner SID"));
+    }
+    Ok((owner.to_owned(), dacl.to_owned()))
+}
+
+fn remediation_error(path: &Path, sid: &str, is_dir: bool, prefix: &str) -> io::Error {
+    let perm = if is_dir { "(OI)(CI)F" } else { "F" };
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{prefix} for '{}'; remove non-owner explicit ACEs (e.g. icacls \"{}\" /remove <principal>), restore owner with: icacls \"{}\" /setowner \"*{sid}\", and restrict it with: icacls \"{}\" /inheritance:r /grant:r \"*{sid}:{perm}\"",
+            path.display(),
+            path.display(),
+            path.display(),
+            path.display()
+        ),
+    )
 }
 
 fn apply(path: &Path, is_dir: bool) -> io::Result<()> {
     let sid = current_user_sid()?.to_owned();
+    verify_no_reparse_ancestors(path)?;
     let metadata = reject_reparse_point(path)?;
-    if (is_dir && !metadata.is_dir()) || (!is_dir && !metadata.is_file()) { return Err(invalid("private ACL target has wrong type")); }
-    let grant = if is_dir { format!("*{sid}:(OI)(CI)F") } else { format!("*{sid}:F") };
-    let _ = run_tool("icacls.exe", &[path.as_os_str().to_owned(), OsString::from("/inheritance:r"), OsString::from("/grant:r"), OsString::from(grant)])?;
-    let sddl = sddl_for(path)?;
-    if !verify_sddl_owner_only(&sddl, &sid, is_dir) {
-        let perm = if is_dir { "(OI)(CI)F" } else { "F" };
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "private ACL verification failed for '{}'; remove any non-owner explicit ACEs (e.g. icacls \"{}\" /remove <principal>) and restrict it to owner-only with: icacls \"{}\" /inheritance:r /grant:r \"*{sid}:{perm}\"",
-                path.display(),
-                path.display(),
-                path.display()
-            ),
+    if (is_dir && !metadata.is_dir()) || (!is_dir && !metadata.is_file()) {
+        return Err(invalid("private ACL target has wrong type"));
+    }
+    if !is_dir {
+        verify_single_hardlink(path)?;
+    }
+    let (owner_sid, _dacl_sddl) = owner_and_dacl_sddl(path)?;
+    if owner_sid != sid {
+        let _output = run_tool(
+            "icacls.exe",
+            &[
+                path.as_os_str().to_owned(),
+                OsString::from("/setowner"),
+                OsString::from(format!("*{sid}")),
+            ],
+        )?;
+    }
+    let grant = if is_dir {
+        format!("*{sid}:(OI)(CI)F")
+    } else {
+        format!("*{sid}:F")
+    };
+    let _output = run_tool(
+        "icacls.exe",
+        &[
+            path.as_os_str().to_owned(),
+            OsString::from("/inheritance:r"),
+            OsString::from("/grant:r"),
+            OsString::from(grant),
+        ],
+    )?;
+    let (verified_owner, verified_dacl) = owner_and_dacl_sddl(path)?;
+    if !verify_owner_and_sddl(&verified_owner, &verified_dacl, &sid, is_dir) {
+        return Err(remediation_error(
+            path,
+            &sid,
+            is_dir,
+            "private ACL verification failed",
         ));
     }
     Ok(())
 }
 
-/// Harden a private directory with owner-only ACL and protected inheritance.
+/// Harden a private directory with owner-only ownership, protected inheritance,
+/// and owner-only full control.
 pub fn harden_private_dir(dir: &Path) -> io::Result<()> {
-    harden_existing_ancestors(dir)?;
+    verify_no_reparse_ancestors(dir)?;
     fs::create_dir_all(dir)?;
-    let metadata = reject_reparse_point(dir)?;
-    if !metadata.is_dir() { return Err(invalid("private directory is not a directory")); }
-    apply(dir, true)
-}
-
-/// Harden a private regular file with owner-only ACL.
-pub fn harden_private_file(path: &Path) -> io::Result<()> { apply(path, false) }
-
-/// Verify (read-only) that `dir` and its existing ancestors are not reparse points
-/// and that `dir` already has an exact protected owner-only ACL.
-pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
-    harden_existing_ancestors(dir)?;
     let metadata = reject_reparse_point(dir)?;
     if !metadata.is_dir() {
         return Err(invalid("private directory is not a directory"));
     }
-    let sddl = sddl_for(dir)?;
+    apply(dir, true)
+}
+
+/// Harden a newly created private regular file with owner-only ownership and
+/// protected owner-only ACL.
+pub fn harden_private_file(path: &Path) -> io::Result<()> {
+    apply(path, false)
+}
+
+/// Verify (read-only) that `dir` and its existing ancestors are not reparse
+/// points and that `dir` already has exact current-user ownership and a
+/// protected owner-only ACL. Never mutates ACLs or creates temp files.
+pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
+    verify_no_reparse_ancestors(dir)?;
+    let metadata = reject_reparse_point(dir)?;
+    if !metadata.is_dir() {
+        return Err(invalid("private directory is not a directory"));
+    }
+    let (owner_sid, dacl_sddl) = owner_and_dacl_sddl(dir)?;
     let sid = current_user_sid()?;
-    if !verify_sddl_owner_only(&sddl, sid, true) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "private directory ACL is not owner-only for '{}'; remove any non-owner explicit ACEs and restrict it with: icacls \"{}\" /inheritance:r /grant:r \"*{sid}:(OI)(CI)F\"",
-                dir.display(),
-                dir.display()
-            ),
+    if !verify_owner_and_sddl(&owner_sid, &dacl_sddl, sid, true) {
+        return Err(remediation_error(
+            dir,
+            sid,
+            true,
+            "private directory owner or ACL is not owner-only",
         ));
     }
     Ok(())
 }
 
-/// Verify (read-only) that `path` is a non-reparse regular file with an exact
-/// protected owner-only ACL.
+/// Verify (read-only) that `path` and its existing ancestors are not reparse
+/// points, that `path` is a regular file with exactly one hardlink, and that it
+/// already has exact current-user ownership and a protected owner-only ACL.
+/// Never mutates ACLs or creates temp files.
 pub fn verify_private_file(path: &Path) -> io::Result<()> {
+    verify_no_reparse_ancestors(path)?;
     let metadata = reject_reparse_point(path)?;
     if !metadata.is_file() {
         return Err(invalid("private file is not a regular file"));
     }
-    let sddl = sddl_for(path)?;
+    verify_single_hardlink(path)?;
+    let (owner_sid, dacl_sddl) = owner_and_dacl_sddl(path)?;
     let sid = current_user_sid()?;
-    if !verify_sddl_owner_only(&sddl, sid, false) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "private file ACL is not owner-only for '{}'; remove any non-owner explicit ACEs and restrict it with: icacls \"{}\" /inheritance:r /grant:r \"*{sid}:F\"",
-                path.display(),
-                path.display()
-            ),
+    if !verify_owner_and_sddl(&owner_sid, &dacl_sddl, sid, false) {
+        return Err(remediation_error(
+            path,
+            sid,
+            false,
+            "private file owner or ACL is not owner-only",
         ));
     }
     Ok(())
-}
-
-fn powershell_exe() -> io::Result<PathBuf> {
-    let root = std::env::var_os("SystemRoot").ok_or_else(|| invalid("SystemRoot missing"))?;
-    let root = PathBuf::from(root);
-    if !root.is_absolute() || !reject_reparse_point(&root)?.is_dir() {
-        return Err(invalid("SystemRoot is not a real directory"));
-    }
-    let system32 = root.join("System32");
-    if !reject_reparse_point(&system32)?.is_dir() {
-        return Err(invalid("SystemRoot System32 is not a real directory"));
-    }
-    let win_ps = system32.join("WindowsPowerShell");
-    if !reject_reparse_point(&win_ps)?.is_dir() {
-        return Err(invalid("WindowsPowerShell is not a real directory"));
-    }
-    let v1 = win_ps.join("v1.0");
-    if !reject_reparse_point(&v1)?.is_dir() {
-        return Err(invalid("WindowsPowerShell v1.0 is not a real directory"));
-    }
-    let ps = v1.join("powershell.exe");
-    if !reject_reparse_point(&ps)?.is_file() {
-        return Err(invalid("powershell.exe is not a regular file"));
-    }
-    Ok(ps)
 }
 
 fn is_lower_hex(bytes: &[u8]) -> bool {
@@ -355,73 +750,20 @@ fn is_lower_hex(bytes: &[u8]) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
-fn read_bounded<R: Read>(mut reader: R, limit: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let max = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
-    reader.by_ref().take(max).read_to_end(&mut buf)?;
-    if buf.len() > limit {
-        return Err(invalid("DPAPI helper output too large"));
-    }
-    Ok(buf)
-}
-
 fn run_dpapi(script: &'static str, input: &[u8]) -> io::Result<Vec<u8>> {
     if input.is_empty() || input.len().saturating_mul(2) > MAX_DPAPI_HEX {
         return Err(invalid("DPAPI input size out of bounds"));
     }
     let input_hex = hex::encode(input);
-    let ps = powershell_exe()?;
-    let mut child = Command::new(ps)
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let Some(mut stdin) = child.stdin.take() else {
-        let _killed = child.kill();
-        let _waited = child.wait();
-        return Err(invalid("DPAPI stdin unavailable"));
-    };
-    let Some(stdout) = child.stdout.take() else {
-        drop(stdin);
-        let _killed = child.kill();
-        let _waited = child.wait();
-        return Err(invalid("DPAPI stdout unavailable"));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        drop(stdin);
-        drop(stdout);
-        let _killed = child.kill();
-        let _waited = child.wait();
-        return Err(invalid("DPAPI stderr unavailable"));
-    };
-    let writer = thread::spawn(move || {
-        let res = stdin.write_all(input_hex.as_bytes());
-        drop(stdin);
-        res
-    });
-    let stderr_reader = thread::spawn(move || read_bounded(stderr, MAX_DPAPI_HEX));
-    let stdout_res = read_bounded(stdout, MAX_DPAPI_HEX);
-    if stdout_res.is_err() {
-        let _killed = child.kill();
-    }
-    let stderr_res = stderr_reader
-        .join()
-        .unwrap_or_else(|_| Err(invalid("DPAPI stderr reader failed")));
-    if stderr_res.is_err() {
-        let _killed = child.kill();
-    }
-    let write_res = writer
-        .join()
-        .unwrap_or_else(|_| Err(invalid("DPAPI stdin writer failed")));
-    let status = child.wait()?;
-    let _stderr_bytes = stderr_res?;
-    let stdout_bytes = stdout_res?;
-    write_res.map_err(|_| invalid("DPAPI stdin write failed"))?;
-    if !status.success() {
-        return Err(invalid("DPAPI helper failed"));
-    }
+    let mut cmd = powershell_command()?;
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    let stdout_bytes = run_bounded_process(
+        cmd,
+        Some(input_hex.as_bytes()),
+        DPAPI_TIMEOUT,
+        MAX_DPAPI_HEX,
+        MAX_DPAPI_STDERR,
+    )?;
     let trimmed = stdout_bytes
         .strip_suffix(b"\r\n")
         .or_else(|| stdout_bytes.strip_suffix(b"\n"))
@@ -432,21 +774,57 @@ fn run_dpapi(script: &'static str, input: &[u8]) -> io::Result<Vec<u8>> {
     hex::decode(trimmed).map_err(|_| invalid("DPAPI helper hex decode failed"))
 }
 
-/// Protect bytes using Windows DPAPI (`CurrentUser` scope) with PeerPact's
-/// fixed hosted-renewal domain entropy via PowerShell 5.1 stdin/stdout hex.
-pub fn dpapi_protect(plaintext: &[u8]) -> io::Result<Vec<u8>> {
+/// Protect hosted-renewal state bytes using Windows DPAPI (`CurrentUser` scope)
+/// with [`HOSTED_RENEWAL_DPAPI_ENTROPY`] via PowerShell 5.1 stdin/stdout hex.
+///
+/// Dedicated exclusively to `hosted_renewal`; do NOT reuse for repair vault or
+/// any other secret domain.
+pub(crate) fn dpapi_protect_hosted_renewal(plaintext: &[u8]) -> io::Result<Vec<u8>> {
     run_dpapi(DPAPI_PROTECT_SCRIPT, plaintext)
 }
 
-/// Unprotect bytes using Windows DPAPI (`CurrentUser` scope) with PeerPact's
-/// fixed hosted-renewal domain entropy via PowerShell 5.1 stdin/stdout hex.
-pub fn dpapi_unprotect(ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+/// Unprotect hosted-renewal state bytes using Windows DPAPI (`CurrentUser`
+/// scope) with [`HOSTED_RENEWAL_DPAPI_ENTROPY`] via PowerShell 5.1
+/// stdin/stdout hex.
+///
+/// Dedicated exclusively to `hosted_renewal`; do NOT reuse for repair vault or
+/// any other secret domain.
+pub(crate) fn dpapi_unprotect_hosted_renewal(ciphertext: &[u8]) -> io::Result<Vec<u8>> {
     run_dpapi(DPAPI_UNPROTECT_SCRIPT, ciphertext)
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn icacls_raw(args: &[&std::ffi::OsStr]) -> std::process::ExitStatus {
+        let icacls = system_tool("icacls.exe").expect("icacls.exe");
+        Command::new(icacls)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(args)
+            .status()
+            .expect("run icacls")
+    }
+
+    fn assert_no_acl_temp_files(dir: &Path) {
+        for entry in fs::read_dir(dir).expect("read dir") {
+            let name = entry.expect("dir entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.starts_with(".peerpact-acl-") && !name.ends_with(".tmp"),
+                "unexpected ACL temp file left behind: {name}"
+            );
+        }
+    }
+
+    struct JunctionGuard(PathBuf);
+    impl Drop for JunctionGuard {
+        fn drop(&mut self) {
+            let _removed = fs::remove_dir(&self.0);
+        }
+    }
+
     #[test]
     fn aliases_are_strict() {
         assert!(alias_matches("SY", "S-1-5-18"));
@@ -454,6 +832,7 @@ mod tests {
         assert!(!alias_matches("LA", "S-1-5-21-1-2-3-501"));
         assert!(!alias_matches("WD", "S-1-1-0"));
     }
+
     #[test]
     fn sddl_requires_exact_protected_owner_ace() {
         let sid = "S-1-5-21-1-2-3-500";
@@ -468,6 +847,145 @@ mod tests {
         assert!(!verify_sddl_owner_only("D:PAI(A;OI;FA;;;LA)", sid, false));
         assert!(!verify_sddl_owner_only("D:P(A;ID;FA;;;LA)", sid, true));
         assert!(!verify_sddl_owner_only("D:P(A;;FA;;;LA)", sid, true));
+        assert!(verify_owner_and_sddl(
+            sid,
+            "D:PAI(A;;FA;;;LA)",
+            sid,
+            false
+        ));
+        assert!(!verify_owner_and_sddl(
+            "S-1-5-32-544",
+            "D:PAI(A;;FA;;;LA)",
+            sid,
+            false
+        ));
+    }
+
+    #[test]
+    fn dpapi_hosted_renewal_entropy_and_roundtrip() {
+        assert!(DPAPI_PROTECT_SCRIPT.contains(HOSTED_RENEWAL_DPAPI_ENTROPY));
+        assert!(DPAPI_UNPROTECT_SCRIPT.contains(HOSTED_RENEWAL_DPAPI_ENTROPY));
+        assert_ne!(DPAPI_PROTECT_SCRIPT, DPAPI_UNPROTECT_SCRIPT);
+        let secret = b"peerpact-dpapi-roundtrip-check";
+        let sealed = dpapi_protect_hosted_renewal(secret).expect("dpapi protect");
+        assert!(!sealed.windows(secret.len()).any(|w| w == secret));
+        let opened = dpapi_unprotect_hosted_renewal(&sealed).expect("dpapi unprotect");
+        assert_eq!(opened.as_slice(), secret);
+    }
+
+    #[test]
+    fn system_root_validation_rejects_unsafe_paths() {
+        let valid = validated_system_root().expect("host SystemRoot valid");
+        assert!(validate_system_root_path(&valid).is_ok());
+        let temp = tempfile::tempdir().expect("temp dir");
+        let missing = temp.path().join("does-not-exist");
+        let target = temp.path().join("real-target");
+        let link = temp.path().join("junction-root");
+        fs::create_dir(&target).expect("create target");
+
+        let link_hex = hex::encode(link.to_str().unwrap().as_bytes());
+        let target_hex = hex::encode(target.to_str().unwrap().as_bytes());
+        let payload = format!("{link_hex}\n{target_hex}");
+        let mut mk_cmd = powershell_command().expect("powershell.exe");
+        mk_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference='Stop';\
+             $lines=[Console]::In.ReadToEnd().Trim().Split([char]10);\
+             $dec={param($h) $b=New-Object byte[] ($h.Length/2); for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)}; [System.Text.Encoding]::UTF8.GetString($b)};\
+             New-Item -ItemType Junction -Path (& $dec $lines[0].Trim()) -Target (& $dec $lines[1].Trim()) | Out-Null",
+        ]);
+        run_bounded_process(
+            mk_cmd,
+            Some(payload.as_bytes()),
+            ACL_TIMEOUT,
+            MAX_OUTPUT,
+            MAX_OUTPUT,
+        )
+        .expect("create junction");
+        let _guard = JunctionGuard(link.clone());
+
+        for bad in [
+            Path::new(""),
+            Path::new("Windows"),
+            Path::new(r"..\Windows"),
+            Path::new(r"C:\"),
+            Path::new(r"C:Windows"),
+            Path::new(r"C:\Windows\..\Windows"),
+            Path::new(r"C:\Windows\."),
+            Path::new(r"C:\Windows\.\System32"),
+            Path::new(r"\\server\share\Windows"),
+            Path::new(r"\\?\C:\Windows"),
+            Path::new(r"\\.\C:\Windows"),
+            missing.as_path(),
+            link.as_path(),
+        ] {
+            assert!(
+                validate_system_root_path(bad).is_err(),
+                "expected SystemRoot validation failure for {}",
+                bad.display()
+            );
+        }
+    }
+
+    #[test]
+    fn run_bounded_process_times_out_and_kills_hanging_child() {
+        let mut cmd = powershell_command().expect("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        let start = Instant::now();
+        let err = run_bounded_process(cmd, None, Duration::from_millis(400), 4096, 4096)
+            .expect_err("hanging child must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "err: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_bounded_process_aborts_oversized_stdout_and_stderr_without_leaking() {
+        let mut stdout_cmd = powershell_command().expect("powershell.exe");
+        stdout_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Out.Write(('S' * 4096)); Start-Sleep -Seconds 10",
+        ]);
+        let start = Instant::now();
+        let err = run_bounded_process(stdout_cmd, None, Duration::from_secs(10), 256, 256)
+            .expect_err("oversized stdout must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "err: {err}");
+        assert!(!err.to_string().contains("SSSS"), "stdout leaked: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "stdout overflow abort took too long: {:?}",
+            start.elapsed()
+        );
+
+        let mut stderr_cmd = powershell_command().expect("powershell.exe");
+        stderr_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Error.Write(('E' * 4096)); Start-Sleep -Seconds 10",
+        ]);
+        let start = Instant::now();
+        let err = run_bounded_process(stderr_cmd, None, Duration::from_secs(10), 256, 256)
+            .expect_err("oversized stderr must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "err: {err}");
+        assert!(!err.to_string().contains("EEEE"), "stderr leaked: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "stderr overflow abort took too long: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -475,22 +993,22 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         harden_private_dir(temp.path()).expect("harden dir");
         let file = temp.path().join("secret");
-        std::fs::write(&file, b"test").expect("write file");
+        fs::write(&file, b"test").expect("write file");
         harden_private_file(&file).expect("harden file");
         let sid = current_user_sid().expect("current user SID");
-        let dir_sddl = sddl_for(temp.path()).expect("read directory SDDL");
+        let (dir_owner, dir_sddl) = owner_and_dacl_sddl(temp.path()).expect("read dir ACL");
         assert!(
-            verify_sddl_owner_only(&dir_sddl, sid, true),
-            "directory SDDL: {dir_sddl}"
+            verify_owner_and_sddl(&dir_owner, &dir_sddl, sid, true),
+            "directory owner={dir_owner} sddl={dir_sddl}"
         );
-        let file_sddl = sddl_for(&file).expect("read file SDDL");
+        let (file_owner, file_sddl) = owner_and_dacl_sddl(&file).expect("read file ACL");
         assert!(
-            verify_sddl_owner_only(&file_sddl, sid, false),
-            "file SDDL: {file_sddl}"
+            verify_owner_and_sddl(&file_owner, &file_sddl, sid, false),
+            "file owner={file_owner} sddl={file_sddl}"
         );
         let child = temp.path().join("inherited_child");
-        std::fs::write(&child, b"test").expect("write child");
-        let raw_child_sddl = sddl_for(&child).expect("read raw inherited child SDDL");
+        fs::write(&child, b"test").expect("write child");
+        let (_raw_owner, raw_child_sddl) = owner_and_dacl_sddl(&child).expect("read raw child ACL");
         let raw_child_sddl = raw_child_sddl.trim_matches(['\u{feff}', '\0', '\r', '\n', ' ']);
         let raw_trustee = raw_child_sddl
             .strip_prefix("D:AI(A;ID;FA;;;")
@@ -501,10 +1019,114 @@ mod tests {
             "unexpected raw inherited child trustee: {raw_child_sddl}"
         );
         harden_private_file(&child).expect("harden child");
-        let child_sddl = sddl_for(&child).expect("read child SDDL");
+        verify_private_file(&child).expect("verify child");
+        assert_no_acl_temp_files(temp.path());
+    }
+
+    #[test]
+    fn hardlink_rejected_by_verify_private_file_and_passes_when_removed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        harden_private_dir(temp.path()).expect("harden dir");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::write(&a, b"secret").expect("write file");
+        harden_private_file(&a).expect("harden file");
+        verify_single_hardlink(&a).expect("single hardlink ok");
+        verify_private_file(&a).expect("verify single link ok");
+        fs::hard_link(&a, &b).expect("create hardlink");
+        assert!(verify_single_hardlink(&a).is_err());
+        assert!(verify_private_file(&a).is_err());
+        fs::remove_file(&b).expect("remove hardlink");
+        verify_single_hardlink(&a).expect("single hardlink restored");
+        verify_private_file(&a).expect("verify restored ok");
+    }
+
+    #[test]
+    fn verify_private_dir_and_file_never_mutate_acl_or_owner_and_write_no_temp_files() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        harden_private_dir(temp.path()).expect("harden root");
+        let sub = temp.path().join("sub");
+        harden_private_dir(&sub).expect("harden sub");
+        let file = sub.join("secret");
+        fs::write(&file, b"secret").expect("write file");
+        harden_private_file(&file).expect("harden file");
+        let sid = current_user_sid().expect("current user SID");
+
+        // Widened ACL on file fails closed without removing Everyone ACE or creating temp files.
+        assert!(icacls_raw(&[
+            file.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new("*S-1-1-0:R"),
+        ])
+        .success());
+        let err = verify_private_file(&file).expect_err("widened file ACL must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("/setowner"), "missing /setowner hint: {msg}");
         assert!(
-            verify_sddl_owner_only(&child_sddl, sid, false),
-            "child SDDL: {child_sddl}"
+            msg.contains("/inheritance:r /grant:r"),
+            "missing /inheritance:r hint: {msg}"
         );
+        let (_owner, sddl_after) = owner_and_dacl_sddl(&file).expect("read file sddl after");
+        assert!(
+            sddl_after.contains("WD"),
+            "verify_private_file mutated widened ACL: {sddl_after}"
+        );
+        assert_no_acl_temp_files(&sub);
+
+        // Widened ACL on directory fails closed without removing Everyone ACE or creating temp files.
+        assert!(icacls_raw(&[
+            sub.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new("*S-1-1-0:R"),
+        ])
+        .success());
+        let err = verify_private_dir(&sub).expect_err("widened dir ACL must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("/setowner"), "missing /setowner hint: {msg}");
+        assert!(
+            msg.contains("/inheritance:r /grant:r"),
+            "missing /inheritance:r hint: {msg}"
+        );
+        let (_dir_owner, dir_sddl_after) = owner_and_dacl_sddl(&sub).expect("read dir sddl after");
+        assert!(
+            dir_sddl_after.contains("WD"),
+            "verify_private_dir mutated widened ACL: {dir_sddl_after}"
+        );
+        assert_no_acl_temp_files(temp.path());
+
+        // Remove explicit Everyone grants, restore ACLs, then test wrong owner (S-1-5-32-544) non-mutation and apply() repair.
+        assert!(icacls_raw(&[
+            sub.as_os_str(),
+            std::ffi::OsStr::new("/remove"),
+            std::ffi::OsStr::new("*S-1-1-0"),
+        ])
+        .success());
+        assert!(icacls_raw(&[
+            file.as_os_str(),
+            std::ffi::OsStr::new("/remove"),
+            std::ffi::OsStr::new("*S-1-1-0"),
+        ])
+        .success());
+        harden_private_dir(&sub).expect("restore sub");
+        harden_private_file(&file).expect("restore file");
+        assert_ne!(sid, "S-1-5-32-544");
+        assert!(icacls_raw(&[
+            file.as_os_str(),
+            std::ffi::OsStr::new("/setowner"),
+            std::ffi::OsStr::new("*S-1-5-32-544"),
+        ])
+        .success());
+        let err = verify_private_file(&file).expect_err("wrong owner must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("/setowner"), "missing /setowner hint: {msg}");
+        let (owner_after_verify, _dacl) = owner_and_dacl_sddl(&file).expect("re-read owner");
+        assert_eq!(
+            owner_after_verify, "S-1-5-32-544",
+            "verify_private_file mutated file owner"
+        );
+        assert_no_acl_temp_files(&sub);
+        harden_private_file(&file).expect("apply restores exact owner");
+        let (owner_repaired, dacl_repaired) = owner_and_dacl_sddl(&file).expect("re-read repaired");
+        assert!(verify_owner_and_sddl(&owner_repaired, &dacl_repaired, sid, false));
     }
 }
