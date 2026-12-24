@@ -194,3 +194,8 @@ Observed QA03 local reports: matrix 28/28 PASS (volatile relay), server lost ACK
 
 
 TCP experiment separate safety run finished: [QA03 evidence](evidence/PEERPACT_NODELAY_QA03_c2a3eaab.json), 4/4 cases, 52/52 checks, all cleanup/first probe PASS, no model, exact package manifest SHA `ca748e949fede456be1614df93c9299717ca18ae299e15b3762fac875f506ce8`. Direct warm and cold ACK loss, server ACK loss and route matrix all pass. This is successful synthetic loopback robustness, not significant throughput proof; continue to hold experiment outside current RC, no further heavy rebuild solely for this optional change.
+
+
+## 21:44 ICT checkpoint — exact unified d665383a Linux build started
+
+Independently fetched and verified three changed blobs from d665383a (win_acl, test-only hosted_renewal helpers, donor handoff). Created isolated local exact source mirror; `git write-tree` matches CI-verified `c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba`, clean, formatter gate started. Current matching source frozen for Linux build and QA03 + real local V2 UI fixture on the exact release binaries. No TCP experiment applied. Hosted P1 Windows/Linux run51606676272 parallel. Actual mixed Windows/Linux routing test still pending matching package evidence and verified private route; no historical trial mutation or release approval. The proposed M4 checklist explicitly expects an approved RC manifest; do not relabel lab manifests to circumvent it.
