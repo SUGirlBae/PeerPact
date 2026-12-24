@@ -14,7 +14,7 @@
 | Milestone | Scope | Status | Source Commit | Notes |
 | --- | --- | --- | --- | --- |
 | M0 | Bootstrap isolated worktrees & preserve original `159508430563` failure evidence | DONE | `d665383a7886ac6344d842a2df9da5d9de5d5e63` | Branch `fix/windows-reliability-06` created |
-| M1 | Standalone Windows writer-lock suite + baseline (`d665383a`) + Shiro lock (`c7915b86`) verification | IN_PROGRESS | `c7915b86a68e35255ddd088d5663fb311f737dc6` | No edits to `main.rs` or `bound_auth_cli.rs` |
+| M1 | Standalone Windows writer-lock suite + baseline (`d665383a`) + Shiro lock (`c7915b86`) verification | DONE | `c7915b86a68e35255ddd088d5663fb311f737dc6` | 6/6 Rust suites PASS (`32/32` tests); E2E: `d665383a` reproduces C6b (`dual_daemon: FAIL`), `c7915b86` passes 4/5 gates (45s startup timeout on `distinct_data_dirs` under unpatched `win_acl.rs`; 90s probe PASS cleanly) |
 | M2 | Hosted `windows-latest` redacted diagnostic for QA03 `A init failed` | DONE | `83685c98fa4ab4bd772e532a48777736b5b18e3c` | Run `51614788691` + Run `51616971506`: single culprit **`PSMODULEANALYSISCACHEPATH`** missing under stripped env triggers `22.1s–23.1s` PS 5.1 module-analysis scan (hitting `ACL_TIMEOUT = 10s`); `PSModulePath=""` drops it to **`298.0 ms`** |
 | M3 | Minimal root-cause fix + regression + review + local & hosted QA03 | IN_PROGRESS | TBD | Applying `PSModulePath=""` + direct .NET ACL calls in `win_acl.rs` (`#![forbid(unsafe_code)]`, zero timeout inflation, zero ACL weakening) |
 | M4 | Cross-host Windows client <-> Linux durable relay prep kit | DONE (OFFLINE PREP) | `d665383a7886ac6344d842a2df9da5d9de5d5e63` | `tests_e2e/windows_crosshost_prep/` (`35/35` self-test PASS); live `NOT_RUN` until Shiro locks source/endpoint/scope |
@@ -60,13 +60,31 @@
     - `PSModulePath` full inherited: `V1` timeout `10,027.0 ms`, `V2` timeout `10,015.1 ms`.
   - **Planned fix (no `unsafe`, no timeout inflation, no trusting caller `PSMODULEANALYSISCACHEPATH`):** In `crates/peerpact-node/src/win_acl.rs`, set `PSModulePath=""` explicitly (never remove it!) and switch `ACL_QUERY_SCRIPT` / `ACL_HARDEN_SCRIPT` from `Get-Acl` to direct .NET `[System.IO.Directory]::GetAccessControl` / `[System.IO.File]::GetAccessControl` (+ `SetAccessControl`), plus stripped-env regression tests. Verify DPAPI scripts (`Add-Type` / `System.Security`) and full SDDL parity under `PSModulePath=""`.
 
-## Priority 2 — Single-Writer Per `data-dir` Verification Plan
+## Priority 2 — Single-Writer Per `data-dir` Verification Results (Exact Commit-Bound)
 
-- Shiro pushed `c7915b86a68e35255ddd088d5663fb311f737dc6` (`fix/replica-exclusive-writer-20261224`) touching `README.md`, `crates/peerpact-node/src/main.rs`, and `crates/peerpact-node/tests/bound_auth_cli.rs`.
-- This branch does NOT edit `main.rs` or `bound_auth_cli.rs`.
-- We are building `tests_e2e/windows_writer_lock/test_writer_lock.py` and executing it separately against:
-  1. Baseline `d665383a` local GNU binary (`550f6b64...`) — expected C6b reproduction.
-  2. Exact `c7915b86` checkout (both Shiro's Rust tests and release binary E2E).
+- **Suite:** `tests_e2e/windows_writer_lock/test_writer_lock.py` (Python 3.11+ stdlib only, zero edits to `main.rs` or `bound_auth_cli.rs`).
+- **Baseline `d665383a7886ac6344d842a2df9da5d9de5d5e63`** (local GNU release `peerpact-node.exe` `50,099,679` B, SHA-256 `550f6b643a7629fa4e69cf6a3748fb4452f8f2b77ea52969db008864803bbc52`):
+  - Report: `writer-lock-d665383a.json` (`9,378` B, SHA-256 `cf874a14845744e6295dfa2d0fdf01ff4fc477c310dd8dff7c32e328622a67e5`, `185,943 ms`, `25/25` reaped, `0` survivors, `temp_cleanup_ok: true`, 0 leaks):
+  - `dual_daemon_same_dir_refused`: **FAIL** (expected C6b reproduction: conflicting `serve` started and listened on all 4 `ports_2`, `init` exited `0`, `mcp-stdio` exited `0`, `peerpact.replica-writer.lock` absent).
+  - `distinct_data_dirs_parallel`: **PASS**
+  - `stop_and_crash_reopen_same_dir`: **PASS**
+  - `live_readers_and_mcp_connect_allowed`: **PASS** (`status` `63 ms`, `project-mode` show `unknown_project_not_lock_refused` `4,635 ms`, `mcp-stdio --connect` `86 ms`, `project-mode --confirm` refused `rc=1`)
+  - `acl_and_dpapi_not_weakened`: **PASS** (`Everyone:R` and hardlink negatives fail closed; hardlink recovery PASS)
+- **Shiro lock branch `fix/replica-exclusive-writer-20261224` @ `c7915b86a68e35255ddd088d5663fb311f737dc6`** (`tree 8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d`, local GNU `rustc 1.100.1`):
+  - Native Windows Rust tests (`--locked`, **`32/32 PASS`**):
+    - `exclusive_replica_writer_preserves_readers_and_releases_on_drop`: **1/1 PASS** (`14.53s`)
+    - `project_mode_cli_and_lifetime_replica_lock`: **1/1 PASS** (`10.36s`)
+    - `bound_auth_cli::cli_one_writer_per_replica_even_on_different_ports`: **1/1 PASS** (`31.36s`, cleared `15s` `wait_ready()` under full env)
+    - `lib win_acl::` (`--test-threads=1`): **12/12 PASS** (`26.14s`)
+    - `lib hosted_renewal::` (`--test-threads=1`): **6/6 PASS** (`100.01s`)
+    - `test tos_guard`: **11/11 PASS** (`0.34s`)
+  - Release `peerpact-node.exe` (`c7915b86`): `50,104,589` B, SHA-256 `c24852c717ea18ed9ceaa9bf4521d142447165e71682fd4949a77cc122a6a204`
+  - E2E report: `writer-lock-c7915b86.json` (`9,397` B, SHA-256 `20e10191b2865800960f03445a68d9a3ee9bfbd8397f010ff0c67284215d306a`, `282,590 ms`, `22/22` reaped, `0` survivors, `temp_cleanup_ok: true`, 0 leaks):
+    - `dual_daemon_same_dir_refused`: **PASS** (`daemon1_start=33,209 ms`; conflicting `serve` `rc=1` `13,721 ms`, `init` `rc=1` `15,559 ms`, `mcp-stdio` `rc=1` `11,757 ms` — all 3 returned `"local PeerPact replica already open"`, `ports_2_listened=[]`)
+    - `live_readers_and_mcp_connect_allowed`: **PASS** (`status` `72 ms`, `project-mode` show `unknown_project_not_lock_refused` `4,230 ms`, `mcp-stdio --connect` `79 ms`, `project-mode --confirm` refused `rc=1` `25,727 ms` `"local PeerPact replica is in use"`)
+    - `stop_and_crash_reopen_same_dir`: **PASS** (note: on Windows, `Popen.terminate()` maps to `TerminateProcess`; both restarts preserved lock files & identical `device_fp`)
+    - `acl_and_dpapi_not_weakened`: **PASS** (dir `D:PAI(A;OICI;FA;;;LA)`, both lock files `D:PAI(A;;FA;;;LA)`, single hardlink, no reparse; `Everyone:R` and hardlink negatives on `peerpact.replica-writer.lock` fail closed; hardlink `init` recovers)
+    - `distinct_data_dirs_parallel`: **FAIL on 45s startup budget** (`daemon2_start` timed out at `45,304 ms`, `exited_early: false`). **Confirmed NOT a writer-lock defect:** standalone 90s probe on the same `c7915b86` binary started both daemons cleanly (`d1=40,703 ms`, `d2=44,508 ms`, `both_alive=true`, `distinct_fp=true`, `4/4` reaped). Extra `peerpact.replica-writer.lock` ACL calls pushed unpatched `win_acl.rs` past 45s under stripped env; M3's `PSModulePath=""` + direct .NET ACL fix will be re-tested with `c7915b86` in a throwaway local merge check after M3 lands.
 
 ## Priority 3 — Cross-Host Two-Machine Acceptance
 
