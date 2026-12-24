@@ -542,6 +542,7 @@ impl LeaseRegistry {
         let abs_str = abs_path.to_str().map(str::to_owned).ok_or_else(|| {
             ProtoError::new(ErrorCode::PathConflict, "worktree path is not valid UTF-8")
         })?;
+        let abs_git_str = crate::git_collab::git_cli_path_str(&abs_path)?;
 
         let out =
             git_harness_create_worktree(&self.root, path, Some(clean_branch), Some(base_ref))?;
@@ -550,7 +551,7 @@ impl LeaseRegistry {
         let reason = format!("peerpact lease {}", Self::worktree_id_for(&abs_str));
         let lock_out = run_git(
             &self.root,
-            &["worktree", "lock", "--reason", &reason, &abs_str],
+            &["worktree", "lock", "--reason", &reason, &abs_git_str],
         )?;
         if !lock_out.status_ok {
             return Err(ProtoError::new(
@@ -675,6 +676,7 @@ impl LeaseRegistry {
         }
         self.check_live(&lease)?;
         let abs_path = &lease.abs_path;
+        let abs_git_str = crate::git_collab::git_cli_path_str(Path::new(abs_path))?;
         let status = run_git(
             Path::new(abs_path),
             &["status", "--porcelain=v1", "-uall", "-z"],
@@ -685,7 +687,7 @@ impl LeaseRegistry {
                 "worktree is dirty or cannot be verified; retained without deletion",
             ));
         }
-        let unlock_out = run_git(&self.root, &["worktree", "unlock", abs_path])?;
+        let unlock_out = run_git(&self.root, &["worktree", "unlock", &abs_git_str])?;
         if !unlock_out.status_ok {
             return Err(ProtoError::new(
                 ErrorCode::PathConflict,
@@ -694,12 +696,12 @@ impl LeaseRegistry {
         }
         // Git itself rechecks cleanliness. Never force a removal; re-lock on
         // failure, because another local process may have edited since status.
-        let remove_out = run_git(&self.root, &["worktree", "remove", abs_path]);
+        let remove_out = run_git(&self.root, &["worktree", "remove", &abs_git_str]);
         if !remove_out.as_ref().is_ok_and(|o| o.status_ok) {
             let reason = format!("peerpact lease {}", lease.worktree_id);
             let relocked = run_git(
                 &self.root,
-                &["worktree", "lock", "--reason", &reason, abs_path],
+                &["worktree", "lock", "--reason", &reason, &abs_git_str],
             )
             .is_ok_and(|out| out.status_ok);
             invalidate_git_read_cache(Some(&self.root));

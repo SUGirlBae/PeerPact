@@ -495,7 +495,7 @@ impl CheckpointCapture {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&index_file).ok();
-        let index_file_str = index_file.to_string_lossy().into_owned();
+        let index_file_str = crate::git_collab::git_cli_path_str(&index_file)?;
         let _guard = ScratchIndex { path: index_file };
 
         // Seed the scratch index from HEAD so the resulting tree includes all
@@ -1035,9 +1035,7 @@ impl CheckpointCapture {
                 "restore destination already exists; retained without changes",
             ));
         }
-        let wt_str = wt_path.to_str().map(str::to_owned).ok_or_else(|| {
-            ProtoError::new(ErrorCode::PathConflict, "restore path is not valid UTF-8")
-        })?;
+        let wt_str = crate::git_collab::git_cli_path_str(&wt_path)?;
         // No `git clean -fdx` and no shared reset: materialize into an isolated
         // detached review worktree only.
         let out = run_git(
@@ -1052,7 +1050,7 @@ impl CheckpointCapture {
         }
         invalidate_git_read_cache(Some(&self.root));
         Ok(RestoreResult {
-            worktree_path: wt_str,
+            worktree_path: wt_path.to_str().map(str::to_owned).unwrap_or(wt_str),
             commit_oid,
         })
     }
