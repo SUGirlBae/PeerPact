@@ -1,0 +1,10 @@
+test_preflight_default_ports_and_windows_readonly_execute (test_mixed_lab_kit.CliTests.test_preflight_default_ports_and_windows_readonly_execute) ... ok
+test_redaction_strips_secrets_paths_ssh_keys_and_tunnel_hosts (test_mixed_lab_kit.EvaluatorAndRedactionTests.test_redaction_strips_secrets_paths_ssh_keys_and_tunnel_hosts) ... ok
+test_writer_fence_and_four_level_relay_ack_separation (test_mixed_lab_kit.EvaluatorAndRedactionTests.test_writer_fence_and_four_level_relay_ack_separation) ... ok
+test_c7915_manifest_locks_commit_and_rejects_prior_commits_and_rc (test_mixed_lab_kit.GuardrailTests.test_c7915_manifest_locks_commit_and_rejects_prior_commits_and_rc) ... ok
+test_route_endpoint_bind_state_and_forbidden_actions (test_mixed_lab_kit.GuardrailTests.test_route_endpoint_bind_state_and_forbidden_actions) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.038s
+
+OK

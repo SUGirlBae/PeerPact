@@ -1,0 +1,95 @@
+{
+  "binaries_executed": false,
+  "bind": "127.0.0.1",
+  "blockers": [
+    "Awaiting Hung approval for mixed-platform lab window",
+    "Awaiting Windows P0 (c7915b86) package hash confirmation",
+    "Live wake_wait / adapter / model calls remain forbidden without separate approval"
+  ],
+  "cleanup": {
+    "children_spawned": 0,
+    "children_stopped": true,
+    "scratch_fixture_removed": true
+  },
+  "guardrails_passed": true,
+  "live_cross_machine": "NOT RUN (AWAITING_HUNG_APPROVAL_WINDOWS_P0_HASH_AND_WINDOW)",
+  "manifest": {
+    "arch": "x86_64",
+    "artifacts": {
+      "node": {
+        "relative_path": "peerpact-node",
+        "sha256": "f48ca082feba4d75b556b0f05f7a6fcb9b150dfcfb4dfca711971a278a48747a",
+        "size": 44268536
+      },
+      "relay": {
+        "relative_path": "peerpact-relay",
+        "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+        "size": 5309768
+      },
+      "wake_wait": {
+        "relative_path": "wake-wait-mcp.mjs",
+        "sha256": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d",
+        "size": 5748
+      }
+    },
+    "baseline_manifest_ref": "LAB-TEST-CANDIDATE.json",
+    "baseline_manifest_sha256": "73a7c175adb17bc34e7cdc721aa626479e3b7e7ee5494521792288de65e3a061",
+    "commit": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+    "kind": "test-only",
+    "manifest_sha256": "43d5a67963e14e87edc99f8b169173b97fc5cc518385b40364479e63c0c40595",
+    "os": "linux",
+    "release_approval": "BLOCKED",
+    "schema": 1,
+    "static_markers": {
+      "node": {
+        "/v1/wake/register-wait": {
+          "count": 1,
+          "present": true
+        },
+        "/v1/wake/wait": {
+          "count": 1,
+          "present": true
+        },
+        "wake_wait.v1.": {
+          "count": 1,
+          "present": true
+        }
+      },
+      "wake_wait": {
+        "/v1/wake/wait": {
+          "count": 1,
+          "present": true
+        },
+        "wake_wait": {
+          "count": 2,
+          "present": true
+        }
+      }
+    },
+    "tree": "8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d",
+    "wake_wait_executed": false
+  },
+  "manifest_kind": "test-only",
+  "manifest_verified": true,
+  "mode": "preflight_only",
+  "offline_unittest": {
+    "command": "python3 -B -m unittest discover -s tests_e2e/remote_resilience_qa_02/mixed_lab_c7915 -v",
+    "failed": 0,
+    "log_file": "unittest.log",
+    "passed": 5,
+    "tests_run": 5
+  },
+  "package_scope": "real_staged_shiro_c7915b86_linux_test_only_package_read_only_preflight",
+  "planned_loopback_ports": {
+    "remote_linux_relay": 18888,
+    "started": false,
+    "windows_ssh_forward": 19888
+  },
+  "port": 18888,
+  "project_id": "pp-mixed-c7915-preflight",
+  "release_approval": "BLOCKED",
+  "role": "linux-relay-preflight",
+  "ssh_admission_policy": "ephemeral_over_authenticated_ssh_only",
+  "target_source_commit": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+  "tree": "8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d"
+}

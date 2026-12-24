@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "kind": "test-only",
+  "release_approval": "BLOCKED",
+  "commit": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+  "tree": "8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d",
+  "os": "linux",
+  "arch": "x86_64",
+  "node": {
+    "path": "peerpact-node",
+    "size": 44268536,
+    "sha256": "f48ca082feba4d75b556b0f05f7a6fcb9b150dfcfb4dfca711971a278a48747a"
+  },
+  "relay": {
+    "path": "peerpact-relay",
+    "size": 5309768,
+    "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f"
+  },
+  "wake_wait": {
+    "path": "wake-wait-mcp.mjs",
+    "size": 5748,
+    "sha256": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+  },
+  "baseline_manifest_ref": "LAB-TEST-CANDIDATE.json",
+  "baseline_manifest_sha256": "73a7c175adb17bc34e7cdc721aa626479e3b7e7ee5494521792288de65e3a061",
+  "wake_wait_executed": false
+}
