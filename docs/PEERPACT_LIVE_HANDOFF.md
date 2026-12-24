@@ -45,3 +45,20 @@ Lab manifest SHA256 `880ec9dc9c9193a54aa42891567cbbd3eb2cacd3d84a5d63ec1dc662706
 4. Re-run integrated artifact resume/throughput, 50-node and team workflow gates as appropriate. Preserve outcome evidence; do not skip stages or claim tests from older commits apply to new source.
 
 This handoff contains only public source metadata and synthetic test evidence, no real node data, credentials, or operator-private paths. Follow the product plan branch `docs/peerpact-team-rc-plan-20261224` for longer-term scope.
+
+
+## 19:38 ICT addendum — PP-WIN-04 delivered, selected changes integrated
+
+**Latest source candidate (pending integrated tests):** [7bbe64df](https://github.com/SUGirlBae/PeerPact/commit/7bbe64df96850e4728c48aff3d2acc0e88d058b1), branch `experiment/rc-win04-integration-20261224`. Source tree `8b24fad9d71d55f146d0e34dc251883385fbd264`. Preserves c0f2e26e's stronger stale-cache membership test, selects only the 3 non-overlapping files from Antigravity's 8a53d40 and 4daf513: Windows verbatim drive path normalization for Git worktree command, CREATE_NO_WINDOW helper for validated PowerShell/system tools, and previous-session committed retransmit zero-write plus tampered-frame reject test. Linux full core/integration tests started against this exact change; no new package yet.
+
+Antigravity [PP-WIN-04 handoff](https://github.com/SUGirlBae/PeerPact/blob/feat/windows-rc-validation-04/docs/PP-WIN-04-HANDOFF.md) reports source **4daf513b080c078e72e8e9c32b80892b1bec9179**, local native Windows x86_64 4/4 QA03, 52/52 checks, C1–C7 E2E all PASS, 65/65 filtered core, ACL 10/10, two-node artifact 4/4, Git subprocess 11/11, 81 UI tests. Shiro independently read exact supplied local handoff and recomputed file sizes/hashes of all package members and E2E JSON; all matched. This is that donor's local candidate, not the latest integration or official release.
+
+| Windows donor artifact | Byte | SHA-256 |
+|---|---:|---|
+| node | 50104743 | `c63d263bf99acc4d32148a7e0ada6250246033e9c2a02c1864b60b37649ca28e` |
+| relay | 11337101 | `c0b968ad8e743f2eb146c1fbed3b988e68d6e10beb5566750b7df7fdd0709767` |
+| wake adapter | 5748 | `446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d` |
+| local candidate manifest | 606 | `271a4fdc087d70705dc4965801be92c10cd017b2fb83ca8005c1ed2a5fa606e9` |
+| E2E evidence | 18914 | `cb1bead0c070aa4074a3c7c48be0a84ea3af1e80a0981d90a115315e57e749e7` |
+
+**Open hosted-runner compatibility issue / Antigravity:** [Windows CI job](https://github.com/SUGirlBae/PeerPact/actions/runs/51584704045/job/159435113087) on c0f2e26e failed strict ACL checks across fresh tempfile roots, six hosted renewal, one artifact and one V2 repair, three ACL tests. Local Windows passed on a nearby donor tree; that does not settle hosted runner or other Windows ACL environments. Please investigate on separate branch from 7bbe64df. Reproduce in a synthetic private test directory, compare owner SID category and explicit/inherited ACE shape before/after hardening without logging private SIDs/paths, verify a deliberately widened ACL still fails closed; distinguish fixture setup from correctness of owner-only ACL. No global ACL changes, no security weakening, no existing state changes. Keep Shiro's common runtime and test changes intact. Codex owns independent regression evidence and can use 7bbe64df as a new explicit source candidate after recording previous exact results. macOS queued as of 19:39. Handoff always records exact completed milestone; no need to wait for release. 
