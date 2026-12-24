@@ -1,0 +1,21 @@
+test_cli_refuses_live_without_approval_and_non_loopback_and_forbidden_flags (test_two_machine_harness.CliTests.test_cli_refuses_live_without_approval_and_non_loopback_and_forbidden_flags) ... ok
+test_linux_relay_plan_only_does_not_leak_state_dir (test_two_machine_harness.CliTests.test_linux_relay_plan_only_does_not_leak_state_dir) ... ok
+test_preflight_only_succeeds_and_reports_not_run (test_two_machine_harness.CliTests.test_preflight_only_succeeds_and_reports_not_run) ... ok
+test_snapshot_trial_marker_malformed_json_and_role_os_mismatch (test_two_machine_harness.CliTests.test_snapshot_trial_marker_malformed_json_and_role_os_mismatch) ... ok
+test_verifier_audit_fixes (test_two_machine_harness.CliTests.test_verifier_audit_fixes) ... ok
+test_verifier_cli_pass_and_fail (test_two_machine_harness.CliTests.test_verifier_cli_pass_and_fail) ... ok
+test_evaluate_all_snapshots_pass_and_preserves_ack_distinction (test_two_machine_harness.EvaluatorAndRedactionTests.test_evaluate_all_snapshots_pass_and_preserves_ack_distinction) ... ok
+test_evaluators_catch_pin_mode_restart_dedup_and_cleanup_defects (test_two_machine_harness.EvaluatorAndRedactionTests.test_evaluators_catch_pin_mode_restart_dedup_and_cleanup_defects) ... ok
+test_secret_and_private_path_redaction (test_two_machine_harness.EvaluatorAndRedactionTests.test_secret_and_private_path_redaction) ... ok
+test_build_relay_command_uses_loopback_only (test_two_machine_harness.GuardrailTests.test_build_relay_command_uses_loopback_only) ... ok
+test_endpoint_and_server_base_validation (test_two_machine_harness.GuardrailTests.test_endpoint_and_server_base_validation) ... ok
+test_forbidden_actions_and_relay_token_validation (test_two_machine_harness.GuardrailTests.test_forbidden_actions_and_relay_token_validation) ... ok
+test_live_approval_requires_both_endpoint_and_approver_ref (test_two_machine_harness.GuardrailTests.test_live_approval_requires_both_endpoint_and_approver_ref) ... ok
+test_manifest_verification_happy_and_negative_paths (test_two_machine_harness.GuardrailTests.test_manifest_verification_happy_and_negative_paths) ... ok
+test_relay_bind_restricts_to_non_prod_loopback (test_two_machine_harness.GuardrailTests.test_relay_bind_restricts_to_non_prod_loopback) ... ok
+test_state_dir_and_trial_marker_rejection (test_two_machine_harness.GuardrailTests.test_state_dir_and_trial_marker_rejection) ... ok
+
+----------------------------------------------------------------------
+Ran 16 tests in 0.098s
+
+OK

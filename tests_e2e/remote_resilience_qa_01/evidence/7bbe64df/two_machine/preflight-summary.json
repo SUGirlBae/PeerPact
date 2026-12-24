@@ -1,0 +1,67 @@
+{
+  "bind": "127.0.0.1",
+  "blockers": [
+    "Awaiting approved Windows client host",
+    "Awaiting approved Linux durable relay endpoint (SSH forward or TLS wss://)",
+    "Awaiting explicit Hung or Shiro approval reference"
+  ],
+  "cleanup": {
+    "children_spawned": 0,
+    "children_stopped": true,
+    "scratch_fixture_removed": true
+  },
+  "fixture_scope": "synthetic_dummy_preflight_fixture_not_real_rc_package",
+  "guardrails_passed": true,
+  "live_two_machine": "NOT RUN",
+  "manifest": {
+    "arch": "x86_64",
+    "artifacts": {
+      "node": {
+        "relative_path": "peerpact-node",
+        "sha256": "9370a6d283c923b68a843f936c4802381e6650dacec47fa104ad8869aac59839",
+        "size": 80
+      },
+      "relay": {
+        "relative_path": "peerpact-relay",
+        "sha256": "1e5b6634e71640a903a28626d8b19b471d7334da492f47de5de55e4ecfd2c8ae",
+        "size": 30
+      },
+      "wake_wait": {
+        "relative_path": "plugin/scripts/wake-wait-mcp.mjs",
+        "sha256": "01b2f647b4b05f1f25ca137028aacd92180a75d3dc078141ef04b5bbda924cf9",
+        "size": 51
+      }
+    },
+    "commit": "7bbe64df96850e4728c48aff3d2acc0e88d058b1",
+    "kind": "rc",
+    "manifest_sha256": "9313bab7c8bb3a9bfdaa718b8ff7469905eb05d0d7788e441232724e37bd5d26",
+    "os": "linux",
+    "release_approval": "BLOCKED",
+    "schema": 1,
+    "static_markers": {
+      "node": {
+        "/v1/wake/register-wait": true,
+        "/v1/wake/wait": true,
+        "wake_wait.v1.": true
+      },
+      "wake_wait": {
+        "/v1/wake/wait": true,
+        "wake_wait": true
+      }
+    }
+  },
+  "manifest_verified": true,
+  "mode": "preflight_only",
+  "offline_unittest": {
+    "command": "python3 -B -m unittest discover -s tests_e2e/remote_resilience_qa_01/two_machine -v",
+    "failed": 0,
+    "log_file": "unittest.log",
+    "passed": 16,
+    "tests_run": 16
+  },
+  "port": 18888,
+  "project_id": "pp-two-machine-preflight-fixture",
+  "release_approval": "BLOCKED",
+  "role": "linux-relay",
+  "target_source_commit": "7bbe64df96850e4728c48aff3d2acc0e88d058b1"
+}
