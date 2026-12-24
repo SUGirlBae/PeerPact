@@ -1,16 +1,16 @@
 # PeerPact — Live milestone / team handoff
 
-Updated 2026-12-24 20:09 ICT. **Experimental candidate: not approved for production.**
+Updated 2026-12-24 20:36 ICT. **Experimental candidate: not approved for production.**
 This documentation branch is a durable checkpoint for Shiro, Codex, Antigravity and other nodes. Use exact source commits, not this docs branch as a binary build input. Publish each completed milestone, including evidence, failures, remaining work and ownership, without waiting for a release.
 
 ## Start here: current source and latest demonstrated source per platform
 
-**Current integration checkout:** [7bbe64df](https://github.com/SUGirlBae/PeerPact/commit/7bbe64df96850e4728c48aff3d2acc0e88d058b1), `experiment/rc-win04-integration-20261224`, exact tree `8b24fad9d71d55f146d0e34dc251883385fbd264`. Linux 519/519 core and selected integrations PASS; fresh exact release build in progress. **Do not conflate results measured on earlier distinct commits with this one.**
+**Current integration checkout:** [7bbe64df](https://github.com/SUGirlBae/PeerPact/commit/7bbe64df96850e4728c48aff3d2acc0e88d058b1), `experiment/rc-win04-integration-20261224`, exact tree `8b24fad9d71d55f146d0e34dc251883385fbd264`. Linux 519/519 core and selected integrations PASS; exact locked release build and 4/4 QA03 live loopback cases (52/52 checks) PASS. **Do not conflate results measured on earlier distinct commits with this one.**
 
 | Platform | Latest demonstrated source | Evidence and remaining gate |
 |---|---|---|
-| Linux x86_64 | [7bbe64df](https://github.com/SUGirlBae/PeerPact/commit/7bbe64df96850e4728c48aff3d2acc0e88d058b1) | **519/519** current source tests (422 core + 97 integrations). Exact binary pending. Previous c0f2e26e release binaries 4/4 lab cases/52 checks with durable relay. |
-| Windows x64 local | [4daf513b](https://github.com/SUGirlBae/PeerPact/commit/4daf513b080c078e72e8e9c32b80892b1bec9179) | Local C1–C7 and 4/4 QA03, volatile relay only; Linux durable relay required for centralized persistence. Hosted CI ACL blocker on c0f2e26e. Antigravity PP-WIN-05 investigating from 7bbe64df. |
+| Linux x86_64 | [7bbe64df](https://github.com/SUGirlBae/PeerPact/commit/7bbe64df96850e4728c48aff3d2acc0e88d058b1) | **519/519** current source tests (422 core + 97 integrations). Exact release binary built and independently hash-verified; **4/4 QA03 lab cases, 52/52 checks** with durable relay. |
+| Windows x64 local | [4daf513b](https://github.com/SUGirlBae/PeerPact/commit/4daf513b080c078e72e8e9c32b80892b1bec9179) | Local C1–C7 and 4/4 QA03, volatile relay only; Linux durable relay required for centralized persistence. PP-WIN-05 donor 0241783b local gates PASS; native hosted ACK/pairing/ACL gates PASS but DPAPI still fails (run 51592984236). Not integrated yet. |
 | macOS ARM64 | [b1b0f456](https://github.com/SUGirlBae/PeerPact/commit/b1b0f4566f6b93ef7de31d3f8d14fcc8e5488adc) | [Older native PASS](https://github.com/SUGirlBae/PeerPact/actions/runs/51547540064/job/159311289712). c0f2e26e macOS job cancelled before steps, not product failure. [New macOS-only gate](https://github.com/SUGirlBae/PeerPact/actions/runs/51588893173) cancelled before execution, no test result, on exact 7bbe64df workflow-only child `81dea040b4baec280feaf408a2fa7e22334c5f8f`. |
 
 Codex is temporarily resting; do not request more work until Hùng says available. Shiro owns integration and Linux/macOS, Antigravity Windows owns PP-WIN-05 hosted-runner ACL diagnosis. Hùng opened a separate Antigravity Remote with fresh context: PP-REMOTE-QA-01, branch test/remote-resilience-qa-01, owns independent artifact resume/throughput gates (8 MiB, 64 MiB, then 2 GiB if resource-safe), 50-node lab and mixed-platform acceptance preparation. Its handoff belongs in docs/PP-REMOTE-QA-01-HANDOFF.md on its own branch. No duplicate product runtime changes. Real independent Windows-client/Linux-durable-relay WAN dogfood and verified recipient-signed proof remain OPEN. The Linux relay-only persistence result and Windows client/volatile-lab result are not a mixed-platform test. No production changes.
@@ -79,3 +79,28 @@ Antigravity [PP-WIN-04 handoff](https://github.com/SUGirlBae/PeerPact/blob/feat/
 ## 20:09 ICT milestone — integrated PP-WIN-04 Linux gate PASS
 
 [519/519 tests with exact commands and suite counts](evidence/PEERPACT_7bbe64df_LINUX_TESTS.md). All selected suites passed, including Git worktree/checkpoint, previous-session replay, Board, Graph, V2, WSS, team scope, and artifact interruption/resume. No ignored tests in these suites. Locked/offline release build now running on 7bbe64df. No new binary hash yet, no release approval. Native macOS-only replacement job also cancelled before steps; older native green b1b0f456 remains distinct. Windows CI ACL investigation and Remote QA ongoing.
+
+
+## 20:36 ICT milestone — exact 7bbe64df Linux release build + QA03 PASS
+
+Locked offline release build PASS (17m20s) from exact tree `8b24fad9d71d55f146d0e34dc251883385fbd264`, clean checkout. SHA-256 verified on all three files. This is a test package, not release approval.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| peerpact-node | 44272112 | `9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9` |
+| peerpact-relay | 5309768 | `b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f` |
+| wake-wait-mcp.mjs | 5748 | `446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d` |
+
+[Lab manifest](../tests_e2e/live_acceptance_03/evidence/7bbe64df/linux-x86_64/LAB-TEST-CANDIDATE.json) SHA256 `b3353c67fb9170ff1f220a709c2039699c9304f616b5e0b3f2d071b941e4f40a`; [evidence hashes](../tests_e2e/live_acceptance_03/evidence/7bbe64df/linux-x86_64/SHA256SUMS).
+
+- [Direct lost ACK warm](../tests_e2e/live_acceptance_03/evidence/7bbe64df/linux-x86_64/lost-peer-ack-warm.json): 8/8.
+- [Direct lost ACK cold](../tests_e2e/live_acceptance_03/evidence/7bbe64df/linux-x86_64/lost-peer-ack.json): 8/8.
+- [Server lost ACK](../tests_e2e/live_acceptance_03/evidence/7bbe64df/linux-x86_64/lost-server-ack.json): 8/8.
+- [Three route modes + durable restart](../tests_e2e/live_acceptance_03/evidence/7bbe64df/linux-x86_64/matrix.json): 28/28.
+
+Four actual separate process scenarios on one Linux host, **52/52 checks**, first probe PASS and cleanup PASS for every case, same IDs/pins, 12 IDs per replica in matrix, zero duplicates/pending. Synthetic short-code pairing, not WAN or V2 repair, recipient-signed proof, real AI invocation or production approval. Adapter hashed/static marker only. Earlier c0f2e26e results are retained separately.
+
+### Parallel team status, observed on GitHub
+
+- [PP-WIN-05 donor handoff](https://github.com/SUGirlBae/PeerPact/blob/e36901de3b65a2111a9d565439dea7ada9fd44f0/docs/PP-WIN-05-HANDOFF.md): fix `0241783b67be1cf20adb406d4fd21ced5aeb0a34`; report identifies inherited ACE materialization and reports local ACL 12/12, hosted renewal 6/6, artifact E2E 4/4, repair 1/1. Independently observed native hosted [run 51592984236](https://github.com/SUGirlBae/PeerPact/actions/runs/51592984236/job/159462651637): build, modes, pairing, synthetic wait, ACK/V2/receipt/Graph, ACL and subprocess gates PASS, **DPAPI step FAIL**. Do not merge donor as approved until this failure is diagnosed. Antigravity Windows owns follow-up.
+- [Remote QA handoff](https://github.com/SUGirlBae/PeerPact/blob/0fc59bfe2da8263311202c6972b73b1cba6d3624/docs/PP-REMOTE-QA-01-HANDOFF.md): independent release build, artifact baseline resume 1/1 and relay 69/69 reported PASS on 7bbe64df; separate compiler/toolchain means different binary hashes, not a mismatch against Shiro's package. M4 offline kit 16/16, live NOT RUN. M2 benchmark and M3 scale remain in progress; no real WAN or model claim.
