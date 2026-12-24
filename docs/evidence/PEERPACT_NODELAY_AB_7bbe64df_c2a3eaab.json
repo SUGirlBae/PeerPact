@@ -1,0 +1,2002 @@
+{
+  "scope": "same_host_synthetic_loopback",
+  "control_source": "7bbe64df96850e4728c48aff3d2acc0e88d058b1",
+  "experiment_source": "c2a3eaab25d9bb50e2b676afb43394c198bd397e",
+  "release_approval": "BLOCKED",
+  "trials": [
+    {
+      "original_sha256": "38fe3dcb85e21b23f404b677ee12d637b1367af42bc3a137e754978685be519f",
+      "evidence": {
+        "binaries_after": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9",
+            "size_bytes": 44272112
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_before": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9",
+            "size_bytes": 44272112
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_unchanged": true,
+        "cleanup": {
+          "children_spawned": 3,
+          "children_stopped": true,
+          "final_free_disk_gib": 4.793,
+          "leftover_pids": [],
+          "scratch_removed": true
+        },
+        "config": {
+          "chunk_bytes": 65536,
+          "drop_inflight_chunk": false,
+          "interrupt_fraction": 0.6,
+          "max_rss_gib": 1,
+          "min_free_gib": 1.5,
+          "node_bytes_per_second_cap": 16777216,
+          "peer_bytes_per_second_cap": 8388608,
+          "probe_interval_s": 0,
+          "project_id": "pp-remote-qa-01-artifact",
+          "receiver_pull_sleep_ms": 20,
+          "size_bytes": 67108864,
+          "theoretical_sleep_ceiling_mib_s": 3.125,
+          "total_chunks_expected": 1024,
+          "transport": "direct",
+          "wall_timeout_s": 300
+        },
+        "extrapolation_2gib": {
+          "avg_ms_per_chunk": 163.905,
+          "basis_chunks": 614,
+          "basis_size_bytes": 40239104,
+          "basis_steady_elapsed_s": 100.638,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 89.51,
+          "extrapolated_2gib_seconds": 5370.8,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "extrapolation_2gib_including_restart": {
+          "avg_ms_per_chunk": 164.563,
+          "basis_chunks": 1024,
+          "basis_size_bytes": 67108864,
+          "basis_steady_elapsed_s": 168.512,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 89.87,
+          "extrapolated_2gib_seconds": 5392.4,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "finished_at_utc": "2026-12-24T14:37:59Z",
+        "integrity": {
+          "artifact_blob_hash": "a7f412429ed46957f20cfddc9b37aa85bda71fa701270a7809ac059fbe89b500",
+          "artifact_blobs_complete_count_b": 1,
+          "blake3_verification_mode": "node_hash_cross_check_plus_independent_sha256",
+          "duplicate_messages_a": 0,
+          "duplicate_messages_b": 0,
+          "materialized_blake3_py": null,
+          "materialized_sha256": "ea52c6089c606ac30028cf5734af140b6c9de67300e7f1772408540ac38d3b09",
+          "offer_hash": "a7f412429ed46957f20cfddc9b37aa85bda71fa701270a7809ac059fbe89b500",
+          "outbox_pending_a": 0,
+          "outbox_pending_b": 0,
+          "receiver_part_cleaned": true,
+          "receiver_status_hash": "a7f412429ed46957f20cfddc9b37aa85bda71fa701270a7809ac059fbe89b500",
+          "sender_part_cleaned": true,
+          "sha256_match": true,
+          "size_bytes_match": true,
+          "source_blake3_py": null,
+          "source_sha256": "ea52c6089c606ac30028cf5734af140b6c9de67300e7f1772408540ac38d3b09"
+        },
+        "interrupt": {
+          "drop_inflight_chunk_fired": false,
+          "drop_inflight_chunk_requested": false,
+          "observed_chunks_pre_kill": 614,
+          "persisted_chunks_on_disk": 614,
+          "receiver_cursor_after_restart": 614,
+          "receiver_part_bytes_at_interrupt": 40239104,
+          "sender_part_existed_at_interrupt": true,
+          "target_chunks": 614
+        },
+        "label": "baseline-64mib-r1",
+        "not_covered": [
+          "multi_machine_wan",
+          "public_relay",
+          "real_ai_model_calls",
+          "windows_acl_dpapi"
+        ],
+        "pairing": {
+          "mode_a": "p2p_only",
+          "mode_b": "p2p_only"
+        },
+        "payload_generation": {
+          "generation_elapsed_s": 1.1542,
+          "sha256": "ea52c6089c606ac30028cf5734af140b6c9de67300e7f1772408540ac38d3b09",
+          "size_bytes": 67108864
+        },
+        "performance": {
+          "active_transfer_elapsed_s": 168.5125,
+          "avg_ms_per_chunk": 164.563,
+          "effective_mib_per_s": 0.3798,
+          "interrupt_downtime_s": 0.1125,
+          "materialize_elapsed_s": 0.2105,
+          "min_free_disk_gib": 4.594,
+          "offer_elapsed_s": 9.0755,
+          "pct_of_20ms_sleep_ceiling": 12.15,
+          "pct_of_20ms_sleep_ceiling_steady": 12.2,
+          "pct_of_peer_cap_8mib_s": 4.75,
+          "pct_of_peer_cap_8mib_s_steady": 4.77,
+          "peak_rss_hwm_kib": {
+            "node_a": 36980,
+            "node_b": 37416,
+            "relay": null
+          },
+          "peak_scratch_bytes": 212847185,
+          "pre_interrupt_avg_ms_per_chunk": 163.905,
+          "pre_interrupt_elapsed_s": 100.6378,
+          "pre_interrupt_mib_per_s": 0.3813,
+          "recovery_elapsed_s": 67.8747,
+          "total_transfer_elapsed_s": 168.625
+        },
+        "release_approval": "BLOCKED",
+        "schema": "pp-remote-qa-01.artifact.v1",
+        "scope": "single_host_loopback_synthetic",
+        "sqlite_and_receipts": {
+          "node_a": {
+            "artifact_blobs_matching": [],
+            "artifact_blobs_total": 0,
+            "db_bytes": 1482752,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 1024,
+            "outbox_pending": 0,
+            "outbox_total": 1025,
+            "page_count": 363,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "c24d0d69",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 256,
+              "frame_kinds": {
+                "chunk": 256
+              },
+              "json_bytes": 104474,
+              "max_counter": 1024,
+              "min_counter": 769,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4400192
+          },
+          "node_b": {
+            "artifact_blobs_matching": [
+              {
+                "complete": 1,
+                "hash": "a7f412429ed46957f20cfddc9b37aa85bda71fa701270a7809ac059fbe89b500",
+                "size_bytes": 67108864
+              }
+            ],
+            "artifact_blobs_total": 1,
+            "db_bytes": 1363968,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 0,
+            "outbox_pending": 0,
+            "outbox_total": 1025,
+            "page_count": 333,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "87ce8909",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 256,
+              "frame_kinds": {
+                "chunk": 256
+              },
+              "json_bytes": 104474,
+              "max_counter": 1024,
+              "min_counter": 769,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 0
+          }
+        },
+        "started_at_utc": "2026-12-24T14:34:58Z",
+        "status": "PASS",
+        "transport": {
+          "configured_transport": "direct",
+          "observed_path_a": "direct_tcp",
+          "observed_path_b": "direct_tcp",
+          "relay_proxy_stats": null
+        }
+      }
+    },
+    {
+      "original_sha256": "bbbe97dd2f77a0d70ecd8474872ff9f43e492a7bf68711ccd769ced483709e56",
+      "evidence": {
+        "binaries_after": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9",
+            "size_bytes": 44272112
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_before": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9",
+            "size_bytes": 44272112
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_unchanged": true,
+        "cleanup": {
+          "children_spawned": 3,
+          "children_stopped": true,
+          "final_free_disk_gib": 4.793,
+          "leftover_pids": [],
+          "scratch_removed": true
+        },
+        "config": {
+          "chunk_bytes": 65536,
+          "drop_inflight_chunk": false,
+          "interrupt_fraction": 0.6,
+          "max_rss_gib": 1,
+          "min_free_gib": 1.5,
+          "node_bytes_per_second_cap": 16777216,
+          "peer_bytes_per_second_cap": 8388608,
+          "probe_interval_s": 0,
+          "project_id": "pp-remote-qa-01-artifact",
+          "receiver_pull_sleep_ms": 20,
+          "size_bytes": 8388608,
+          "theoretical_sleep_ceiling_mib_s": 3.125,
+          "total_chunks_expected": 128,
+          "transport": "direct",
+          "wall_timeout_s": 300
+        },
+        "extrapolation_2gib": {
+          "avg_ms_per_chunk": 151.675,
+          "basis_chunks": 76,
+          "basis_size_bytes": 4980736,
+          "basis_steady_elapsed_s": 11.527,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 82.83,
+          "extrapolated_2gib_seconds": 4970.1,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "extrapolation_2gib_including_restart": {
+          "avg_ms_per_chunk": 278.599,
+          "basis_chunks": 128,
+          "basis_size_bytes": 8388608,
+          "basis_steady_elapsed_s": 35.661,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 152.15,
+          "extrapolated_2gib_seconds": 9129.1,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "finished_at_utc": "2026-12-24T14:29:09Z",
+        "integrity": {
+          "artifact_blob_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "artifact_blobs_complete_count_b": 1,
+          "blake3_verification_mode": "independent_python_blake3_and_node_cross_check",
+          "duplicate_messages_a": 0,
+          "duplicate_messages_b": 0,
+          "materialized_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "materialized_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "offer_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "outbox_pending_a": 0,
+          "outbox_pending_b": 0,
+          "receiver_part_cleaned": true,
+          "receiver_status_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "sender_part_cleaned": true,
+          "sha256_match": true,
+          "size_bytes_match": true,
+          "source_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "source_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e"
+        },
+        "interrupt": {
+          "drop_inflight_chunk_fired": false,
+          "drop_inflight_chunk_requested": false,
+          "observed_chunks_pre_kill": 76,
+          "persisted_chunks_on_disk": 76,
+          "receiver_cursor_after_restart": 76,
+          "receiver_part_bytes_at_interrupt": 4980736,
+          "sender_part_existed_at_interrupt": true,
+          "target_chunks": 76
+        },
+        "label": "baseline-8mib-r1",
+        "not_covered": [
+          "multi_machine_wan",
+          "public_relay",
+          "real_ai_model_calls",
+          "windows_acl_dpapi"
+        ],
+        "pairing": {
+          "mode_a": "p2p_only",
+          "mode_b": "p2p_only"
+        },
+        "payload_generation": {
+          "blake3_py_elapsed_s": 14.265,
+          "generation_elapsed_s": 0.0933,
+          "sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "size_bytes": 8388608
+        },
+        "performance": {
+          "active_transfer_elapsed_s": 35.6607,
+          "avg_ms_per_chunk": 278.599,
+          "effective_mib_per_s": 0.2243,
+          "interrupt_downtime_s": 0.1108,
+          "materialize_elapsed_s": 0.0351,
+          "min_free_disk_gib": 4.76,
+          "offer_elapsed_s": 1.1027,
+          "pct_of_20ms_sleep_ceiling": 7.18,
+          "pct_of_20ms_sleep_ceiling_steady": 13.19,
+          "pct_of_peer_cap_8mib_s": 2.8,
+          "pct_of_peer_cap_8mib_s_steady": 5.15,
+          "peak_rss_hwm_kib": {
+            "node_a": 40396,
+            "node_b": 30140,
+            "relay": null
+          },
+          "peak_scratch_bytes": 35133645,
+          "pre_interrupt_avg_ms_per_chunk": 151.675,
+          "pre_interrupt_elapsed_s": 11.5273,
+          "pre_interrupt_mib_per_s": 0.4121,
+          "recovery_elapsed_s": 24.1334,
+          "total_transfer_elapsed_s": 35.7715
+        },
+        "release_approval": "BLOCKED",
+        "schema": "pp-remote-qa-01.artifact.v1",
+        "scope": "single_host_loopback_synthetic",
+        "sqlite_and_receipts": {
+          "node_a": {
+            "artifact_blobs_matching": [],
+            "artifact_blobs_total": 0,
+            "db_bytes": 929792,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 128,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 229,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "d03cb198",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 75,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4400192
+          },
+          "node_b": {
+            "artifact_blobs_matching": [
+              {
+                "complete": 1,
+                "hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+                "size_bytes": 8388608
+              }
+            ],
+            "artifact_blobs_total": 1,
+            "db_bytes": 413696,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 0,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 121,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "8fabe64f",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 76,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4157112
+          }
+        },
+        "started_at_utc": "2026-12-24T14:28:01Z",
+        "status": "PASS",
+        "transport": {
+          "configured_transport": "direct",
+          "observed_path_a": "direct_tcp",
+          "observed_path_b": "direct_tcp",
+          "relay_proxy_stats": null
+        }
+      }
+    },
+    {
+      "original_sha256": "f9512f14880748ab0c113978ad53e4f8296b6ecdeabc8e2b5eebf45bd4f899cc",
+      "evidence": {
+        "binaries_after": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9",
+            "size_bytes": 44272112
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_before": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9",
+            "size_bytes": 44272112
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_unchanged": true,
+        "cleanup": {
+          "children_spawned": 3,
+          "children_stopped": true,
+          "final_free_disk_gib": 4.793,
+          "leftover_pids": [],
+          "scratch_removed": true
+        },
+        "config": {
+          "chunk_bytes": 65536,
+          "drop_inflight_chunk": false,
+          "interrupt_fraction": 0.6,
+          "max_rss_gib": 1,
+          "min_free_gib": 1.5,
+          "node_bytes_per_second_cap": 16777216,
+          "peer_bytes_per_second_cap": 8388608,
+          "probe_interval_s": 0,
+          "project_id": "pp-remote-qa-01-artifact",
+          "receiver_pull_sleep_ms": 20,
+          "size_bytes": 8388608,
+          "theoretical_sleep_ceiling_mib_s": 3.125,
+          "total_chunks_expected": 128,
+          "transport": "direct",
+          "wall_timeout_s": 300
+        },
+        "extrapolation_2gib": {
+          "avg_ms_per_chunk": 141.418,
+          "basis_chunks": 76,
+          "basis_size_bytes": 4980736,
+          "basis_steady_elapsed_s": 10.748,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 77.23,
+          "extrapolated_2gib_seconds": 4634,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "extrapolation_2gib_including_restart": {
+          "avg_ms_per_chunk": 287.772,
+          "basis_chunks": 128,
+          "basis_size_bytes": 8388608,
+          "basis_steady_elapsed_s": 36.835,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 157.16,
+          "extrapolated_2gib_seconds": 9429.7,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "finished_at_utc": "2026-12-24T14:31:23Z",
+        "integrity": {
+          "artifact_blob_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "artifact_blobs_complete_count_b": 1,
+          "blake3_verification_mode": "independent_python_blake3_and_node_cross_check",
+          "duplicate_messages_a": 0,
+          "duplicate_messages_b": 0,
+          "materialized_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "materialized_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "offer_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "outbox_pending_a": 0,
+          "outbox_pending_b": 0,
+          "receiver_part_cleaned": true,
+          "receiver_status_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "sender_part_cleaned": true,
+          "sha256_match": true,
+          "size_bytes_match": true,
+          "source_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "source_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e"
+        },
+        "interrupt": {
+          "drop_inflight_chunk_fired": false,
+          "drop_inflight_chunk_requested": false,
+          "observed_chunks_pre_kill": 76,
+          "persisted_chunks_on_disk": 76,
+          "receiver_cursor_after_restart": 76,
+          "receiver_part_bytes_at_interrupt": 4980736,
+          "sender_part_existed_at_interrupt": true,
+          "target_chunks": 76
+        },
+        "label": "baseline-8mib-r2",
+        "not_covered": [
+          "multi_machine_wan",
+          "public_relay",
+          "real_ai_model_calls",
+          "windows_acl_dpapi"
+        ],
+        "pairing": {
+          "mode_a": "p2p_only",
+          "mode_b": "p2p_only"
+        },
+        "payload_generation": {
+          "blake3_py_elapsed_s": 13.6058,
+          "generation_elapsed_s": 0.087,
+          "sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "size_bytes": 8388608
+        },
+        "performance": {
+          "active_transfer_elapsed_s": 36.8349,
+          "avg_ms_per_chunk": 287.772,
+          "effective_mib_per_s": 0.2172,
+          "interrupt_downtime_s": 0.154,
+          "materialize_elapsed_s": 0.0297,
+          "min_free_disk_gib": 4.76,
+          "offer_elapsed_s": 0.8643,
+          "pct_of_20ms_sleep_ceiling": 6.95,
+          "pct_of_20ms_sleep_ceiling_steady": 14.14,
+          "pct_of_peer_cap_8mib_s": 2.71,
+          "pct_of_peer_cap_8mib_s_steady": 5.52,
+          "peak_rss_hwm_kib": {
+            "node_a": 36180,
+            "node_b": 30660,
+            "relay": null
+          },
+          "peak_scratch_bytes": 35133645,
+          "pre_interrupt_avg_ms_per_chunk": 141.418,
+          "pre_interrupt_elapsed_s": 10.7477,
+          "pre_interrupt_mib_per_s": 0.442,
+          "recovery_elapsed_s": 26.0871,
+          "total_transfer_elapsed_s": 36.9889
+        },
+        "release_approval": "BLOCKED",
+        "schema": "pp-remote-qa-01.artifact.v1",
+        "scope": "single_host_loopback_synthetic",
+        "sqlite_and_receipts": {
+          "node_a": {
+            "artifact_blobs_matching": [],
+            "artifact_blobs_total": 0,
+            "db_bytes": 929792,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 128,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 229,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "0557d6dd",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 75,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4400192
+          },
+          "node_b": {
+            "artifact_blobs_matching": [
+              {
+                "complete": 1,
+                "hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+                "size_bytes": 8388608
+              }
+            ],
+            "artifact_blobs_total": 1,
+            "db_bytes": 413696,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 0,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 121,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "0952a2f3",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 76,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4157112
+          }
+        },
+        "started_at_utc": "2026-12-24T14:30:14Z",
+        "status": "PASS",
+        "transport": {
+          "configured_transport": "direct",
+          "observed_path_a": "direct_tcp",
+          "observed_path_b": "direct_tcp",
+          "relay_proxy_stats": null
+        }
+      }
+    },
+    {
+      "original_sha256": "9f3563e052c6e83e86537b944d2be7e1b0a31b62f14bf9d2250e1889060867ac",
+      "evidence": {
+        "binaries_after": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9",
+            "size_bytes": 44272112
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_before": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "9a8f55dac24774b19d770ace8b99cba09cc220a1675a27666189ea67aa7469d9",
+            "size_bytes": 44272112
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_unchanged": true,
+        "cleanup": {
+          "children_spawned": 3,
+          "children_stopped": true,
+          "final_free_disk_gib": 4.793,
+          "leftover_pids": [],
+          "scratch_removed": true
+        },
+        "config": {
+          "chunk_bytes": 65536,
+          "drop_inflight_chunk": false,
+          "interrupt_fraction": 0.6,
+          "max_rss_gib": 1,
+          "min_free_gib": 1.5,
+          "node_bytes_per_second_cap": 16777216,
+          "peer_bytes_per_second_cap": 8388608,
+          "probe_interval_s": 0,
+          "project_id": "pp-remote-qa-01-artifact",
+          "receiver_pull_sleep_ms": 20,
+          "size_bytes": 8388608,
+          "theoretical_sleep_ceiling_mib_s": 3.125,
+          "total_chunks_expected": 128,
+          "transport": "direct",
+          "wall_timeout_s": 300
+        },
+        "extrapolation_2gib": {
+          "avg_ms_per_chunk": 149.89,
+          "basis_chunks": 76,
+          "basis_size_bytes": 4980736,
+          "basis_steady_elapsed_s": 11.392,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 81.86,
+          "extrapolated_2gib_seconds": 4911.6,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "extrapolation_2gib_including_restart": {
+          "avg_ms_per_chunk": 301.219,
+          "basis_chunks": 128,
+          "basis_size_bytes": 8388608,
+          "basis_steady_elapsed_s": 38.556,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 164.51,
+          "extrapolated_2gib_seconds": 9870.3,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "finished_at_utc": "2026-12-24T14:33:47Z",
+        "integrity": {
+          "artifact_blob_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "artifact_blobs_complete_count_b": 1,
+          "blake3_verification_mode": "independent_python_blake3_and_node_cross_check",
+          "duplicate_messages_a": 0,
+          "duplicate_messages_b": 0,
+          "materialized_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "materialized_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "offer_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "outbox_pending_a": 0,
+          "outbox_pending_b": 0,
+          "receiver_part_cleaned": true,
+          "receiver_status_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "sender_part_cleaned": true,
+          "sha256_match": true,
+          "size_bytes_match": true,
+          "source_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "source_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e"
+        },
+        "interrupt": {
+          "drop_inflight_chunk_fired": false,
+          "drop_inflight_chunk_requested": false,
+          "observed_chunks_pre_kill": 76,
+          "persisted_chunks_on_disk": 76,
+          "receiver_cursor_after_restart": 76,
+          "receiver_part_bytes_at_interrupt": 4980736,
+          "sender_part_existed_at_interrupt": true,
+          "target_chunks": 76
+        },
+        "label": "baseline-8mib-r3",
+        "not_covered": [
+          "multi_machine_wan",
+          "public_relay",
+          "real_ai_model_calls",
+          "windows_acl_dpapi"
+        ],
+        "pairing": {
+          "mode_a": "p2p_only",
+          "mode_b": "p2p_only"
+        },
+        "payload_generation": {
+          "blake3_py_elapsed_s": 15.4056,
+          "generation_elapsed_s": 0.0646,
+          "sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "size_bytes": 8388608
+        },
+        "performance": {
+          "active_transfer_elapsed_s": 38.556,
+          "avg_ms_per_chunk": 301.219,
+          "effective_mib_per_s": 0.2075,
+          "interrupt_downtime_s": 0.1154,
+          "materialize_elapsed_s": 0.0278,
+          "min_free_disk_gib": 4.76,
+          "offer_elapsed_s": 0.9714,
+          "pct_of_20ms_sleep_ceiling": 6.64,
+          "pct_of_20ms_sleep_ceiling_steady": 13.34,
+          "pct_of_peer_cap_8mib_s": 2.59,
+          "pct_of_peer_cap_8mib_s_steady": 5.21,
+          "peak_rss_hwm_kib": {
+            "node_a": 36428,
+            "node_b": 28920,
+            "relay": null
+          },
+          "peak_scratch_bytes": 35133645,
+          "pre_interrupt_avg_ms_per_chunk": 149.89,
+          "pre_interrupt_elapsed_s": 11.3916,
+          "pre_interrupt_mib_per_s": 0.417,
+          "recovery_elapsed_s": 27.1643,
+          "total_transfer_elapsed_s": 38.6713
+        },
+        "release_approval": "BLOCKED",
+        "schema": "pp-remote-qa-01.artifact.v1",
+        "scope": "single_host_loopback_synthetic",
+        "sqlite_and_receipts": {
+          "node_a": {
+            "artifact_blobs_matching": [],
+            "artifact_blobs_total": 0,
+            "db_bytes": 929792,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 128,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 229,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "723e2277",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 75,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4400192
+          },
+          "node_b": {
+            "artifact_blobs_matching": [
+              {
+                "complete": 1,
+                "hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+                "size_bytes": 8388608
+              }
+            ],
+            "artifact_blobs_total": 1,
+            "db_bytes": 413696,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 0,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 121,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "853fbc67",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 76,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4157112
+          }
+        },
+        "started_at_utc": "2026-12-24T14:32:31Z",
+        "status": "PASS",
+        "transport": {
+          "configured_transport": "direct",
+          "observed_path_a": "direct_tcp",
+          "observed_path_b": "direct_tcp",
+          "relay_proxy_stats": null
+        }
+      }
+    },
+    {
+      "original_sha256": "b0bd736855fa2f22744bf760119cdddb9fb20103af2ff4dd8421392093df15a8",
+      "evidence": {
+        "binaries_after": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "fcaa6f0e053f7653a00faa4e7c2a090fa9c5dde1a12b084d9d26eec4be2eec26",
+            "size_bytes": 44276016
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_before": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "fcaa6f0e053f7653a00faa4e7c2a090fa9c5dde1a12b084d9d26eec4be2eec26",
+            "size_bytes": 44276016
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_unchanged": true,
+        "cleanup": {
+          "children_spawned": 3,
+          "children_stopped": true,
+          "final_free_disk_gib": 4.793,
+          "leftover_pids": [],
+          "scratch_removed": true
+        },
+        "config": {
+          "chunk_bytes": 65536,
+          "drop_inflight_chunk": false,
+          "interrupt_fraction": 0.6,
+          "max_rss_gib": 1,
+          "min_free_gib": 1.5,
+          "node_bytes_per_second_cap": 16777216,
+          "peer_bytes_per_second_cap": 8388608,
+          "probe_interval_s": 0,
+          "project_id": "pp-remote-qa-01-artifact",
+          "receiver_pull_sleep_ms": 20,
+          "size_bytes": 67108864,
+          "theoretical_sleep_ceiling_mib_s": 3.125,
+          "total_chunks_expected": 1024,
+          "transport": "direct",
+          "wall_timeout_s": 300
+        },
+        "extrapolation_2gib": {
+          "avg_ms_per_chunk": 172.914,
+          "basis_chunks": 614,
+          "basis_size_bytes": 40239104,
+          "basis_steady_elapsed_s": 106.169,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 94.43,
+          "extrapolated_2gib_seconds": 5666.1,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "extrapolation_2gib_including_restart": {
+          "avg_ms_per_chunk": 158.166,
+          "basis_chunks": 1024,
+          "basis_size_bytes": 67108864,
+          "basis_steady_elapsed_s": 161.962,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 86.38,
+          "extrapolated_2gib_seconds": 5182.8,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "finished_at_utc": "2026-12-24T14:40:56Z",
+        "integrity": {
+          "artifact_blob_hash": "a7f412429ed46957f20cfddc9b37aa85bda71fa701270a7809ac059fbe89b500",
+          "artifact_blobs_complete_count_b": 1,
+          "blake3_verification_mode": "node_hash_cross_check_plus_independent_sha256",
+          "duplicate_messages_a": 0,
+          "duplicate_messages_b": 0,
+          "materialized_blake3_py": null,
+          "materialized_sha256": "ea52c6089c606ac30028cf5734af140b6c9de67300e7f1772408540ac38d3b09",
+          "offer_hash": "a7f412429ed46957f20cfddc9b37aa85bda71fa701270a7809ac059fbe89b500",
+          "outbox_pending_a": 0,
+          "outbox_pending_b": 0,
+          "receiver_part_cleaned": true,
+          "receiver_status_hash": "a7f412429ed46957f20cfddc9b37aa85bda71fa701270a7809ac059fbe89b500",
+          "sender_part_cleaned": true,
+          "sha256_match": true,
+          "size_bytes_match": true,
+          "source_blake3_py": null,
+          "source_sha256": "ea52c6089c606ac30028cf5734af140b6c9de67300e7f1772408540ac38d3b09"
+        },
+        "interrupt": {
+          "drop_inflight_chunk_fired": false,
+          "drop_inflight_chunk_requested": false,
+          "observed_chunks_pre_kill": 614,
+          "persisted_chunks_on_disk": 614,
+          "receiver_cursor_after_restart": 614,
+          "receiver_part_bytes_at_interrupt": 40239104,
+          "sender_part_existed_at_interrupt": true,
+          "target_chunks": 614
+        },
+        "label": "experiment-64mib-r1",
+        "not_covered": [
+          "multi_machine_wan",
+          "public_relay",
+          "real_ai_model_calls",
+          "windows_acl_dpapi"
+        ],
+        "pairing": {
+          "mode_a": "p2p_only",
+          "mode_b": "p2p_only"
+        },
+        "payload_generation": {
+          "generation_elapsed_s": 1.2382,
+          "sha256": "ea52c6089c606ac30028cf5734af140b6c9de67300e7f1772408540ac38d3b09",
+          "size_bytes": 67108864
+        },
+        "performance": {
+          "active_transfer_elapsed_s": 161.9617,
+          "avg_ms_per_chunk": 158.166,
+          "effective_mib_per_s": 0.3952,
+          "interrupt_downtime_s": 0.1264,
+          "materialize_elapsed_s": 0.1268,
+          "min_free_disk_gib": 4.594,
+          "offer_elapsed_s": 11.8182,
+          "pct_of_20ms_sleep_ceiling": 12.64,
+          "pct_of_20ms_sleep_ceiling_steady": 11.57,
+          "pct_of_peer_cap_8mib_s": 4.94,
+          "pct_of_peer_cap_8mib_s_steady": 4.52,
+          "peak_rss_hwm_kib": {
+            "node_a": 40208,
+            "node_b": 35332,
+            "relay": null
+          },
+          "peak_scratch_bytes": 213029089,
+          "pre_interrupt_avg_ms_per_chunk": 172.914,
+          "pre_interrupt_elapsed_s": 106.1694,
+          "pre_interrupt_mib_per_s": 0.3615,
+          "recovery_elapsed_s": 55.7923,
+          "total_transfer_elapsed_s": 162.0881
+        },
+        "release_approval": "BLOCKED",
+        "schema": "pp-remote-qa-01.artifact.v1",
+        "scope": "single_host_loopback_synthetic",
+        "sqlite_and_receipts": {
+          "node_a": {
+            "artifact_blobs_matching": [],
+            "artifact_blobs_total": 0,
+            "db_bytes": 1486848,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 1024,
+            "outbox_pending": 0,
+            "outbox_total": 1025,
+            "page_count": 363,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "ee17a4df",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 256,
+              "frame_kinds": {
+                "chunk": 256
+              },
+              "json_bytes": 104474,
+              "max_counter": 1024,
+              "min_counter": 769,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4692712
+          },
+          "node_b": {
+            "artifact_blobs_matching": [
+              {
+                "complete": 1,
+                "hash": "a7f412429ed46957f20cfddc9b37aa85bda71fa701270a7809ac059fbe89b500",
+                "size_bytes": 67108864
+              }
+            ],
+            "artifact_blobs_total": 1,
+            "db_bytes": 1241088,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 0,
+            "outbox_pending": 0,
+            "outbox_total": 1025,
+            "page_count": 333,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "e188df7d",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 256,
+              "frame_kinds": {
+                "chunk": 256
+              },
+              "json_bytes": 104474,
+              "max_counter": 1024,
+              "min_counter": 769,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4218912
+          }
+        },
+        "started_at_utc": "2026-12-24T14:37:59Z",
+        "status": "PASS",
+        "transport": {
+          "configured_transport": "direct",
+          "observed_path_a": "direct_tcp",
+          "observed_path_b": "direct_tcp",
+          "relay_proxy_stats": null
+        }
+      }
+    },
+    {
+      "original_sha256": "00ab2b6174738a13c6c192343095f556237ce3487b2d321c71466ab24cec2b85",
+      "evidence": {
+        "binaries_after": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "fcaa6f0e053f7653a00faa4e7c2a090fa9c5dde1a12b084d9d26eec4be2eec26",
+            "size_bytes": 44276016
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_before": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "fcaa6f0e053f7653a00faa4e7c2a090fa9c5dde1a12b084d9d26eec4be2eec26",
+            "size_bytes": 44276016
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_unchanged": true,
+        "cleanup": {
+          "children_spawned": 3,
+          "children_stopped": true,
+          "final_free_disk_gib": 4.793,
+          "leftover_pids": [],
+          "scratch_removed": true
+        },
+        "config": {
+          "chunk_bytes": 65536,
+          "drop_inflight_chunk": false,
+          "interrupt_fraction": 0.6,
+          "max_rss_gib": 1,
+          "min_free_gib": 1.5,
+          "node_bytes_per_second_cap": 16777216,
+          "peer_bytes_per_second_cap": 8388608,
+          "probe_interval_s": 0,
+          "project_id": "pp-remote-qa-01-artifact",
+          "receiver_pull_sleep_ms": 20,
+          "size_bytes": 8388608,
+          "theoretical_sleep_ceiling_mib_s": 3.125,
+          "total_chunks_expected": 128,
+          "transport": "direct",
+          "wall_timeout_s": 300
+        },
+        "extrapolation_2gib": {
+          "avg_ms_per_chunk": 113.424,
+          "basis_chunks": 76,
+          "basis_size_bytes": 4980736,
+          "basis_steady_elapsed_s": 8.62,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 61.94,
+          "extrapolated_2gib_seconds": 3716.7,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "extrapolation_2gib_including_restart": {
+          "avg_ms_per_chunk": 238.475,
+          "basis_chunks": 128,
+          "basis_size_bytes": 8388608,
+          "basis_steady_elapsed_s": 30.525,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 130.24,
+          "extrapolated_2gib_seconds": 7814.3,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "finished_at_utc": "2026-12-24T14:30:14Z",
+        "integrity": {
+          "artifact_blob_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "artifact_blobs_complete_count_b": 1,
+          "blake3_verification_mode": "independent_python_blake3_and_node_cross_check",
+          "duplicate_messages_a": 0,
+          "duplicate_messages_b": 0,
+          "materialized_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "materialized_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "offer_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "outbox_pending_a": 0,
+          "outbox_pending_b": 0,
+          "receiver_part_cleaned": true,
+          "receiver_status_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "sender_part_cleaned": true,
+          "sha256_match": true,
+          "size_bytes_match": true,
+          "source_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "source_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e"
+        },
+        "interrupt": {
+          "drop_inflight_chunk_fired": false,
+          "drop_inflight_chunk_requested": false,
+          "observed_chunks_pre_kill": 76,
+          "persisted_chunks_on_disk": 76,
+          "receiver_cursor_after_restart": 76,
+          "receiver_part_bytes_at_interrupt": 4980736,
+          "sender_part_existed_at_interrupt": true,
+          "target_chunks": 76
+        },
+        "label": "experiment-8mib-r1",
+        "not_covered": [
+          "multi_machine_wan",
+          "public_relay",
+          "real_ai_model_calls",
+          "windows_acl_dpapi"
+        ],
+        "pairing": {
+          "mode_a": "p2p_only",
+          "mode_b": "p2p_only"
+        },
+        "payload_generation": {
+          "blake3_py_elapsed_s": 14.9383,
+          "generation_elapsed_s": 0.1119,
+          "sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "size_bytes": 8388608
+        },
+        "performance": {
+          "active_transfer_elapsed_s": 30.5248,
+          "avg_ms_per_chunk": 238.475,
+          "effective_mib_per_s": 0.2621,
+          "interrupt_downtime_s": 0.1107,
+          "materialize_elapsed_s": 0.0433,
+          "min_free_disk_gib": 4.76,
+          "offer_elapsed_s": 1.0405,
+          "pct_of_20ms_sleep_ceiling": 8.39,
+          "pct_of_20ms_sleep_ceiling_steady": 17.63,
+          "pct_of_peer_cap_8mib_s": 3.28,
+          "pct_of_peer_cap_8mib_s_steady": 6.89,
+          "peak_rss_hwm_kib": {
+            "node_a": 36748,
+            "node_b": 31568,
+            "relay": null
+          },
+          "peak_scratch_bytes": 35125405,
+          "pre_interrupt_avg_ms_per_chunk": 113.424,
+          "pre_interrupt_elapsed_s": 8.6202,
+          "pre_interrupt_mib_per_s": 0.551,
+          "recovery_elapsed_s": 21.9045,
+          "total_transfer_elapsed_s": 30.6355
+        },
+        "release_approval": "BLOCKED",
+        "schema": "pp-remote-qa-01.artifact.v1",
+        "scope": "single_host_loopback_synthetic",
+        "sqlite_and_receipts": {
+          "node_a": {
+            "artifact_blobs_matching": [],
+            "artifact_blobs_total": 0,
+            "db_bytes": 929792,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 128,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 229,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "7bfe1819",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 75,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4400192
+          },
+          "node_b": {
+            "artifact_blobs_matching": [
+              {
+                "complete": 1,
+                "hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+                "size_bytes": 8388608
+              }
+            ],
+            "artifact_blobs_total": 1,
+            "db_bytes": 413696,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 0,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 121,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "03f587d2",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 76,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4148872
+          }
+        },
+        "started_at_utc": "2026-12-24T14:29:09Z",
+        "status": "PASS",
+        "transport": {
+          "configured_transport": "direct",
+          "observed_path_a": "direct_tcp",
+          "observed_path_b": "direct_tcp",
+          "relay_proxy_stats": null
+        }
+      }
+    },
+    {
+      "original_sha256": "66dba88e5ed36c463b5ae1f196012534f6ab45a91073c9ca271bf6f7c21d1349",
+      "evidence": {
+        "binaries_after": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "fcaa6f0e053f7653a00faa4e7c2a090fa9c5dde1a12b084d9d26eec4be2eec26",
+            "size_bytes": 44276016
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_before": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "fcaa6f0e053f7653a00faa4e7c2a090fa9c5dde1a12b084d9d26eec4be2eec26",
+            "size_bytes": 44276016
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_unchanged": true,
+        "cleanup": {
+          "children_spawned": 3,
+          "children_stopped": true,
+          "final_free_disk_gib": 4.793,
+          "leftover_pids": [],
+          "scratch_removed": true
+        },
+        "config": {
+          "chunk_bytes": 65536,
+          "drop_inflight_chunk": false,
+          "interrupt_fraction": 0.6,
+          "max_rss_gib": 1,
+          "min_free_gib": 1.5,
+          "node_bytes_per_second_cap": 16777216,
+          "peer_bytes_per_second_cap": 8388608,
+          "probe_interval_s": 0,
+          "project_id": "pp-remote-qa-01-artifact",
+          "receiver_pull_sleep_ms": 20,
+          "size_bytes": 8388608,
+          "theoretical_sleep_ceiling_mib_s": 3.125,
+          "total_chunks_expected": 128,
+          "transport": "direct",
+          "wall_timeout_s": 300
+        },
+        "extrapolation_2gib": {
+          "avg_ms_per_chunk": 120.893,
+          "basis_chunks": 76,
+          "basis_size_bytes": 4980736,
+          "basis_steady_elapsed_s": 9.188,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 66.02,
+          "extrapolated_2gib_seconds": 3961.4,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "extrapolation_2gib_including_restart": {
+          "avg_ms_per_chunk": 276.807,
+          "basis_chunks": 128,
+          "basis_size_bytes": 8388608,
+          "basis_steady_elapsed_s": 35.431,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 151.17,
+          "extrapolated_2gib_seconds": 9070.4,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "finished_at_utc": "2026-12-24T14:32:30Z",
+        "integrity": {
+          "artifact_blob_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "artifact_blobs_complete_count_b": 1,
+          "blake3_verification_mode": "independent_python_blake3_and_node_cross_check",
+          "duplicate_messages_a": 0,
+          "duplicate_messages_b": 0,
+          "materialized_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "materialized_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "offer_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "outbox_pending_a": 0,
+          "outbox_pending_b": 0,
+          "receiver_part_cleaned": true,
+          "receiver_status_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "sender_part_cleaned": true,
+          "sha256_match": true,
+          "size_bytes_match": true,
+          "source_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "source_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e"
+        },
+        "interrupt": {
+          "drop_inflight_chunk_fired": false,
+          "drop_inflight_chunk_requested": false,
+          "observed_chunks_pre_kill": 76,
+          "persisted_chunks_on_disk": 76,
+          "receiver_cursor_after_restart": 76,
+          "receiver_part_bytes_at_interrupt": 4980736,
+          "sender_part_existed_at_interrupt": true,
+          "target_chunks": 76
+        },
+        "label": "experiment-8mib-r2",
+        "not_covered": [
+          "multi_machine_wan",
+          "public_relay",
+          "real_ai_model_calls",
+          "windows_acl_dpapi"
+        ],
+        "pairing": {
+          "mode_a": "p2p_only",
+          "mode_b": "p2p_only"
+        },
+        "payload_generation": {
+          "blake3_py_elapsed_s": 16.0948,
+          "generation_elapsed_s": 0.2454,
+          "sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "size_bytes": 8388608
+        },
+        "performance": {
+          "active_transfer_elapsed_s": 35.4313,
+          "avg_ms_per_chunk": 276.807,
+          "effective_mib_per_s": 0.2258,
+          "interrupt_downtime_s": 0.1245,
+          "materialize_elapsed_s": 0.0272,
+          "min_free_disk_gib": 4.76,
+          "offer_elapsed_s": 1.092,
+          "pct_of_20ms_sleep_ceiling": 7.23,
+          "pct_of_20ms_sleep_ceiling_steady": 16.54,
+          "pct_of_peer_cap_8mib_s": 2.82,
+          "pct_of_peer_cap_8mib_s_steady": 6.46,
+          "peak_rss_hwm_kib": {
+            "node_a": 37700,
+            "node_b": 30316,
+            "relay": null
+          },
+          "peak_scratch_bytes": 35129525,
+          "pre_interrupt_avg_ms_per_chunk": 120.893,
+          "pre_interrupt_elapsed_s": 9.1879,
+          "pre_interrupt_mib_per_s": 0.517,
+          "recovery_elapsed_s": 26.2435,
+          "total_transfer_elapsed_s": 35.5558
+        },
+        "release_approval": "BLOCKED",
+        "schema": "pp-remote-qa-01.artifact.v1",
+        "scope": "single_host_loopback_synthetic",
+        "sqlite_and_receipts": {
+          "node_a": {
+            "artifact_blobs_matching": [],
+            "artifact_blobs_total": 0,
+            "db_bytes": 929792,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 128,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 229,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "4be0abc0",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 75,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4404312
+          },
+          "node_b": {
+            "artifact_blobs_matching": [
+              {
+                "complete": 1,
+                "hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+                "size_bytes": 8388608
+              }
+            ],
+            "artifact_blobs_total": 1,
+            "db_bytes": 413696,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 0,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 121,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "7d58381e",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 76,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4148872
+          }
+        },
+        "started_at_utc": "2026-12-24T14:31:23Z",
+        "status": "PASS",
+        "transport": {
+          "configured_transport": "direct",
+          "observed_path_a": "direct_tcp",
+          "observed_path_b": "direct_tcp",
+          "relay_proxy_stats": null
+        }
+      }
+    },
+    {
+      "original_sha256": "c20319e77b6922007509383b05a8626d9eb4a2cfa206439d03d3116a2a1de739",
+      "evidence": {
+        "binaries_after": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "fcaa6f0e053f7653a00faa4e7c2a090fa9c5dde1a12b084d9d26eec4be2eec26",
+            "size_bytes": 44276016
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_before": {
+          "peerpact_node": {
+            "name": "peerpact-node",
+            "sha256": "fcaa6f0e053f7653a00faa4e7c2a090fa9c5dde1a12b084d9d26eec4be2eec26",
+            "size_bytes": 44276016
+          },
+          "peerpact_relay": {
+            "name": "peerpact-relay",
+            "sha256": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+            "size_bytes": 5309768
+          }
+        },
+        "binaries_unchanged": true,
+        "cleanup": {
+          "children_spawned": 3,
+          "children_stopped": true,
+          "final_free_disk_gib": 4.793,
+          "leftover_pids": [],
+          "scratch_removed": true
+        },
+        "config": {
+          "chunk_bytes": 65536,
+          "drop_inflight_chunk": false,
+          "interrupt_fraction": 0.6,
+          "max_rss_gib": 1,
+          "min_free_gib": 1.5,
+          "node_bytes_per_second_cap": 16777216,
+          "peer_bytes_per_second_cap": 8388608,
+          "probe_interval_s": 0,
+          "project_id": "pp-remote-qa-01-artifact",
+          "receiver_pull_sleep_ms": 20,
+          "size_bytes": 8388608,
+          "theoretical_sleep_ceiling_mib_s": 3.125,
+          "total_chunks_expected": 128,
+          "transport": "direct",
+          "wall_timeout_s": 300
+        },
+        "extrapolation_2gib": {
+          "avg_ms_per_chunk": 127.625,
+          "basis_chunks": 76,
+          "basis_size_bytes": 4980736,
+          "basis_steady_elapsed_s": 9.7,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 69.7,
+          "extrapolated_2gib_seconds": 4182,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "extrapolation_2gib_including_restart": {
+          "avg_ms_per_chunk": 261.304,
+          "basis_chunks": 128,
+          "basis_size_bytes": 8388608,
+          "basis_steady_elapsed_s": 33.447,
+          "eligible_for_2gib": false,
+          "estimated_peak_disk_gib_single_host": 8.5,
+          "extrapolated_2gib_chunks": 32768,
+          "extrapolated_2gib_minutes": 142.71,
+          "extrapolated_2gib_seconds": 8562.4,
+          "gate_disk_ok": false,
+          "gate_max_minutes": 25,
+          "gate_min_free_gib": 10,
+          "gate_time_ok": false,
+          "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+        },
+        "finished_at_utc": "2026-12-24T14:34:58Z",
+        "integrity": {
+          "artifact_blob_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "artifact_blobs_complete_count_b": 1,
+          "blake3_verification_mode": "independent_python_blake3_and_node_cross_check",
+          "duplicate_messages_a": 0,
+          "duplicate_messages_b": 0,
+          "materialized_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "materialized_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "offer_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "outbox_pending_a": 0,
+          "outbox_pending_b": 0,
+          "receiver_part_cleaned": true,
+          "receiver_status_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "sender_part_cleaned": true,
+          "sha256_match": true,
+          "size_bytes_match": true,
+          "source_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "source_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e"
+        },
+        "interrupt": {
+          "drop_inflight_chunk_fired": false,
+          "drop_inflight_chunk_requested": false,
+          "observed_chunks_pre_kill": 76,
+          "persisted_chunks_on_disk": 76,
+          "receiver_cursor_after_restart": 76,
+          "receiver_part_bytes_at_interrupt": 4980736,
+          "sender_part_existed_at_interrupt": true,
+          "target_chunks": 76
+        },
+        "label": "experiment-8mib-r3",
+        "not_covered": [
+          "multi_machine_wan",
+          "public_relay",
+          "real_ai_model_calls",
+          "windows_acl_dpapi"
+        ],
+        "pairing": {
+          "mode_a": "p2p_only",
+          "mode_b": "p2p_only"
+        },
+        "payload_generation": {
+          "blake3_py_elapsed_s": 19.3767,
+          "generation_elapsed_s": 0.0889,
+          "sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+          "size_bytes": 8388608
+        },
+        "performance": {
+          "active_transfer_elapsed_s": 33.4469,
+          "avg_ms_per_chunk": 261.304,
+          "effective_mib_per_s": 0.2392,
+          "interrupt_downtime_s": 0.1143,
+          "materialize_elapsed_s": 0.0398,
+          "min_free_disk_gib": 4.76,
+          "offer_elapsed_s": 1.0745,
+          "pct_of_20ms_sleep_ceiling": 7.65,
+          "pct_of_20ms_sleep_ceiling_steady": 15.67,
+          "pct_of_peer_cap_8mib_s": 2.99,
+          "pct_of_peer_cap_8mib_s_steady": 6.12,
+          "peak_rss_hwm_kib": {
+            "node_a": 40224,
+            "node_b": 32532,
+            "relay": null
+          },
+          "peak_scratch_bytes": 35125405,
+          "pre_interrupt_avg_ms_per_chunk": 127.625,
+          "pre_interrupt_elapsed_s": 9.6995,
+          "pre_interrupt_mib_per_s": 0.4897,
+          "recovery_elapsed_s": 23.7474,
+          "total_transfer_elapsed_s": 33.5612
+        },
+        "release_approval": "BLOCKED",
+        "schema": "pp-remote-qa-01.artifact.v1",
+        "scope": "single_host_loopback_synthetic",
+        "sqlite_and_receipts": {
+          "node_a": {
+            "artifact_blobs_matching": [],
+            "artifact_blobs_total": 0,
+            "db_bytes": 929792,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 128,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 229,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "199ef59a",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 75,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4400192
+          },
+          "node_b": {
+            "artifact_blobs_matching": [
+              {
+                "complete": 1,
+                "hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+                "size_bytes": 8388608
+              }
+            ],
+            "artifact_blobs_total": 1,
+            "db_bytes": 413696,
+            "duplicate_messages_count": 0,
+            "journal_mode": "wal",
+            "messages_total_project": 0,
+            "outbox_compacted_acked": 0,
+            "outbox_pending": 0,
+            "outbox_total": 130,
+            "page_count": 121,
+            "page_size": 4096,
+            "peer_pins": [
+              {
+                "fingerprint": "4940e76e",
+                "pubkey_len": 32,
+                "role": "collaborator",
+                "trust_state": "pinned"
+              }
+            ],
+            "receipts": {
+              "count": 129,
+              "frame_kinds": {
+                "chunk": 129
+              },
+              "json_bytes": 52484,
+              "max_counter": 76,
+              "min_counter": 0,
+              "present": true,
+              "within_cap_256": true
+            },
+            "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+            "shm_bytes": 32768,
+            "wal_autocheckpoint": 1000,
+            "wal_bytes": 4148872
+          }
+        },
+        "started_at_utc": "2026-12-24T14:33:47Z",
+        "status": "PASS",
+        "transport": {
+          "configured_transport": "direct",
+          "observed_path_a": "direct_tcp",
+          "observed_path_b": "direct_tcp",
+          "relay_proxy_stats": null
+        }
+      }
+    }
+  ],
+  "comparison": {
+    "base8_median": 0.2172,
+    "exp8_median": 0.2392,
+    "delta8_pct": 10.128913443830555,
+    "base64": 0.3798,
+    "exp64": 0.3952,
+    "delta64_pct": 4.05476566614007,
+    "all_integrity_pass": true,
+    "64mib_steady_baseline": 0.3813,
+    "64mib_steady_experiment": 0.3615
+  },
+  "decision": "hold experiment separate; small effective end-to-end gain and steady-state 64 MiB regression require repeat before integration"
+}
