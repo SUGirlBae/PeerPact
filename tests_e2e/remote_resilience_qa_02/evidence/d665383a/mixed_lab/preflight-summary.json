@@ -1,0 +1,71 @@
+{
+  "bind": "127.0.0.1",
+  "blockers": [
+    "Awaiting Shiro confirmation of approved private SSH loopback route",
+    "Awaiting Shiro confirmation of exact TEST-ONLY d665383a package digests for both hosts",
+    "Live wake_wait / adapter / model calls remain forbidden without separate approval"
+  ],
+  "cleanup": {
+    "children_spawned": 0,
+    "children_stopped": true,
+    "scratch_fixture_removed": true
+  },
+  "fixture_scope": "synthetic_dummy_test_only_preflight_fixture_not_real_binaries",
+  "guardrails_passed": true,
+  "live_cross_machine": "NOT RUN (AWAITING_SHIRO_ROUTE_PACKAGE_CONFIRMATION)",
+  "manifest": {
+    "arch": "x86_64",
+    "artifacts": {
+      "node": {
+        "relative_path": "peerpact-node",
+        "sha256": "21bc2f57e0050fbb4fea0f881ce87728ce4362795cbe63f7cedf815d7b6da7ea",
+        "size": 75
+      },
+      "relay": {
+        "relative_path": "peerpact-relay",
+        "sha256": "3316eaa2c735911d49da487b53f1fd29bf71961b288b9affa24abd60997d4fcc",
+        "size": 25
+      },
+      "wake_wait": {
+        "relative_path": "plugin/scripts/wake-wait-mcp.mjs",
+        "sha256": "982e145d843d64f9db48e0f227ff64c68723b48267bd2afe8de28be60293f7da",
+        "size": 46
+      }
+    },
+    "commit": "d665383a7886ac6344d842a2df9da5d9de5d5e63",
+    "kind": "test-only",
+    "manifest_sha256": "5fae5d611864fdedc2273bd5a155689ae502e427f88b89ab2b0f2f55fab86746",
+    "os": "linux",
+    "release_approval": "BLOCKED",
+    "schema": 1,
+    "static_markers": {
+      "node": {
+        "/v1/wake/register-wait": true,
+        "/v1/wake/wait": true,
+        "wake_wait.v1.": true
+      },
+      "wake_wait": {
+        "/v1/wake/wait": true,
+        "wake_wait": true
+      }
+    },
+    "tree": "c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba"
+  },
+  "manifest_kind": "test-only",
+  "manifest_verified": true,
+  "mode": "preflight_only",
+  "offline_unittest": {
+    "command": "python3 -B -m unittest discover -s tests_e2e/remote_resilience_qa_02/mixed_lab -v",
+    "failed": 0,
+    "log_file": "unittest.log",
+    "passed": 10,
+    "tests_run": 10
+  },
+  "port": 18888,
+  "project_id": "pp-mixed-lab-02-preflight",
+  "reference_digests_note": "Separate toolchains; see CHECKLIST.md (Windows P1 node.exe 550f6b64..., Linux afd8dccf node 9a8f55da...)",
+  "release_approval": "BLOCKED",
+  "role": "linux-relay-preflight",
+  "target_source_commit": "d665383a7886ac6344d842a2df9da5d9de5d5e63",
+  "tree": "c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba"
+}

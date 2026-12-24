@@ -1,0 +1,15 @@
+test_linux_plan_and_windows_readonly_execute_and_verifier (test_mixed_lab_kit.CliTests.test_linux_plan_and_windows_readonly_execute_and_verifier) ... ok
+test_preflight_only_and_refusals (test_mixed_lab_kit.CliTests.test_preflight_only_and_refusals) ... ok
+test_pin_mode_replay_cleanup_and_non_dict_guards (test_mixed_lab_kit.EvaluatorAndRedactionTests.test_pin_mode_replay_cleanup_and_non_dict_guards) ... ok
+test_redaction_strips_secrets_paths_ssh_keys_and_tunnel_hosts (test_mixed_lab_kit.EvaluatorAndRedactionTests.test_redaction_strips_secrets_paths_ssh_keys_and_tunnel_hosts) ... ok
+test_relay_ack_vs_board_commit_separation_and_failures (test_mixed_lab_kit.EvaluatorAndRedactionTests.test_relay_ack_vs_board_commit_separation_and_failures) ... ok
+test_bind_state_dir_and_trial_markers (test_mixed_lab_kit.GuardrailTests.test_bind_state_dir_and_trial_markers) ... ok
+test_endpoint_rejects_prod_ports_tunnel_hosts_and_unsafe_urls (test_mixed_lab_kit.GuardrailTests.test_endpoint_rejects_prod_ports_tunnel_hosts_and_unsafe_urls) ... ok
+test_forbidden_actions_and_token_validation (test_mixed_lab_kit.GuardrailTests.test_forbidden_actions_and_token_validation) ... ok
+test_live_approval_requires_endpoint_and_shiro_route_ref (test_mixed_lab_kit.GuardrailTests.test_live_approval_requires_endpoint_and_shiro_route_ref) ... ok
+test_test_only_manifest_rejects_rc_relabel_and_forbidden_commits (test_mixed_lab_kit.GuardrailTests.test_test_only_manifest_rejects_rc_relabel_and_forbidden_commits) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.078s
+
+OK
