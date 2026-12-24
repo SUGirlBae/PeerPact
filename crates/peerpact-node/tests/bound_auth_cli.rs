@@ -20,8 +20,9 @@ impl Drop for Daemon {
     }
 }
 impl Daemon {
-    fn new(dir: &Path, ports: &[u16]) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_peerpact-node"))
+    fn command(dir: &Path, ports: &[u16]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_peerpact-node"));
+        command
             .arg("--data-dir")
             .arg(dir)
             .arg("--mcp-port")
@@ -32,13 +33,17 @@ impl Daemon {
             .arg(ports[2].to_string())
             .arg("--tunnel-ingress-port")
             .arg(ports[3].to_string())
-            .arg("serve")
             .env_remove("PEERPACT_RELAY_URL")
             .env_remove("PEERPACT_RELAY_TOKEN")
             .env("PEERPACT_COLDSTART", "off")
             .env("PEERPACT_PEER_BIND", "127.0.0.1")
             .env("PEERPACT_UPDATE_OFFLINE", "1")
-            .env("PEERPACT_PROBE_INTERVAL_S", "0")
+            .env("PEERPACT_PROBE_INTERVAL_S", "0");
+        command
+    }
+    fn new(dir: &Path, ports: &[u16]) -> Self {
+        let child = Self::command(dir, ports)
+            .arg("serve")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -143,6 +148,77 @@ impl Daemon {
         }
     }
 }
+// A rejected second daemon must exit promptly; on regression, kill only this
+// synthetic child before failing instead of waiting forever for a live serve.
+#[cfg(any(unix, windows))]
+async fn assert_writer_refused(mut command: Command) {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _killed = child.kill();
+            let _reaped = child.wait();
+            panic!("conflicting local writer did not exit");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "conflicting writer was accepted");
+    let diagnostics = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        diagnostics.contains("local PeerPact replica already open"),
+        "unexpected failure: {diagnostics}"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn cli_one_writer_per_replica_even_on_different_ports() {
+    let listeners: Vec<_> = (0..12)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<_> = listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect();
+    drop(listeners);
+    let temp = tempfile::tempdir().unwrap();
+    let primary = temp.path().join("primary");
+    let separate = temp.path().join("separate");
+    let first = Daemon::new(&primary, &ports[..4]);
+    first.wait_ready().await;
+
+    for subcommand in ["serve", "init", "mcp-stdio"] {
+        let mut conflicting = Daemon::command(&primary, &ports[4..8]);
+        conflicting.arg("--json").arg(subcommand);
+        assert_writer_refused(conflicting).await;
+    }
+    // Live status still reaches the original daemon instead of opening a Node.
+    first.call(&["status"]);
+    let independent = Daemon::new(&separate, &ports[4..8]);
+    independent.wait_ready().await;
+    independent.call(&["status"]);
+    drop(first);
+
+    // Killing/reaping the original synthetic process releases the OS lock.
+    // The same data directory can be used again without deleting lock files.
+    let restarted = Daemon::new(&primary, &ports[8..]);
+    restarted.wait_ready().await;
+    restarted.call(&["status"]);
+}
+
 #[tokio::test]
 async fn cli_bound_open_reply_import_then_actual_two_way_board() {
     // Keep all ephemeral ports reserved together so the test cannot pick the same

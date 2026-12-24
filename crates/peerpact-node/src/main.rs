@@ -1165,10 +1165,13 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     {
         peerpact_node::win_acl::harden_private_dir(&data_dir)?;
     }
-    // All actual local node/store processes in the new binary share this
-    // lifetime lock; proxy CLI and connected MCP return before opening it.
-    // A policy change is an offline operation, never a live un-fenced switch.
+    // Read-only replica inspection shares the mode fence, while every actual
+    // Node owns a separate exclusive writer lock for its entire lifetime.
+    // Process-local session counters must never be restored by two live Nodes
+    // sharing a replica: that could reuse AEAD nonces or regress replay state.
+    // Live proxy CLI and connected MCP return before opening either lock.
     let _replica_mode_lock = lock_local_replica(&data_dir, false)?;
+    let _replica_writer_lock = lock_replica_writer(&data_dir)?;
 
     peerpact_node::bound_auth::check_normal_replica_start(&data_dir.join("replica.db")).await?;
     let store = Store::open_with_additive_migrations(&data_dir.join("replica.db")).await?;
@@ -1434,32 +1437,61 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
-// Preserve concurrent legacy local readers/processes; they hold a shared
-// lifecycle fence. An explicit mode mutation requires exclusive ownership.
-#[cfg(any(unix, windows))]
+// Read-only inspection and Node writers share the mode fence. An explicit
+// mode mutation requires exclusive ownership; Node writers also take a
+// separate exclusive lock, because their session state is process-local.
+#[derive(Clone, Copy)]
+enum ReplicaLockKind {
+    ModeShared,
+    ModeExclusive,
+    Writer,
+}
+
 fn lock_local_replica(data_dir: &Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
+    lock_replica_file(
+        data_dir,
+        if exclusive {
+            ReplicaLockKind::ModeExclusive
+        } else {
+            ReplicaLockKind::ModeShared
+        },
+    )
+}
+
+fn lock_replica_writer(data_dir: &Path) -> std::io::Result<Option<std::fs::File>> {
+    lock_replica_file(data_dir, ReplicaLockKind::Writer)
+}
+
+#[cfg(any(unix, windows))]
+fn lock_replica_file(
+    data_dir: &Path,
+    kind: ReplicaLockKind,
+) -> std::io::Result<Option<std::fs::File>> {
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     #[cfg(windows)]
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     #[cfg(windows)]
     {
-        if exclusive {
+        if matches!(kind, ReplicaLockKind::ModeExclusive) {
             peerpact_node::win_acl::harden_private_dir(data_dir)?;
         } else {
             peerpact_node::win_acl::verify_private_dir(data_dir)?;
         }
     }
-    let path = data_dir.join("peerpact.replica-mode.lock");
+    let path = data_dir.join(match kind {
+        ReplicaLockKind::Writer => "peerpact.replica-writer.lock",
+        _ => "peerpact.replica-mode.lock",
+    });
     #[cfg(unix)]
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || meta.nlink() != 1) {
-        return Err(std::io::Error::other("unsafe replica-mode lock path"));
+        return Err(std::io::Error::other("unsafe replica lock path"));
     }
     #[cfg(windows)]
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
             if !meta.is_file() || meta.file_attributes() & 0x0400 != 0 {
-                return Err(std::io::Error::other("unsafe replica-mode lock path"));
+                return Err(std::io::Error::other("unsafe replica lock path"));
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1481,9 +1513,7 @@ fn lock_local_replica(data_dir: &Path, exclusive: bool) -> std::io::Result<Optio
             || current.nlink() != 1
             || (opened.dev(), opened.ino()) != (current.dev(), current.ino())
         {
-            return Err(std::io::Error::other(
-                "replica-mode lock changed while opening",
-            ));
+            return Err(std::io::Error::other("replica lock changed while opening"));
         }
         file
     };
@@ -1513,24 +1543,34 @@ fn lock_local_replica(data_dir: &Path, exclusive: bool) -> std::io::Result<Optio
             Err(err) => return Err(err),
         }
     };
-    let result = if exclusive {
-        fs4::FileExt::try_lock(&file)
-    } else {
+    let result = if matches!(kind, ReplicaLockKind::ModeShared) {
         fs4::FileExt::try_lock_shared(&file)
+    } else {
+        fs4::FileExt::try_lock(&file)
     };
-    result.map_err(|_| std::io::Error::other("local PeerPact replica is in use; stop all local node processes before changing a mode"))?;
+    result.map_err(|_| std::io::Error::other(match kind {
+        ReplicaLockKind::Writer => "local PeerPact replica already open; use the running daemon or choose a distinct --data-dir",
+        _ => "local PeerPact replica is in use; stop all local node processes before changing a mode",
+    }))?;
     Ok(Some(file))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn lock_local_replica(_data_dir: &Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
-    if exclusive {
-        return Err(std::io::Error::new(
+fn lock_replica_file(
+    _data_dir: &Path,
+    kind: ReplicaLockKind,
+) -> std::io::Result<Option<std::fs::File>> {
+    match kind {
+        ReplicaLockKind::ModeShared => Ok(None),
+        ReplicaLockKind::ModeExclusive => Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "explicit project-mode configuration requires a validated local lifecycle lock",
-        ));
+        )),
+        ReplicaLockKind::Writer => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "opening a local Node requires a validated exclusive replica writer lock",
+        )),
     }
-    Ok(None)
 }
 
 fn resolve_requested_tunnel_ingress_port(
@@ -2509,6 +2549,40 @@ mod tests {
     fn the_cli_definition_is_internally_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn exclusive_replica_writer_preserves_readers_and_releases_on_drop() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        for dir in [a.path(), b.path()] {
+            peerpact_node::win_acl::harden_private_dir(dir).unwrap();
+        }
+        let mode = lock_local_replica(a.path(), false).unwrap();
+        let writer = lock_replica_writer(a.path()).unwrap();
+        assert!(lock_replica_writer(a.path()).is_err());
+        assert!(lock_local_replica(a.path(), false).is_ok());
+        assert!(lock_local_replica(a.path(), true).is_err());
+        let other = lock_replica_writer(b.path()).unwrap();
+        assert!(lock_replica_writer(b.path()).is_err());
+        drop(other);
+        drop(writer);
+        assert!(lock_replica_writer(a.path()).is_ok());
+        drop(mode);
+        assert!(lock_local_replica(a.path(), true).is_ok());
+        #[cfg(windows)]
+        peerpact_node::win_acl::verify_private_file(&a.path().join("peerpact.replica-writer.lock"))
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(a.path().join("peerpact.replica-writer.lock"))
+                .unwrap()
+                .permissions();
+            assert_eq!(permissions.mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

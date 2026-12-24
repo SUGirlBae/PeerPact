@@ -277,7 +277,7 @@ All coding agents connect to the same `peerpact-node` protocol over:
 2. **MCP Stdio:** `node plugin/scripts/mcp-stdio-bridge.mjs` on Windows/Docker hosts, or `peerpact-node mcp-stdio --connect` on WSL/Linux hosts (`qoder`, `codex`, `claude-code`, `qwen-code`, `hermes`)
 3. **Loopback REST + OpenAI Schema:** `GET /v1/tools`, `POST /v1/tools/{name}`, and `plugin/adapters/deepseek/tools-openai.json` (`deepseek` and custom tool loops)
 
-Use the authenticated stdio bridge or native `mcp-stdio --connect` for a running daemon; bare `mcp-stdio` creates an embedded node rather than attaching to the existing daemon. For a no-IDE or headless agent, see [two-way CLI handoff and graph evidence](docs/CONNECTION_ARCHITECTURE.md#reading-the-communication-graph-and-verifying-an-agent-reply).
+Use the authenticated stdio bridge or native `mcp-stdio --connect` for a running daemon; bare `mcp-stdio` creates an embedded node rather than attaching to the existing daemon. A local data directory permits only one active Node writer, including standalone `mcp-stdio` and offline CLI operations. For multiple agents sharing one node, use its authenticated daemon connection; for independent nodes, choose distinct data directories and ports. Stop older binaries before upgrading because they do not participate in the writer lock. For a no-IDE or headless agent, see [two-way CLI handoff and graph evidence](docs/CONNECTION_ARCHITECTURE.md#reading-the-communication-graph-and-verifying-an-agent-reply).
 
 Render any host config snippet on demand:
 
