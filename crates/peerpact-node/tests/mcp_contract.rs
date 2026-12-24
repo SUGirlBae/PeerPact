@@ -977,6 +977,54 @@ async fn http_tools_and_events_ack_endpoints_work() {
         Some("42")
     );
     assert_eq!(state.node.events.allocate_seq(), 43);
+
+    // 4. Membership HTTP routes are protected and dispatch cleanly.
+    let auth_app = control_router(state);
+    let auth_res = auth_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/members/authority")
+                .header("host", "127.0.0.1:8787")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"project_id":"contract-m"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let auth_status = auth_res.status();
+    let auth_bytes = auth_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        auth_status,
+        StatusCode::OK,
+        "members/authority failed: {}",
+        String::from_utf8_lossy(&auth_bytes)
+    );
+    let auth_json: Value = serde_json::from_slice(&auth_bytes).unwrap();
+    assert_eq!(auth_json["ok"], true);
+
+    let list_members_res = auth_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/members/list?project_id=contract-m")
+                .header("host", "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_members_res.status(), StatusCode::OK);
+    let list_members_bytes = list_members_res
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let list_members_json: Value = serde_json::from_slice(&list_members_bytes).unwrap();
+    assert_eq!(list_members_json["ok"], true);
+    assert_eq!(list_members_json["data"]["memberships"], json!([]));
 }
 
 #[test]

@@ -3560,11 +3560,12 @@ mod tests {
         let b_seq = row_b["seq"].as_i64().unwrap();
 
         // 4. B replies to msg_r and A receives -> replied on A
-        b.call(
-            "peerpact_board_post",
-            &json!({"project_id":"proj-ds","to":a.device_fp,"ref_seq":b_seq,"text":"reply msg"}),
-        )
-        .await;
+        let _post_res = b
+            .call(
+                "peerpact_board_post",
+                &json!({"project_id":"proj-ds","to":a.device_fp,"ref_seq":b_seq,"text":"reply msg"}),
+            )
+            .await;
         let a_frames = relay.drain_in("proj-ds", &a.device_fp).unwrap();
         for f in &a_frames {
             let sealed: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();

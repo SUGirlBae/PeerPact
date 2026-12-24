@@ -437,27 +437,33 @@ pub(crate) async fn insert_board(
         && crate::graph_observation::stage_inbound(&mut tx, node, message, authenticated).await?;
     let mut projected = false;
     if inserted && enabled(node) && managed_allowed {
-        if let Some(grant) =
-            active_grant(&mut tx, node, message.project_id, conversation, now).await?
-        {
-            if grant.allows(&auth.identity)
-                && bound_pin(
-                    &mut tx,
-                    node,
-                    message.project_id,
-                    &auth.identity,
-                    &auth.role,
-                )
-                .await?
+        let membership_ok =
+            crate::roster::enforce_node_boundary_at(node, message.project_id, &auth.identity, now)
+                .await
+                .is_ok();
+        if membership_ok {
+            if let Some(grant) =
+                active_grant(&mut tx, node, message.project_id, conversation, now).await?
             {
-                // Retain every accepted unique projection until an explicit local
-                // operator resolves it. The consumer queue provides backpressure.
-                if enabled(node) {
-                    projected=sqlx::query("INSERT INTO direct_wake_projections(grant_id,project_id,msg_id,author_fp,author_signing_key,author_static_key,recipient_signing_key,recipient_static_key,role,nonce,frame_digest,received_at,conversation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
-                        .bind(&grant.grant_id).bind(message.project_id).bind(message.msg_id).bind(message.author_fp)
-                        .bind(&auth.identity.signing_key).bind(&auth.identity.static_key).bind(&target.signing_key)
-                        .bind(&target.static_key).bind(&auth.role).bind(&target.nonce).bind(&auth.frame_digest).bind(now).bind(conversation)
-                        .execute(&mut *tx).await?.rows_affected()==1;
+                if grant.allows(&auth.identity)
+                    && bound_pin(
+                        &mut tx,
+                        node,
+                        message.project_id,
+                        &auth.identity,
+                        &auth.role,
+                    )
+                    .await?
+                {
+                    // Retain every accepted unique projection until an explicit local
+                    // operator resolves it. The consumer queue provides backpressure.
+                    if enabled(node) {
+                        projected=sqlx::query("INSERT INTO direct_wake_projections(grant_id,project_id,msg_id,author_fp,author_signing_key,author_static_key,recipient_signing_key,recipient_static_key,role,nonce,frame_digest,received_at,conversation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
+                            .bind(&grant.grant_id).bind(message.project_id).bind(message.msg_id).bind(message.author_fp)
+                            .bind(&auth.identity.signing_key).bind(&auth.identity.static_key).bind(&target.signing_key)
+                            .bind(&target.static_key).bind(&auth.role).bind(&target.nonce).bind(&auth.frame_digest).bind(now).bind(conversation)
+                            .execute(&mut *tx).await?.rows_affected()==1;
+                    }
                 }
             }
         }
@@ -495,6 +501,19 @@ async fn read_projections(node: &Node, query: &ProjectionQuery) -> WakeResult<Ve
     // Do not surface a stale managed candidate after its creator or
     // participant was revoked. The final claim/check repeat this under lock.
     for row in &rows {
+        let project: String = row.try_get("project_id").map_err(db_error)?;
+        let author_fp: String = row.try_get("author_fp").map_err(db_error)?;
+        crate::roster::enforce_identity_membership_at(
+            &node.store,
+            &project,
+            &node.public_identity(),
+            now,
+        )
+        .await
+        .map_err(|_| blocked())?;
+        crate::roster::enforce_peer_fp_membership_at(&node.store, &project, &author_fp, now)
+            .await
+            .map_err(|_| blocked())?;
         let conversation: Option<String> = row.try_get("conversation_id").map_err(db_error)?;
         if conversation.is_some() {
             let seq: i64 = row.try_get("projection_seq").map_err(db_error)?;
@@ -661,6 +680,9 @@ async fn validate_reserved(
         || !bound_pin(tx, node, &project, &live.identity, &role)
             .await
             .map_err(db_error)?
+        || crate::roster::enforce_node_boundary_at(node, &project, &live.identity, now)
+            .await
+            .is_err()
         || !enabled(node)
     {
         return Err(blocked());

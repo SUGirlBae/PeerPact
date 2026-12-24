@@ -353,6 +353,7 @@ pub(crate) async fn verify_committed_receipt(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::peer::frame::seal_frame;

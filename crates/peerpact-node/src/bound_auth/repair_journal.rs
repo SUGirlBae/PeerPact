@@ -474,8 +474,8 @@ async fn check_scope(
         .reply
         .verify(checked_time)
         .map_err(|_| JournalError::Policy)?;
-    if !((&opening == &scope.own_identity && &responder == &scope.peer_identity)
-        || (&responder == &scope.own_identity && &opening == &scope.peer_identity))
+    if !((opening == scope.own_identity && responder == scope.peer_identity)
+        || (responder == scope.own_identity && opening == scope.peer_identity))
         || record
             .reply
             .session_salt()

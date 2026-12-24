@@ -2358,7 +2358,7 @@ async fn apply_relay_inbound(
         && (node
             .graph_pending
             .load(std::sync::atomic::Ordering::Acquire)
-            || crate::task_status::maintenance_due(&node)
+            || crate::task_status::maintenance_due(node)
             || node.store.pending_count().await.unwrap_or(0) > 0)
     {
         let _flushed = node.flush_outbox().await;
@@ -6172,7 +6172,7 @@ mod tests {
         assert_eq!(complete, 1);
 
         assert_eq!(a.peer_transport_path(project, &b.device_fp), "direct_tcp");
-        eprintln!("direct artifact 8MiB matched in {:.2?}", start.elapsed());
+        tracing::debug!("direct artifact 8MiB matched in {:.2?}", start.elapsed());
         retry_a.abort();
         retry_b.abort();
         ta.abort();

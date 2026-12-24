@@ -2426,8 +2426,15 @@ async fn manual_auth_security_and_isolation_guards() {
             let s: SealedFrame = serde_json::from_slice(&f.ciphertext).unwrap();
             node_a.handle_inbound_frame(&s).await.unwrap();
         }
+        // Already-committed captured_s0 returns an idempotent zero-write ACK while S0
+        // remains within previous_sessions; a 1-bit tampered frame fails with HashMismatch.
+        let ack_s0 = node_b.handle_inbound_frame(&captured_s0).await.unwrap();
+        assert_eq!(ack_s0.written, 0);
+        assert!(ack_s0.event.is_none());
+        let mut tampered_s0 = captured_s0.clone();
+        tampered_s0.ciphertext[0] ^= 0x01;
         assert_eq!(
-            node_b.handle_inbound_frame(&captured_s0).await.unwrap_err(),
+            node_b.handle_inbound_frame(&tampered_s0).await.unwrap_err(),
             ErrorCode::HashMismatch
         );
 
@@ -2443,10 +2450,23 @@ async fn manual_auth_security_and_isolation_guards() {
         )
         .await
         .unwrap();
+        let replay_ack = node_b.handle_inbound_frame(&captured_s0).await.unwrap();
         assert_eq!(
-            node_b.handle_inbound_frame(&captured_s0).await.unwrap_err(),
-            ErrorCode::HashMismatch,
+            replay_ack.written, 0,
             "re-importing already-seen ea1 must NEVER allow counter=0 replay"
+        );
+        assert!(replay_ack.event.is_none());
+        let s0_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE project_id = ? AND body_json LIKE '%captured-s0-c0%'",
+        )
+        .bind(proj)
+        .fetch_one(node_b.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(s0_rows, 1);
+        assert_eq!(
+            node_b.handle_inbound_frame(&tampered_s0).await.unwrap_err(),
+            ErrorCode::HashMismatch
         );
 
         // Revoke A on B -> stale candidates cleared, and fresh ea2/eb2 re-import restores working session!

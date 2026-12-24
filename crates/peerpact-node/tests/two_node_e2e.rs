@@ -553,7 +553,7 @@ async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
             i + 1
         );
     }
-    eprintln!("receiver restart");
+    tracing::debug!("receiver restart");
     let fp = b.device_fp.clone();
     drop(b);
     b = setup(&relay, &url, bd.path()).await;
@@ -612,7 +612,7 @@ async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
     assert!(!mcp::is_ok(&overwrite));
     // Fifty chunks exceed the ordinary 30-frame/minute loop breaker; the
     // explicitly accepted data lane must finish without model polling.
-    eprintln!("manual restart completed");
+    tracing::debug!("manual restart completed");
     let large_bytes = (0..50 * 65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     std::fs::write(ad.path().join("workspace/auto.bin"), &large_bytes).unwrap();
     let offered = call(
@@ -650,7 +650,7 @@ async fn artifact_transfer_resumes_at_sixty_percent_after_receiver_restart() {
     assert!(compacted >= 31);
     // Restart receiver. No code calls "pull" or "resume" again.
 
-    eprintln!("receiver restart");
+    tracing::debug!("receiver restart");
     let fp = b.device_fp.clone();
     drop(b);
     b = setup(&relay, &url, bd.path()).await;

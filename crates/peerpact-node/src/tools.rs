@@ -964,6 +964,8 @@ struct PeerCell {
     outbox_last_error: Mutex<HashMap<String, ErrorCode>>,
     /// Outbox `msg_id`s synchronously marked superseded upon inbound candidate promotion.
     superseded_outbox_msgs: Mutex<HashSet<String>>,
+    /// Outbox `msg_id`s carrying signed membership records (exempt from pre-send revocation purge).
+    membership_record_outbox_msgs: Mutex<HashSet<String>>,
     /// Currently in-flight outbox row `(msg_id, project_id, peer_lower, epoch_before)` inside `sink.submit_with_outcome`.
     in_flight_outbox_msg: Mutex<Option<(String, String, String, u64)>>,
     /// Retry attempt counters for unacked `v2:init` relay holds, keyed by `msg_id`.
@@ -1021,6 +1023,7 @@ impl Default for PeerCell {
             delivery_failed_peers: Mutex::new(HashSet::new()),
             outbox_last_error: Mutex::new(HashMap::new()),
             superseded_outbox_msgs: Mutex::new(HashSet::new()),
+            membership_record_outbox_msgs: Mutex::new(HashSet::new()),
             in_flight_outbox_msg: Mutex::new(None),
             hello_relay_attempts: Mutex::new(HashMap::new()),
             next_hello_waiter_id: AtomicU64::new(0),
@@ -2850,13 +2853,13 @@ impl Node {
     ) -> Result<String, peerpact_proto::ProtoError> {
         if let Some(root) = root {
             let target = validate_rel_path(root, raw)?;
-            let rel_resolved = target.strip_prefix(&root).map_err(|_| {
+            let rel_resolved = target.strip_prefix(root).map_err(|_| {
                 peerpact_proto::ProtoError::new(
                     ErrorCode::PathEscape,
                     "path escaped workspace root",
                 )
             })?;
-            let cfg = load_config(&root).unwrap_or_default();
+            let cfg = load_config(root).unwrap_or_default();
             let rel_posix = rel_resolved
                 .components()
                 .filter_map(|component| match component {
@@ -3172,6 +3175,25 @@ impl Node {
                 guard.pop_front();
             }
             guard.push_back(ev);
+        }
+        if kind == "frame_sent"
+            && matches!(
+                delivery_evidence,
+                Some(
+                    DeliveryEvidence::RelayAccepted
+                        | DeliveryEvidence::PeerAckUnverified
+                        | DeliveryEvidence::RecipientPersistedLocal
+                )
+            )
+        {
+            let _ui_ev = self.notify_ui(
+                project_id,
+                "board",
+                "board.delivery",
+                ref_id.map(str::to_owned),
+                false,
+                None,
+            );
         }
     }
 
@@ -3769,6 +3791,16 @@ impl Node {
                 "peer identity or project conflicts with an existing pairing",
             );
         }
+        if let Err(code) = crate::roster::enforce_re_admission_allowed_at(
+            &self.store,
+            &response.project_id,
+            &response.identity,
+            peerpact_store::now_ms(),
+        )
+        .await
+        {
+            return mcp::err(code, "project membership policy refused peer re-admission");
+        }
         let mut pending = match self.peer.state.lock() {
             Ok(mut state) => match state.pending.take() {
                 Some(active)
@@ -4068,14 +4100,165 @@ impl Node {
         }))
     }
 
+    pub(crate) async fn pin_project_authority_tool(&self, args: &Value) -> Value {
+        if let Err(code) = self.kill_switch.guard() {
+            return mcp::err(code, "kill switch is engaged");
+        }
+        let project_id = str_arg(args, "project_id").unwrap_or("default");
+        let authority: PublicIdentity = match args.get("authority") {
+            Some(val) => match serde_json::from_value(val.clone()) {
+                Ok(id) => id,
+                Err(_) => {
+                    return mcp::err(ErrorCode::ConsentRequired, "invalid authority identity");
+                }
+            },
+            None => self.public_identity(),
+        };
+        match crate::roster::pin_project_authority(
+            &self.store,
+            project_id,
+            &authority,
+            peerpact_store::now_ms(),
+        )
+        .await
+        {
+            Ok(pin) => {
+                let _ui = self.notify_ui(
+                    project_id,
+                    "peers",
+                    "peerpact_pin_project_authority",
+                    None,
+                    false,
+                    None,
+                );
+                mcp::ok(serde_json::to_value(pin).unwrap_or(Value::Null))
+            }
+            Err(code) => mcp::err(code, "failed to pin project membership authority"),
+        }
+    }
+
+    pub(crate) async fn apply_membership_record_tool(&self, args: &Value) -> Value {
+        if let Err(code) = self.kill_switch.guard() {
+            return mcp::err(code, "kill switch is engaged");
+        }
+        let record_val = args.get("record").unwrap_or(args);
+        let record: peerpact_crypto::membership::SignedMembershipRecord =
+            match serde_json::from_value(record_val.clone()) {
+                Ok(rec) => rec,
+                Err(_) => {
+                    return mcp::err(
+                        ErrorCode::ConsentRequired,
+                        "invalid signed membership record",
+                    );
+                }
+            };
+        let project_id = record.project_id.clone();
+        match crate::roster::apply_node_membership_record(self, &record).await {
+            Ok(outcome) => {
+                let _ui = self.notify_ui(
+                    &project_id,
+                    "peers",
+                    "peerpact_apply_membership_record",
+                    None,
+                    false,
+                    None,
+                );
+                mcp::ok(serde_json::to_value(outcome).unwrap_or(Value::Null))
+            }
+            Err(code) => mcp::err(code, "failed to apply signed membership record"),
+        }
+    }
+
+    pub(crate) async fn list_project_memberships_tool(&self, args: &Value) -> Value {
+        let project_id = str_arg(args, "project_id").unwrap_or("default");
+        match crate::roster::list_project_memberships(&self.store, project_id).await {
+            Ok(memberships) => mcp::ok(json!({
+                "project_id": project_id,
+                "memberships": memberships,
+            })),
+            Err(code) => mcp::err(code, "failed to list project memberships"),
+        }
+    }
+
+    pub(crate) async fn revoke_local_trust_tool(&self, args: &Value) -> Value {
+        if let Err(code) = self.kill_switch.guard() {
+            return mcp::err(code, "kill switch is engaged");
+        }
+        let project_id = str_arg(args, "project_id").unwrap_or("default");
+        let Some(peer_fp) = str_arg(args, "peer_fp").or_else(|| str_arg(args, "fingerprint"))
+        else {
+            return mcp::err(
+                ErrorCode::ConsentRequired,
+                "peer_fp or fingerprint is required",
+            );
+        };
+        match crate::roster::revoke_local_trust(self, project_id, peer_fp).await {
+            Ok(status) => {
+                let _ui = self.notify_ui(
+                    project_id,
+                    "peers",
+                    "peerpact_revoke_local_trust",
+                    None,
+                    false,
+                    None,
+                );
+                mcp::ok(json!({
+                    "membership": status,
+                    "local_revocation_only": true,
+                    "project_wide_ejection": false,
+                }))
+            }
+            Err(code) => mcp::err(code, "failed to revoke local peer trust"),
+        }
+    }
+
     async fn pair_revoke(&self, args: &Value) -> Value {
-        let _membership_guard = self.auth_membership_lock.lock().await;
         if let Err(code) = self.kill_switch.guard() {
             return mcp::err(code, "kill switch is engaged");
         }
         let raw_fp = str_arg(args, "fingerprint").unwrap_or_default();
         let fp_trimmed = raw_fp.trim();
         let fp_canonical = fp_trimmed.to_ascii_lowercase();
+        let requested_project = str_arg(args, "project_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let delegated_project = if let Some(pid) = requested_project {
+            Some(pid)
+        } else if !fp_canonical.is_empty() {
+            sqlx::query_scalar::<_, String>(
+                "SELECT project_id FROM peers WHERE LOWER(fingerprint) = LOWER(?) LIMIT 2",
+            )
+            .bind(fp_trimmed)
+            .fetch_all(self.store.pool())
+            .await
+            .ok()
+            .and_then(|rows| {
+                if rows.len() == 1 {
+                    rows.into_iter().next()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let delegated_view = if let Some(ref pid) = delegated_project {
+            if !fp_canonical.is_empty() {
+                crate::roster::revoke_local_trust(self, pid, fp_trimmed)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _membership_guard = self.auth_membership_lock.lock().await;
+        if let Err(code) = self.kill_switch.guard() {
+            return mcp::err(code, "kill switch is engaged");
+        }
         let update = if fp_canonical.is_empty() {
             sqlx::query("UPDATE peers SET trust_state = 'revoked' WHERE fingerprint = ?")
                 .bind("")
@@ -4215,8 +4398,15 @@ impl Node {
                 match rotated {
                     Ok(rotated) => mcp::ok(json!({
                         "fingerprint": fp_canonical,
-                        "revoked_rows": result.rows_affected(),
+                        "revoked_rows": if delegated_view.is_some() {
+                            result.rows_affected().max(1)
+                        } else {
+                            result.rows_affected()
+                        },
                         "content_key_rotated": rotated.rows_affected() > 0,
+                        "local_revocation_only": true,
+                        "project_wide_ejection": false,
+                        "membership": delegated_view,
                     })),
                     Err(err) => store_error(StoreError::Sqlx(err)),
                 }
@@ -10488,6 +10678,14 @@ impl Node {
     ///
     /// Returns [`ErrorCode::HashMismatch`] if querying `local_device` fails.
     pub async fn restore_persisted_sessions(&self) -> Result<usize, ErrorCode> {
+        self.restore_persisted_sessions_at(peerpact_store::now_ms())
+            .await
+    }
+
+    pub(crate) async fn restore_persisted_sessions_at(
+        &self,
+        now_ms: i64,
+    ) -> Result<usize, ErrorCode> {
         use sqlx::Row;
         let _membership_guard = self.auth_membership_lock.lock().await;
         #[derive(serde::Deserialize)]
@@ -10517,14 +10715,14 @@ impl Node {
             .fetch_all(self.store.pool())
             .await
             .map_err(|_| ErrorCode::HashMismatch)?;
+        type MembershipRowMap = HashMap<String, Vec<(String, String, Vec<u8>, String)>>;
         let membership_rows: Vec<(String, String, String, Vec<u8>, String)> = sqlx::query_as(
             "SELECT LOWER(fingerprint), project_id, role, pubkey, trust_state FROM peers",
         )
         .fetch_all(self.store.pool())
         .await
         .map_err(|_| ErrorCode::HashMismatch)?;
-        let mut memberships: HashMap<String, Vec<(String, String, Vec<u8>, String)>> =
-            HashMap::new();
+        let mut memberships: MembershipRowMap = HashMap::new();
         for (fp, project, role, pubkey, trust) in membership_rows {
             memberships
                 .entry(fp)
@@ -10552,30 +10750,45 @@ impl Node {
                     .insert(value);
             }
         }
-        let now = peerpact_store::now_ms();
+        let now = now_ms;
+        let mut parsed_entries: Vec<(String, Result<Persisted, ()>)> =
+            Vec::with_capacity(snapshot_values.len());
+        let mut timed_membership_checks: HashMap<String, Result<(), ErrorCode>> = HashMap::new();
+        for (fp_low, values) in snapshot_values {
+            if values.len() != 1 {
+                parsed_entries.push((fp_low, Err(())));
+                continue;
+            }
+            let Some(raw) = values.into_iter().next() else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<Persisted>(&raw) else {
+                parsed_entries.push((fp_low, Err(())));
+                continue;
+            };
+            let check = crate::roster::enforce_identity_membership_at(
+                &self.store,
+                &parsed.project_id,
+                &parsed.identity,
+                now,
+            )
+            .await;
+            timed_membership_checks.insert(fp_low.clone(), check);
+            parsed_entries.push((fp_low, Ok(parsed)));
+        }
         let mut restored = 0usize;
-        let mut _restore_guards = Vec::with_capacity(snapshot_values.len());
-        for key in snapshot_values.keys() {
+        let mut _restore_guards = Vec::with_capacity(parsed_entries.len());
+        for (key, _) in &parsed_entries {
             _restore_guards.push(self.inbound_peer_lock(key).lock_owned().await);
         }
         {
             let Ok(mut state) = self.peer.state.lock() else {
                 return Err(ErrorCode::NotPaired);
             };
-            for (fp_low, values) in snapshot_values {
-                if values.len() != 1 {
+            for (fp_low, entry) in parsed_entries {
+                let Ok(parsed) = entry else {
                     // Conflicting historical case aliases cannot safely choose
                     // the newest session. Leave the SQLite state for inspection.
-                    state
-                        .sessions
-                        .retain(|key, _| !key.eq_ignore_ascii_case(&fp_low));
-                    state.bump_session_revision(&fp_low);
-                    continue;
-                }
-                let Some(raw) = values.into_iter().next() else {
-                    continue;
-                };
-                let Ok(parsed) = serde_json::from_str::<Persisted>(&raw) else {
                     state
                         .sessions
                         .retain(|key, _| !key.eq_ignore_ascii_case(&fp_low));
@@ -10595,9 +10808,12 @@ impl Node {
                     }
                     role_for_single_scope(rows, &parsed.project_id, &key)
                 });
+                let membership_ok = timed_membership_checks
+                    .get(&fp_low)
+                    .is_none_or(Result::is_ok);
                 // Preserve the historical trust state for zero-row low-level
                 // sessions, but fail closed for any inconsistent actual membership.
-                let is_revoked = parsed.revoked || role_check.is_err();
+                let is_revoked = parsed.revoked || role_check.is_err() || !membership_ok;
                 let restored_role = role_check
                     .ok()
                     .flatten()
@@ -12110,18 +12326,28 @@ impl Node {
             sealed.header.seq,
             peerpact_store::now_ms()
         );
-        if let PeerFrame::Artifact {
-            packet: crate::artifact_transfer::Packet::Data { id, index, .. },
-            ..
-        } = body
-        {
-            self.store
-                .enqueue_artifact_data_to(&msg_id, project_id, peer_fp, &bytes, id, *index)
-                .await
-        } else {
-            self.store
-                .enqueue_to(&msg_id, project_id, Some(peer_fp), &bytes)
-                .await
+        match body {
+            PeerFrame::Artifact {
+                packet: crate::artifact_transfer::Packet::Data { id, index, .. },
+                ..
+            } => {
+                self.store
+                    .enqueue_artifact_data_to(&msg_id, project_id, peer_fp, &bytes, id, *index)
+                    .await
+            }
+            PeerFrame::Artifact {
+                packet: crate::artifact_transfer::Packet::Pull { id, index },
+                ..
+            } => {
+                self.store
+                    .enqueue_artifact_pull_to(&msg_id, project_id, peer_fp, &bytes, id, *index)
+                    .await
+            }
+            _ => {
+                self.store
+                    .enqueue_to(&msg_id, project_id, Some(peer_fp), &bytes)
+                    .await
+            }
         }
         .map_err(|err| err.code().unwrap_or(ErrorCode::HashMismatch))?;
         let (kind_label, ch_opt, ref_opt, summary_base, tags) = frame_flow_meta(body);
@@ -12129,6 +12355,18 @@ impl Node {
             body,
             PeerFrame::Hello { signature, .. } if signature.starts_with("v2:init:")
         );
+        let is_membership_record = matches!(
+            body,
+            PeerFrame::Telemetry { kind, .. } if kind == crate::roster::MEMBERSHIP_RECORD_KIND
+        );
+        if is_membership_record {
+            if let Ok(mut msgs) = self.peer.membership_record_outbox_msgs.lock() {
+                if msgs.len() > 1024 {
+                    msgs.clear();
+                }
+                msgs.insert(msg_id.clone());
+            }
+        }
         if let Ok(mut meta) = self.peer.outbox_meta.lock() {
             if meta.len() > 1024 {
                 meta.clear();
@@ -12187,6 +12425,19 @@ impl Node {
         body: &PeerFrame,
     ) -> Result<Option<String>, ErrorCode> {
         let _workload_guard = self.try_begin_workload().ok_or(ErrorCode::RateLimited)?;
+        let is_membership_record = matches!(
+            body,
+            PeerFrame::Telemetry { kind, .. } if kind == crate::roster::MEMBERSHIP_RECORD_KIND
+        );
+        if !is_membership_record {
+            crate::roster::enforce_node_peer_fp_boundary_at(
+                self,
+                project_id,
+                peer_fp,
+                peerpact_store::now_ms(),
+            )
+            .await?;
+        }
         let body = self.gate_outbound_mesh_gossip(project_id, body).await;
         let Some(sealed) = self.seal_for(project_id, peer_fp, body.as_ref())? else {
             return Err(ErrorCode::NotPaired);
@@ -12205,9 +12456,23 @@ impl Node {
         body: &PeerFrame,
     ) -> Result<usize, ErrorCode> {
         let _workload_guard = self.try_begin_workload().ok_or(ErrorCode::RateLimited)?;
+        let is_membership_record = matches!(
+            body,
+            PeerFrame::Telemetry { kind, .. } if kind == crate::roster::MEMBERSHIP_RECORD_KIND
+        );
         let body = self.gate_outbound_mesh_gossip(project_id, body).await;
+        let now = peerpact_store::now_ms();
         let mut queued = 0usize;
         for peer in peers {
+            if !is_membership_record {
+                match crate::roster::enforce_node_peer_fp_boundary_at(self, project_id, peer, now)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(ErrorCode::PeerRevoked | ErrorCode::ConsentRequired) => continue,
+                    Err(code) => return Err(code),
+                }
+            }
             let sealed = match self.seal_for(project_id, peer, body.as_ref()) {
                 Ok(Some(sealed)) => sealed,
                 Ok(None) => continue,
@@ -13390,23 +13655,24 @@ impl Node {
         // leaves the critical section — never the guard.
         let mut open_revision: Option<u64> = None;
         let mut opened_identity: Option<PublicIdentity> = None;
+        struct OpenedLoopData {
+            opened: crate::peer::frame::OpenedFrame,
+            opened_prev_hello_id: Option<u64>,
+            ignore_prev_hello: bool,
+            role_str: String,
+            session_project: String,
+            promoted_meta: Option<PromotedCandidateMeta>,
+            confirmed_meta: Option<PromotedCandidateMeta>,
+            new_epoch_opt: Option<u64>,
+            stale_hello_msg_ids: Vec<String>,
+            stale_hello_waiters: Vec<u64>,
+            update_hello_outbox_blobs: Vec<(String, Vec<u8>)>,
+            cleared_candidates_on_primary: bool,
+            matched_session_key_digest: String,
+            matched_peer_signing_key: String,
+        }
         enum OpenLoopExit {
-            Opened {
-                opened: crate::peer::frame::OpenedFrame,
-                opened_prev_hello_id: Option<u64>,
-                ignore_prev_hello: bool,
-                role_str: String,
-                session_project: String,
-                promoted_meta: Option<PromotedCandidateMeta>,
-                confirmed_meta: Option<PromotedCandidateMeta>,
-                new_epoch_opt: Option<u64>,
-                stale_hello_msg_ids: Vec<String>,
-                stale_hello_waiters: Vec<u64>,
-                update_hello_outbox_blobs: Vec<(String, Vec<u8>)>,
-                cleared_candidates_on_primary: bool,
-                matched_session_key_digest: String,
-                matched_peer_signing_key: String,
-            },
+            Opened(Box<OpenedLoopData>),
             Retransmit {
                 peer_identity: PublicIdentity,
                 role_str: String,
@@ -13498,7 +13764,7 @@ impl Node {
                                 let new_epoch = primary_epochs.map(|(_, ne)| ne);
                                 // Pending Hello epochs advance only after a
                                 // non-transient apply outcome.
-                                OpenLoopExit::Opened {
+                                OpenLoopExit::Opened(Box::new(OpenedLoopData {
                                     opened,
                                     opened_prev_hello_id: None,
                                     ignore_prev_hello: false,
@@ -13513,9 +13779,9 @@ impl Node {
                                     cleared_candidates_on_primary: cleared_only,
                                     matched_session_key_digest: matched_key_digest,
                                     matched_peer_signing_key: matched_signing_key,
-                                }
+                                }))
                             } else {
-                                OpenLoopExit::Opened {
+                                OpenLoopExit::Opened(Box::new(OpenedLoopData {
                                     opened,
                                     opened_prev_hello_id: None,
                                     ignore_prev_hello: false,
@@ -13530,7 +13796,7 @@ impl Node {
                                     cleared_candidates_on_primary: false,
                                     matched_session_key_digest: matched_key_digest,
                                     matched_peer_signing_key: matched_signing_key,
-                                }
+                                }))
                             }
                         }
                         Err(ErrorCode::HashMismatch) => {
@@ -13614,7 +13880,7 @@ impl Node {
                                     }
                                     _ => (None, false),
                                 };
-                                OpenLoopExit::Opened {
+                                OpenLoopExit::Opened(Box::new(OpenedLoopData {
                                     opened,
                                     opened_prev_hello_id: prev_hello_id,
                                     ignore_prev_hello: ignore_hello,
@@ -13629,7 +13895,7 @@ impl Node {
                                     cleared_candidates_on_primary: false,
                                     matched_session_key_digest: matched_key_digest,
                                     matched_peer_signing_key: matched_signing_key,
-                                }
+                                }))
                             } else {
                                 let mut cand_match = None;
                                 for (idx, cand) in session.candidate_sessions.iter_mut().enumerate()
@@ -13791,7 +14057,7 @@ impl Node {
                                     }
                                 }
                                 let stale_waiters: Vec<u64> = stale_wids.into_iter().collect();
-                                OpenLoopExit::Opened {
+                                OpenLoopExit::Opened(Box::new(OpenedLoopData {
                                     opened,
                                     opened_prev_hello_id: None,
                                     ignore_prev_hello: false,
@@ -13806,7 +14072,7 @@ impl Node {
                                     cleared_candidates_on_primary: false,
                                     matched_session_key_digest: matched_key_digest,
                                     matched_peer_signing_key: matched_signing_key,
-                                }
+                                }))
                             }
                         }
                         Err(other) => return Err(other),
@@ -13838,37 +14104,40 @@ impl Node {
             matched_session_key_digest,
             matched_peer_signing_key,
         ) = match open_exit {
-            OpenLoopExit::Opened {
-                opened,
-                opened_prev_hello_id,
-                ignore_prev_hello,
-                role_str,
-                session_project,
-                promoted_meta,
-                confirmed_meta,
-                new_epoch_opt,
-                stale_hello_msg_ids,
-                stale_hello_waiters,
-                update_hello_outbox_blobs,
-                cleared_candidates_on_primary,
-                matched_session_key_digest,
-                matched_peer_signing_key,
-            } => (
-                opened,
-                opened_prev_hello_id,
-                ignore_prev_hello,
-                role_str,
-                session_project,
-                promoted_meta,
-                confirmed_meta,
-                new_epoch_opt,
-                stale_hello_msg_ids,
-                stale_hello_waiters,
-                update_hello_outbox_blobs,
-                cleared_candidates_on_primary,
-                matched_session_key_digest,
-                matched_peer_signing_key,
-            ),
+            OpenLoopExit::Opened(data) => {
+                let OpenedLoopData {
+                    opened,
+                    opened_prev_hello_id,
+                    ignore_prev_hello,
+                    role_str,
+                    session_project,
+                    promoted_meta,
+                    confirmed_meta,
+                    new_epoch_opt,
+                    stale_hello_msg_ids,
+                    stale_hello_waiters,
+                    update_hello_outbox_blobs,
+                    cleared_candidates_on_primary,
+                    matched_session_key_digest,
+                    matched_peer_signing_key,
+                } = *data;
+                (
+                    opened,
+                    opened_prev_hello_id,
+                    ignore_prev_hello,
+                    role_str,
+                    session_project,
+                    promoted_meta,
+                    confirmed_meta,
+                    new_epoch_opt,
+                    stale_hello_msg_ids,
+                    stale_hello_waiters,
+                    update_hello_outbox_blobs,
+                    cleared_candidates_on_primary,
+                    matched_session_key_digest,
+                    matched_peer_signing_key,
+                )
+            }
             OpenLoopExit::Retransmit {
                 peer_identity,
                 role_str,
@@ -13882,6 +14151,13 @@ impl Node {
                     .checked_durable_peer_role(&session_project, &peer_identity)
                     .await?
                     .unwrap_or(role_str);
+                crate::roster::enforce_node_boundary_at(
+                    self,
+                    &session_project,
+                    &peer_identity,
+                    peerpact_store::now_ms(),
+                )
+                .await?;
                 crate::inbound_receipt::verify_committed_receipt(
                     &self.store,
                     frame,
@@ -13972,6 +14248,26 @@ impl Node {
                             &self.kill_switch,
                         )
                     });
+                    let auth = if auth.is_ok()
+                        && !matches!(
+                            &opened.body,
+                            PeerFrame::Telemetry { kind, .. }
+                                if kind == crate::roster::MEMBERSHIP_RECORD_KIND
+                        ) {
+                        if let Some(identity) = opened_identity.as_ref() {
+                            crate::roster::enforce_node_boundary_at(
+                                self,
+                                &session_project,
+                                identity,
+                                peerpact_store::now_ms(),
+                            )
+                            .await
+                        } else {
+                            Err(ErrorCode::NotPaired)
+                        }
+                    } else {
+                        auth
+                    };
                     (role_str, auth)
                 }
                 Err(code) => (role_str.clone(), Err(code)),
@@ -15639,6 +15935,42 @@ impl Node {
                 epoch_shifted = true;
                 continue;
             }
+            let is_membership_record_msg = self
+                .peer
+                .membership_record_outbox_msgs
+                .lock()
+                .ok()
+                .is_some_and(|msgs| msgs.contains(&msg_id));
+            if !is_membership_record_msg {
+                match crate::roster::enforce_node_peer_fp_boundary_at(self, &project_id, &to, now)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(ErrorCode::PeerRevoked | ErrorCode::ConsentRequired) => {
+                        let _del =
+                            sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
+                                .bind(&msg_id)
+                                .execute(self.store.pool())
+                                .await;
+                        self.delete_outbox_revoked_marker(&msg_id).await;
+                        if let Ok(mut meta_map) = self.peer.outbox_meta.lock() {
+                            meta_map.remove(&msg_id);
+                        }
+                        if let Ok(mut errs) = self.peer.outbox_last_error.lock() {
+                            errs.remove(&msg_id);
+                        }
+                        if let Ok(mut attempts) = self.peer.hello_relay_attempts.lock() {
+                            attempts.remove(&msg_id);
+                        }
+                        epoch_shifted = true;
+                        continue;
+                    }
+                    Err(_) => {
+                        skip_peers.insert(to_norm);
+                        continue;
+                    }
+                }
+            }
 
             if !row.maybe_hello
                 && peers_with_hello_behind.contains(&to_norm)
@@ -16739,6 +17071,13 @@ impl Node {
             let _membership_guard = self.auth_membership_lock.lock().await;
             self.verify_legacy_pair_scope(&response.project_id, &response.identity)
                 .await?;
+            crate::roster::enforce_re_admission_allowed_at(
+                &self.store,
+                &response.project_id,
+                &response.identity,
+                peerpact_store::now_ms(),
+            )
+            .await?;
             {
                 let mut state = self.peer.state.lock().map_err(|_| ErrorCode::NotPaired)?;
                 if !state.pending.as_ref().is_some_and(|pending| {
@@ -16818,6 +17157,13 @@ impl Node {
         let _membership_guard = self.auth_membership_lock.lock().await;
         self.verify_single_peer_scope(&request.project_id, &request.identity)
             .await?;
+        crate::roster::enforce_re_admission_allowed_at(
+            &self.store,
+            &request.project_id,
+            &request.identity,
+            peerpact_store::now_ms(),
+        )
+        .await?;
         let (mut pending, role) = {
             let Ok(mut state) = self.peer.state.lock() else {
                 return Err(ErrorCode::NotPaired);
@@ -16902,6 +17248,13 @@ impl Node {
                 .ok_or(ErrorCode::NotPaired)?;
             self.verify_legacy_pair_scope(&request.project_id, &request.identity)
                 .await?;
+            crate::roster::enforce_re_admission_allowed_at(
+                &self.store,
+                &request.project_id,
+                &request.identity,
+                peerpact_store::now_ms(),
+            )
+            .await?;
         }
         let (pending, request, role) = {
             let Ok(mut state) = self.peer.state.lock() else {
@@ -16950,6 +17303,21 @@ impl Node {
                     // A different local action may have paired this fp while
                     // the external GitHub verification was pending. Leave
                     // the established membership and all durable state intact.
+                    if let Ok(mut state) = self.peer.state.lock() {
+                        if state.pending.is_none() {
+                            state.pending = Some(pending);
+                        }
+                    }
+                    return Err(code);
+                }
+                if let Err(code) = crate::roster::enforce_re_admission_allowed_at(
+                    &self.store,
+                    &request.project_id,
+                    &established.peer,
+                    peerpact_store::now_ms(),
+                )
+                .await
+                {
                     if let Ok(mut state) = self.peer.state.lock() {
                         if state.pending.is_none() {
                             state.pending = Some(pending);
@@ -18583,11 +18951,13 @@ mod tests {
         assert_eq!(project_count, 0);
 
         let abs_root = workspace.path().display().to_string();
+        let expected_root = workspace.path().canonicalize().unwrap();
+        let expected_abs = expected_root.display().to_string();
         let result = node
             .call("peerpact_workspace_bind", &json!({"abs_root": abs_root}))
             .await;
         assert!(mcp::is_ok(&result), "{result}");
-        assert_eq!(result["data"]["abs_root"], abs_root);
+        assert_eq!(result["data"]["abs_root"], expected_abs);
         assert_eq!(result["data"]["binding_id"], "aabbccdd:default");
 
         let (name, bound_root): (String, String) = sqlx::query_as(
@@ -18599,8 +18969,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(name, "default");
-        assert_eq!(bound_root, abs_root);
-        assert_eq!(node.workspace_root().as_deref(), Some(workspace.path()));
+        assert_eq!(bound_root, expected_abs);
+        assert_eq!(
+            node.workspace_root().as_deref(),
+            Some(expected_root.as_path())
+        );
     }
 
     #[tokio::test]
@@ -18617,6 +18990,8 @@ mod tests {
             .unwrap();
 
         let abs_root = workspace.path().display().to_string();
+        let expected_root = workspace.path().canonicalize().unwrap();
+        let expected_abs = expected_root.display().to_string();
         let result = node
             .call(
                 "peerpact_workspace_bind",
@@ -18636,8 +19011,11 @@ mod tests {
         .unwrap();
         assert_eq!(name, "Existing project");
         assert_eq!(repo_url.as_deref(), Some("https://example.test/repo"));
-        assert_eq!(bound_root, abs_root);
-        assert_eq!(node.workspace_root().as_deref(), Some(workspace.path()));
+        assert_eq!(bound_root, expected_abs);
+        assert_eq!(
+            node.workspace_root().as_deref(),
+            Some(expected_root.as_path())
+        );
     }
 
     #[tokio::test]
@@ -23920,5 +24298,51 @@ mod tests {
             node_b.handle_inbound_frame(&spoofed).await.unwrap_err(),
             ErrorCode::HashMismatch
         );
+    }
+
+    #[tokio::test]
+    async fn board_delivery_notifies_ui_and_pull_packet_compacts_outbox() {
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        node_a.record_flow_event_with_evidence(
+            "p",
+            "frame_sent",
+            &node_a.device_fp,
+            Some(&node_b.device_fp),
+            Some("general"),
+            "board msg acked",
+            Some("msg-delivery-1"),
+            "hosted_relay",
+            vec![],
+            Some(DeliveryEvidence::RelayAccepted),
+        );
+        let ui = node_a.ui_events.pending_after(0, 64);
+        assert!(
+            ui.iter().any(|ev| ev.panel == "board"
+                && ev.kind == "board.delivery"
+                && ev.entity_id.as_deref() == Some("msg-delivery-1")),
+            "expected board.delivery UI notification, got: {ui:?}"
+        );
+
+        let pull_0 = PeerFrame::Artifact {
+            project_id: "p".to_owned(),
+            packet: crate::artifact_transfer::Packet::Pull {
+                id: "xfer-m2".to_owned(),
+                index: 0,
+            },
+        };
+        assert!(node_a
+            .enqueue_frame_to("p", &node_b.device_fp, &pull_0)
+            .await
+            .unwrap());
+        let markers: Vec<String> =
+            sqlx::query_scalar("SELECT v FROM local_device WHERE k LIKE 'artifact.pull.outbox.%'")
+                .fetch_all(node_a.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(markers.len(), 1);
+        let marker: Value = serde_json::from_str(&markers[0]).unwrap();
+        assert_eq!(marker["kind"], "pull");
+        assert_eq!(marker["transfer_id"], "xfer-m2");
+        assert_eq!(marker["index"], 0);
     }
 }

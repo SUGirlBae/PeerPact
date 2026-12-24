@@ -223,6 +223,7 @@ pub(crate) async fn tick(node: &Node, project: &str) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     const NOW: i64 = 1_000_000_000;

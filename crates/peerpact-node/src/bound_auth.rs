@@ -16,6 +16,11 @@ mod repair_journal;
 /// An absent replica can be created by ordinary startup; an existing unsafe,
 /// malformed or unresolved replica is never opened for ordinary mutation.
 /// This does not grant access to repair metadata mutation or session keys.
+///
+/// # Errors
+///
+/// Returns an error string if the replica path is unsafe or repair metadata
+/// blocks ordinary startup.
 pub async fn check_normal_replica_start(path: &std::path::Path) -> Result<(), &'static str> {
     use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
     const BLOCKED: &str = "local pinned repair journal blocks ordinary startup or is invalid";

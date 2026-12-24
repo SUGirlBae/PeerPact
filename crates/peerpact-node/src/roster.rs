@@ -595,7 +595,8 @@ pub struct ProjectAuthorityPin {
 }
 
 /// Outcome of applying a [`SignedMembershipRecord`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MembershipApplyOutcome {
     /// Record was newly persisted or superseded a lower generation.
     Applied,
@@ -1321,7 +1322,7 @@ pub async fn apply_node_membership_record_at(
     };
     if matches!(record.op, MembershipOp::Revoke | MembershipOp::Leave) {
         node.clear_peer_backoff(&subject_fp).await;
-        let _restored = node.restore_persisted_sessions().await?;
+        let _restored = node.restore_persisted_sessions_at(now_ms).await?;
     } else if record.op == MembershipOp::Grant {
         let _updated = node
             .update_established_peer_metadata(
@@ -1458,7 +1459,7 @@ pub async fn revoke_local_trust(
         pubkey_hex
     };
     node.clear_peer_backoff(&canonical_fp).await;
-    let _restored = node.restore_persisted_sessions().await?;
+    let _restored = node.restore_persisted_sessions_at(now_ms).await?;
 
     evaluate_pubkey_membership_at(&node.store, project_id, &pubkey_hex, &canonical_fp, now_ms).await
 }

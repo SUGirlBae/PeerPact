@@ -112,10 +112,10 @@ impl ArtifactGate {
             if let Some(result) = self.try_admission(&mut work) {
                 return result;
             }
-            if tokio::time::Instant::now() >= deadline
-                || tokio::time::timeout_at(deadline, notified).await.is_err()
-                || tokio::time::Instant::now() >= deadline
-            {
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                if let Some(result) = self.try_admission(&mut work) {
+                    return result;
+                }
                 return Err(ErrorCode::RateLimited);
             }
         }
@@ -465,9 +465,9 @@ fn path(root: &Path, rel: &str) -> Result<PathBuf> {
     if rel.len() > 1024 {
         return Err(ErrorCode::ConsentRequired);
     }
-    let dst = peerpact_sync::validate_rel_path(&root, rel).map_err(|e| e.code)?;
-    let normalized = dst.strip_prefix(&root).map_err(|_| ErrorCode::PathEscape)?;
-    let config = peerpact_sync::load_config(&root).unwrap_or_default();
+    let dst = peerpact_sync::validate_rel_path(root, rel).map_err(|e| e.code)?;
+    let normalized = dst.strip_prefix(root).map_err(|_| ErrorCode::PathEscape)?;
+    let config = peerpact_sync::load_config(root).unwrap_or_default();
     let canonical = normalized
         .components()
         .map(|v| v.as_os_str().to_string_lossy())
@@ -710,7 +710,7 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
     let work_root = root.clone();
     enum Phase {
         Immediate(Value),
-        Transfer(Record, Option<Packet>),
+        Transfer(Box<(Record, Option<Packet>)>),
     }
     let phase=tokio::task::spawn_blocking(move||->Result<Phase>{
         let node=&work_node;let args=&work_args;let project=work_project.as_str();let action=work_action.as_str();let root=work_root;
@@ -750,7 +750,7 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
             })();
             if let Err(e)=result{r.state=State::Cancelled;let _saved=save(&root,&r);let _cleanup=fs::remove_file(p);return Err(e)}
             let offer=r.offer.clone();
-            Ok(Phase::Transfer(r,Some(Packet::Offer { offer })))
+            Ok(Phase::Transfer(Box::new((r, Some(Packet::Offer { offer })))))
         } else {
             let id = args
                 .get("id")
@@ -833,12 +833,12 @@ async fn tool_inner(node: &Node, args: &Value) -> Result<Value> {
                 }),
                 _ => return Err(ErrorCode::ConsentRequired),
             };
-            Ok(Phase::Transfer(r,packet))
+            Ok(Phase::Transfer(Box::new((r, packet))))
         }
     }).await.map_err(|_|ErrorCode::HashMismatch)??;
     let (r, outbound) = match phase {
         Phase::Immediate(v) => return Ok(v),
-        Phase::Transfer(r, p) => (r, p),
+        Phase::Transfer(inner) => *inner,
     };
     mark_due(node);
     let _ui = node.notify_ui(
@@ -1364,14 +1364,15 @@ pub(crate) async fn reconcile(node: &Node) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     #[tokio::test]
     async fn contended_artifact_admission_wakes_on_release() {
-        use std::{future::Future, task::Poll};
+        use std::{future::Future, task::Poll, time::Duration};
         let gate = ArtifactGate::default();
         let guard = gate.lock().unwrap();
-        let waiter = gate.with_admission_window(ADMISSION_LOCK_WAIT, || Ok(7u8));
+        let waiter = gate.with_admission_window(Duration::from_secs(5), || Ok(7u8));
         tokio::pin!(waiter);
         // Poll exactly once with the mutex held to prove admission waits
         // instead of returning RateLimited. Dropping the guard then emits

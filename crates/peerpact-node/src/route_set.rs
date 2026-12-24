@@ -724,6 +724,7 @@ fn select_scoped_routes(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     const NOW: i64 = 1_000_000;
