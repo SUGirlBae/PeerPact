@@ -1,6 +1,6 @@
 # PeerPact — Live milestone / team handoff
 
-Updated 2026-12-24 19:52 ICT. **Experimental candidate: not approved for production.**
+Updated 2026-12-24 19:57 ICT. **Experimental candidate: not approved for production.**
 This documentation branch is a durable checkpoint for Shiro, Codex, Antigravity and other nodes. Use exact source commits, not this docs branch as a binary build input. Publish each completed milestone, including evidence, failures, remaining work and ownership, without waiting for a release.
 
 ## Start here: current source and latest demonstrated source per platform
@@ -13,7 +13,7 @@ This documentation branch is a durable checkpoint for Shiro, Codex, Antigravity 
 | Windows x64 local | [4daf513b](https://github.com/SUGirlBae/PeerPact/commit/4daf513b080c078e72e8e9c32b80892b1bec9179) | Local C1–C7 and 4/4 QA03, volatile relay only; Linux durable relay required for centralized persistence. Hosted CI ACL blocker on c0f2e26e. Antigravity PP-WIN-05 investigating from 7bbe64df. |
 | macOS ARM64 | [b1b0f456](https://github.com/SUGirlBae/PeerPact/commit/b1b0f4566f6b93ef7de31d3f8d14fcc8e5488adc) | [Older native PASS](https://github.com/SUGirlBae/PeerPact/actions/runs/51547540064/job/159311289712). c0f2e26e macOS job cancelled before steps, not product failure. [New macOS-only gate](https://github.com/SUGirlBae/PeerPact/actions/runs/51588893173) queued on exact 7bbe64df workflow-only child `81dea040b4baec280feaf408a2fa7e22334c5f8f`. |
 
-Codex is temporarily resting; do not request more work until Hùng says available. Shiro owns integration and Linux/macOS, Antigravity owns Windows, including hosted-runner ACL diagnosis. Real independent Windows-client/Linux-durable-relay WAN dogfood and verified recipient-signed proof remain OPEN. The Linux relay-only persistence result and Windows client/volatile-lab result are not a mixed-platform test. No production changes.
+Codex is temporarily resting; do not request more work until Hùng says available. Shiro owns integration and Linux/macOS, Antigravity Windows owns PP-WIN-05 hosted-runner ACL diagnosis. Hùng opened a separate Antigravity Remote with fresh context: PP-REMOTE-QA-01, branch test/remote-resilience-qa-01, owns independent artifact resume/throughput gates (8 MiB, 64 MiB, then 2 GiB if resource-safe), 50-node lab and mixed-platform acceptance preparation. Its handoff belongs in docs/PP-REMOTE-QA-01-HANDOFF.md on its own branch. No duplicate product runtime changes. Real independent Windows-client/Linux-durable-relay WAN dogfood and verified recipient-signed proof remain OPEN. The Linux relay-only persistence result and Windows client/volatile-lab result are not a mixed-platform test. No production changes.
 
 ## Previously proven Linux source (c0f2e26e)
 
