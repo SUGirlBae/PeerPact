@@ -1,6 +1,6 @@
 # PeerPact — Live milestone / team handoff
 
-Updated 2026-12-24 21:07 ICT. **Experimental candidate: not approved for production.**
+Updated 2026-12-24 21:39 ICT. **Experimental candidate: not approved for production.**
 This documentation branch is a durable checkpoint for Shiro, Codex, Antigravity and other nodes. Use exact source commits, not this docs branch as a binary build input. Publish each completed milestone, including evidence, failures, remaining work and ownership, without waiting for a release.
 
 ## Start here: current source and latest demonstrated source per platform
@@ -11,7 +11,7 @@ This documentation branch is a durable checkpoint for Shiro, Codex, Antigravity 
 |---|---|---|
 | Linux x86_64 | [7bbe64df](https://github.com/SUGirlBae/PeerPact/commit/7bbe64df96850e4728c48aff3d2acc0e88d058b1) | **1001/1001** current source Rust tests (422 core + 97 node integrations + 482 supporting crate tests). Exact release binary built and independently hash-verified; **4/4 QA03 lab cases, 52/52 checks** with durable relay. |
 | Windows x64 local | [4daf513b](https://github.com/SUGirlBae/PeerPact/commit/4daf513b080c078e72e8e9c32b80892b1bec9179) | Local C1–C7 and 4/4 QA03, volatile relay only; Linux durable relay required for centralized persistence. PP-WIN-05 donor child d665383a **94/94 native hosted tests PASS, CI green** (run 51596765043); P1 release binary and QA03 in progress. Not integrated yet. |
-| macOS ARM64 | [b1b0f456](https://github.com/SUGirlBae/PeerPact/commit/b1b0f4566f6b93ef7de31d3f8d14fcc8e5488adc) | [Older native PASS](https://github.com/SUGirlBae/PeerPact/actions/runs/51547540064/job/159311289712). c0f2e26e macOS job cancelled before steps, not product failure. [New macOS-only gate](https://github.com/SUGirlBae/PeerPact/actions/runs/51588893173) cancelled before execution, no test result, on exact 7bbe64df workflow-only child `81dea040b4baec280feaf408a2fa7e22334c5f8f`. |
+| macOS ARM64 + Intel x64 | [d665383a](https://github.com/SUGirlBae/PeerPact/commit/d665383a7886ac6344d842a2df9da5d9de5d5e63) | **Native macOS 15: 82/82 each**, build and all 9 tested suites pass on both architectures. [Run 51601571984](https://github.com/SUGirlBae/PeerPact/actions/runs/51601571984); not a release package or WAN test. |
 
 Codex is temporarily resting; do not request more work until Hùng says available. Shiro owns integration and Linux/macOS, Antigravity Windows owns PP-WIN-05 hosted-runner ACL diagnosis. Hùng opened a separate Antigravity Remote with fresh context: PP-REMOTE-QA-01, branch test/remote-resilience-qa-01, owns independent artifact resume/throughput gates (8 MiB, 64 MiB, then 2 GiB if resource-safe), 50-node lab and mixed-platform acceptance preparation. Its handoff belongs in docs/PP-REMOTE-QA-01-HANDOFF.md on its own branch. No duplicate product runtime changes. Real independent Windows-client/Linux-durable-relay WAN dogfood and verified recipient-signed proof remain OPEN. The Linux relay-only persistence result and Windows client/volatile-lab result are not a mixed-platform test. No production changes.
 
@@ -145,3 +145,17 @@ Antigravity's [PP-WIN-05 handoff](https://github.com/SUGirlBae/PeerPact/blob/c19
 - [Pinned macOS 15 ARM64 and Intel gate](https://github.com/SUGirlBae/PeerPact/actions/runs/51601571984) workflow-only child `e2ddd39119d35628d66a8faa2ed26c6cb19fdf6f` exact parent d665383a; queued. Earlier macos-latest jobs were cancelled before steps; alternate standard runner labels test a different image and add Intel architecture coverage rather than repeating same queued job. No cost-bearing larger runners or releases; [official GitHub runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Native outcome not yet known.
 
 TCP experiment transport gate now **4/4 PASS** (client NODELAY assertion, framing-error reconnect, silent-peer timeout, stale breaker reset), `cargo test --locked --offline -j1 -p peerpact-transport --lib -- direct_tcp a_tcp_pair --test-threads=1` exit 0. Release build running. The artifact A/B and QA03 remain mandatory before deciding on integration.
+
+
+## 21:39 ICT milestone — native macOS 15 ARM64 AND Intel PASS
+
+[GitHub Actions run 51601571984](https://github.com/SUGirlBae/PeerPact/actions/runs/51601571984), workflow-only child `e2ddd39119d35628d66a8faa2ed26c6cb19fdf6f` exact parent **d665383a7886ac6344d842a2df9da5d9de5d5e63**, source tree `c1c3ef929379e1466a0a70cd22ba4d9a1638d4ba` as verified in both logs. Both native jobs overall success, all steps green, actual Rust host verified.
+
+| Platform | Job | Actual tests |
+|---|---|---:|
+| Apple Silicon (aarch64-apple-darwin) | [159491379177](https://github.com/SUGirlBae/PeerPact/actions/runs/51601571984/job/159491379177) | 82/82 PASS |
+| Intel (x86_64-apple-darwin) | [159491378626](https://github.com/SUGirlBae/PeerPact/actions/runs/51601571984/job/159491378626) | 82/82 PASS |
+
+Each: exact native build, 2 modes/WSS, 12 bound pairing, 4 two-node (artifact resume), 1 synthetic wait adapter, 2 private-relay restart, 37 receipt/repair/Graph, 8 Git, 16 membership/Graph = 82 assertions/tests with zero failure/ignored. This closes native macOS source regression gate for d665383a. Older macos-latest cancellation remains accurately recorded, not a product test failure. No actual model, real cross-machine communication or release-produced binary manifest. Windows native source d665383a P0 94/94 also green; local P1 package pending. Linux exact d665383a package remains next prerequisite; previously verified 7bbe64df differs in Windows-specific runtime/tests and donor docs.
+
+TCP_NODELAY experiment c2a3eaab locked release build PASS (15m32s); node SHA256 `fcaa6f0e053f7653a00faa4e7c2a090fa9c5dde1a12b084d9d26eec4be2eec26`, relay `b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f`, adapter `446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d`. 6/6 alternating 8 MiB direct A/B trials PASS on same host, clean recovery and no duplicates/pending. Baseline effective median 0.2172 MiB/s; experiment 0.2392 MiB/s (~10.1% improvement); 64 MiB comparison still running. Do not integrate until larger test + safety gates pass; this is an experiment, not d665383a or release-approval evidence.
