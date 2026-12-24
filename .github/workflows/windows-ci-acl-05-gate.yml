@@ -1,0 +1,242 @@
+# Isolated redacted Windows ACL diagnostic on hosted windows-latest.
+# Source commit 7bbe64df96850e4728c48aff3d2acc0e88d058b1 is unchanged.
+name: PP-WIN-05 Windows ACL diagnostic (isolated)
+on:
+  push:
+    branches:
+      - experiment/windows-ci-acl-05-gate
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-acl-05-gate
+  cancel-in-progress: true
+
+jobs:
+  diagnose-win-acl:
+    name: diagnose-win-acl (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify exact base commit and workflow-only diff
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/experiment/windows-ci-acl-05-gate
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 7bbe64df96850e4728c48aff3d2acc0e88d058b1
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/windows-ci-acl-05-gate.yml
+          test -z "$(git status --porcelain)"
+          test "$RUNNER_OS:$RUNNER_ARCH" = Windows:X64
+          echo "DIAG_RUNNER=$RUNNER_OS:$RUNNER_ARCH"
+          git log -1 --format='diag workflow commit %H'
+          git log -1 HEAD^ --format='source base commit %H; tree %T'
+
+      - name: Collect redacted Windows ACL diagnostics (PS 5.1 pinned)
+        run: |
+          set -euo pipefail
+          script_path="$RUNNER_TEMP/diag_win_acl.ps1"
+          trap 'rm -f "$script_path"' EXIT
+          cat <<'PS1' > "$script_path"
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $userName = $env:USERNAME
+          $compName = $env:COMPUTERNAME
+
+          function Redact([string]$s) {
+            if ($null -eq $s) { return '' }
+            $out = $s -replace 'S-1-5-21-\d+-\d+-\d+-', 'S-1-5-21-<DOM>-'
+            if ($userName) {
+              $out = [regex]::Replace($out, [regex]::Escape($userName), '<USER>', 'IgnoreCase')
+            }
+            if ($compName) {
+              $out = [regex]::Replace($out, [regex]::Escape($compName), '<HOST>', 'IgnoreCase')
+            }
+            $out = [regex]::Replace($out, 'runneradmin', '<USER>', 'IgnoreCase')
+            $out = [regex]::Replace($out, 'RUNNER~1', '<USER_SHORT>', 'IgnoreCase')
+            return $out
+          }
+
+          function SidCat([string]$sid) {
+            $r = Redact $sid
+            if ($r -eq 'S-1-5-18') { return 'SYSTEM(S-1-5-18)' }
+            if ($r -eq 'S-1-5-19') { return 'LOCAL_SERVICE(S-1-5-19)' }
+            if ($r -eq 'S-1-5-20') { return 'NETWORK_SERVICE(S-1-5-20)' }
+            if ($r -eq 'S-1-5-32-544') { return 'BUILTIN_ADMINS(S-1-5-32-544)' }
+            if ($r -eq 'S-1-5-32-545') { return 'BUILTIN_USERS(S-1-5-32-545)' }
+            if ($r -eq 'S-1-3-0') { return 'CREATOR_OWNER(S-1-3-0)' }
+            if ($r -eq 'S-1-3-4') { return 'OWNER_RIGHTS(S-1-3-4)' }
+            if ($r -eq 'S-1-1-0') { return 'EVERYONE(S-1-1-0)' }
+            if ($r -eq 'S-1-5-11') { return 'AUTH_USERS(S-1-5-11)' }
+            return $r
+          }
+
+          function DumpAcl([string]$label, [string]$path) {
+            try {
+              $acl = Get-Acl -LiteralPath $path
+              $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+              $dacl = $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
+              Write-Output ("[$label] OWNER=" + (SidCat $owner))
+              Write-Output ("[$label] SDDL=" + (Redact $dacl))
+              $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+              foreach ($rule in $rules) {
+                $id = SidCat $rule.IdentityReference.Value
+                $inh = if ($rule.IsInherited) { 'INHERITED' } else { 'EXPLICIT' }
+                Write-Output ("[$label]   ACE: $inh | $($rule.AccessControlType) | $id | $($rule.FileSystemRights) | IF=$($rule.InheritanceFlags) | PF=$($rule.PropagationFlags)")
+              }
+            } catch {
+              Write-Output ("[$label] ERROR=" + (Redact $_.Exception.Message))
+            }
+          }
+
+          function DumpReparseAncestors([string]$label, [string]$path) {
+            try {
+              $cur = $path
+              while ($cur -and $cur.Length -gt 2) {
+                $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+                $isRp = (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+                if ($isRp) {
+                  Write-Output ("[$label] REPARSE=True depth_len=$($cur.Length) attr=$($item.Attributes)")
+                }
+                $parent = Split-Path -Path $cur -Parent
+                if ($parent -eq $cur) { break }
+                $cur = $parent
+              }
+              Write-Output ("[$label] REPARSE_SCAN_DONE")
+            } catch {
+              Write-Output ("[$label] REPARSE_SCAN_ERROR=" + (Redact $_.Exception.Message))
+            }
+          }
+
+          function TestHardenDir([string]$label, [string]$path, [string]$sid) {
+            DumpAcl "${label}_BEFORE" $path
+            $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+            $out1 = & $icacls $path /inheritance:r /grant:r "*${sid}:(OI)(CI)F" 2>&1
+            $ec1 = $LASTEXITCODE
+            Write-Output ("[$label] ICACLS_GRANT_EXIT=$ec1 OUT=" + (Redact (($out1 -join ' | '))))
+            DumpAcl "${label}_AFTER_GRANT" $path
+            $ownerAfterGrant = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+            Write-Output ("[$label] OWNER_EQ_SID_AFTER_GRANT=" + ($ownerAfterGrant -eq $sid))
+            if ($ownerAfterGrant -ne $sid) {
+              $out2 = & $icacls $path /setowner "*${sid}" 2>&1
+              $ec2 = $LASTEXITCODE
+              Write-Output ("[$label] ICACLS_SETOWNER_EXIT=$ec2 OUT=" + (Redact (($out2 -join ' | '))))
+              DumpAcl "${label}_AFTER_SETOWNER" $path
+            }
+          }
+
+          function ResetAndRemove([string]$path, [string]$sid) {
+            if ($path -and (Test-Path -LiteralPath $path)) {
+              $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+              try { & $icacls $path /grant:r "*${sid}:(OI)(CI)F" /T /Q | Out-Null } catch {}
+              try { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+            }
+          }
+
+          $whoami = Join-Path $env:SystemRoot 'System32\whoami.exe'
+          $fsutil = Join-Path $env:SystemRoot 'System32\fsutil.exe'
+
+          Write-Output ('PS_VERSION=' + $PSVersionTable.PSVersion.ToString())
+          Write-Output ('OS_CAPTION=' + (Get-CimInstance Win32_OperatingSystem).Caption)
+          $whoRaw = & $whoami /user /fo csv /nh
+          Write-Output ('WHOAMI_USER_REDACTED=' + (Redact ($whoRaw -join '')))
+          $sidMatch = [regex]::Match(($whoRaw -join ''), 'S-1-\d+-\d+(?:-\d+)+')
+          if (-not $sidMatch.Success) { throw 'Failed to parse current user SID' }
+          $sid = $sidMatch.Value
+
+          $grpLines = & $whoami /groups /fo csv /nh
+          foreach ($gl in $grpLines) {
+            if ($gl -match 'S-1-5-32-|S-1-16-') {
+              Write-Output ('GROUP_WELLKNOWN=' + (Redact $gl))
+            }
+          }
+
+          $tempRaw = $env:TEMP
+          $tmpRaw = $env:TMP
+          $runnerTemp = $env:RUNNER_TEMP
+          $tempFull = (Get-Item -LiteralPath $tempRaw -Force).FullName
+          Write-Output ('TEMP_HAS_TILDE=' + ($tempRaw -like '*~*'))
+          Write-Output ('TMP_EQ_TEMP=' + ($tmpRaw -eq $tempRaw))
+          Write-Output ('TEMP_FULL_DIFFERS=' + ($tempFull -ne $tempRaw))
+          Write-Output ('TEMP_DRIVE=' + $tempRaw.Substring(0, 3))
+          Write-Output ('RUNNER_TEMP_DRIVE=' + $runnerTemp.Substring(0, 3))
+          Write-Output ('RUNNER_TEMP_HAS_TILDE=' + ($runnerTemp -like '*~*'))
+          Write-Output ('TEMP_IS_USERPROFILE_SUB=' + $tempFull.StartsWith($env:USERPROFILE, [System.StringComparison]::OrdinalIgnoreCase))
+
+          DumpReparseAncestors 'ANCESTOR_TEMP' $tempRaw
+          DumpReparseAncestors 'ANCESTOR_RUNNER_TEMP' $runnerTemp
+
+          DumpAcl 'ROOT_C' 'C:\'
+          DumpAcl 'C_USERS' 'C:\Users'
+          DumpAcl 'USERPROFILE' $env:USERPROFILE
+          DumpAcl 'LOCALAPPDATA' $env:LOCALAPPDATA
+          DumpAcl 'ENV_TEMP' $tempRaw
+          DumpAcl 'ENV_TEMP_FULL' $tempFull
+          DumpAcl 'RUNNER_TEMP' $runnerTemp
+
+          $stamp = [guid]::NewGuid().ToString('N').Substring(0, 8)
+          $d1 = Join-Path $tempRaw ('.ppdiag1-' + $stamp)
+          $d2 = Join-Path $tempRaw ('.ppdiag2-' + $stamp)
+          $d3 = Join-Path $runnerTemp ('.ppdiag3-' + $stamp)
+          try {
+            New-Item -ItemType Directory -Path $d1 | Out-Null
+            TestHardenDir 'D1_TEMP_FRESH' $d1 $sid
+
+            # Compare path forms on D1 (short vs FullName vs verbatim \\?\)
+            $d1Full = (Get-Item -LiteralPath $d1 -Force).FullName
+            $d1Verb = '\\?\' + $d1Full
+            DumpAcl 'D1_FORM_FULL' $d1Full
+            DumpAcl 'D1_FORM_VERBATIM' $d1Verb
+
+            $f1 = Join-Path $d1 'probe.txt'
+            [System.IO.File]::WriteAllText($f1, 'ok')
+            DumpAcl 'D1_FILE_RAW' $f1
+            $hlOut = & $fsutil hardlink list $f1 2>&1
+            $hlExit = $LASTEXITCODE
+            $hlCount = ($hlOut | Where-Object { $_.ToString().Trim().Length -gt 0 } | Measure-Object).Count
+            Write-Output ("D1_FSUTIL_EXIT=$hlExit LINE_COUNT=$hlCount")
+
+            New-Item -ItemType Directory -Path $d2 | Out-Null
+            $d2a = Join-Path $d2 'a'
+            New-Item -ItemType Directory -Path $d2a | Out-Null
+            TestHardenDir 'D2A_TEMP_NESTED' $d2a $sid
+
+            New-Item -ItemType Directory -Path $d3 | Out-Null
+            TestHardenDir 'D3_RUNNER_TEMP_FRESH' $d3 $sid
+
+            # Mimic passing test win_acl::tests::harden_strips_inherited_admin_system_aces_before_setowner_and_rejects_explicit_everyone
+            $d4p = Join-Path $d2 'parent'
+            New-Item -ItemType Directory -Path $d4p | Out-Null
+            $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+            & $icacls $d4p /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-3-4:(OI)(CI)F' | Out-Null
+            $d4c = Join-Path $d4p 'child'
+            New-Item -ItemType Directory -Path $d4c | Out-Null
+            & $icacls $d4c /setowner '*S-1-5-32-544' | Out-Null
+            & $icacls $d4c /reset | Out-Null
+            TestHardenDir 'D4C_SIM_PASSING_TEST' $d4c $sid
+
+            # Check negative control: explicit Everyone ACE on fresh dir in TEMP
+            $d5 = Join-Path $d2 'explicit_wd'
+            New-Item -ItemType Directory -Path $d5 | Out-Null
+            & $icacls $d5 /grant '*S-1-1-0:(OI)(CI)RX' | Out-Null
+            TestHardenDir 'D5_EXPLICIT_EVERYONE' $d5 $sid
+          } finally {
+            ResetAndRemove $d1 $sid
+            ResetAndRemove $d2 $sid
+            ResetAndRemove $d3 $sid
+            Write-Output 'CLEANUP_DONE=True'
+          }
+          PS1
+          PSModulePath='C:\Windows\System32\WindowsPowerShell\v1.0\Modules' \
+            'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' \
+            -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$script_path"
