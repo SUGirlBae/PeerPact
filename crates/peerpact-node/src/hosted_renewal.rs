@@ -895,8 +895,9 @@ mod tests {
             .arg(path)
             .arg("/grant")
             .arg("*S-1-1-0:R")
-            .status()
-            .unwrap();
+            .output()
+            .unwrap()
+            .status;
         assert!(status.success(), "icacls grant failed");
     }
     #[cfg(windows)]
@@ -909,8 +910,9 @@ mod tests {
             .arg(path)
             .arg("/remove")
             .arg("*S-1-1-0")
-            .status()
-            .unwrap();
+            .output()
+            .unwrap()
+            .status;
         assert!(status.success(), "icacls remove failed");
     }
     #[test]
