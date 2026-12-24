@@ -23291,6 +23291,19 @@ mod tests {
         }
     }
 
+    // The project-scoped durable roster is authoritative; these fixtures
+    // deliberately leave the cached transport session role stale.
+    async fn set_receipt_fixture_role(node: &Node, peer: &str, role: &str) {
+        let changed =
+            sqlx::query("UPDATE peers SET role = ? WHERE project_id = 'p' AND fingerprint = ?")
+                .bind(role)
+                .bind(peer)
+                .execute(node.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
+
     #[tokio::test]
     async fn inbound_receipt_warm_and_cold_restart_retransmit_ack_once() {
         let (node_a, node_b, _dir_a, dir_b) = paired_probe_nodes().await;
@@ -23470,22 +23483,12 @@ mod tests {
         );
 
         // Downgraded to observer -> ConsentRequired (never ACK Board/Task/Boost/Chunk/Telemetry).
-        {
-            let mut st = node_b.peer.state.lock().unwrap();
-            st.find_session_mut_untracked(&node_a.device_fp)
-                .unwrap()
-                .role = "observer".to_owned();
-        }
+        set_receipt_fixture_role(&node_b, &node_a.device_fp, "observer").await;
         assert_eq!(
             node_b.handle_inbound_frame(&sealed).await.unwrap_err(),
             ErrorCode::ConsentRequired
         );
-        {
-            let mut st = node_b.peer.state.lock().unwrap();
-            st.find_session_mut_untracked(&node_a.device_fp)
-                .unwrap()
-                .role = "collaborator".to_owned();
-        }
+        set_receipt_fixture_role(&node_b, &node_a.device_fp, "collaborator").await;
 
         // Changed Ed25519 pin -> HashMismatch.
         let orig_signing_key = {
@@ -23607,22 +23610,12 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        {
-            let mut st = node_b.peer.state.lock().unwrap();
-            st.find_session_mut_untracked(&node_a.device_fp)
-                .unwrap()
-                .role = "observer".to_owned();
-        }
+        set_receipt_fixture_role(&node_b, &node_a.device_fp, "observer").await;
         assert_eq!(
             node_b.handle_inbound_frame(&denied_obs).await.unwrap_err(),
             ErrorCode::ConsentRequired
         );
-        {
-            let mut st = node_b.peer.state.lock().unwrap();
-            st.find_session_mut_untracked(&node_a.device_fp)
-                .unwrap()
-                .role = "collaborator".to_owned();
-        }
+        set_receipt_fixture_role(&node_b, &node_a.device_fp, "collaborator").await;
         assert_eq!(
             node_b.handle_inbound_frame(&denied_obs).await.unwrap_err(),
             ErrorCode::HashMismatch
