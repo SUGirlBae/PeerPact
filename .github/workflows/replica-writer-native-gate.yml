@@ -1,0 +1,64 @@
+name: PeerPact exclusive writer native gate
+on:
+  push:
+    branches: [experiment/replica-writer-native-gate-fixed-20261224]
+permissions:
+  contents: read
+concurrency:
+  group: replica-writer-native-gate-fixed-20261224
+  cancel-in-progress: true
+jobs:
+  native:
+    name: writer gate ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, macos-15-intel]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      PEERPACT_UPDATE_OFFLINE: '1'
+      PEERPACT_COLDSTART: 'off'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact source and canonical fresh temp
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = c7915b86a68e35255ddd088d5663fb311f737dc6
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 8432ffb9235be743a7d6d7bc7a9b4fd3f43ddb5d
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/replica-writer-native-gate.yml
+          test -z "$(git status --porcelain)"
+          case "$RUNNER_OS:$RUNNER_ARCH" in
+            Windows:X64) expected=x86_64-pc-windows-msvc ;;
+            macOS:ARM64) expected=aarch64-apple-darwin ;;
+            macOS:X64) expected=x86_64-apple-darwin ;;
+            *) exit 1 ;;
+          esac
+          if [ "$RUNNER_OS" = macOS ]; then
+            root="$(cd "$RUNNER_TEMP" && pwd -P)"
+            fixture_tmp="$(mktemp -d "$root/peerpact-writer.XXXXXX")"
+            echo "TMPDIR=$fixture_tmp" >> "$GITHUB_ENV"
+          fi
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = "$expected"
+          git log -1 HEAD^ --format='source %H tree %T'
+          rustc -vV
+      - name: Mode and exclusive writer lock unit regression
+        run: cargo test --locked -j 2 -p peerpact-node --bin peerpact-node -- exclusive_replica_writer_preserves_readers_and_releases_on_drop project_mode_cli_and_lifetime_replica_lock --test-threads=1
+      - name: Actual concurrent same-state refusal and two-way V2 CLI
+        run: cargo test --locked -j 2 -p peerpact-node --test bound_auth_cli -- --test-threads=1
+      - name: Existing native pairing and artifact regression
+        run: cargo test --locked -j 2 -p peerpact-node --test bound_auth --test two_node_e2e -- --test-threads=1
+      - name: Existing Windows owner-only ACL regression
+        if: runner.os == 'Windows'
+        run: |
+          cargo test --locked -j 2 -p peerpact-node --lib win_acl:: -- --test-threads=1
