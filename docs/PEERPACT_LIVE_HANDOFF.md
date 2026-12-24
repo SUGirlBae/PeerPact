@@ -191,3 +191,6 @@ Read-only independent local inspection confirmed Antigravity's lab-only Windows 
 | local manifest | 954 | `598c7e78314e0a4770a1825db03a40f474eca640cb2cc8435b67fa7190f833d6` |
 
 Observed QA03 local reports: matrix 28/28 PASS (volatile relay), server lost ACK 8/8 PASS, warm lost ACK initial PermissionError before checks (cleanup unverified) then retry 8/8 PASS; cold lost ACK initial TimeoutError before checks, cleanup PASS; retry not yet recorded. All successful reports have first probe PASS, cleanup PASS, no model; do not erase initial failures or claim all 4/4. Antigravity is actively working on this, no local files modified by Shiro. Hosted fallback P1 still running. Local source manifest is not approved RC.
+
+
+TCP experiment separate safety run finished: [QA03 evidence](evidence/PEERPACT_NODELAY_QA03_c2a3eaab.json), 4/4 cases, 52/52 checks, all cleanup/first probe PASS, no model, exact package manifest SHA `ca748e949fede456be1614df93c9299717ca18ae299e15b3762fac875f506ce8`. Direct warm and cold ACK loss, server ACK loss and route matrix all pass. This is successful synthetic loopback robustness, not significant throughput proof; continue to hold experiment outside current RC, no further heavy rebuild solely for this optional change.
