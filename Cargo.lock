@@ -1274,6 +1274,7 @@ dependencies = [
  "async-trait",
  "axum",
  "blake3",
+ "chacha20poly1305",
  "clap",
  "ed25519-dalek",
  "fs4",
@@ -1302,6 +1303,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir",
+ "zeroize",
 ]
 
 [[package]]

@@ -874,6 +874,7 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                     .into());
                 }
                 let _lock = lock_local_replica(&data_dir, false)?;
+                peerpact_node::bound_auth::check_normal_replica_start(&db_path).await?;
                 let value = match load_read_only(&db_path, project_id).await {
                     Ok(Some(policy)) => serde_json::to_value(policy)?,
                     Ok(None) => json!({
@@ -950,6 +951,7 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            peerpact_node::bound_auth::check_normal_replica_start(&db_path).await?;
             let store = Store::open_with_additive_migrations(&db_path).await?;
             let policy = match replace_after_local_confirmation(
                 &store,
@@ -999,6 +1001,12 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             if !confirm {
                 return Err("route-sign requires explicit --confirm".into());
             }
+            if !data_dir.join("replica.db").is_file() {
+                return Err("route-sign requires an existing local replica".into());
+            }
+            let _route_sign_lock = lock_local_replica(&data_dir, false)?;
+            peerpact_node::bound_auth::check_normal_replica_start(&data_dir.join("replica.db"))
+                .await?;
             // Never initialize an identity, run migrations, or create a project.
             // The current process user controls the local state and explicit
             // operator trust pin; there is no remote signing endpoint.
@@ -1162,6 +1170,7 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     // A policy change is an offline operation, never a live un-fenced switch.
     let _replica_mode_lock = lock_local_replica(&data_dir, false)?;
 
+    peerpact_node::bound_auth::check_normal_replica_start(&data_dir.join("replica.db")).await?;
     let store = Store::open_with_additive_migrations(&data_dir.join("replica.db")).await?;
     // The identity is loaded from disk, not regenerated: a node that minted a fresh
     // fingerprint on every boot would invalidate every peer's pin and every signature
@@ -2518,6 +2527,77 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinned_repair_journal_blocks_ordinary_cli_before_identity_or_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let store = Store::open(&dir.join("replica.db")).await.unwrap();
+        let marker = "pinned_repair.v1.aaaaaaaa";
+        store.set_local(marker, "invalid").await.unwrap();
+        let before = store.additive_schema_version().await.unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port().to_string();
+        drop(free);
+        let operator = "11".repeat(32);
+        let commands: &[&[&str]] = &[
+            &["serve"],
+            &["mcp-stdio"],
+            &["init"],
+            &["project-mode", "--project-id", "synthetic"],
+            &[
+                "project-mode",
+                "--project-id",
+                "synthetic",
+                "--mode",
+                "p2p-only",
+                "--confirm",
+            ],
+            &[
+                "auth",
+                "route-sign",
+                "--grant",
+                "nonexistent.json",
+                "--operator-key",
+                &operator,
+                "--audience",
+                "synthetic",
+                "--project-id",
+                "synthetic",
+                "--origin",
+                "https://relay.invalid",
+                "--confirm",
+            ],
+        ];
+        for command in commands {
+            let mut args = vec![
+                "peerpact-node",
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--mcp-port",
+                &port,
+            ];
+            args.extend_from_slice(command);
+            let cli = Cli::try_parse_from(args).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), run_cli(cli))
+                .await
+                .expect("fenced command must return promptly");
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("pinned repair journal"),
+                "{command:?}"
+            );
+            assert!(!identity::identity_path(dir).exists());
+            assert_eq!(
+                store.get_local(marker).await.unwrap().as_deref(),
+                Some("invalid")
+            );
+            assert_eq!(store.additive_schema_version().await.unwrap(), before);
+        }
     }
 
     #[cfg(any(unix, windows))]

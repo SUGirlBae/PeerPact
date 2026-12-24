@@ -87,9 +87,7 @@ pub enum SessionError {
 /// The two directional keys of an established session.
 #[derive(ZeroizeOnDrop)]
 pub struct SessionKeys {
-    #[zeroize(skip)]
     initiator_to_responder: [u8; KEY_BYTES],
-    #[zeroize(skip)]
     responder_to_initiator: [u8; KEY_BYTES],
 }
 

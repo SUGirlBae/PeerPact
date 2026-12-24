@@ -34,6 +34,8 @@
 pub(crate) mod adaptive_probe;
 pub mod artifact_transfer;
 pub mod blob;
+/// Pure signed Board persistence evidence primitives; no transport integration.
+pub mod board_receipt;
 pub mod bound_auth;
 pub mod checkpoint;
 mod checkpoint_scope;

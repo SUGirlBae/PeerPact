@@ -18,6 +18,7 @@
 pub mod code;
 pub mod identity;
 pub mod pairing;
+pub mod repair;
 pub mod session;
 
 pub use code::{

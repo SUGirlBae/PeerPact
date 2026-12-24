@@ -364,9 +364,21 @@ pub(crate) async fn insert_board(
     message: &NewMessage<'_>,
     target: Option<&DirectWakeTarget>,
     authenticated: Option<&AuthenticatedBoard>,
+    original: &crate::peer::frame::PeerFrame,
 ) -> Result<bool, StoreError> {
+    let receipt = crate::board_receipt::persistence::InboundReceipt::for_authenticated_board(
+        node,
+        original,
+        authenticated,
+    );
     let (Some(target), Some(auth)) = (target, authenticated) else {
-        return crate::graph_observation::insert_inbound(node, message, authenticated).await;
+        return crate::graph_observation::insert_inbound(
+            node,
+            message,
+            authenticated,
+            receipt.as_ref(),
+        )
+        .await;
     };
     if !enabled(node)
         || !valid_hex(&target.nonce, 32)
@@ -378,12 +390,24 @@ pub(crate) async fn insert_board(
         || target.static_key != node.public_identity().static_key
         || !role_allowed(&auth.role)
     {
-        return crate::graph_observation::insert_inbound(node, message, authenticated).await;
+        return crate::graph_observation::insert_inbound(
+            node,
+            message,
+            authenticated,
+            receipt.as_ref(),
+        )
+        .await;
     }
     // Older v1-only test replicas remain unaffected. Production daemon opens
     // with additive migrations before enabling this profile.
     if node.store.additive_schema_version().await? < 6 {
-        return crate::graph_observation::insert_inbound(node, message, authenticated).await;
+        return crate::graph_observation::insert_inbound(
+            node,
+            message,
+            authenticated,
+            receipt.as_ref(),
+        )
+        .await;
     }
     let now = peerpact_store::now_ms();
     let body: Value = serde_json::from_str(message.body_json).unwrap_or(Value::Null);
@@ -436,6 +460,12 @@ pub(crate) async fn insert_board(
                         .execute(&mut *tx).await?.rows_affected()==1;
                 }
             }
+        }
+    }
+    if let Some(receipt) = receipt.as_ref() {
+        if let Err(err) = receipt.stage(&mut tx, node, message, inserted).await {
+            tx.rollback().await?;
+            return Err(err);
         }
     }
     tx.commit().await?;

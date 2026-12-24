@@ -233,7 +233,12 @@ fn consent(markers: &[BoardMarker]) -> bool {
         .any(|m| m.kind == MARKER && m.goal_id.is_none() && m.task_id.is_none())
 }
 
-fn edge_id(project: &str, msg: &str, from: &PublicIdentity, to: &PublicIdentity) -> String {
+pub(crate) fn edge_id(
+    project: &str,
+    msg: &str,
+    from: &PublicIdentity,
+    to: &PublicIdentity,
+) -> String {
     let material = serde_json::to_vec(&(
         project,
         msg,
@@ -449,13 +454,20 @@ pub(crate) async fn insert_inbound(
     node: &Node,
     message: &NewMessage<'_>,
     auth: Option<&AuthenticatedBoard>,
+    receipt: Option<&crate::board_receipt::persistence::InboundReceipt<'_>>,
 ) -> std::result::Result<bool, StoreError> {
-    if inbound_consent(message, auth).is_none() {
+    if receipt.is_none() && inbound_consent(message, auth).is_none() {
         return node.store.insert_message_if_new(message).await;
     }
     let mut tx = node.store.pool().begin().await?;
     let inserted = insert_row(&mut tx, message).await?;
     let staged = inserted && stage_inbound(&mut tx, node, message, auth).await?;
+    if let Some(receipt) = receipt {
+        if let Err(err) = receipt.stage(&mut tx, node, message, inserted).await {
+            tx.rollback().await?;
+            return Err(err);
+        }
+    }
     tx.commit().await?;
     if staged {
         node.graph_pending.store(true, Ordering::Release);

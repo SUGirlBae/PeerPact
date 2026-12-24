@@ -21,6 +21,8 @@
 
 pub mod event_store;
 pub mod projections;
+#[cfg(test)]
+mod repair_journal_fixture;
 pub mod schema;
 
 use std::path::Path;

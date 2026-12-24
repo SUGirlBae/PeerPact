@@ -10,6 +10,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::manual_auth::{AuthError, ManualPeerAuthCard};
 use crate::Node;
+mod repair_journal;
+
+/// Read-only startup gate for the cooperative replica lifecycle lock owner.
+/// An absent replica can be created by ordinary startup; an existing unsafe,
+/// malformed or unresolved replica is never opened for ordinary mutation.
+/// This does not grant access to repair metadata mutation or session keys.
+pub async fn check_normal_replica_start(path: &std::path::Path) -> Result<(), &'static str> {
+    use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+    const BLOCKED: &str = "local pinned repair journal blocks ordinary startup or is invalid";
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        _ => return Err(BLOCKED),
+    }
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false);
+    let mut conn = SqliteConnection::connect_with(&opts)
+        .await
+        .map_err(|_| BLOCKED)?;
+    let mut tx = conn.begin().await.map_err(|_| BLOCKED)?;
+    repair_journal::check_normal_start(&mut tx)
+        .await
+        .map_err(|_| BLOCKED)?;
+    tx.commit().await.map_err(|_| BLOCKED)?;
+    Ok(())
+}
 
 const OPEN_VERSION: &str = "peerpact-bound-opening-v2";
 const REPLY_VERSION: &str = "peerpact-bound-reply-v2";

@@ -1082,6 +1082,9 @@ pub struct Node {
     /// Events waiting for the host.
     pub events: EventQueue,
     pub(crate) direct_wake_enabled: bool,
+    #[cfg(test)]
+    pub(crate) test_inbound_receipt_capability:
+        Option<crate::board_receipt::persistence::TestInboundCapability>,
     pub(crate) direct_wake_notify: Arc<tokio::sync::Notify>,
     pub(crate) task_status_due: Arc<AtomicI64>,
     pub(crate) task_status_dispatching: Arc<AtomicBool>,
@@ -1222,6 +1225,8 @@ impl Node {
             events,
             direct_wake_enabled: std::env::var("PEERPACT_DIRECT_WAKE_ENABLED").as_deref()
                 == Ok("1"),
+            #[cfg(test)]
+            test_inbound_receipt_capability: None,
             direct_wake_notify: Arc::new(tokio::sync::Notify::new()),
             task_status_due: Arc::new(AtomicI64::new(0)),
             task_status_dispatching: Arc::new(AtomicBool::new(false)),

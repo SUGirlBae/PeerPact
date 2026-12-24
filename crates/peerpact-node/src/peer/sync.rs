@@ -240,6 +240,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 attachments,
                 wake_target.as_ref(),
                 wake_auth,
+                body,
             )
             .await
         }
@@ -438,6 +439,7 @@ async fn apply_board(
     attachments: &[BoardAttachment],
     wake_target: Option<&crate::peer::frame::DirectWakeTarget>,
     wake_auth: Option<&crate::direct_wake::AuthenticatedBoard>,
+    original: &PeerFrame,
 ) -> Result<InboundOutcome, ErrorCode> {
     if text.is_empty() {
         return Ok(InboundOutcome::ignored("empty board body"));
@@ -689,6 +691,7 @@ async fn apply_board(
         },
         wake_target,
         wake_auth,
+        original,
     )
     .await
     .map_err(store_code)?;
