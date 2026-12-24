@@ -177,3 +177,17 @@ As P1 local handoff was still pending, launched independent hosted [exact d66538
 | 64 MiB pre-interrupt steady rate | 0.3813 MiB/s | 0.3615 MiB/s | -5.19% |
 
 **Decision: retain experimental branch, do not integrate in deadline RC yet.** End-to-end gain is modest, 64 MiB steady result regressed, likely measurement variation or recovery differences; no proof of substantial throughput gain. Repeat later with additional samples and profile stop-and-wait/encoding; preserve fsync/ACK/limit behavior. Experiment's independent QA03 contract tests 18/18 PASS and live 4-case safety rerun in progress, not release gate. Prior original artifact 2 GiB acceptance remains distinct; current exact 2 GiB HELD unless Remote completes bounded test. Focus matching d665383a packages, native acceptance and actual mixed-host transport first.
+
+
+## 21:42 ICT Windows local P1 package observed, partial QA03 only
+
+Read-only independent local inspection confirmed Antigravity's lab-only Windows GNU x64 package source `d665383a7886ac6344d842a2df9da5d9de5d5e63` (docs head c19a9273). Recomputed bytes/hash independently against manifest; all match:
+
+| Artifact | Bytes | SHA256 |
+|---|---:|---|
+| node.exe | 50099679 | `550f6b643a7629fa4e69cf6a3748fb4452f8f2b77ea52969db008864803bbc52` |
+| relay.exe | 11337101 | `dda38fe741a351b6f152fff4755b27196fa5c8806bab3d38962090628d83f0a8` |
+| wake adapter | 5748 | `446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d` |
+| local manifest | 954 | `598c7e78314e0a4770a1825db03a40f474eca640cb2cc8435b67fa7190f833d6` |
+
+Observed QA03 local reports: matrix 28/28 PASS (volatile relay), server lost ACK 8/8 PASS, warm lost ACK initial PermissionError before checks (cleanup unverified) then retry 8/8 PASS; cold lost ACK initial TimeoutError before checks, cleanup PASS; retry not yet recorded. All successful reports have first probe PASS, cleanup PASS, no model; do not erase initial failures or claim all 4/4. Antigravity is actively working on this, no local files modified by Shiro. Hosted fallback P1 still running. Local source manifest is not approved RC.
