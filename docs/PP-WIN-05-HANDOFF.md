@@ -7,9 +7,11 @@
 
 - Base commit (read-only anchor): `7bbe64df96850e4728c48aff3d2acc0e88d058b1` (`experiment/rc-win04-integration-20261224`)
 - Fix branch: `fix/windows-ci-acl-05`
-- Fix commit: `0241783b67be1cf20adb406d4fd21ced5aeb0a34` (`crates/peerpact-node/src/win_acl.rs` only, `266 insertions(+), 17 deletions(-)`)
+- Fix commit (code): `0241783b67be1cf20adb406d4fd21ced5aeb0a34` (`crates/peerpact-node/src/win_acl.rs` only, `266 insertions(+), 17 deletions(-)`)
+- Test helper stdout commit: `d665383a7886ac6344d842a2df9da5d9de5d5e63` (`crates/peerpact-node/src/hosted_renewal.rs` `#[cfg(test)]` only, `6 insertions(+), 4 deletions(-)`)
 - Diagnostic CI branch (workflow-only): `experiment/windows-ci-acl-05-gate` @ `542ce54ce8b851f5869f524484e0e26b183e51ec`
-- Verification CI branch (workflow-only): `experiment/windows-ci-acl-05-verify` (pending run completion)
+- Verification CI branch (workflow-only, `0241783b`): `experiment/windows-ci-acl-05-verify` @ `8e12520c9113bc801a2b3bead0b146a712edf204` (run `51592984236` / job `159462651637` — 94/94 tests PASS, Step 9 `grep -F` line-split badge failure)
+- Green CI branch (workflow-only, `d665383a`): `experiment/windows-ci-acl-05-green` @ `80306802345b00fd9927a9e8b8dc2818b1842be3` (run `51596765043` / job `159475318797` — **100% GREEN `conclusion: success`, 94/94 tests PASS**)
 
 ## P0 Root Cause (Confirmed on Hosted `windows-2025-vs2026`)
 
@@ -60,10 +62,27 @@ Zero weakening of `verify_sddl_owner_only`, `verify_owner_and_sddl`, `verify_pri
 | `authentic_repair_reopens_original_bound_identities_and_delivers_real_board_both_ways` | PASS (1/1) |
 | `cargo test --locked -p peerpact-node --test win_subprocess_git_cache --test tos_guard` | PASS (`win_subprocess_git_cache` 11/11, `tos_guard` 11/11) |
 
-## Next Steps (In Progress / Remaining)
+## Hosted GitHub Actions `windows-latest` Verification (100% GREEN `d665383a`)
 
-- **P0 Hosted CI Verification:** Awaiting GitHub Actions `windows-latest` run on `experiment/windows-ci-acl-05-verify` (based directly on `0241783b`).
-- **P1 Gate (only after P0 hosted CI is green):** Release build `--locked` of `peerpact-node.exe` and `peerpact-relay.exe`, hash manifest (local lab candidate only, not approved RC), DPAPI/restart/rotation, 4 unmodified QA03 (`live_acceptance_03`) cases, `C1–C7`, V2, Graph, worktree, artifact resume, `wake_wait` mock, and clean-lab UX check.
+- **Final P0 Green Run:** [51596765043](https://github.com/SUGirlBae/PeerPact/actions/runs/51596765043) / job `159475318797` (`experiment/windows-ci-acl-05-green` @ `80306802345b00fd9927a9e8b8dc2818b1842be3`, strictly `.github/workflows/windows-ci-acl-05-verify.yml` on exact `d665383a`, `windows-2025-vs2026`, `2026-12-24T13:40:25Z`–`13:49:05Z`, **`conclusion: success`**).
+- **Prior Run (`0241783b`):** [51592984236](https://github.com/SUGirlBae/PeerPact/actions/runs/51592984236) / job `159462651637` (`94/94` tests passed; Step 9 badge was `failure` only because `hosted_renewal.rs` `#[cfg(test)]` `icacls` helpers inherited stdout and split libtest's `... ok` line, breaking `grep -F` copied from `rc-win03-native-gate.yml`). Fixed cleanly in `d665383a` by switching those 2 test helpers from `.status()` to `.output().unwrap().status`.
+
+| Step | Check | Run `51596765043` (`d665383a`) | GitHub Step Status |
+| --- | --- | --- | --- |
+| 5 | `cargo build --locked -p peerpact-node -p peerpact-relay --bins` | built | PASS (`success`) |
+| 6 | Explicit modes + signed WebSocket overlap | **2/2 PASS** (`2.89s`, `0.35s`) | PASS (`success`) |
+| 7 | `bound_auth` (12/12, `8.96s`) + `two_node_e2e` (4/4, `64.94s`, incl. artifact 60% resume) | **16/16 PASS** | PASS (`success`) |
+| 8 | `direct_wake` synthetic two-node mock (`PEERPACT_TRUSTED_WAKE_MOCK_TEST=1`) | **1/1 PASS** (`2.30s`) | PASS (`success`) |
+| 9 | `hosted_renewal::tests::` (with unmodified `grep -F "test ... ... ok"`) | **6/6 PASS** (`87.56s`) | PASS (`success`) |
+| 10 | `inbound_receipt`, `repair_journal`, `board_receipt`, `graph_observation` | **35/35 PASS** (`25.67s`) | PASS (`success`) |
+| 11 | `win_acl::` (incl. 2 new regression tests) | **12/12 PASS** (`24.45s`) | PASS (`success`) |
+| 12 | `win_subprocess_git_cache` (11/11, `17.38s`) + `tos_guard` (11/11, `0.47s`) | **22/22 PASS** | PASS (`success`) |
+| **Total** | **All targeted suites** | **94/94 PASS (0 failures)** | **100% GREEN (`success`)** |
+
+## Next Steps (P1 Gate — In Progress)
+
+- **P0 Complete:** Root cause confirmed, minimal strictly owner-only fix (`0241783b`) + 2-line test stdout fix (`d665383a`), `REVIEW CLEAR`, local Windows PASS, hosted `windows-latest` **100% GREEN `conclusion: success` (94/94 PASS)**.
+- **P1 Gate:** Release build `--locked` of `peerpact-node.exe` and `peerpact-relay.exe`, hash manifest (local lab candidate only, **not** approved RC), DPAPI/restart/rotation, 4 unmodified QA03 (`live_acceptance_03`) cases, `C1–C7`, V2, Graph, worktree, artifact resume, `wake_wait` mock, and clean-lab UX check.
 
 ## Deferred Secondary Audit Findings (Out of P0 Minimal Scope)
 
