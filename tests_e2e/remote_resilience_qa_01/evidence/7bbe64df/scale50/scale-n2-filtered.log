@@ -1,0 +1,5 @@
+[relay] [2m2026-12-24T13:40:35.131583Z[0m [32m INFO[0m peerpact-relay listening [3maddr[0m[2m=[0m127.0.0.1:21000 [3mrole[0m[2m=[0m"relay" [3mprofile[0m[2m=[0m"private_durable_server" [3marchive_enabled[0m[2m=[0mfalse
+[relay] [2m2026-12-24T13:41:05.394644Z[0m [32m INFO[0m peerpact-relay listening [3maddr[0m[2m=[0m127.0.0.1:21000 [3mrole[0m[2m=[0m"relay" [3mprofile[0m[2m=[0m"private_durable_server" [3marchive_enabled[0m[2m=[0mfalse
+[node-00] [2m2026-12-24T13:41:04.883355Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mpp-remote-qa-01-scale [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
+[node-00] [2m2026-12-24T13:41:04.883367Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mdefault [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
+[node-00] [2m2026-12-24T13:41:05.395596Z[0m [33m WARN[0m relay refused registration; backing off [3mproject[0m[2m=[0mdefault [3mroute[0m[2m=[0m"shared_relay" [3mfailures[0m[2m=[0m1 [3mretry_in_ms[0m[2m=[0m1000 [3mreason[0m[2m=[0mhttp_502

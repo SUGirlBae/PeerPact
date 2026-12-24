@@ -1,0 +1,15 @@
+test_ephemeral_ca_and_san_cert (test_scale_lab.CertGenerationTests.test_ephemeral_ca_and_san_cert) ... ok
+test_inspect_node_db_read_only (test_scale_lab.DbInspectionTests.test_inspect_node_db_read_only) ... ok
+test_tls_trust_histogram_and_ws_replay (test_scale_lab.LoopbackTlsProxyTests.test_tls_trust_histogram_and_ws_replay) ... ok
+test_excludes_reserved_ports_and_returns_unique (test_scale_lab.PortAllocatorTests.test_excludes_reserved_ports_and_returns_unique) ... ok
+test_scrub_obj_nested (test_scale_lab.RedactorTests.test_scrub_obj_nested) ... ok
+test_scrubs_secrets_and_preserves_route_paths (test_scale_lab.RedactorTests.test_scrubs_secrets_and_preserves_route_paths) ... ok
+test_all_pass (test_scale_lab.ThresholdEvaluationTests.test_all_pass) ... ok
+test_failures_detected (test_scale_lab.ThresholdEvaluationTests.test_failures_detected) ... ok
+test_topology_n2_n8_n50 (test_scale_lab.TopologyTests.test_topology_n2_n8_n50) ... ok
+test_roundtrip_and_partial_feed (test_scale_lab.WsFrameCodecTests.test_roundtrip_and_partial_feed) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.466s
+
+OK

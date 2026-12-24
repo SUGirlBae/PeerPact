@@ -1,0 +1,283 @@
+{
+  "milestone": "M3",
+  "scope": "synthetic N-process single-host loopback WSS lab (NOT 50 real machines, NOT WAN, NOT public relay, NO real model calls)",
+  "release_approval": "BLOCKED",
+  "source_commit": "7bbe64df96850e4728c48aff3d2acc0e88d058b1",
+  "binaries": {
+    "peerpact_node": {
+      "sha256": "0ce37e9fa619f38052328a98959a5e18a12017fcc7a7b12286be07407fe1aff8",
+      "bytes": 44196712
+    },
+    "peerpact_relay": {
+      "sha256": "e73271729a706a61dc33ab1f89fce541e70d2c2467abf6c893c127ac4e1f3b87",
+      "bytes": 5060584
+    }
+  },
+  "lab_config": {
+    "nodes": 50,
+    "project_id": "pp-remote-qa-01-scale",
+    "pair_edges": 85,
+    "auth_observers": 16,
+    "offline_nodes_count": 4,
+    "idle_window_requested_s": 30.0,
+    "probe_interval_s": 0,
+    "tls_trust_mechanism": "ephemeral openssl EC P-256 CA passed per-process via SSL_CERT_FILE (no system trust changes)",
+    "nofile": {
+      "before_soft": 1024,
+      "before_hard": 4096,
+      "after_soft": 4096,
+      "after_hard": 4096
+    },
+    "ports_reserved_excluded": [
+      8787,
+      8788,
+      8789,
+      8790
+    ]
+  },
+  "thresholds": {
+    "scope": "synthetic N-process single-host loopback WSS lab (NOT 50 real machines, NOT WAN, NOT public relay, NO real model calls)",
+    "min_connected_ratio": 1.0,
+    "min_idle_window_s": 25.0,
+    "max_idle_drain_requests": 0,
+    "min_offline_recovery_ratio": 1.0,
+    "max_duplicate_messages": 0,
+    "max_lost_messages": 0,
+    "max_stuck_outbox_rows": 0,
+    "max_graph_peers_bound": 16,
+    "require_over_bound_policy_rejected_when_applicable": true,
+    "max_graph_metadata_leaks": 0,
+    "max_graph_body_leaks": 0,
+    "expected_target_wakes_on_authorized_mention": 1,
+    "expected_target_wakes_on_plain": 0,
+    "expected_target_wakes_on_prose_at": 0,
+    "expected_target_wakes_on_unauth_sender": 0,
+    "expected_target_wakes_on_revoked_grant": 0,
+    "expected_target_wakes_on_replay": 0,
+    "require_replay_injected": true,
+    "require_wake_api_match": true,
+    "max_wrong_agent_wakes": 0,
+    "max_aggregate_rss_bytes": 6442450944,
+    "min_free_disk_bytes": 1610612736,
+    "max_lingering_child_processes": 0,
+    "require_scratch_cleaned": true
+  },
+  "stage_times_s": {
+    "infra_start_s": 0.15,
+    "nodes_start_s": 1.399,
+    "pairing_s": 1.51,
+    "wss_connect_wait_s": 0.272,
+    "idle_window_s": 30.0,
+    "ring_traffic_s": 2.022,
+    "offline_recovery_s": 4.661,
+    "graph_fanout_s": 4.087,
+    "wake_checks_s": 4.064,
+    "db_audit_s": 0.116
+  },
+  "total_elapsed_s": 52.373,
+  "idle_window": {
+    "http_histogram": {},
+    "drain_requests": 0,
+    "ws_active": 100
+  },
+  "proxy_stats": {
+    "http_total": {
+      "GET /v1/relay/drain": 292,
+      "GET /v1/relay/ws": 200,
+      "POST /v1/relay/ack": 4,
+      "POST /v1/relay/register": 200,
+      "POST /v1/relay/submit": 103
+    },
+    "ws_upgrades_total": 200,
+    "ws_active": 100,
+    "upstream_connect_errors": 0
+  },
+  "metrics": {
+    "nodes_total": 50,
+    "nodes_connected_wss": 50,
+    "idle_window_s": 30.0002626710002,
+    "idle_drain_requests": 0,
+    "idle_drain_report_delta": 0,
+    "offline_expected": 8,
+    "offline_delivered_exact_once": 8,
+    "duplicate_messages": 0,
+    "lost_messages": 0,
+    "stuck_outbox_rows": 0,
+    "graph": {
+      "applicable": true,
+      "authorized_expected": 16,
+      "authorized_received_both_phases": 16,
+      "unauthorized_metadata_leaks": 0,
+      "body_leaks_on_observers": 0,
+      "over_bound_test_applicable": true,
+      "over_bound_policy_rejected": true,
+      "over_bound_status": 403
+    },
+    "wake": {
+      "plain_delta": 0,
+      "prose_at_delta": 0,
+      "unauth_sender_tested": true,
+      "unauth_sender_delta": 0,
+      "authorized_target_delta": 1,
+      "wake_next_api_count": 1,
+      "wake_next_matches_msg_id": true,
+      "replay_frames_captured": 1,
+      "replay_injected": true,
+      "replay_delta": 0,
+      "revoked_delta": 0,
+      "wrong_agent_wakes": 0
+    },
+    "resources": {
+      "node_peak_rss_avg_bytes": 28208496,
+      "node_peak_rss_max_bytes": 30158848,
+      "nodes_peak_rss_sum_bytes": 1410424832,
+      "relay_peak_rss_bytes": 11104256,
+      "controller_and_proxy_peak_rss_bytes": 118976512,
+      "aggregate_peak_rss_bytes": 1540505600,
+      "node_cpu_total_s": 14.23,
+      "relay_cpu_total_s": 0.99,
+      "node_peak_fds_max": 60,
+      "relay_peak_fds": 250,
+      "peak_scratch_disk_bytes": 36577908,
+      "min_free_disk_bytes": 86141206528,
+      "relay_state_bytes_before_restart": 32470
+    },
+    "cleanup": {
+      "children_stopped": true,
+      "lingering_processes": 0,
+      "lingering_pids": [],
+      "scratch_removed": true
+    }
+  },
+  "verdict": {
+    "all_passed": true,
+    "checks": {
+      "wss_connected_all": {
+        "pass": true,
+        "actual": "50/50",
+        "expected": "50/50"
+      },
+      "idle_window_duration": {
+        "pass": true,
+        "actual": 30.0,
+        "expected": ">= 25.0"
+      },
+      "idle_zero_drain_proxy": {
+        "pass": true,
+        "actual": 0,
+        "expected": "== 0"
+      },
+      "idle_zero_drain_node_report_delta": {
+        "pass": true,
+        "actual": 0,
+        "expected": "== 0"
+      },
+      "offline_recovery_across_relay_restart": {
+        "pass": true,
+        "actual": "8/8",
+        "expected": "100%"
+      },
+      "zero_duplicate_messages": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "zero_lost_messages": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "zero_stuck_outbox_rows": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "graph_authorized_fanout": {
+        "pass": true,
+        "actual": "16/16",
+        "expected": "16/16"
+      },
+      "graph_zero_unauthorized_metadata_leaks": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "graph_zero_body_leaks": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "graph_max_peers_16_bound_rejected": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "wake_plain_zero": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_prose_at_zero": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_unauth_sender_zero": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_authorized_target_exact_one": {
+        "pass": true,
+        "actual": 1,
+        "expected": 1
+      },
+      "wake_next_api_matches_target": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "wake_replay_frame_injected": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      },
+      "wake_replay_zero": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_revoked_grant_zero": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "wake_zero_wrong_agent_wakes": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "aggregate_rss_under_6gib": {
+        "pass": true,
+        "actual": 1540505600,
+        "expected": "< 6442450944"
+      },
+      "free_disk_ge_1_5gib": {
+        "pass": true,
+        "actual": 86141206528,
+        "expected": ">= 1610612736"
+      },
+      "zero_lingering_child_processes": {
+        "pass": true,
+        "actual": 0,
+        "expected": 0
+      },
+      "scratch_cleaned": {
+        "pass": true,
+        "actual": true,
+        "expected": true
+      }
+    }
+  },
+  "status": "PASS"
+}

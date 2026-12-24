@@ -1,0 +1,10 @@
+[relay] [2m2026-12-24T13:41:41.295745Z[0m [32m INFO[0m peerpact-relay listening [3maddr[0m[2m=[0m127.0.0.1:21000 [3mrole[0m[2m=[0m"relay" [3mprofile[0m[2m=[0m"private_durable_server" [3marchive_enabled[0m[2m=[0mfalse
+[relay] [2m2026-12-24T13:42:11.784912Z[0m [32m INFO[0m peerpact-relay listening [3maddr[0m[2m=[0m127.0.0.1:21000 [3mrole[0m[2m=[0m"relay" [3mprofile[0m[2m=[0m"private_durable_server" [3marchive_enabled[0m[2m=[0mfalse
+[node-00] [2m2026-12-24T13:42:11.285109Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mdefault [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
+[node-00] [2m2026-12-24T13:42:11.285210Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mpp-remote-qa-01-scale [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
+[node-02] [2m2026-12-24T13:42:11.284329Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mpp-remote-qa-01-scale [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
+[node-02] [2m2026-12-24T13:42:11.284953Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mdefault [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
+[node-03] [2m2026-12-24T13:42:11.282775Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mpp-remote-qa-01-scale [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
+[node-03] [2m2026-12-24T13:42:11.284665Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mdefault [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
+[node-04] [2m2026-12-24T13:42:11.284790Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mpp-remote-qa-01-scale [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
+[node-04] [2m2026-12-24T13:42:11.285426Z[0m [33m WARN[0m relay unreachable; queueing [3mproject[0m[2m=[0mdefault [3mroute[0m[2m=[0m"shared_relay" [3mcode[0m[2m=[0m"not_paired"
