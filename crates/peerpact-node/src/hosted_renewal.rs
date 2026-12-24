@@ -271,6 +271,80 @@ impl State {
             })
     }
 }
+// Observe the real synchronous I/O entry points only in unit tests. A
+// path-scoped trace isolates this fixture from the other renewal tests,
+// even when libtest runs them in parallel. The current-thread runtime's
+// thread ID makes the check deterministic without timing or sleeps.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod io_trace {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+        thread::{self, ThreadId},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Boundary {
+        Open,
+        Save,
+    }
+
+    struct Trace {
+        data_dir: PathBuf,
+        test_thread: ThreadId,
+        events: Vec<(Boundary, bool)>,
+    }
+
+    static ACTIVE: Mutex<Option<Trace>> = Mutex::new(None);
+
+    pub(super) struct Guard;
+
+    impl Guard {
+        pub(super) fn start(data_dir: &Path) -> Self {
+            let mut active = ACTIVE.lock().unwrap();
+            assert!(active.is_none());
+            *active = Some(Trace {
+                data_dir: data_dir.to_owned(),
+                test_thread: thread::current().id(),
+                events: Vec::new(),
+            });
+            Self
+        }
+
+        pub(super) fn finish(self) -> Vec<(Boundary, bool)> {
+            let events = ACTIVE.lock().unwrap().take().unwrap().events;
+            events
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _cleared = ACTIVE.lock().unwrap().take();
+        }
+    }
+
+    pub(super) fn open(data_dir: &Path) {
+        if let Some(trace) = ACTIVE.lock().unwrap().as_mut() {
+            if trace.data_dir == data_dir {
+                trace
+                    .events
+                    .push((Boundary::Open, thread::current().id() == trace.test_thread));
+            }
+        }
+    }
+
+    pub(super) fn save(directory: &Path) {
+        if let Some(trace) = ACTIVE.lock().unwrap().as_mut() {
+            if trace.data_dir.join("hosted-renewal-v1") == directory {
+                trace
+                    .events
+                    .push((Boundary::Save, thread::current().id() == trace.test_thread));
+            }
+        }
+    }
+}
+
 struct PrivateState {
     directory: PathBuf,
     _lock: File,
@@ -401,6 +475,8 @@ impl PrivateState {
         Ok((storage, state))
     }
     fn save(&self, state: &State) -> io::Result<()> {
+        #[cfg(test)]
+        io_trace::save(&self.directory);
         if self.failed.load(Ordering::Acquire) {
             return Err(error());
         }
@@ -549,6 +625,8 @@ impl PrivateState {
         Ok((storage, state))
     }
     fn save(&self, state: &State) -> io::Result<()> {
+        #[cfg(test)]
+        io_trace::save(&self.directory);
         if self.failed.load(Ordering::Acquire) {
             return Err(error());
         }
@@ -637,6 +715,8 @@ impl Manager {
         signing: SigningKey,
         initial: Option<String>,
     ) -> io::Result<Self> {
+        #[cfg(test)]
+        io_trace::open(data_dir);
         let (disk, state) = PrivateState::open(data_dir, &scope, &signing, initial)?;
         let source = ManagedBearer::default();
         // A pending commit is ambiguous: no data calls until reauthenticated.
@@ -1738,13 +1818,14 @@ mod tests {
         task.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn open_async_and_ensure_do_not_block_tokio_runtime() {
+        use super::io_trace::{Boundary, Guard};
         use axum::{
             extract::State as AxumState, http::StatusCode, response::IntoResponse, routing::post,
             Json, Router,
         };
-        use std::sync::{atomic::AtomicUsize, Arc, Mutex};
+        use std::sync::{Arc, Mutex};
         struct Srv {
             audience: String,
             epoch: u32,
@@ -1804,21 +1885,12 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let tick_counter = Arc::clone(&ticks);
-        let heartbeat = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(15));
-            loop {
-                interval.tick().await;
-                tick_counter.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-
+        let trace = Guard::start(dir.path());
         let manager = Manager::open_async(
             dir.path().to_path_buf(),
             scope.clone(),
-            key,
-            Some(initial_tok),
+            key.clone(),
+            Some(initial_tok.clone()),
         )
         .await
         .unwrap();
@@ -1830,13 +1902,54 @@ mod tests {
         )
         .unwrap();
         manager.ensure(&transport).await.unwrap();
-        heartbeat.abort();
         server_task.abort();
-        let observed_ticks = ticks.load(Ordering::Relaxed);
-        assert!(
-            observed_ticks >= 5,
-            "expected Tokio heartbeat to tick concurrently during DPAPI, got {observed_ticks}"
+        let rotated = {
+            let state = manager.state.lock().await;
+            assert_eq!(state.serial, 1);
+            assert!(state.pending.is_none());
+            assert_ne!(state.current, initial_tok);
+            state.current.clone()
+        };
+        drop(manager);
+        let reopened =
+            Manager::open_async(dir.path().to_path_buf(), scope.clone(), key.clone(), None)
+                .await
+                .unwrap();
+        {
+            let state = reopened.state.lock().await;
+            assert_eq!(state.serial, 1);
+            assert!(state.pending.is_none());
+            assert_eq!(state.current, rotated);
+        }
+        drop(reopened);
+        // Prove initialization, pending and promotion saves, and restart
+        // all actually ran at the synchronous boundaries, off the runtime
+        // thread. An inline open or save produces a true flag instead.
+        assert_eq!(
+            trace.finish(),
+            vec![
+                (Boundary::Open, false),
+                (Boundary::Save, false),
+                (Boundary::Save, false),
+                (Boundary::Save, false),
+                (Boundary::Open, false),
+            ]
         );
-        assert_eq!(manager.state.lock().await.serial, 1);
+
+        // Negative control: deliberately execute the actual synchronous entry
+        // points inline, on this same current-thread runtime, using only the
+        // already-rotated synthetic state. The observer must flag both. This
+        // demonstrates sensitivity to replacing either spawn_blocking wrapper
+        // with a direct call, without a timing threshold or production mutation.
+        let inline_trace = Guard::start(dir.path());
+        let inline = Manager::open(dir.path(), scope, key, None).unwrap();
+        {
+            let state = inline.state.lock().await;
+            inline.disk.save(&state).unwrap();
+        }
+        assert_eq!(
+            inline_trace.finish(),
+            vec![(Boundary::Open, true), (Boundary::Save, true)]
+        );
     }
 }
