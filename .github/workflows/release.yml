@@ -57,8 +57,8 @@ jobs:
         include:
           - { platform: linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, extension: '' }
           - { platform: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, extension: '' }
-          - { platform: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin, extension: '' }
-          - { platform: darwin-x86_64, os: macos-latest, target: x86_64-apple-darwin, extension: '' }
+          - { platform: darwin-arm64, os: macos-15, target: aarch64-apple-darwin, extension: '' }
+          - { platform: darwin-x86_64, os: macos-15-intel, target: x86_64-apple-darwin, extension: '' }
           - { platform: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc, extension: '.exe' }
     steps:
       - uses: actions/checkout@v4
@@ -185,12 +185,17 @@ jobs:
             echo 'Release tag packaging requires secret PEERPACT_RELEASE_SIGNING_KEY' >&2
             exit 1
           fi
-          node <<'NODE'
-          const fs = require('node:fs');
-          const crypto = require('node:crypto');
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          import { PINNED_RELEASE_PUBLIC_KEY_PEM } from '../../plugin/scripts/lib/release-trust.mjs';
           const sumsText = fs.readFileSync('SHA256SUMS', 'utf8');
           const key = crypto.createPrivateKey({ key: process.env.PEERPACT_RELEASE_SIGNING_KEY, format: 'pem' });
           if (key.asymmetricKeyType !== 'ed25519') throw new Error('Release signing key must be Ed25519');
+          const derivedSpki = crypto.createPublicKey(key).export({ type: 'spki', format: 'pem' }).trim();
+          if (derivedSpki !== PINNED_RELEASE_PUBLIC_KEY_PEM.trim()) {
+            throw new Error('Release signing key does not match PINNED_RELEASE_PUBLIC_KEY_PEM');
+          }
           const envelope = {
             schemaVersion: 1,
             repo: process.env.REPO,

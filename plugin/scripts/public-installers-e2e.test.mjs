@@ -719,7 +719,15 @@ test('public_installer_recovers_from_interrupted_committing_journal', async () =
   assert.equal(finalState.lastKnownGood.commit, 'a'.repeat(40));
   assert.equal(finalState.lastKnownGood.platform, hostAsset.replace(/^peerpact-/, '').replace(/\.(?:tar\.gz|zip)$/, ''));
   assert.equal(typeof finalState.lastKnownGood.binaryManifest, 'object');
+  assert.equal(Array.isArray(finalState.lastKnownGood.binaryManifest.entries), true);
+  assert.equal(finalState.lastKnownGood.binaryManifest.entries.length, 2);
+  assert.match(finalState.lastKnownGood.binaryManifest.sha256, /^[a-f0-9]{64}$/);
   assert.equal(typeof finalState.lastKnownGood.pluginManifest, 'object');
+  assert.equal(Array.isArray(finalState.lastKnownGood.pluginManifest.entries), true);
+  assert.match(finalState.lastKnownGood.pluginManifest.sha256, /^[a-f0-9]{64}$/);
+  const { loadReleaseState } = await import('./lib/release-state.mjs');
+  const validatedState = loadReleaseState(path.join(binDir, '.peerpact-release.json'));
+  assert.equal(validatedState.installedTag, 'v0.2.0');
 }));
 
 test('public_installer_serializes_concurrent_invocations', async () => withFixture({}, async (fixture) => {

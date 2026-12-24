@@ -508,20 +508,24 @@ function workingStateBase(stateFile) {
   } catch {}
   return { schemaVersion: 1, channel: 'stable', installedTag: null, installedVersion: null, installedCommit: null, installedDigest: null, lastKnownGood: null, pendingTransaction: null, allowDowngrade: false, updatedAt: null };
 }
+function manifestFileSet(entries) {
+  const manifest = { schemaVersion: 1, entries };
+  return { ...manifest, sha256: digestBuffer(Buffer.from(JSON.stringify(manifest), 'utf8')) };
+}
 function manifestFor(root) {
-  const out = {};
-  if (!root) return out;
+  const entries = [];
+  if (!root) return manifestFileSet(entries);
   function visit(dir, rel) {
     for (const name of fs.readdirSync(dir).sort()) {
       const full = path.join(dir, name);
       const info = fs.lstatSync(full);
       const next = rel ? `${rel}/${name}` : name;
-      if (info.isSymbolicLink()) { out[next] = 'symlink'; continue; }
-      if (info.isDirectory()) visit(full, next); else if (info.isFile()) out[next] = digestFile(full);
+      if (info.isSymbolicLink()) throw coded('unsafe_transaction_target', `Plugin manifest encountered symbolic link: ${next}`);
+      if (info.isDirectory()) visit(full, next); else if (info.isFile()) entries.push({ path: next, sha256: digestFile(full), size: info.size });
     }
   }
   if (lstat(root)) visit(root, '');
-  return out;
+  return manifestFileSet(entries);
 }
 function verifyRestoredHealth(journal) {
   const manifest = journal.snapshotManifest ?? {};
@@ -680,10 +684,13 @@ function commit() {
   assertLockOwnership(opts.state, journal);
   const now = new Date().toISOString();
   const version = opts.tag ? opts.tag.replace(/^[vV]/, '') : null;
-  const binaryManifest = {};
-  for (const binaryPath of opts.bin) {
-    if (lstat(binaryPath)?.isFile()) binaryManifest[path.basename(binaryPath)] = digestFile(binaryPath);
+  const binaryEntries = [];
+  const binTargets = opts.bin.length ? opts.bin : journal.binaries.map((item) => item.path);
+  for (const binaryPath of binTargets) {
+    const info = lstat(binaryPath);
+    if (info?.isFile()) binaryEntries.push({ path: path.resolve(binaryPath), sha256: digestFile(binaryPath), size: info.size });
   }
+  const binaryManifest = manifestFileSet(binaryEntries);
   const pluginManifest = manifestFor(opts.plugin);
   let attestationRef = null;
   if (opts.attestationRefFile) {
@@ -1202,7 +1209,7 @@ for NAME in peerpact-node peerpact-relay; do
 done
 node "$INSTALLER" --apply --update-mode "$UPDATE_MODE" || die "Antigravity plugin installation failed."
 node "$INSTALLER" --check --mode copy > /dev/null || die "Antigravity plugin postcheck failed."
-node "$WORK_DIR/peerpact-tx.mjs" commit --state "$TX_STATE" --statefile "$STATE_FILE" --plugin "$PLUGIN_TARGET" --tx "$TX_ID" --tag "${VERSION:-}" --channel "$CHANNEL" --digest "${SUMS_DIGEST:-}" --commit "${COMMIT_ARG}" --platform "$PLATFORM" --arch "$ARCH" --attestation-ref-file "${ATTEST_REF_FILE}" \
+node "$WORK_DIR/peerpact-tx.mjs" commit --state "$TX_STATE" --statefile "$STATE_FILE" --plugin "$PLUGIN_TARGET" --bin "$NODE_BIN" --bin "$RELAY_BIN" --tx "$TX_ID" --tag "${VERSION:-}" --channel "$CHANNEL" --digest "${SUMS_DIGEST:-}" --commit "${COMMIT_ARG}" --platform "$PLATFORM" --arch "$ARCH" --attestation-ref-file "${ATTEST_REF_FILE}" \
     || die "Could not commit durable install transaction."
 TRANSACTION_ACTIVE=0
 COMMITTED=1

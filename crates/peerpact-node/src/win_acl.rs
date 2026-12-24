@@ -35,6 +35,7 @@ const POST_EXIT_DRAIN_MAX: Duration = Duration::from_secs(2);
 ///
 /// Do NOT reuse this constant or the `dpapi_*_hosted_renewal` helpers for any
 /// repair vault, identity key, control token, or other secret domain.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const HOSTED_RENEWAL_DPAPI_ENTROPY: &str = "peerpact-hosted-renewal-v1";
 
 const DPAPI_PROTECT_SCRIPT: &str = "\
@@ -82,6 +83,7 @@ if($kind -cne '0' -and $kind -cne '1'){exit 2};\
 $b=[byte[]]::new($h.Length/2);\
 for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
 $p=[System.Text.Encoding]::UTF8.GetString($b);\
+if(($kind -eq '1' -and -not [System.IO.Directory]::Exists($p)) -or ($kind -eq '0' -and -not [System.IO.File]::Exists($p))){exit 4};\
 if($kind -eq '1'){$cur=[System.IO.Directory]::GetAccessControl($p)}else{$cur=[System.IO.File]::GetAccessControl($p)};\
 foreach($r in $cur.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])){if(-not $r.IsInherited -and ($r.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or $r.IdentityReference.Value -cne $sid)){exit 3}};\
 if($kind -eq '1'){$sec=[System.Security.AccessControl.DirectorySecurity]::new();$inh=[System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit}else{$sec=[System.Security.AccessControl.FileSecurity]::new();$inh=[System.Security.AccessControl.InheritanceFlags]::None};\
@@ -98,6 +100,9 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 /// Reject symlinks and NTFS reparse points; returns file metadata when safe.
+///
+/// # Errors
+/// Returns an error if metadata lookup fails or `path` is a symlink or reparse point.
 pub fn reject_reparse_point(path: &Path) -> io::Result<fs::Metadata> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink()
@@ -110,6 +115,9 @@ pub fn reject_reparse_point(path: &Path) -> io::Result<fs::Metadata> {
 
 /// Verify that every existing ancestor component (and the target itself, if it
 /// exists) is neither a symlink nor an NTFS reparse point.
+///
+/// # Errors
+/// Returns an error if any ancestor is a symlink/reparse point or metadata lookup fails.
 pub fn verify_no_reparse_ancestors(path: &Path) -> io::Result<()> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -551,8 +559,13 @@ fn dacl_allows_harden(dacl_sddl: &str, expected_sid: &str) -> bool {
             return false;
         }
         let ace_flags = fields[1];
-        let is_inherited =
-            ace_flags.len() % 2 == 0 && ace_flags.as_bytes().chunks_exact(2).any(|c| c == b"ID");
+        let is_inherited = ace_flags.len().is_multiple_of(2)
+            && ace_flags
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|c| c == b"ID");
         if !is_inherited
             && (fields[0] != "A"
                 || !fields[3].is_empty()
@@ -604,7 +617,7 @@ fn verify_sddl_owner_only(sddl: &str, sid: &str, is_dir: bool) -> bool {
     if !flags_ok {
         return false;
     }
-    if fields[2] != "FA" && fields[2].to_ascii_lowercase() != "0x1f01ff" {
+    if fields[2] != "FA" && !fields[2].eq_ignore_ascii_case("0x1f01ff") {
         return false;
     }
     fields[5] == sid || alias_matches(fields[5], sid)
@@ -625,6 +638,9 @@ pub fn verify_owner_and_sddl(
 }
 
 /// Verify (read-only) that a regular file has exactly one NTFS hardlink.
+///
+/// # Errors
+/// Returns an error if `path` is not a regular file, is a reparse point, or has multiple hardlinks.
 pub fn verify_single_hardlink(path: &Path) -> io::Result<()> {
     let metadata = reject_reparse_point(path)?;
     if !metadata.is_file() {
@@ -790,6 +806,9 @@ fn apply(path: &Path, is_dir: bool) -> io::Result<()> {
 
 /// Harden a private directory with owner-only ownership, protected inheritance,
 /// and owner-only full control.
+///
+/// # Errors
+/// Returns an error if directory creation, reparse checks, or ACL hardening fails.
 pub fn harden_private_dir(dir: &Path) -> io::Result<()> {
     verify_no_reparse_ancestors(dir)?;
     fs::create_dir_all(dir)?;
@@ -802,6 +821,9 @@ pub fn harden_private_dir(dir: &Path) -> io::Result<()> {
 
 /// Harden a newly created private regular file with owner-only ownership and
 /// protected owner-only ACL.
+///
+/// # Errors
+/// Returns an error if reparse/hardlink checks or ACL hardening fails.
 pub fn harden_private_file(path: &Path) -> io::Result<()> {
     apply(path, false)
 }
@@ -809,6 +831,9 @@ pub fn harden_private_file(path: &Path) -> io::Result<()> {
 /// Verify (read-only) that `dir` and its existing ancestors are not reparse
 /// points and that `dir` already has exact current-user ownership and a
 /// protected owner-only ACL. Never mutates ACLs or creates temp files.
+///
+/// # Errors
+/// Returns an error if reparse checks, ACL inspection, or owner-only verification fails.
 pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
     verify_no_reparse_ancestors(dir)?;
     let metadata = reject_reparse_point(dir)?;
@@ -832,6 +857,9 @@ pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
 /// points, that `path` is a regular file with exactly one hardlink, and that it
 /// already has exact current-user ownership and a protected owner-only ACL.
 /// Never mutates ACLs or creates temp files.
+///
+/// # Errors
+/// Returns an error if reparse/hardlink checks, ACL inspection, or owner-only verification fails.
 pub fn verify_private_file(path: &Path) -> io::Result<()> {
     verify_no_reparse_ancestors(path)?;
     let metadata = reject_reparse_point(path)?;
@@ -854,7 +882,7 @@ pub fn verify_private_file(path: &Path) -> io::Result<()> {
 
 fn is_lower_hex(bytes: &[u8]) -> bool {
     !bytes.is_empty()
-        && bytes.len() % 2 == 0
+        && bytes.len().is_multiple_of(2)
         && bytes
             .iter()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
@@ -904,7 +932,7 @@ pub(crate) fn dpapi_unprotect_hosted_renewal(ciphertext: &[u8]) -> io::Result<Ve
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 mod tests {
     use super::*;
 
@@ -1581,7 +1609,7 @@ mod tests {
         let file_hex = hex::encode(file.to_str().unwrap().as_bytes());
         let missing_hex = hex::encode(temp.path().join("nonexistent").to_str().unwrap().as_bytes());
 
-        // Missing target must fail closed.
+        // Missing target and mismatched $kind must fail closed.
         assert!(run_bounded_process(
             make_stripped_ps(ACL_QUERY_SCRIPT),
             Some(missing_hex.as_bytes()),
@@ -1590,6 +1618,20 @@ mod tests {
             MAX_OUTPUT,
         )
         .is_err());
+        for bad_harden in [
+            format!("{missing_hex}\n{sid}\n1"),
+            format!("{dir_hex}\n{sid}\n0"),
+            format!("{file_hex}\n{sid}\n1"),
+        ] {
+            assert!(run_bounded_process(
+                make_stripped_ps(ACL_HARDEN_SCRIPT),
+                Some(bad_harden.as_bytes()),
+                ACL_TIMEOUT,
+                MAX_OUTPUT,
+                MAX_OUTPUT,
+            )
+            .is_err());
+        }
 
         // Harden dir + file and verify owner-only SDDL parity well below ACL_TIMEOUT.
         let t_harden_dir = Instant::now();
