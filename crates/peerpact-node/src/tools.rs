@@ -2882,10 +2882,11 @@ impl Node {
         peer_fp: &str,
     ) -> (&'static str, &'static str) {
         let mut transport = self.peer_transport_path(project_id, peer_fp);
-        let route = self.peer_route(project_id, peer_fp);
+        let mut route = self.peer_route(project_id, peer_fp);
         let relay_offline = self.project_relay_is_offline(project_id);
         if transport == "relay_ws_http" && relay_offline {
             transport = "offline_outbox";
+            route = "offline_outbox";
         }
         match crate::project_transport_policy::load_runtime(&self.store, project_id).await {
             Ok(None) => (transport, route),
@@ -21998,13 +21999,45 @@ mod tests {
         assert_eq!(transport_edge.label, "offline_outbox");
         assert_eq!(transport_edge.transport_path.as_deref(), Some("offline_outbox"));
 
-        // Relay comes back live -> report and deck both show relay_ws_http / shared_relay (never direct_tcp).
+        // When relay telemetry recovers to `wss`, node-level transport_state returns to
+        // `relay_ws_http`; peer-level route/path stay `offline_outbox` (never `direct_tcp`)
+        // here because `paired_probe_nodes()` does not set `PEERPACT_RELAY_URL`/
+        // `PEERPACT_RELAY_TOKEN` matching `server_base` (`explicit_policy_fences_transport_and_route_display`
+        // covers the approved URL+token -> `("relay_ws_http", "shared_relay")` case).
         node.record_relay_telemetry("p", "shared_relay", None, "wss", 1, 0, 2);
         let live_report = node.connection_report(Some("p")).await;
         assert_eq!(live_report["transport_state"], "relay_ws_http");
         assert_eq!(live_report["peers"][0]["transport_path"], "offline_outbox");
+        assert_eq!(live_report["peers"][0]["route"], "offline_outbox");
         let live_deck = crate::graph::load_deck_and_graph(&node, Some("p"), None, 50).await;
         assert_eq!(live_deck.transport_state, "relay_ws_http");
-        let _ = live_deck;
+        assert_eq!(live_deck.peers[0]["transport_path"], "offline_outbox");
+        let live_edge = live_deck
+            .graph
+            .edges
+            .iter()
+            .find(|e| e.kind == "transport" && e.to == other.device_fp)
+            .expect("live transport edge");
+        assert_eq!(live_edge.label, "offline_outbox");
+        assert_eq!(live_edge.transport_path.as_deref(), Some("offline_outbox"));
+
+        // Legacy (`Ok(None)`) relay backoff downgrades both transport_path and route together.
+        let legacy_store = Store::open_in_memory().await.unwrap();
+        let legacy_node = Node::with_identity(
+            legacy_store,
+            Ports::default(),
+            Identity::generate(),
+            None,
+            tempfile::tempdir().unwrap().path().join("blobs"),
+        )
+        .unwrap();
+        legacy_node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
+        legacy_node.record_relay_telemetry("legacy", "shared_relay", None, "backoff", 0, 0, 1);
+        assert_eq!(
+            legacy_node
+                .policy_fenced_transport_and_route("legacy", "deadbeef")
+                .await,
+            ("offline_outbox", "offline_outbox")
+        );
     }
 }
