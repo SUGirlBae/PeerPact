@@ -2562,18 +2562,8 @@ async fn manual_auth_security_and_isolation_guards() {
         .await
         .unwrap();
 
-        // A imports B first under proj-1 (unstarted), then switches active session to proj-2 (unstarted).
-        import_peer_auth(
-            &node_a,
-            &id_a,
-            AuthImportOptions {
-                content: Some(cb_p1.content),
-                role: Some("collaborator".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        // A pairs B under proj-2 only. The legacy storage currently has one active session
+        // per fingerprint, so importing B into another project must not replace it.
         import_peer_auth(
             &node_a,
             &id_a,
@@ -2594,6 +2584,30 @@ async fn manual_auth_security_and_isolation_guards() {
             .unwrap();
         let before_json: serde_json::Value = serde_json::from_str(&before_raw).unwrap();
         assert_eq!(before_json["project_id"], "proj-2");
+
+        let conflicting = import_peer_auth(
+            &node_a,
+            &id_a,
+            AuthImportOptions {
+                content: Some(cb_p1.content),
+                role: Some("collaborator".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            conflicting.is_err(),
+            "legacy cross-project import must fail closed"
+        );
+        assert_eq!(
+            node_a
+                .store
+                .get_local(&format!("session.{}", node_b.device_fp))
+                .await
+                .unwrap()
+                .unwrap(),
+            before_raw
+        );
 
         // Now A exports on "proj-1": must NOT overwrite session.<B> which belongs to "proj-2"!
         let _ca_p1 = export_peer_auth(

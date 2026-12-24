@@ -5,10 +5,11 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::os::windows::fs::MetadataExt;
@@ -17,6 +18,27 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const MAX_OUTPUT: usize = 128 * 1024;
+const MAX_DPAPI_HEX: usize = 65_536;
+const DPAPI_PROTECT_SCRIPT: &str = "\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+Add-Type -AssemblyName System.Security;\
+$h=[Console]::In.ReadToEnd().Trim();\
+if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};\
+$b=New-Object byte[] ($h.Length/2);\
+for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
+$e=[System.Text.Encoding]::ASCII.GetBytes('peerpact-hosted-renewal-v1');\
+$o=[System.Security.Cryptography.ProtectedData]::Protect($b,$e,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);\
+[Console]::Out.Write([BitConverter]::ToString($o).Replace('-','').ToLowerInvariant())";
+const DPAPI_UNPROTECT_SCRIPT: &str = "\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+Add-Type -AssemblyName System.Security;\
+$h=[Console]::In.ReadToEnd().Trim();\
+if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){exit 2};\
+$b=New-Object byte[] ($h.Length/2);\
+for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
+$e=[System.Text.Encoding]::ASCII.GetBytes('peerpact-hosted-renewal-v1');\
+$o=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$e,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);\
+[Console]::Out.Write([BitConverter]::ToString($o).Replace('-','').ToLowerInvariant())";
 static CURRENT_SID: OnceLock<String> = OnceLock::new();
 
 fn invalid(message: &'static str) -> io::Error {
@@ -308,7 +330,16 @@ fn apply(path: &Path, is_dir: bool) -> io::Result<()> {
     )?;
     let sddl = sddl_for(path)?;
     if !verify_sddl_owner_only(&sddl, &sid, is_dir) {
-        return Err(invalid("private ACL verification failed"));
+        let perm = if is_dir { "(OI)(CI)F" } else { "F" };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "private ACL verification failed for '{}'; remove any non-owner explicit ACEs (e.g. icacls \"{}\" /remove <principal>) and restrict it to owner-only with: icacls \"{}\" /inheritance:r /grant:r \"*{sid}:{perm}\"",
+                path.display(),
+                path.display(),
+                path.display()
+            ),
+        ));
     }
     Ok(())
 }
@@ -327,6 +358,173 @@ pub fn harden_private_dir(dir: &Path) -> io::Result<()> {
 /// Harden a private regular file with owner-only ACL.
 pub fn harden_private_file(path: &Path) -> io::Result<()> {
     apply(path, false)
+}
+
+/// Verify (read-only) that `dir` and its existing ancestors are not reparse points
+/// and that `dir` already has an exact protected owner-only ACL.
+pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
+    harden_existing_ancestors(dir)?;
+    let metadata = reject_reparse_point(dir)?;
+    if !metadata.is_dir() {
+        return Err(invalid("private directory is not a directory"));
+    }
+    let sddl = sddl_for(dir)?;
+    let sid = current_user_sid()?;
+    if !verify_sddl_owner_only(&sddl, sid, true) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "private directory ACL is not owner-only for '{}'; remove any non-owner explicit ACEs and restrict it with: icacls \"{}\" /inheritance:r /grant:r \"*{sid}:(OI)(CI)F\"",
+                dir.display(),
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify (read-only) that `path` is a non-reparse regular file with an exact
+/// protected owner-only ACL.
+pub fn verify_private_file(path: &Path) -> io::Result<()> {
+    let metadata = reject_reparse_point(path)?;
+    if !metadata.is_file() {
+        return Err(invalid("private file is not a regular file"));
+    }
+    let sddl = sddl_for(path)?;
+    let sid = current_user_sid()?;
+    if !verify_sddl_owner_only(&sddl, sid, false) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "private file ACL is not owner-only for '{}'; remove any non-owner explicit ACEs and restrict it with: icacls \"{}\" /inheritance:r /grant:r \"*{sid}:F\"",
+                path.display(),
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn powershell_exe() -> io::Result<PathBuf> {
+    let root = std::env::var_os("SystemRoot").ok_or_else(|| invalid("SystemRoot missing"))?;
+    let root = PathBuf::from(root);
+    if !root.is_absolute() || !reject_reparse_point(&root)?.is_dir() {
+        return Err(invalid("SystemRoot is not a real directory"));
+    }
+    let system32 = root.join("System32");
+    if !reject_reparse_point(&system32)?.is_dir() {
+        return Err(invalid("SystemRoot System32 is not a real directory"));
+    }
+    let win_ps = system32.join("WindowsPowerShell");
+    if !reject_reparse_point(&win_ps)?.is_dir() {
+        return Err(invalid("WindowsPowerShell is not a real directory"));
+    }
+    let v1 = win_ps.join("v1.0");
+    if !reject_reparse_point(&v1)?.is_dir() {
+        return Err(invalid("WindowsPowerShell v1.0 is not a real directory"));
+    }
+    let ps = v1.join("powershell.exe");
+    if !reject_reparse_point(&ps)?.is_file() {
+        return Err(invalid("powershell.exe is not a regular file"));
+    }
+    Ok(ps)
+}
+
+fn is_lower_hex(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() % 2 == 0
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let max = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
+    reader.by_ref().take(max).read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        return Err(invalid("DPAPI helper output too large"));
+    }
+    Ok(buf)
+}
+
+fn run_dpapi(script: &'static str, input: &[u8]) -> io::Result<Vec<u8>> {
+    if input.is_empty() || input.len().saturating_mul(2) > MAX_DPAPI_HEX {
+        return Err(invalid("DPAPI input size out of bounds"));
+    }
+    let input_hex = hex::encode(input);
+    let ps = powershell_exe()?;
+    let mut child = Command::new(ps)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(invalid("DPAPI stdin unavailable"));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(invalid("DPAPI stdout unavailable"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        drop(stdin);
+        drop(stdout);
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(invalid("DPAPI stderr unavailable"));
+    };
+    let writer = thread::spawn(move || {
+        let res = stdin.write_all(input_hex.as_bytes());
+        drop(stdin);
+        res
+    });
+    let stderr_reader = thread::spawn(move || read_bounded(stderr, MAX_DPAPI_HEX));
+    let stdout_res = read_bounded(stdout, MAX_DPAPI_HEX);
+    if stdout_res.is_err() {
+        let _killed = child.kill();
+    }
+    let stderr_res = stderr_reader
+        .join()
+        .unwrap_or_else(|_| Err(invalid("DPAPI stderr reader failed")));
+    if stderr_res.is_err() {
+        let _killed = child.kill();
+    }
+    let write_res = writer
+        .join()
+        .unwrap_or_else(|_| Err(invalid("DPAPI stdin writer failed")));
+    let status = child.wait()?;
+    let _stderr_bytes = stderr_res?;
+    let stdout_bytes = stdout_res?;
+    write_res.map_err(|_| invalid("DPAPI stdin write failed"))?;
+    if !status.success() {
+        return Err(invalid("DPAPI helper failed"));
+    }
+    let trimmed = stdout_bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| stdout_bytes.strip_suffix(b"\n"))
+        .unwrap_or(&stdout_bytes);
+    if !is_lower_hex(trimmed) {
+        return Err(invalid("DPAPI helper returned invalid hex"));
+    }
+    hex::decode(trimmed).map_err(|_| invalid("DPAPI helper hex decode failed"))
+}
+
+/// Protect bytes using Windows DPAPI (`CurrentUser` scope) with PeerPact's
+/// fixed hosted-renewal domain entropy via PowerShell 5.1 stdin/stdout hex.
+pub fn dpapi_protect(plaintext: &[u8]) -> io::Result<Vec<u8>> {
+    run_dpapi(DPAPI_PROTECT_SCRIPT, plaintext)
+}
+
+/// Unprotect bytes using Windows DPAPI (`CurrentUser` scope) with PeerPact's
+/// fixed hosted-renewal domain entropy via PowerShell 5.1 stdin/stdout hex.
+pub fn dpapi_unprotect(ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+    run_dpapi(DPAPI_UNPROTECT_SCRIPT, ciphertext)
 }
 
 #[cfg(test)]

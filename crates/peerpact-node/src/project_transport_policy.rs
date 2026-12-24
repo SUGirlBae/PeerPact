@@ -164,6 +164,15 @@ impl DeploymentMode {
             Self::ServerOnly { server_base } | Self::Hybrid { server_base } => Some(server_base),
         }
     }
+
+    /// Validate a deployment choice before acquiring locks or probing ports.
+    ///
+    /// # Errors
+    /// Returns `Invalid` for a malformed or unsafe `server_base`.
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        let _canonical = self.clone().canonicalise()?;
+        Ok(())
+    }
 }
 
 impl ProjectTransportPolicy {
@@ -298,6 +307,46 @@ pub async fn load(
         .map_err(|_| PolicyError::Storage)?;
     raw.map(|record| parse_stored(&record, project_id))
         .transpose()
+}
+
+/// Read-only lookup of a project's explicit local policy without running
+/// migrations or mutating the database.
+///
+/// # Errors
+/// Invalid/unknown project, unreadable or corrupt record.
+pub async fn load_read_only(
+    db_path: &std::path::Path,
+    project_id: &str,
+) -> Result<Option<ProjectTransportPolicy>, PolicyError> {
+    use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+    let key = record_key(project_id)?;
+    let options = SqliteConnectOptions::new()
+        .filename(db_path)
+        .read_only(true)
+        .create_if_missing(false);
+    let mut db = SqliteConnection::connect_with(&options)
+        .await
+        .map_err(|_| PolicyError::Storage)?;
+    let result = async {
+        let found: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE project_id=?")
+            .bind(project_id)
+            .fetch_one(&mut db)
+            .await
+            .map_err(|_| PolicyError::Storage)?;
+        if found != 1 {
+            return Err(PolicyError::UnknownProject);
+        }
+        let raw: Option<String> = sqlx::query_scalar("SELECT v FROM local_device WHERE k=?")
+            .bind(&key)
+            .fetch_optional(&mut db)
+            .await
+            .map_err(|_| PolicyError::Storage)?;
+        raw.map(|record| parse_stored(&record, project_id))
+            .transpose()
+    }
+    .await;
+    let _closed = db.close().await;
+    result
 }
 
 // Network paths may be establishing a legacy pairing before a project row

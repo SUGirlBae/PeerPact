@@ -507,6 +507,38 @@ fn validate_manual_relay_url(raw: &str) -> Result<String, ErrorCode> {
     Ok(crate::peer::server::normalise_relay_url(trimmed))
 }
 
+fn verified_peer_signing_key(peer: &PublicIdentity) -> Result<[u8; 32], ErrorCode> {
+    let signing: [u8; 32] = hex::decode(&peer.signing_key)
+        .map_err(|_| ErrorCode::HashMismatch)?
+        .try_into()
+        .map_err(|_| ErrorCode::HashMismatch)?;
+    if peerpact_crypto::fingerprint_of(&signing) != peer.fingerprint {
+        return Err(ErrorCode::HashMismatch);
+    }
+    Ok(signing)
+}
+
+fn role_for_single_scope(
+    rows: &[(String, String, Vec<u8>, String)],
+    project: &str,
+    signing: &[u8; 32],
+) -> Result<Option<String>, ErrorCode> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let [(stored_project, role, pubkey, trust)] = rows else {
+        return Err(ErrorCode::ConsentRequired);
+    };
+    if stored_project != project || pubkey.as_slice() != signing.as_slice() {
+        return Err(ErrorCode::ConsentRequired);
+    }
+    if trust == "revoked" {
+        return Err(ErrorCode::PeerRevoked);
+    }
+    PeerRole::parse(role)?;
+    Ok(Some(role.clone()))
+}
+
 /// Non-blocking snapshot of a peer's live in-memory session status.
 #[derive(Debug, Clone)]
 pub(crate) struct LiveSessionStatus {
@@ -1062,7 +1094,7 @@ pub struct Node {
     pub ui_events: UiEventStream,
     /// Content-addressed blobs.
     pub blobs: BlobStore,
-    pub(crate) artifact_lock: Arc<Mutex<()>>,
+    pub(crate) artifact_lock: Arc<crate::artifact_transfer::ArtifactGate>,
     pub(crate) artifact_bulk: Arc<Mutex<crate::artifact_transfer::BulkBudget>>,
     pub(crate) artifact_due_ms: Arc<AtomicI64>,
     /// Bind addresses.
@@ -1200,7 +1232,7 @@ impl Node {
             graph_pending_lock: Arc::new(tokio::sync::Mutex::new(())),
             ui_events,
             blobs,
-            artifact_lock: Arc::new(Mutex::new(())),
+            artifact_lock: Arc::new(crate::artifact_transfer::ArtifactGate::default()),
             artifact_bulk: Arc::new(Mutex::new(crate::artifact_transfer::BulkBudget::default())),
             artifact_due_ms: Arc::new(AtomicI64::new(0)),
             ports,
@@ -2116,8 +2148,66 @@ impl Node {
                     Some(TransportKind::RelayWsHttp),
                 );
             }
+        } else if state == TransportState::from_kind(TransportKind::RelayWsHttp) {
+            let all_relays_down = self.relay_telemetry.lock().ok().is_some_and(|guard| {
+                !guard.is_empty()
+                    && !guard
+                        .iter()
+                        .any(|e| matches!(e.mode.as_str(), "ws" | "wss" | "http_drain"))
+            });
+            if all_relays_down {
+                return (TransportState::OfflineOutbox, None);
+            }
         }
         (state, kind)
+    }
+
+    pub(crate) fn project_relay_is_offline(&self, project_id: &str) -> bool {
+        self.relay_telemetry.lock().ok().is_some_and(|guard| {
+            let mut saw_project = false;
+            let mut any_live = false;
+            for entry in guard.iter().filter(|e| e.project_id == project_id) {
+                saw_project = true;
+                if matches!(entry.mode.as_str(), "ws" | "wss" | "http_drain") {
+                    any_live = true;
+                }
+            }
+            saw_project && !any_live
+        })
+    }
+
+    pub(crate) async fn project_transport_summary(&self, project_id: &str) -> serde_json::Value {
+        use crate::project_transport_policy::DeploymentMode;
+        match crate::project_transport_policy::load_runtime(&self.store, project_id).await {
+            Ok(None) => serde_json::json!({
+                "project_id": project_id,
+                "mode": "legacy_auto_route",
+                "revision": serde_json::Value::Null,
+                "approved_relays": [],
+            }),
+            Ok(Some(policy)) => {
+                let mode = match policy.deployment() {
+                    DeploymentMode::P2pOnly => "p2p_only",
+                    DeploymentMode::ServerOnly { .. } => "server_only",
+                    DeploymentMode::Hybrid { .. } => "hybrid",
+                };
+                let server_base = policy.deployment().server_base();
+                let approved_relays: Vec<&str> = server_base.into_iter().collect();
+                serde_json::json!({
+                    "project_id": project_id,
+                    "mode": mode,
+                    "revision": policy.revision(),
+                    "server_base": server_base,
+                    "approved_relays": approved_relays,
+                })
+            }
+            Err(_) => serde_json::json!({
+                "project_id": project_id,
+                "mode": "policy_error",
+                "revision": serde_json::Value::Null,
+                "approved_relays": [],
+            }),
+        }
     }
 
     /// Resolve granular active route label (`direct_tcp`, `peer_relay`,
@@ -2178,6 +2268,16 @@ impl Node {
         let (state, kind) = self.effective_transport_state();
         let pending = self.pending_for_project(project_filter).await;
         let now = peerpact_store::now_ms();
+        let mut policy_cache: std::collections::HashMap<String, serde_json::Value> =
+            std::collections::HashMap::new();
+        let scoped_policy = match project_filter {
+            Some(pid) => {
+                let summary = self.project_transport_summary(pid).await;
+                policy_cache.insert(pid.to_owned(), summary.clone());
+                Some(summary)
+            }
+            None => None,
+        };
         let mut peers = Vec::new();
         let mut scoped_peer_fps = HashSet::new();
         let rows = if let Some(pid) = project_filter {
@@ -2250,6 +2350,13 @@ impl Node {
                 .ok()
                 .flatten()
                 .and_then(|v| v.trim().parse::<i64>().ok());
+            let peer_policy = if let Some(existing) = policy_cache.get(&row_pid) {
+                existing.clone()
+            } else {
+                let summary = self.project_transport_summary(&row_pid).await;
+                policy_cache.insert(row_pid.clone(), summary.clone());
+                summary
+            };
             peers.push(serde_json::json!({
                 "project_id": row_pid,
                 "fingerprint": fp,
@@ -2260,6 +2367,9 @@ impl Node {
                 "presence_state":presence_state,"last_verified_at_ms":last_verified_at_ms,
                 "transport_path": transport_path,
                 "route": route,
+                "transport_mode": peer_policy["mode"],
+                "policy_revision": peer_policy["revision"],
+                "approved_relays": peer_policy["approved_relays"],
                 "endpoint_configured": endpoint_configured,
                 "relay_configured": self.peer_relay_url_cached(&fp).is_some(),
                 "outbox_pending": usize::try_from(peer_pending.max(0)).unwrap_or(0),
@@ -2331,9 +2441,22 @@ impl Node {
             .filter(|ev| ev.delivery_evidence.is_some())
             .take(64)
             .collect();
+        let scoped_offline_server_only = project_filter.is_some_and(|pid| {
+            self.project_relay_is_offline(pid)
+                && scoped_policy
+                    .as_ref()
+                    .and_then(|p| p.get("mode").and_then(serde_json::Value::as_str))
+                    == Some("server_only")
+        });
+        let report_transport_state = if scoped_offline_server_only {
+            "offline_outbox"
+        } else {
+            transport_name(state)
+        };
         serde_json::json!({
             "project_id": project_filter,
-            "transport_state": transport_name(state),
+            "transport_state": report_transport_state,
+            "transport_policy": scoped_policy,
             "relay_inbound_evidence": relay_inbound_evidence,
             "recent_delivery_evidence": recent_delivery_evidence,
             "delivery_evidence_scope": "node_local_observations_not_end_to_end_receipts",
@@ -2933,17 +3056,29 @@ impl Node {
         }
     }
 
-    async fn policy_fenced_transport_and_route(
+    pub(crate) async fn policy_fenced_transport_and_route(
         &self,
         project_id: &str,
         peer_fp: &str,
     ) -> (&'static str, &'static str) {
-        let transport = self.peer_transport_path(project_id, peer_fp);
-        let route = self.peer_route(project_id, peer_fp);
+        let mut transport = self.peer_transport_path(project_id, peer_fp);
+        let mut route = self.peer_route(project_id, peer_fp);
+        let relay_offline = self.project_relay_is_offline(project_id);
+        if transport == "relay_ws_http" && relay_offline {
+            transport = "offline_outbox";
+            route = "offline_outbox";
+        }
         match crate::project_transport_policy::load_runtime(&self.store, project_id).await {
             Ok(None) => (transport, route),
             Err(_) => ("offline_outbox", "offline_outbox"),
             Ok(Some(policy)) => {
+                if matches!(
+                    policy.deployment(),
+                    crate::project_transport_policy::DeploymentMode::ServerOnly { .. }
+                ) && relay_offline
+                {
+                    return ("offline_outbox", "offline_outbox");
+                }
                 let relay_url = std::env::var("PEERPACT_RELAY_URL").ok();
                 let has_relay_token = std::env::var("PEERPACT_RELAY_TOKEN")
                     .ok()
@@ -3619,6 +3754,16 @@ impl Node {
                 "pairing response belongs to another project",
             );
         }
+        let membership_guard = self.auth_membership_lock.lock().await;
+        if let Err(code) = self
+            .verify_legacy_pair_scope(&response.project_id, &response.identity)
+            .await
+        {
+            return mcp::err(
+                code,
+                "peer identity or project conflicts with an existing pairing",
+            );
+        }
         let mut pending = match self.peer.state.lock() {
             Ok(mut state) => match state.pending.take() {
                 Some(active)
@@ -3658,14 +3803,7 @@ impl Node {
                 if let Err(err) = self.clear_local_key(KEY_PAIR_JOINER_RESPONSE).await {
                     tracing::warn!(error = %err, "failed to clear persisted joiner response");
                 }
-                let membership_guard = self.auth_membership_lock.lock().await;
                 let peer_fp = peer.fingerprint.to_hex();
-                if let Err(code) = self.refuse_legacy_bound_pair(&peer_fp).await {
-                    return mcp::err(
-                        code,
-                        "recipient-bound peer requires explicit authenticated rekey",
-                    );
-                }
                 let (persisted_extra_snaps, persisted_was_revoked) = self
                     .load_persisted_session_snapshots_for_reconcile(&peer_fp, &response.project_id)
                     .await;
@@ -3788,12 +3926,68 @@ impl Node {
         }
         let project_id = str_arg(args, "project_id").unwrap_or("default").to_owned();
 
+        let fp = match Fingerprint::parse(&fingerprint) {
+            Ok(fp) => fp.to_hex(),
+            Err(_) => return mcp::err(ErrorCode::NotPaired, "invalid fingerprint"),
+        };
+        // Take the same peer mutation lock as inbound authorization. This
+        // serializes durable role changes with opening and applying frames.
+        let _peer_access = self.peer_mutation_access_async(&fp).await;
+        let rows = match self.durable_peer_rows(&fp).await {
+            Ok(rows) => rows,
+            Err(code) => return mcp::err(code, "cannot read peer membership"),
+        };
+        if rows.is_empty() {
+            return mcp::err_with_hint(
+                ErrorCode::NotPaired,
+                format!("no pending peer {fingerprint}"),
+                "call peerpact_peer_list to see the fingerprints waiting for approval",
+            );
+        }
+        let [(stored_project, _, pubkey, trust)] = rows.as_slice() else {
+            return mcp::err(
+                ErrorCode::ConsentRequired,
+                "ambiguous peer project membership",
+            );
+        };
+        if stored_project != &project_id || trust == "revoked" {
+            return mcp::err(
+                ErrorCode::ConsentRequired,
+                "peer is not eligible in this project",
+            );
+        }
+        let matches = |id: &PublicIdentity, project: &str| {
+            project == project_id
+                && id.fingerprint.to_hex() == fp
+                && verified_peer_signing_key(id)
+                    .is_ok_and(|key| key.as_slice() == pubkey.as_slice())
+        };
+        let live = self.live_peer_session_status(&fp);
+        let durable = match self.durable_session_identity(&fp).await {
+            Ok(durable) => durable,
+            Err(code) => return mcp::err(code, "cannot validate durable peer session"),
+        };
+        if live
+            .as_ref()
+            .is_some_and(|s| s.revoked || !matches(&s.identity, &s.project_id))
+            || durable.as_ref().is_some_and(|(id, p)| !matches(id, p))
+            || live
+                .as_ref()
+                .zip(durable.as_ref())
+                .is_some_and(|(s, (id, _))| s.identity != *id)
+            || (live.is_none() && durable.is_none())
+        {
+            return mcp::err(
+                ErrorCode::ConsentRequired,
+                "peer session conflicts with this project",
+            );
+        }
         let update = sqlx::query(
             "UPDATE peers SET trust_state = 'pinned', role = ?
-             WHERE fingerprint = ? AND project_id = ?",
+             WHERE LOWER(fingerprint) = ? AND project_id = ? AND trust_state <> 'revoked'",
         )
         .bind(&role)
-        .bind(&fingerprint)
+        .bind(&fp)
         .bind(&project_id)
         .execute(self.store.pool())
         .await;
@@ -3801,17 +3995,20 @@ impl Node {
             Ok(result) => result.rows_affected(),
             Err(err) => return store_error(StoreError::Sqlx(err)),
         };
-        if rows == 0 {
-            return mcp::err_with_hint(
-                ErrorCode::NotPaired,
-                format!("no pending peer {fingerprint}"),
-                "call peerpact_peer_list to see the fingerprints waiting for approval",
+        if rows != 1 {
+            return mcp::err(
+                ErrorCode::ConsentRequired,
+                "peer membership changed during approval",
             );
         }
         if let Ok(mut state) = self.peer.state.lock() {
-            if let Some(session) = state.find_session_mut(&fingerprint) {
+            if let Some(session) = state.find_session_mut(&fp) {
+                // The preflight above ran under the peer mutation lock.
                 session.role = role.clone();
             }
+        }
+        if let Err(code) = self.save_peer_session(&fp).await {
+            return mcp::err(code, "could not persist approved peer session");
         }
 
         // The trusted-peer list lives in the workspace, so it is only written when
@@ -4242,11 +4439,11 @@ impl Node {
         _enqueue_guard: &tokio::sync::MutexGuard<'_, ()>,
         project_id: &str,
         to: &str,
-    ) -> Result<Option<(String, String)>, ErrorCode> {
+    ) -> Result<Option<(String, String, i64)>, ErrorCode> {
         use sqlx::Row;
 
         let rows = sqlx::query(
-            "SELECT msg_id, frame_blob FROM outbox
+            "SELECT msg_id, frame_blob, attempts FROM outbox
              WHERE acked_at IS NULL AND project_id = ? AND LOWER(peer_fp) = LOWER(?)
              ORDER BY rowid ASC",
         )
@@ -4299,8 +4496,11 @@ impl Node {
             let msg_id = row
                 .try_get::<String, _>("msg_id")
                 .map_err(|_| ErrorCode::HashMismatch)?;
+            let attempts = row
+                .try_get::<i64, _>("attempts")
+                .map_err(|_| ErrorCode::HashMismatch)?;
             if let Some(probe_id) = probe_ids.get(&msg_id) {
-                return Ok(Some((msg_id, probe_id.clone())));
+                return Ok(Some((msg_id, probe_id.clone(), attempts)));
             }
             let blob = row
                 .try_get::<Vec<u8>, _>("frame_blob")
@@ -4312,11 +4512,47 @@ impl Node {
                 if let Some(PeerFrame::Probe { probe_id, .. }) =
                     crate::peer::frame::recover_own_sealed_frame(snapshot, &own_pub, &sealed)
                 {
-                    return Ok(Some((msg_id, probe_id)));
+                    return Ok(Some((msg_id, probe_id, attempts)));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// A reused probe row retains every failed attempt. Its old count cannot
+    /// establish that this invocation (which explicitly reopens the retry)
+    /// observed a failure. The baseline comes from the pending-row lookup
+    /// before resetting its backoff and clearing the old last-error slot.
+    async fn probe_failure_since(
+        &self,
+        msg_id: &str,
+        initial_attempts: i64,
+    ) -> Result<Option<ErrorCode>, ErrorCode> {
+        // A last-error slot is published before record_attempt settles. Its
+        // presence alone cannot finish the call: a later invocation could
+        // otherwise count the previous call's still-pending durable increment
+        // as its own failure. Reconcile the settled attempt watermark first.
+        // Concurrent callers may clear the shared slot but still observe the
+        // new durable failure. An unchanged count proves no fresh failure.
+        let attempts = sqlx::query_scalar::<_, i64>(
+            "SELECT attempts FROM outbox
+             WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
+        )
+        .bind(msg_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+        if !attempts.is_some_and(|attempts| attempts > initial_attempts) {
+            return Ok(None);
+        }
+        let code = self
+            .peer
+            .outbox_last_error
+            .lock()
+            .ok()
+            .and_then(|errors| errors.get(msg_id).copied())
+            .unwrap_or(ErrorCode::NotPaired);
+        Ok(Some(code))
     }
 
     async fn exchange_probe(
@@ -4343,14 +4579,14 @@ impl Node {
             ),
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let msg_id = {
+        let (msg_id, initial_attempts) = {
             let guard = self.peer.outbox_enqueue_lock.lock().await;
             self.kill_switch.guard()?;
             let lookup = ProbeLookupGuard::new(&self.peer, project_id, to)?;
             let existing = self
                 .find_pending_probe_locked(&guard, project_id, to)
                 .await?;
-            if let Some((_, existing_probe_id)) = &existing {
+            if let Some((_, existing_probe_id, _)) = &existing {
                 waiter.key.2 = existing_probe_id.clone();
             }
             probe_id.clone_from(&waiter.key.2);
@@ -4380,43 +4616,46 @@ impl Node {
             if let Some(ack) = early_ack {
                 return Ok(Some(ack));
             }
-            let msg_id = if let Some((msg_id, _existing_probe_id)) = existing {
-                // Reuse the durable frame and its AEAD counter. Retrying must never
-                // seal another probe while this one remains unacknowledged.
-                sqlx::query(
-                    "UPDATE outbox SET next_attempt_at = ?
+            let (msg_id, initial_attempts) =
+                if let Some((msg_id, _existing_probe_id, attempts)) = existing {
+                    // Reuse the durable frame and its AEAD counter. Retrying must never
+                    // seal another probe while this one remains unacknowledged.
+                    sqlx::query(
+                        "UPDATE outbox SET next_attempt_at = ?
                      WHERE msg_id = ? AND acked_at IS NULL",
-                )
-                .bind(peerpact_store::now_ms())
-                .bind(&msg_id)
-                .execute(self.store.pool())
-                .await
-                .map_err(|_| ErrorCode::HashMismatch)?;
-                if let Ok(mut errors) = self.peer.outbox_last_error.lock() {
-                    errors.remove(&msg_id);
-                }
-                let peer_key = to.trim().to_ascii_lowercase();
-                if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
-                    cooldowns.remove(&peer_key);
-                }
-                if let Ok(mut failed) = self.peer.delivery_failed_peers.lock() {
-                    failed.remove(&peer_key);
-                }
-                msg_id
-            } else {
-                let frame = PeerFrame::Probe {
-                    project_id: project_id.to_owned(),
-                    probe_id: waiter.key.2.clone(),
-                    reply_requested: true,
-                    sent_at_ms,
-                    route_set: crate::route_set::local_bound_declaration(self, project_id, to)
-                        .await,
+                    )
+                    .bind(peerpact_store::now_ms())
+                    .bind(&msg_id)
+                    .execute(self.store.pool())
+                    .await
+                    .map_err(|_| ErrorCode::HashMismatch)?;
+                    if let Ok(mut errors) = self.peer.outbox_last_error.lock() {
+                        errors.remove(&msg_id);
+                    }
+                    let peer_key = to.trim().to_ascii_lowercase();
+                    if let Ok(mut cooldowns) = self.peer.outbox_retry_until_ms.lock() {
+                        cooldowns.remove(&peer_key);
+                    }
+                    if let Ok(mut failed) = self.peer.delivery_failed_peers.lock() {
+                        failed.remove(&peer_key);
+                    }
+                    (msg_id, attempts)
+                } else {
+                    let frame = PeerFrame::Probe {
+                        project_id: project_id.to_owned(),
+                        probe_id: waiter.key.2.clone(),
+                        reply_requested: true,
+                        sent_at_ms,
+                        route_set: crate::route_set::local_bound_declaration(self, project_id, to)
+                            .await,
+                    };
+                    let msg_id = self
+                        .enqueue_frame_to_locked(&guard, project_id, to, &frame)
+                        .await?
+                        .ok_or(ErrorCode::NotPaired)?;
+                    (msg_id, 0)
                 };
-                self.enqueue_frame_to_locked(&guard, project_id, to, &frame)
-                    .await?
-                    .ok_or(ErrorCode::NotPaired)?
-            };
-            msg_id
+            (msg_id, initial_attempts)
         };
         // A timeout must not cancel a flush in the middle of another row's send.
         // The durable outbox preserves frame counter order even for late replies.
@@ -4429,32 +4668,8 @@ impl Node {
                 ack = &mut rx => return ack.map_err(|_| ErrorCode::NotPaired),
                 flushed = flush => { flushed.map_err(|_| ErrorCode::HashMismatch)?; }
             }
-            if let Some(code) = self
-                .peer
-                .outbox_last_error
-                .lock()
-                .ok()
-                .and_then(|errors| errors.get(&msg_id).copied())
-            {
+            if let Some(code) = self.probe_failure_since(&msg_id, initial_attempts).await? {
                 return Err(code);
-            }
-            {
-                // Another concurrent probe may clear the shared last-error slot
-                // and reset retry timing before this caller reads either. Any
-                // recorded failed delivery on a still-unacked row must complete
-                // as NotPaired rather than waiting for an ack that cannot come.
-                // A row never attempted preserves ordinary no-sink timeout behavior.
-                let attempts = sqlx::query_scalar::<_, i64>(
-                    "SELECT attempts FROM outbox
-                     WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
-                )
-                .bind(&msg_id)
-                .fetch_optional(self.store.pool())
-                .await
-                .map_err(|_| ErrorCode::HashMismatch)?;
-                if attempts.is_some_and(|attempts| attempts > 0) {
-                    return Err(ErrorCode::NotPaired);
-                }
             }
             rx.await.map_err(|_| ErrorCode::NotPaired)
         };
@@ -4464,27 +4679,9 @@ impl Node {
                 // A concurrent flush may finish its failure bookkeeping only
                 // after this caller's own flush returned. Reconcile once more at
                 // the deadline instead of hiding a durable delivery failure.
-                if let Some(code) = self
-                    .peer
-                    .outbox_last_error
-                    .lock()
-                    .ok()
-                    .and_then(|errors| errors.get(&msg_id).copied())
-                {
-                    return Err(code);
-                }
-                let attempts = sqlx::query_scalar::<_, i64>(
-                    "SELECT attempts FROM outbox
-                     WHERE msg_id = ? AND acked_at IS NULL LIMIT 1",
-                )
-                .bind(&msg_id)
-                .fetch_optional(self.store.pool())
-                .await
-                .map_err(|_| ErrorCode::HashMismatch)?;
-                if attempts.is_some_and(|attempts| attempts > 0) {
-                    Err(ErrorCode::NotPaired)
-                } else {
-                    Ok(None)
+                match self.probe_failure_since(&msg_id, initial_attempts).await? {
+                    Some(code) => Err(code),
+                    None => Ok(None),
                 }
             }
         }
@@ -9284,19 +9481,172 @@ impl Node {
         }
     }
 
-    // Caller holds the membership lock. Legacy card and SPAKE2 paths must not
-    // overwrite a v2 transcript/session; an explicit v2 rekey is separate work.
-    async fn refuse_legacy_bound_pair(&self, peer_fp: &str) -> Result<(), ErrorCode> {
+    // The current wire and durable session stores still have a SINGLE namespace
+    // per short fingerprint. Do not pretend that they can represent two projects.
+    // A V1 card or SPAKE2 exchange must not replace an existing V2 transcript,
+    // another project's session/routes, or a different full identity. Caller holds
+    // the membership lock; checks run before installing or writing membership.
+    pub(crate) async fn verify_legacy_pair_scope(
+        &self,
+        project_id: &str,
+        peer: &PublicIdentity,
+    ) -> Result<(), ErrorCode> {
+        let fp = peer.fingerprint.to_hex();
         if self
             .store
-            .get_local(&format!("bound_pair.v2.{peer_fp}"))
+            .get_local(&format!("bound_pair.v2.{fp}"))
             .await
             .map_err(|_| ErrorCode::HashMismatch)?
             .is_some()
         {
             return Err(ErrorCode::ConsentRequired);
         }
+        self.verify_single_peer_scope(project_id, peer).await
+    }
+
+    // The preliminary SPAKE2 answer does not install a legacy session.
+    // Keep the existing same-project answer/proof exchange compatible; the
+    // authenticated completion still rejects all V2 downgrades before commit.
+    async fn verify_single_peer_scope(
+        &self,
+        project_id: &str,
+        peer: &PublicIdentity,
+    ) -> Result<(), ErrorCode> {
+        let fp = peer.fingerprint.to_hex();
+        let signing = verified_peer_signing_key(peer)?;
+        let rows = self.durable_peer_rows(&fp).await?;
+        if rows.len() > 1
+            || rows.iter().any(|(project, _, pubkey, _)| {
+                project != project_id || pubkey.as_slice() != signing.as_slice()
+            })
+        {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        if self
+            .live_peer_session_status(&fp)
+            .is_some_and(|status| status.project_id != project_id || status.identity != *peer)
+        {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        if self
+            .durable_session_identity(&fp)
+            .await?
+            .is_some_and(|(id, project)| project != project_id || id != *peer)
+        {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        // Older databases may retain full identity history and outbox rows even
+        // after a membership pin is gone. Do not repurpose their global routes.
+        let suffix = format!(".{fp}");
+        let prior_auth = sqlx::query_as::<_, (String, String)>(
+            "SELECT k,v FROM local_device WHERE k LIKE 'auth_peer_pub.%'
+             AND LOWER(substr(k, -9)) = ?",
+        )
+        .bind(&suffix)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+        for (key, value) in prior_auth {
+            let project = key
+                .strip_prefix("auth_peer_pub.")
+                .and_then(|rest| rest.get(..rest.len().saturating_sub(suffix.len())));
+            let id: PublicIdentity =
+                serde_json::from_str(&value).map_err(|_| ErrorCode::HashMismatch)?;
+            if project != Some(project_id) || id != *peer {
+                return Err(ErrorCode::ConsentRequired);
+            }
+        }
+        let foreign_outbox: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outbox WHERE LOWER(peer_fp) = ? AND project_id <> ?",
+        )
+        .bind(&fp)
+        .bind(project_id)
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+        if foreign_outbox != 0 {
+            return Err(ErrorCode::ConsentRequired);
+        }
         Ok(())
+    }
+
+    async fn durable_peer_rows(
+        &self,
+        fp: &str,
+    ) -> Result<Vec<(String, String, Vec<u8>, String)>, ErrorCode> {
+        sqlx::query_as(
+            "SELECT project_id, role, pubkey, trust_state FROM peers WHERE LOWER(fingerprint) = ?",
+        )
+        .bind(fp)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)
+    }
+
+    async fn durable_session_identity(
+        &self,
+        fp: &str,
+    ) -> Result<Option<(PublicIdentity, String)>, ErrorCode> {
+        let records: Vec<String> =
+            sqlx::query_scalar("SELECT v FROM local_device WHERE LOWER(k) = ?")
+                .bind(format!("session.{fp}"))
+                .fetch_all(self.store.pool())
+                .await
+                .map_err(|_| ErrorCode::HashMismatch)?;
+        let Some(first) = records.first() else {
+            return Ok(None);
+        };
+        // Identical case aliases were emitted by historical revocation. A
+        // conflicting alias must not be chosen by iteration order.
+        if records.iter().any(|raw| raw != first) {
+            return Err(ErrorCode::ConsentRequired);
+        }
+        let value: Value = serde_json::from_str(first).map_err(|_| ErrorCode::HashMismatch)?;
+        let id: PublicIdentity = serde_json::from_value(value["identity"].clone())
+            .map_err(|_| ErrorCode::HashMismatch)?;
+        let project = value["project_id"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .ok_or(ErrorCode::HashMismatch)?
+            .to_owned();
+        if id.fingerprint.to_hex() != fp {
+            return Err(ErrorCode::HashMismatch);
+        }
+        verified_peer_signing_key(&id)?;
+        Ok(Some((id, project)))
+    }
+
+    // Actual durable membership takes precedence over cached session roles.
+    // The pre-existing low-level transport API can also hold a session with no
+    // 'peers' row (used by explicit in-process transport fixtures); return None
+    // only in that existing case. Never pick a partially matching/ambiguous row.
+    async fn checked_durable_peer_role(
+        &self,
+        project: &str,
+        peer: &PublicIdentity,
+    ) -> Result<Option<String>, ErrorCode> {
+        let fp = peer.fingerprint.to_hex();
+        let signing = verified_peer_signing_key(peer)?;
+        let rows = self.durable_peer_rows(&fp).await?;
+        if rows.is_empty() && self.has_card_pair_history(&fp).await? {
+            // An actual card-bound membership cannot fall back to the
+            // low-level session-only transport fixture behavior.
+            return Err(ErrorCode::NotPaired);
+        }
+        role_for_single_scope(&rows, project, &signing)
+    }
+
+    async fn has_card_pair_history(&self, fp: &str) -> Result<bool, ErrorCode> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM local_device WHERE LOWER(k) = ?
+             OR (k LIKE 'auth_peer_pub.%' AND LOWER(substr(k,-9)) = ?)",
+        )
+        .bind(format!("bound_pair.v2.{fp}"))
+        .bind(format!(".{fp}"))
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+        Ok(count != 0)
     }
 
     /// Commit a fresh bound transcript, membership, routes and session as one
@@ -10134,6 +10484,7 @@ impl Node {
     /// Returns [`ErrorCode::HashMismatch`] if querying `local_device` fails.
     pub async fn restore_persisted_sessions(&self) -> Result<usize, ErrorCode> {
         use sqlx::Row;
+        let _membership_guard = self.auth_membership_lock.lock().await;
         #[derive(serde::Deserialize)]
         struct Persisted {
             identity: PublicIdentity,
@@ -10161,58 +10512,91 @@ impl Node {
             .fetch_all(self.store.pool())
             .await
             .map_err(|_| ErrorCode::HashMismatch)?;
-        let revoked_fps: HashSet<String> = sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT LOWER(fingerprint) FROM peers WHERE trust_state = 'revoked'",
+        let membership_rows: Vec<(String, String, String, Vec<u8>, String)> = sqlx::query_as(
+            "SELECT LOWER(fingerprint), project_id, role, pubkey, trust_state FROM peers",
         )
         .fetch_all(self.store.pool())
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-        let active_fps: HashSet<String> = sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT LOWER(fingerprint) FROM peers WHERE trust_state != 'revoked'",
+        .map_err(|_| ErrorCode::HashMismatch)?;
+        let mut memberships: HashMap<String, Vec<(String, String, Vec<u8>, String)>> =
+            HashMap::new();
+        for (fp, project, role, pubkey, trust) in membership_rows {
+            memberships
+                .entry(fp)
+                .or_default()
+                .push((project, role, pubkey, trust));
+        }
+        let card_history: HashSet<String> = sqlx::query_scalar::<_, String>(
+            "SELECT LOWER(substr(k,-8)) FROM local_device
+             WHERE k LIKE 'bound_pair.v2.%' OR k LIKE 'auth_peer_pub.%'",
         )
         .fetch_all(self.store.pool())
         .await
-        .unwrap_or_default()
+        .map_err(|_| ErrorCode::HashMismatch)?
         .into_iter()
         .collect();
+        // A historical case alias is acceptable only if every value agrees.
+        let mut snapshot_values: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        for row in rows {
+            let key: String = row.try_get("k").map_err(|_| ErrorCode::HashMismatch)?;
+            let value: String = row.try_get("v").map_err(|_| ErrorCode::HashMismatch)?;
+            if let Some(fp) = key.strip_prefix("session.") {
+                snapshot_values
+                    .entry(fp.to_ascii_lowercase())
+                    .or_default()
+                    .insert(value);
+            }
+        }
         let now = peerpact_store::now_ms();
         let mut restored = 0usize;
-        let mut lock_keys: Vec<String> = rows
-            .iter()
-            .filter_map(|row| {
-                row.try_get::<String, _>("k")
-                    .ok()
-                    .and_then(|key| key.strip_prefix("session.").map(str::to_ascii_lowercase))
-            })
-            .collect();
-        lock_keys.sort();
-        lock_keys.dedup();
-        let mut _restore_guards = Vec::with_capacity(lock_keys.len());
-        for key in lock_keys {
-            _restore_guards.push(self.inbound_peer_lock(&key).lock_owned().await);
+        let mut _restore_guards = Vec::with_capacity(snapshot_values.len());
+        for key in snapshot_values.keys() {
+            _restore_guards.push(self.inbound_peer_lock(key).lock_owned().await);
         }
         {
             let Ok(mut state) = self.peer.state.lock() else {
                 return Err(ErrorCode::NotPaired);
             };
-            for row in rows {
-                let Ok(key) = row.try_get::<String, _>("k") else {
+            for (fp_low, values) in snapshot_values {
+                if values.len() != 1 {
+                    // Conflicting historical case aliases cannot safely choose
+                    // the newest session. Leave the SQLite state for inspection.
+                    state
+                        .sessions
+                        .retain(|key, _| !key.eq_ignore_ascii_case(&fp_low));
+                    state.bump_session_revision(&fp_low);
+                    continue;
+                }
+                let Some(raw) = values.into_iter().next() else {
                     continue;
                 };
-                let Ok(val) = row.try_get::<String, _>("v") else {
+                let Ok(parsed) = serde_json::from_str::<Persisted>(&raw) else {
+                    state
+                        .sessions
+                        .retain(|key, _| !key.eq_ignore_ascii_case(&fp_low));
+                    state.bump_session_revision(&fp_low);
                     continue;
                 };
-                let Some(fp) = key.strip_prefix("session.") else {
-                    continue;
-                };
-                let Ok(parsed) = serde_json::from_str::<Persisted>(&val) else {
-                    continue;
-                };
-                let fp_low = fp.to_ascii_lowercase();
-                let is_revoked = parsed.revoked
-                    || (revoked_fps.contains(&fp_low) && !active_fps.contains(&fp_low));
+                let role_check = verified_peer_signing_key(&parsed.identity).and_then(|key| {
+                    if parsed.identity.fingerprint.to_hex() != fp_low {
+                        return Err(ErrorCode::ConsentRequired);
+                    }
+                    let rows = memberships
+                        .get(&fp_low)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    if rows.is_empty() && card_history.contains(&fp_low) {
+                        return Err(ErrorCode::NotPaired);
+                    }
+                    role_for_single_scope(rows, &parsed.project_id, &key)
+                });
+                // Preserve the historical trust state for zero-row low-level
+                // sessions, but fail closed for any inconsistent actual membership.
+                let is_revoked = parsed.revoked || role_check.is_err();
+                let restored_role = role_check
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| parsed.role.clone());
                 let session_state = if is_revoked {
                     SessionState::Revoked
                 } else if parsed.snapshot.is_some() {
@@ -10264,7 +10648,7 @@ impl Node {
                     fp_low,
                     PeerSession {
                         identity: parsed.identity,
-                        role: parsed.role,
+                        role: restored_role,
                         project_id: parsed.project_id,
                         session,
                         previous_sessions,
@@ -13394,15 +13778,29 @@ impl Node {
         };
 
         let apply_res: Result<InboundOutcome, ErrorCode> = async {
-            let auth_res = PeerRole::parse(&role_str).and_then(|role| {
-                authorize(
-                    role,
-                    &opened.body,
-                    &opened.header.project_id,
-                    &session_project,
-                    &self.kill_switch,
-                )
-            });
+            let role_check = match opened_identity.as_ref() {
+                Some(identity) => {
+                    self.checked_durable_peer_role(&session_project, identity)
+                        .await
+                }
+                None => Err(ErrorCode::NotPaired),
+            };
+            let (role_str, auth_res) = match role_check {
+                Ok(durable_role) => {
+                    let role_str = durable_role.unwrap_or_else(|| role_str.clone());
+                    let auth = PeerRole::parse(&role_str).and_then(|role| {
+                        authorize(
+                            role,
+                            &opened.body,
+                            &opened.header.project_id,
+                            &session_project,
+                            &self.kill_switch,
+                        )
+                    });
+                    (role_str, auth)
+                }
+                Err(code) => (role_str.clone(), Err(code)),
+            };
             let (kind_label, ch_opt, ref_opt, summary_base, tags) = frame_flow_meta(&opened.body);
             if let Err(code) = auth_res {
                 let detail = json!({
@@ -13488,12 +13886,15 @@ impl Node {
                             .to_string(),
                     });
             let file_bulk = match &opened.body {
-                PeerFrame::Artifact { project_id, packet } => crate::artifact_transfer::admit_bulk(
-                    self,
-                    project_id,
-                    packet,
-                    wake_auth.as_ref(),
-                )?,
+                PeerFrame::Artifact { project_id, packet } => {
+                    crate::artifact_transfer::admit_bulk(
+                        self,
+                        project_id,
+                        packet,
+                        wake_auth.as_ref(),
+                    )
+                    .await?
+                }
                 _ => false,
             };
             if !is_hello_body && !file_bulk {
@@ -14019,13 +14420,31 @@ impl Node {
                 ref_id: None,
                 is_hello_init: false,
             });
+        let deferred_reason = if code == ErrorCode::NotPaired {
+            let pinned: Option<String> = sqlx::query_scalar(
+                "SELECT trust_state FROM peers WHERE project_id = ? AND LOWER(fingerprint) = LOWER(?) LIMIT 1",
+            )
+            .bind(project_id)
+            .bind(to)
+            .fetch_optional(self.store.pool())
+            .await
+            .ok()
+            .flatten();
+            if pinned.as_deref() == Some("pinned") {
+                "transport_unavailable"
+            } else {
+                code.as_str()
+            }
+        } else {
+            code.as_str()
+        };
         self.record_flow_event(
             project_id,
             "frame_deferred",
             &self.device_fp,
             Some(to),
             meta.channel.as_deref(),
-            &format!("{} deferred ({})", meta.kind, code.as_str()),
+            &format!("{} deferred ({deferred_reason})", meta.kind),
             meta.ref_id.as_deref(),
             "offline_outbox",
             Vec::new(),
@@ -16108,6 +16527,9 @@ impl Node {
             let Ok(response) = serde_json::from_value::<PairingResponse>(value) else {
                 return Ok(());
             };
+            let _membership_guard = self.auth_membership_lock.lock().await;
+            self.verify_legacy_pair_scope(&response.project_id, &response.identity)
+                .await?;
             {
                 let mut state = self.peer.state.lock().map_err(|_| ErrorCode::NotPaired)?;
                 if !state.pending.as_ref().is_some_and(|pending| {
@@ -16184,6 +16606,9 @@ impl Node {
         &self,
         request: &PairingRequest,
     ) -> Result<PairingResponse, ErrorCode> {
+        let _membership_guard = self.auth_membership_lock.lock().await;
+        self.verify_single_peer_scope(&request.project_id, &request.identity)
+            .await?;
         let (mut pending, role) = {
             let Ok(mut state) = self.peer.state.lock() else {
                 return Err(ErrorCode::NotPaired);
@@ -16256,6 +16681,19 @@ impl Node {
     /// * [`ErrorCode::HashMismatch`] when the proof does not verify.
     /// * [`ErrorCode::PeerRevoked`] when GitHub reports a hard failure.
     pub async fn host_pair_complete(&self, proof: &PairingProof) -> Result<HostOutcome, ErrorCode> {
+        {
+            let _membership_guard = self.auth_membership_lock.lock().await;
+            let request = self
+                .peer
+                .state
+                .lock()
+                .map_err(|_| ErrorCode::NotPaired)?
+                .host_request
+                .clone()
+                .ok_or(ErrorCode::NotPaired)?;
+            self.verify_legacy_pair_scope(&request.project_id, &request.identity)
+                .await?;
+        }
         let (pending, request, role) = {
             let Ok(mut state) = self.peer.state.lock() else {
                 return Err(ErrorCode::NotPaired);
@@ -16294,6 +16732,22 @@ impl Node {
         .await
         {
             Ok(established) => {
+                let membership_guard = self.auth_membership_lock.lock().await;
+                let fingerprint = established.peer.fingerprint.to_hex();
+                if let Err(code) = self
+                    .verify_legacy_pair_scope(&request.project_id, &established.peer)
+                    .await
+                {
+                    // A different local action may have paired this fp while
+                    // the external GitHub verification was pending. Leave
+                    // the established membership and all durable state intact.
+                    if let Ok(mut state) = self.peer.state.lock() {
+                        if state.pending.is_none() {
+                            state.pending = Some(pending);
+                        }
+                    }
+                    return Err(code);
+                }
                 if let Ok(mut state) = self.peer.state.lock() {
                     state.host_request = None;
                     state.codes.remove(&spent_code);
@@ -16301,9 +16755,6 @@ impl Node {
                 }
                 let _cleared = self.clear_local_key(KEY_PAIR_HOST_REQUEST).await;
                 let _persisted = self.persist_host_sessions().await;
-                let membership_guard = self.auth_membership_lock.lock().await;
-                let fingerprint = established.peer.fingerprint.to_hex();
-                self.refuse_legacy_bound_pair(&fingerprint).await?;
                 let (persisted_extra_snaps, persisted_was_revoked) = self
                     .load_persisted_session_snapshots_for_reconcile(
                         &fingerprint,
@@ -18119,6 +18570,7 @@ mod tests {
         #[derive(Debug, Default)]
         struct FailingSink {
             calls: AtomicU64,
+            submitted: tokio::sync::Notify,
         }
         #[async_trait::async_trait]
         impl FrameSink for FailingSink {
@@ -18129,6 +18581,7 @@ mod tests {
                 _frame: &[u8],
             ) -> Result<(), ErrorCode> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                self.submitted.notify_waiters();
                 Err(ErrorCode::NotPaired)
             }
         }
@@ -18138,16 +18591,113 @@ mod tests {
         node_a.set_sink(Arc::clone(&sink) as Arc<dyn FrameSink>);
         let args = json!({"project_id": "p", "to": node_b.device_fp, "timeout_ms": 25});
         let mut retained: Option<(String, String, Vec<u8>)> = None;
-        for _ in 0..5 {
+        for iteration in 0..5 {
+            let calls_before = sink.calls.load(Ordering::SeqCst);
+            assert_eq!(calls_before, iteration);
+            // On retry #2 the previous failure has settled (attempts=1).
+            // Hold the normal flush lock until public return: this call must
+            // TIME OUT, not report the old failure as if retry #2 had run.
+            // This does not depend on wall-clock contention or sink speed.
+            let blocked = if iteration == 1 {
+                Some(node_a.peer.outbox_flush_lock.lock().await)
+            } else {
+                None
+            };
             let result = node_a.call("peerpact_probe", &args).await;
+            let calls_at_return = sink.calls.load(Ordering::SeqCst);
             let probe = &result["data"]["probes"][0];
-            assert_eq!(probe["status"], 404);
+            if iteration == 1 {
+                assert_eq!(
+                    probe["status"], 408,
+                    "a previous attempt is not a current failure"
+                );
+                assert_eq!(probe["detail"], "timeout");
+                assert_eq!(calls_at_return, calls_before);
+            } else {
+                // Keep the actual 25 ms deadline. A real current 404 requires
+                // a current submit; 408 is honest if it has not settled by the
+                // deadline. The explicitly blocked retry above proves timeout
+                // behavior, rather than accepting any 408 as evidence of a send.
+                match probe["status"].as_u64() {
+                    Some(404) => {
+                        assert_eq!(calls_at_return, calls_before + 1);
+                        assert_eq!(probe["detail"], ErrorCode::NotPaired.as_str());
+                        let settled: i64 = sqlx::query_scalar(
+                            "SELECT attempts FROM outbox WHERE acked_at IS NULL",
+                        )
+                        .fetch_one(node_a.store.pool())
+                        .await
+                        .unwrap();
+                        assert_eq!(settled, i64::try_from(calls_before + 1).unwrap());
+                    }
+                    Some(408) => assert_eq!(probe["detail"], "timeout"),
+                    _ => panic!("unexpected probe result: {probe}"),
+                }
+            }
+            drop(blocked);
+            // Public return may precede the existing detached flush. Wait for
+            // that specific logical submit, then for its lock to release; no
+            // extra retry/flush, no extended production probe timeout.
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let notified = sink.submitted.notified();
+                    tokio::pin!(notified);
+                    let _enabled = notified.as_mut().enable();
+                    if sink.calls.load(Ordering::SeqCst) > calls_before {
+                        break;
+                    }
+                    notified.await;
+                }
+                let _finished_flush = node_a.peer.outbox_flush_lock.lock().await;
+            })
+            .await
+            .expect("existing detached flush should settle");
+            assert_eq!(sink.calls.load(Ordering::SeqCst), calls_before + 1);
             let probe_id = probe["probe_id"].as_str().unwrap().to_owned();
-            let (msg_id, frame_blob): (String, Vec<u8>) =
-                sqlx::query_as("SELECT msg_id, frame_blob FROM outbox")
+            let (msg_id, frame_blob, attempts, acked): (String, Vec<u8>, i64, Option<i64>) =
+                sqlx::query_as("SELECT msg_id, frame_blob, attempts, acked_at FROM outbox")
                     .fetch_one(node_a.store.pool())
                     .await
                     .unwrap();
+            assert_eq!(attempts, i64::try_from(calls_before + 1).unwrap());
+            assert!(acked.is_none());
+
+            // Independently check the actual settled failure, even when a
+            // concurrent caller clears the volatile last-error. A new waiter
+            // starting at this watermark must not inherit that old failure.
+            assert_eq!(
+                node_a
+                    .probe_failure_since(&msg_id, attempts - 1)
+                    .await
+                    .unwrap(),
+                Some(ErrorCode::NotPaired),
+            );
+            assert_eq!(
+                node_a.probe_failure_since(&msg_id, attempts).await.unwrap(),
+                None,
+            );
+            let prior_error = node_a
+                .peer
+                .outbox_last_error
+                .lock()
+                .unwrap()
+                .remove(&msg_id);
+            assert_eq!(
+                node_a
+                    .probe_failure_since(&msg_id, attempts - 1)
+                    .await
+                    .unwrap(),
+                Some(ErrorCode::NotPaired),
+            );
+            if let Some(code) = prior_error {
+                node_a
+                    .peer
+                    .outbox_last_error
+                    .lock()
+                    .unwrap()
+                    .insert(msg_id.clone(), code);
+            }
+
             let snapshot = (msg_id, probe_id, frame_blob);
             if let Some(previous) = &retained {
                 assert_eq!(&snapshot, previous, "retry resealed or replaced the probe");
@@ -22419,6 +22969,96 @@ mod tests {
         .unwrap();
         assert_eq!(
             node.policy_fenced_transport_and_route("proj-bad", "deadbeef")
+                .await,
+            ("offline_outbox", "offline_outbox")
+        );
+    }
+
+    #[tokio::test]
+    async fn deck_graph_and_report_surface_policy_and_backoff_outage() {
+        use crate::project_transport_policy::{replace_after_local_confirmation, DeploymentMode};
+        let (node, other, _dir, _dir2) = paired_probe_nodes().await;
+        replace_after_local_confirmation(
+            &node.store,
+            "p",
+            None,
+            DeploymentMode::ServerOnly {
+                server_base: "http://127.0.0.1:49920".into(),
+            },
+        )
+        .await
+        .unwrap();
+        node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
+        node.record_relay_telemetry("p", "shared_relay", None, "backoff", 0, 0, 2);
+
+        let report = node.connection_report(Some("p")).await;
+        assert_eq!(report["transport_state"], "offline_outbox");
+        assert_eq!(report["transport_policy"]["mode"], "server_only");
+        assert_eq!(report["transport_policy"]["revision"], 1);
+        assert_eq!(
+            report["transport_policy"]["approved_relays"],
+            serde_json::json!(["http://127.0.0.1:49920"])
+        );
+        assert_eq!(report["peers"][0]["route"], "offline_outbox");
+        assert_eq!(report["peers"][0]["transport_path"], "offline_outbox");
+        assert_eq!(report["peers"][0]["transport_mode"], "server_only");
+        assert_eq!(report["peers"][0]["policy_revision"], 1);
+
+        let deck = crate::graph::load_deck_and_graph(&node, Some("p"), None, 50).await;
+        assert_eq!(deck.transport_state, "offline_outbox");
+        assert_eq!(deck.transport_policy["mode"], "server_only");
+        assert_eq!(deck.transport_policy["revision"], 1);
+        assert_eq!(deck.peers[0]["transport_path"], "offline_outbox");
+        assert_eq!(deck.peers[0]["transport_mode"], "server_only");
+        let transport_edge = deck
+            .graph
+            .edges
+            .iter()
+            .find(|e| e.kind == "transport" && e.to == other.device_fp)
+            .expect("transport edge");
+        assert_eq!(transport_edge.label, "offline_outbox");
+        assert_eq!(
+            transport_edge.transport_path.as_deref(),
+            Some("offline_outbox")
+        );
+
+        // When relay telemetry recovers to `wss`, node-level transport_state returns to
+        // `relay_ws_http`; peer-level route/path stay `offline_outbox` (never `direct_tcp`)
+        // here because `paired_probe_nodes()` does not set `PEERPACT_RELAY_URL`/
+        // `PEERPACT_RELAY_TOKEN` matching `server_base` (`explicit_policy_fences_transport_and_route_display`
+        // covers the approved URL+token -> `("relay_ws_http", "shared_relay")` case).
+        node.record_relay_telemetry("p", "shared_relay", None, "wss", 1, 0, 2);
+        let live_report = node.connection_report(Some("p")).await;
+        assert_eq!(live_report["transport_state"], "relay_ws_http");
+        assert_eq!(live_report["peers"][0]["transport_path"], "offline_outbox");
+        assert_eq!(live_report["peers"][0]["route"], "offline_outbox");
+        let live_deck = crate::graph::load_deck_and_graph(&node, Some("p"), None, 50).await;
+        assert_eq!(live_deck.transport_state, "relay_ws_http");
+        assert_eq!(live_deck.peers[0]["transport_path"], "offline_outbox");
+        let live_edge = live_deck
+            .graph
+            .edges
+            .iter()
+            .find(|e| e.kind == "transport" && e.to == other.device_fp)
+            .expect("live transport edge");
+        assert_eq!(live_edge.label, "offline_outbox");
+        assert_eq!(live_edge.transport_path.as_deref(), Some("offline_outbox"));
+
+        // Legacy (`Ok(None)`) relay backoff downgrades both transport_path and route together.
+        let legacy_store = Store::open_in_memory().await.unwrap();
+        let legacy_node = Node::with_identity(
+            legacy_store,
+            Ports::default(),
+            Identity::generate(),
+            None,
+            tempfile::tempdir().unwrap().path().join("blobs"),
+        )
+        .unwrap();
+        legacy_node.set_transport_state(TransportState::from_kind(TransportKind::RelayWsHttp));
+        legacy_node.record_relay_telemetry("legacy", "shared_relay", None, "backoff", 0, 0, 1);
+        assert_eq!(
+            legacy_node
+                .policy_fenced_transport_and_route("legacy", "deadbeef")
                 .await,
             ("offline_outbox", "offline_outbox")
         );

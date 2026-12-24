@@ -2453,13 +2453,13 @@ fn managed_renewal_requested() -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 type HostedRenewal = Arc<crate::hosted_renewal::Manager>;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[derive(Clone)]
 struct HostedRenewal;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn open_managed_renewal(node: &SharedNode, url: &str, project: &str) -> Option<HostedRenewal> {
     let signing = ed25519_dalek::SigningKey::from_bytes(&node.signing_secret_bytes());
     let scope = crate::hosted_renewal::Scope::configured(url, project, &node.device_fp, &signing)?;
@@ -2467,23 +2467,23 @@ fn open_managed_renewal(node: &SharedNode, url: &str, project: &str) -> Option<H
         .ok()
         .map(Arc::new)
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_managed_renewal(_node: &SharedNode, _url: &str, _project: &str) -> Option<HostedRenewal> {
     None
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn managed_source(manager: &HostedRenewal) -> ManagedBearer {
     manager.source()
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn managed_source(_manager: &HostedRenewal) -> ManagedBearer {
     ManagedBearer::default()
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn ensure_managed_renewal(manager: &HostedRenewal, transport: &RelayHttpWsTransport) {
     let _result = manager.ensure(transport).await;
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 async fn ensure_managed_renewal(_manager: &HostedRenewal, _transport: &RelayHttpWsTransport) {}
 
 fn hosted_configuration(url: &str) -> Option<String> {

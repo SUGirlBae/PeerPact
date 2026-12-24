@@ -1406,17 +1406,14 @@ async fn import_card_locked(
     }
 
     let peer_fp_hex = peer_pub.fingerprint.to_hex();
-    if node
-        .store
-        .get_local(&format!("bound_pair.v2.{peer_fp_hex}"))
+    node.verify_legacy_pair_scope(&card.project_id, &peer_pub)
         .await
-        .map_err(|err| AuthError::Store(err.to_string()))?
-        .is_some()
-    {
-        return Err(AuthError::InvalidFormat(
-            "legacy card cannot replace recipient-bound pairing".to_owned(),
-        ));
-    }
+        .map_err(|code| {
+            AuthError::InvalidFormat(format!(
+                "legacy card identity or project conflicts with an existing pairing ({})",
+                code.as_str()
+            ))
+        })?;
     let pubkey_bytes = decode_hex_32(&peer_pub.signing_key, "signing_key")?;
     let peer_salt_bytes = decode_hex_16(&card.auth_epoch_salt, "auth_epoch_salt")?;
 

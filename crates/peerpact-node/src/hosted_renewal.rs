@@ -1,21 +1,33 @@
-//! Explicit POSIX hosted relay renewal manager. The client keeps a private
-//! durable pending token before submitting the signed rotation. This module
-//! never writes node/provider/account secrets to the replica DB or logs.
+//! Explicit hosted relay renewal manager. On POSIX, state is stored in a
+//! mode-0600 file; on Windows, state is sealed with DPAPI (`CurrentUser` scope)
+//! inside a verified owner-only directory with no plaintext fallback. The client
+//! keeps a durable pending token before submitting the signed rotation. This
+//! module never writes node/provider/account secrets to the replica DB or logs.
 use ed25519_dalek::{Signer, SigningKey};
 use peerpact_transport::wire::{ManagedBearer, RelayHttpWsTransport};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
 const MAX_STATE: u64 = 16384;
+#[cfg(unix)]
 const HEADER: &[u8] = b"PEERPACT-HOSTED-RENEWAL-V1";
+#[cfg(windows)]
+const WIN_DPAPI_HEADER: &[u8] = b"PEERPACT-HOSTED-RENEWAL-WIN-DPAPI-V1";
+#[cfg(windows)]
+const WIN_SHARE_NO_DELETE: u32 = 0x0000_0001 | 0x0000_0002;
 const ACCESS_MS: u64 = 86400000;
 const HORIZON_MS: u64 = 90 * ACCESS_MS;
 const MARGIN_MS: u64 = ACCESS_MS / 2;
@@ -261,6 +273,7 @@ struct PrivateState {
     _lock: File,
     failed: AtomicBool,
 }
+#[cfg(unix)]
 fn private_regular(path: &Path, uid: u32) -> io::Result<()> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_file() || m.mode() & 0o077 != 0 || m.nlink() != 1 || m.uid() != uid {
@@ -268,6 +281,15 @@ fn private_regular(path: &Path, uid: u32) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(windows)]
+fn is_lower_hex(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() % 2 == 0
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+#[cfg(unix)]
 impl PrivateState {
     fn open(
         data_dir: &Path,
@@ -398,6 +420,159 @@ impl PrivateState {
             }
             file.persist(&target).map_err(|_| error())?;
             File::open(&self.directory)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+        result
+    }
+}
+#[cfg(windows)]
+impl PrivateState {
+    fn open(
+        data_dir: &Path,
+        scope: &Scope,
+        signing: &SigningKey,
+        initial: Option<String>,
+    ) -> io::Result<(Self, State)> {
+        crate::win_acl::verify_private_dir(data_dir)?;
+        let directory = data_dir.join("hosted-renewal-v1");
+        match fs::symlink_metadata(&directory) {
+            Ok(_) => crate::win_acl::verify_private_dir(&directory)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&directory) {
+                Ok(()) => crate::win_acl::harden_private_dir(&directory)?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    crate::win_acl::verify_private_dir(&directory)?;
+                }
+                Err(e) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+        let lock_path = directory.join(LOCK);
+        let state_path = directory.join(STATE);
+        let state_meta = fs::symlink_metadata(&state_path);
+        let lock_meta = fs::symlink_metadata(&lock_path);
+        if state_meta.is_ok()
+            && matches!(lock_meta, Err(ref e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(error());
+        }
+        if matches!(state_meta, Err(ref e) if e.kind() == io::ErrorKind::NotFound)
+            && matches!(lock_meta, Err(ref e) if e.kind() == io::ErrorKind::NotFound)
+            && !initial.as_deref().is_some_and(hex64)
+        {
+            return Err(error());
+        }
+        let (lock, first) = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(WIN_SHARE_NO_DELETE)
+            .open(&lock_path)
+        {
+            Ok(f) => {
+                crate::win_acl::harden_private_file(&lock_path)?;
+                (f, true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                crate::win_acl::verify_private_file(&lock_path)?;
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(WIN_SHARE_NO_DELETE)
+                    .open(&lock_path)?;
+                crate::win_acl::verify_private_file(&lock_path)?;
+                (f, false)
+            }
+            Err(e) => return Err(e),
+        };
+        fs4::FileExt::try_lock(&lock).map_err(io::Error::from)?;
+        lock.sync_all()?;
+        let storage = Self {
+            directory,
+            _lock: lock,
+            failed: AtomicBool::new(false),
+        };
+        let state = match fs::symlink_metadata(&state_path) {
+            Ok(_) => {
+                crate::win_acl::verify_private_file(&state_path)?;
+                let mut bytes = Vec::new();
+                File::open(&state_path)?
+                    .take(MAX_STATE + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_STATE {
+                    return Err(error());
+                }
+                let mut parts = bytes.splitn(3, |b| *b == b'\n');
+                let hdr = parts.next().ok_or_else(error)?;
+                let sum = parts.next().ok_or_else(error)?;
+                let ciphertext_hex = parts.next().ok_or_else(error)?;
+                if hdr != WIN_DPAPI_HEADER
+                    || blake3::hash(ciphertext_hex).to_hex().as_bytes() != sum
+                    || !is_lower_hex(ciphertext_hex)
+                {
+                    return Err(error());
+                }
+                let ciphertext = hex::decode(ciphertext_hex).map_err(|_| error())?;
+                let payload = crate::win_acl::dpapi_unprotect(&ciphertext).map_err(|_| error())?;
+                serde_json::from_slice(&payload).map_err(|_| error())?
+            }
+            Err(e) if first && e.kind() == io::ErrorKind::NotFound => {
+                let current = initial.filter(|s| hex64(s)).ok_or_else(error)?;
+                let state = State {
+                    scope: scope.clone(),
+                    serial: 0,
+                    expires: scope.initial_expires,
+                    current,
+                    pending: None,
+                };
+                if !state.valid(scope, signing) {
+                    return Err(error());
+                }
+                storage.save(&state)?;
+                state
+            }
+            Err(_) => return Err(error()),
+        };
+        if !state.valid(scope, signing) {
+            return Err(error());
+        }
+        Ok((storage, state))
+    }
+    fn save(&self, state: &State) -> io::Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(error());
+        }
+        let result = (|| {
+            let payload = serde_json::to_vec(state).map_err(|_| error())?;
+            let ciphertext = crate::win_acl::dpapi_protect(&payload).map_err(|_| error())?;
+            let ciphertext_hex = hex::encode(ciphertext);
+            let sum = blake3::hash(ciphertext_hex.as_bytes()).to_hex();
+            let envelope_len = (WIN_DPAPI_HEADER.len() as u64)
+                .saturating_add(1)
+                .saturating_add(sum.as_str().len() as u64)
+                .saturating_add(1)
+                .saturating_add(ciphertext_hex.len() as u64);
+            if envelope_len > MAX_STATE {
+                return Err(error());
+            }
+            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+            crate::win_acl::harden_private_file(file.path())?;
+            file.write_all(WIN_DPAPI_HEADER)?;
+            file.write_all(b"\n")?;
+            file.write_all(sum.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.write_all(ciphertext_hex.as_bytes())?;
+            file.as_file().sync_all()?;
+            let target = self.directory.join(STATE);
+            match fs::symlink_metadata(&target) {
+                Ok(_) => crate::win_acl::verify_private_file(&target)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            file.persist(&target).map_err(|_| error())?;
+            crate::win_acl::verify_private_file(&target)?;
             Ok(())
         })();
         if result.is_err() {
@@ -647,10 +822,14 @@ impl Manager {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     fn fixture() -> (tempfile::TempDir, SigningKey, Scope, String) {
         let dir = tempfile::tempdir().expect("private root");
+        #[cfg(unix)]
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        #[cfg(windows)]
+        crate::win_acl::harden_private_dir(dir.path()).unwrap();
         let signing = SigningKey::from_bytes(&[42; 32]);
         let key = hex::encode(signing.verifying_key().to_bytes());
         let mut h = Sha256::new();
@@ -670,10 +849,39 @@ mod tests {
         };
         (dir, signing, scope, fresh())
     }
+    #[cfg(windows)]
+    fn icacls_grant_everyone_read(path: &Path) {
+        use std::os::windows::process::CommandExt;
+        let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let icacls = root.join("System32").join("icacls.exe");
+        let status = std::process::Command::new(icacls)
+            .creation_flags(0x0800_0000)
+            .arg(path)
+            .arg("/grant")
+            .arg("*S-1-1-0:R")
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls grant failed");
+    }
+    #[cfg(windows)]
+    fn icacls_remove_everyone(path: &Path) {
+        use std::os::windows::process::CommandExt;
+        let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let icacls = root.join("System32").join("icacls.exe");
+        let status = std::process::Command::new(icacls)
+            .creation_flags(0x0800_0000)
+            .arg(path)
+            .arg("/remove")
+            .arg("*S-1-1-0")
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls remove failed");
+    }
     #[test]
     fn private_pending_state_survives_restart_and_locks_out_second_writer() {
         let (dir, key, scope, token) = fixture();
-        let (disk, mut state) = PrivateState::open(dir.path(), &scope, &key, Some(token)).unwrap();
+        let (disk, mut state) =
+            PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).unwrap();
         assert!(PrivateState::open(dir.path(), &scope, &key, None).is_err());
         let new = fresh();
         let p =
@@ -684,11 +892,37 @@ mod tests {
             challenge_until: now() + 120000,
         });
         disk.save(&state).unwrap();
-        assert_eq!(
-            fs::metadata(disk.directory.join(STATE)).unwrap().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(fs::metadata(&disk.directory).unwrap().mode() & 0o777, 0o700);
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(disk.directory.join(STATE)).unwrap().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::metadata(&disk.directory).unwrap().mode() & 0o777, 0o700);
+        }
+        #[cfg(windows)]
+        {
+            crate::win_acl::verify_private_dir(&disk.directory).unwrap();
+            crate::win_acl::verify_private_file(&disk.directory.join(STATE)).unwrap();
+            let raw = fs::read(disk.directory.join(STATE)).unwrap();
+            assert!(
+                raw.starts_with(b"PEERPACT-HOSTED-RENEWAL-WIN-DPAPI-V1\n"),
+                "unexpected DPAPI header"
+            );
+            let raw_text = std::str::from_utf8(&raw).unwrap();
+            assert!(!raw_text.contains(&token), "initial bearer leaked to disk");
+            assert!(!raw_text.contains(&new), "pending bearer leaked to disk");
+            assert!(
+                !raw_text.contains(&scope.audience),
+                "audience leaked to disk"
+            );
+            assert!(!raw_text.contains(&scope.project), "project leaked to disk");
+            assert!(
+                raw.len() as u64 <= MAX_STATE,
+                "envelope size {} exceeds MAX_STATE",
+                raw.len()
+            );
+        }
         drop(disk);
         let (disk, loaded) = PrivateState::open(dir.path(), &scope, &key, None).unwrap();
         assert!(loaded.pending.as_ref().unwrap().credential == new);
@@ -702,13 +936,50 @@ mod tests {
     fn malformed_missing_lock_and_unsafe_modes_fail_closed() {
         let (dir, key, scope, token) = fixture();
         assert!(PrivateState::open(dir.path(), &scope, &key, None).is_err());
-        let (disk, _) = PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).unwrap();
+        let (disk, state) =
+            PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).unwrap();
         let loc = disk.directory.clone();
         drop(disk);
-        fs::set_permissions(loc.join(STATE), fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).is_err());
-        fs::set_permissions(loc.join(STATE), fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(loc.join(STATE), fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).is_err());
+            fs::set_permissions(loc.join(STATE), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            icacls_grant_everyone_read(&loc.join(STATE));
+            assert!(PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).is_err());
+            assert!(crate::win_acl::verify_private_file(&loc.join(STATE)).is_err());
+            icacls_remove_everyone(&loc.join(STATE));
+            crate::win_acl::harden_private_file(&loc.join(STATE)).unwrap();
+            let plaintext = serde_json::to_vec(&state).unwrap();
+            let sum = blake3::hash(&plaintext).to_hex();
+            let mut unix_envelope = Vec::new();
+            unix_envelope.extend_from_slice(b"PEERPACT-HOSTED-RENEWAL-V1\n");
+            unix_envelope.extend_from_slice(sum.as_bytes());
+            unix_envelope.extend_from_slice(b"\n");
+            unix_envelope.extend_from_slice(&plaintext);
+            fs::write(loc.join(STATE), &unix_envelope).unwrap();
+            crate::win_acl::harden_private_file(&loc.join(STATE)).unwrap();
+            assert!(PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).is_err());
+            let bad_sum_envelope = format!(
+                "PEERPACT-HOSTED-RENEWAL-WIN-DPAPI-V1\n{}\naabb\n",
+                "0".repeat(64)
+            );
+            fs::write(loc.join(STATE), bad_sum_envelope.as_bytes()).unwrap();
+            crate::win_acl::harden_private_file(&loc.join(STATE)).unwrap();
+            assert!(PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).is_err());
+            icacls_grant_everyone_read(&loc);
+            assert!(PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).is_err());
+            assert!(crate::win_acl::verify_private_dir(&loc).is_err());
+            icacls_remove_everyone(&loc);
+            crate::win_acl::harden_private_dir(&loc).unwrap();
+        }
+        let _unused_state = state;
         fs::write(loc.join(STATE), b"corrupt").unwrap();
+        #[cfg(windows)]
+        crate::win_acl::harden_private_file(&loc.join(STATE)).unwrap();
         assert!(PrivateState::open(dir.path(), &scope, &key, Some(token.clone())).is_err());
         fs::remove_file(loc.join(LOCK)).unwrap();
         assert!(PrivateState::open(dir.path(), &scope, &key, Some(token)).is_err());
@@ -749,6 +1020,17 @@ mod tests {
                 ),
             )
         }
+        async fn register(
+            AxumState(m): AxumState<Arc<Mock>>,
+            headers: HeaderMap,
+        ) -> impl IntoResponse {
+            if headers.get("authorization").and_then(|x| x.to_str().ok())
+                != Some(format!("Bearer {}", m.pending).as_str())
+            {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"ok":false})));
+            }
+            (StatusCode::OK, Json(json!({"ok":true,"last_watermark":0})))
+        }
         let (dir, key, mut scope, token) = fixture();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         scope.base_url = format!(
@@ -785,6 +1067,7 @@ mod tests {
         });
         let app = Router::new()
             .route("/n/:alias/v1/relay/renew-challenge", post(challenge))
+            .route("/n/:alias/v1/relay/register", post(register))
             .with_state(mock);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -802,6 +1085,378 @@ mod tests {
         assert_eq!(confirmed.expires, expiry);
         assert!(confirmed.pending.is_none());
         assert!(confirmed.current == pending_token);
+        drop(confirmed);
+        let authed = transport.with_managed_bearer(manager.source());
+        authed.register().await.unwrap();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn full_rotation_lost_ack_rollback_and_revoke_lifecycle() {
+        use axum::{
+            extract::State as AxumState,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Copy)]
+        enum Mode {
+            NormalRotate,
+            GraceRetryCommitted,
+            UncommittedSameNonce,
+            UncommittedNewNonce,
+            Revoke401,
+            Revoke409,
+        }
+        struct ServerState {
+            mode: Mode,
+            current: String,
+            serial: u32,
+            challenge: String,
+            audience: String,
+            epoch: u32,
+            horizon: u64,
+            expiry: u64,
+            register_hits: Vec<String>,
+        }
+        async fn challenge_h(
+            AxumState(st): AxumState<Arc<Mutex<ServerState>>>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            let auth = headers
+                .get("authorization")
+                .and_then(|x| x.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned);
+            let serial = body.get("serial").and_then(Value::as_u64);
+            let s = st.lock().unwrap();
+            match s.mode {
+                Mode::Revoke401 => return (StatusCode::UNAUTHORIZED, Json(json!({"ok":false}))),
+                Mode::Revoke409 => return (StatusCode::CONFLICT, Json(json!({"ok":false}))),
+                _ => {}
+            }
+            if auth.as_deref() != Some(s.current.as_str()) || serial != Some(u64::from(s.serial)) {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"ok":false})));
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "status": 200,
+                    "audience": s.audience,
+                    "challenge": s.challenge,
+                    "challenge_until": now() + 120_000,
+                    "epoch": s.epoch,
+                    "serial": s.serial,
+                    "expires": s.expiry,
+                    "renewable_until": s.horizon
+                })),
+            )
+        }
+        async fn rotate_h(
+            AxumState(st): AxumState<Arc<Mutex<ServerState>>>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            let auth = headers
+                .get("authorization")
+                .and_then(|x| x.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned);
+            let mut s = st.lock().unwrap();
+            match s.mode {
+                Mode::NormalRotate => {
+                    if auth.as_deref() != Some(s.current.as_str()) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"ok":false})));
+                    }
+                    let next_serial = s.serial + 1;
+                    s.serial = next_serial;
+                    s.expiry = now() + ACCESS_MS;
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "status": 200,
+                            "audience": s.audience,
+                            "epoch": s.epoch,
+                            "serial": next_serial,
+                            "expires": s.expiry,
+                            "renewable_until": s.horizon,
+                            "retry": false
+                        })),
+                    )
+                }
+                Mode::GraceRetryCommitted => {
+                    let expected_next_serial = s.serial + 1;
+                    if body.get("serial").and_then(Value::as_u64) != Some(u64::from(s.serial)) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"ok":false})));
+                    }
+                    // Simulate committed server rejecting old token and acknowledging retry with pending token.
+                    if auth.as_deref() == Some(s.current.as_str()) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"ok":false})));
+                    }
+                    if let Some(tok) = auth {
+                        s.current = tok;
+                        s.serial = expected_next_serial;
+                        s.expiry = now() + ACCESS_MS;
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "status": 200,
+                                "audience": s.audience,
+                                "epoch": s.epoch,
+                                "serial": expected_next_serial,
+                                "expires": s.expiry,
+                                "renewable_until": s.horizon,
+                                "retry": true
+                            })),
+                        );
+                    }
+                    (StatusCode::UNAUTHORIZED, Json(json!({"ok":false})))
+                }
+                Mode::UncommittedSameNonce | Mode::UncommittedNewNonce => {
+                    (StatusCode::CONFLICT, Json(json!({"ok":false})))
+                }
+                Mode::Revoke401 => (StatusCode::UNAUTHORIZED, Json(json!({"ok":false}))),
+                Mode::Revoke409 => (StatusCode::CONFLICT, Json(json!({"ok":false}))),
+            }
+        }
+        async fn register_h(
+            AxumState(st): AxumState<Arc<Mutex<ServerState>>>,
+            headers: HeaderMap,
+        ) -> impl IntoResponse {
+            let auth = headers
+                .get("authorization")
+                .and_then(|x| x.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned)
+                .unwrap_or_default();
+            let mut s = st.lock().unwrap();
+            s.register_hits.push(auth);
+            (StatusCode::OK, Json(json!({"ok":true,"last_watermark":0})))
+        }
+
+        let (dir, key, mut scope, initial_tok) = fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        scope.base_url = format!(
+            "http://{}/n/{}",
+            listener.local_addr().unwrap(),
+            scope.alias
+        );
+        let shared = Arc::new(Mutex::new(ServerState {
+            mode: Mode::NormalRotate,
+            current: initial_tok.clone(),
+            serial: 0,
+            challenge: "b".repeat(64),
+            audience: scope.audience.clone(),
+            epoch: scope.epoch,
+            horizon: scope.renewable_until,
+            expiry: scope.initial_expires,
+            register_hits: Vec::new(),
+        }));
+        let app = Router::new()
+            .route("/n/:alias/v1/relay/renew-challenge", post(challenge_h))
+            .route("/n/:alias/v1/relay/renew-rotate", post(rotate_h))
+            .route("/n/:alias/v1/relay/register", post(register_h))
+            .with_state(Arc::clone(&shared));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let transport = RelayHttpWsTransport::new(
+            scope.base_url.clone(),
+            scope.project.clone(),
+            scope.peer.clone(),
+            scope.peer.clone(),
+        )
+        .unwrap();
+
+        // 1. Rotation 0 -> 1 + source availability + restart persistence.
+        let manager = Manager::open(
+            dir.path(),
+            scope.clone(),
+            key.clone(),
+            Some(initial_tok.clone()),
+        )
+        .unwrap();
+        manager.ensure(&transport).await.unwrap();
+        let rot1 = {
+            let s = manager.state.lock().await;
+            assert_eq!(s.serial, 1);
+            assert!(s.pending.is_none());
+            assert_ne!(s.current, initial_tok);
+            s.current.clone()
+        };
+        shared.lock().unwrap().current = rot1.clone();
+        let authed = transport.with_managed_bearer(manager.source());
+        authed.register().await.unwrap();
+        assert_eq!(
+            shared.lock().unwrap().register_hits.as_slice(),
+            &[rot1.clone()]
+        );
+        drop(authed);
+        drop(manager);
+
+        let manager = Manager::open(dir.path(), scope.clone(), key.clone(), None).unwrap();
+        let transport = RelayHttpWsTransport::new(
+            scope.base_url.clone(),
+            scope.project.clone(),
+            scope.peer.clone(),
+            scope.peer.clone(),
+        )
+        .unwrap();
+        {
+            let s = manager.state.lock().await;
+            assert_eq!(s.serial, 1);
+            assert_eq!(s.current, rot1);
+        }
+        let authed = transport.with_managed_bearer(manager.source());
+        authed.register().await.unwrap();
+        assert_eq!(shared.lock().unwrap().register_hits.len(), 2);
+        assert_eq!(shared.lock().unwrap().register_hits[1], rot1);
+        drop(authed);
+
+        // 2. Lost ACK committed (grace retry on pending token).
+        let pending_committed = fresh();
+        {
+            let mut s = manager.state.lock().await;
+            let p = Proof::create(
+                &scope,
+                &manager.signing,
+                1,
+                Some(("c".repeat(64), digest(&pending_committed))),
+                now(),
+            )
+            .unwrap();
+            s.pending = Some(Pending {
+                credential: pending_committed.clone(),
+                challenge_until: p.ts_ms + 120_000,
+                proof: p,
+            });
+            manager.disk.save(&s).unwrap();
+        }
+        shared.lock().unwrap().mode = Mode::GraceRetryCommitted;
+        let transport = RelayHttpWsTransport::new(
+            scope.base_url.clone(),
+            scope.project.clone(),
+            scope.peer.clone(),
+            scope.peer.clone(),
+        )
+        .unwrap();
+        manager.ensure(&transport).await.unwrap();
+        {
+            let s = manager.state.lock().await;
+            assert_eq!(s.serial, 2);
+            assert!(s.pending.is_none());
+            assert_eq!(s.current, pending_committed);
+        }
+        let authed = transport.with_managed_bearer(manager.source());
+        authed.register().await.unwrap();
+        assert_eq!(shared.lock().unwrap().register_hits[2], pending_committed);
+        drop(authed);
+
+        // 3a. Lost ACK uncommitted with SAME challenge nonce -> MUST fail closed.
+        let same_nonce = "e".repeat(64);
+        let pending_uncommitted = fresh();
+        {
+            let mut s = manager.state.lock().await;
+            let p = Proof::create(
+                &scope,
+                &manager.signing,
+                2,
+                Some((same_nonce.clone(), digest(&pending_uncommitted))),
+                now(),
+            )
+            .unwrap();
+            s.pending = Some(Pending {
+                credential: pending_uncommitted.clone(),
+                challenge_until: p.ts_ms + 120_000,
+                proof: p,
+            });
+            manager.disk.save(&s).unwrap();
+        }
+        {
+            let mut srv = shared.lock().unwrap();
+            srv.mode = Mode::UncommittedSameNonce;
+            srv.current = pending_committed.clone();
+            srv.serial = 2;
+            srv.challenge = same_nonce;
+        }
+        let transport = RelayHttpWsTransport::new(
+            scope.base_url.clone(),
+            scope.project.clone(),
+            scope.peer.clone(),
+            scope.peer.clone(),
+        )
+        .unwrap();
+        assert!(manager.ensure(&transport).await.is_err());
+        assert!(manager.state.lock().await.pending.is_some());
+        let authed = transport.with_managed_bearer(manager.source());
+        let hits_before = shared.lock().unwrap().register_hits.len();
+        assert!(authed.register().await.is_err());
+        assert_eq!(shared.lock().unwrap().register_hits.len(), hits_before);
+        drop(authed);
+
+        // 3b. Lost ACK uncommitted with DIFFERENT challenge nonce -> clean rollback.
+        {
+            let mut srv = shared.lock().unwrap();
+            srv.mode = Mode::UncommittedNewNonce;
+            srv.challenge = "f".repeat(64);
+        }
+        let transport = RelayHttpWsTransport::new(
+            scope.base_url.clone(),
+            scope.project.clone(),
+            scope.peer.clone(),
+            scope.peer.clone(),
+        )
+        .unwrap();
+        manager.ensure(&transport).await.unwrap();
+        {
+            let s = manager.state.lock().await;
+            assert_eq!(s.serial, 2);
+            assert!(s.pending.is_none());
+            assert_eq!(s.current, pending_committed);
+        }
+        let authed = transport.with_managed_bearer(manager.source());
+        authed.register().await.unwrap();
+        assert_eq!(
+            shared
+                .lock()
+                .unwrap()
+                .register_hits
+                .last()
+                .map(String::as_str),
+            Some(pending_committed.as_str())
+        );
+        drop(authed);
+
+        // 4. Revoke 401 and 409 both clear ManagedBearer (fail closed).
+        for revoke_mode in [Mode::Revoke401, Mode::Revoke409] {
+            {
+                let mut s = manager.state.lock().await;
+                s.expires = now() + 60_000;
+                manager.disk.save(&s).unwrap();
+                manager
+                    .source
+                    .replace(s.current.clone(), s.expires)
+                    .unwrap();
+            }
+            shared.lock().unwrap().mode = revoke_mode;
+            let transport = RelayHttpWsTransport::new(
+                scope.base_url.clone(),
+                scope.project.clone(),
+                scope.peer.clone(),
+                scope.peer.clone(),
+            )
+            .unwrap();
+            assert!(manager.ensure(&transport).await.is_err());
+            let authed = transport.with_managed_bearer(manager.source());
+            let hits_before = shared.lock().unwrap().register_hits.len();
+            assert!(authed.register().await.is_err());
+            assert_eq!(shared.lock().unwrap().register_hits.len(), hits_before);
+        }
         task.abort();
     }
 }

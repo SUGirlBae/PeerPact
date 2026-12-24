@@ -27,6 +27,98 @@ const PEER_BYTES_PER_SECOND: u64 = 8 * 1024 * 1024;
 const NODE_BYTES_PER_SECOND: u64 = 16 * 1024 * 1024;
 const REQUEST_RETRY_MS: i64 = 15_000;
 const MAX_RETRIES: u8 = 5;
+// A local status/read or durable file write can briefly hold the artifact
+// mutex. Give authenticated inbound Pull/Data a bounded event-driven wait
+// for that local contention, rather than treating it as actual byte quota
+// exhaustion and incurring the durable network retry delay.
+const ADMISSION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Existing artifact mutex with a release notification. The synchronous
+/// mutex and its poison semantics are retained for blocking filesystem work.
+#[derive(Debug, Default)]
+pub(crate) struct ArtifactGate {
+    inner: std::sync::Mutex<()>,
+    released: tokio::sync::Notify,
+}
+
+pub(crate) struct ArtifactGuard<'a> {
+    inner: Option<std::sync::MutexGuard<'a, ()>>,
+    released: &'a tokio::sync::Notify,
+}
+
+impl Drop for ArtifactGuard<'_> {
+    fn drop(&mut self) {
+        // Unlock before notifying so an awakened waiter can acquire the mutex.
+        drop(self.inner.take());
+        self.released.notify_waiters();
+    }
+}
+
+impl ArtifactGate {
+    fn wrap<'a>(&'a self, inner: std::sync::MutexGuard<'a, ()>) -> ArtifactGuard<'a> {
+        ArtifactGuard {
+            inner: Some(inner),
+            released: &self.released,
+        }
+    }
+
+    pub(crate) fn lock(&self) -> std::result::Result<ArtifactGuard<'_>, ()> {
+        self.inner.lock().map(|g| self.wrap(g)).map_err(|_| ())
+    }
+
+    pub(crate) fn try_lock(&self) -> std::result::Result<ArtifactGuard<'_>, ()> {
+        self.inner.try_lock().map(|g| self.wrap(g)).map_err(|_| ())
+    }
+
+    // Keep the non-Send std mutex guard inside a synchronous function. No
+    // blocking mutex guard is ever carried across an async wait point.
+    fn try_admission<T, F: FnOnce() -> Result<T>>(
+        &self,
+        work: &mut Option<F>,
+    ) -> Option<Result<T>> {
+        match self.inner.try_lock() {
+            Ok(inner) => {
+                let _guard = self.wrap(inner);
+                Some(work.take().ok_or(ErrorCode::HashMismatch).and_then(|f| f()))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => Some(Err(ErrorCode::RateLimited)),
+        }
+    }
+
+    async fn with_admission_window<T, F: FnOnce() -> Result<T>>(
+        &self,
+        wait: std::time::Duration,
+        work: F,
+    ) -> Result<T> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut work = Some(work);
+        // Keep the uncontended hot path free of notification registration.
+        if let Some(result) = self.try_admission(&mut work) {
+            return result;
+        }
+        loop {
+            // Register before attempting the lock to avoid losing a release
+            // between failed acquisition and sleeping. No polling timer.
+            let notified = self.released.notified();
+            tokio::pin!(notified);
+            let _enabled = notified.as_mut().enable();
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ErrorCode::RateLimited);
+            }
+            if let Some(result) = self.try_admission(&mut work) {
+                return result;
+            }
+            if tokio::time::Instant::now() >= deadline
+                || tokio::time::timeout_at(deadline, notified).await.is_err()
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Err(ErrorCode::RateLimited);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct BulkBudget {
     second: i64,
@@ -1001,7 +1093,7 @@ pub(crate) async fn inbound(
 /// Rate-classify only exact, current, consented file packets. Unsolicited
 /// packets, offers/cancels, and agent messages still use the ordinary limiter.
 /// Inbound processing rechecks the same pin and transfer record before I/O.
-pub(crate) fn admit_bulk(
+pub(crate) async fn admit_bulk(
     node: &Node,
     project: &str,
     packet: &Packet,
@@ -1020,44 +1112,50 @@ pub(crate) fn admit_bulk(
     if !matches!(packet, Packet::Pull { .. } | Packet::Data { .. }) {
         return Ok(false);
     }
-    let _guard = node
-        .artifact_lock
-        .try_lock()
-        .map_err(|_| ErrorCode::RateLimited)?;
-    let root = dir(node)?;
-    let Ok(r) = read(&root, packet.id()) else {
-        return Ok(false);
-    };
-    if !r.matches(project, &peer) {
-        return Ok(false);
-    }
-    let authorized = match packet {
-        Packet::Pull { index, .. } => {
-            !r.incoming
-                && r.state == State::Sending
-                && r.offer.len(*index).is_ok()
-                && (*index == r.next
-                    || (index.saturating_add(1) == r.next && r.retries < MAX_RETRIES))
-        }
-        Packet::Data {
-            index, bytes_hex, ..
-        } => {
-            r.incoming
-                && r.state == State::Receiving
-                && r.requested == Some(*index)
-                && r.next == *index
-                && r.offer.len(*index).is_ok_and(|n| bytes_hex.len() == n * 2)
-        }
-        _ => false,
-    };
-    if !authorized {
-        return Ok(false);
-    }
-    node.artifact_bulk
-        .lock()
-        .map_err(|_| ErrorCode::RateLimited)?
-        .admit(&peer.signing_key, now())?;
-    Ok(true)
+    node.artifact_lock
+        .with_admission_window(ADMISSION_LOCK_WAIT, || {
+            node.kill_switch.guard()?;
+            if !pin(node, project, &auth.identity.fingerprint.to_hex())
+                .is_ok_and(|current| current == peer)
+            {
+                return Ok(false);
+            }
+            let root = dir(node)?;
+            let Ok(r) = read(&root, packet.id()) else {
+                return Ok(false);
+            };
+            if !r.matches(project, &peer) {
+                return Ok(false);
+            }
+            let authorized = match packet {
+                Packet::Pull { index, .. } => {
+                    !r.incoming
+                        && r.state == State::Sending
+                        && r.offer.len(*index).is_ok()
+                        && (*index == r.next
+                            || (index.saturating_add(1) == r.next && r.retries < MAX_RETRIES))
+                }
+                Packet::Data {
+                    index, bytes_hex, ..
+                } => {
+                    r.incoming
+                        && r.state == State::Receiving
+                        && r.requested == Some(*index)
+                        && r.next == *index
+                        && r.offer.len(*index).is_ok_and(|n| bytes_hex.len() == n * 2)
+                }
+                _ => false,
+            };
+            if !authorized {
+                return Ok(false);
+            }
+            node.artifact_bulk
+                .lock()
+                .map_err(|_| ErrorCode::RateLimited)?
+                .admit(&peer.signing_key, now())?;
+            Ok(true)
+        })
+        .await
 }
 
 fn mark_due(node: &Node) {
@@ -1254,6 +1352,70 @@ pub(crate) async fn reconcile(node: &Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn contended_artifact_admission_wakes_on_release() {
+        use std::{future::Future, task::Poll};
+        let gate = ArtifactGate::default();
+        let guard = gate.lock().unwrap();
+        let waiter = gate.with_admission_window(ADMISSION_LOCK_WAIT, || Ok(7u8));
+        tokio::pin!(waiter);
+        // Poll exactly once with the mutex held to prove admission waits
+        // instead of returning RateLimited. Dropping the guard then emits
+        // the release notification that registration must not miss.
+        let pending = std::future::poll_fn(|cx| {
+            Poll::Ready(matches!(waiter.as_mut().poll(cx), Poll::Pending))
+        })
+        .await;
+        assert!(pending);
+        drop(guard);
+        assert_eq!(waiter.await, Ok(7));
+    }
+
+    #[tokio::test]
+    async fn contended_artifact_admission_times_out_without_running_callback() {
+        let gate = ArtifactGate::default();
+        let guard = gate.lock().unwrap();
+        let mut ran = false;
+        let start = tokio::time::Instant::now();
+        let res = gate
+            .with_admission_window(ADMISSION_LOCK_WAIT, || {
+                ran = true;
+                Ok(())
+            })
+            .await;
+        assert_eq!(ADMISSION_LOCK_WAIT, std::time::Duration::from_millis(100));
+        assert!(start.elapsed() >= ADMISSION_LOCK_WAIT);
+        assert_eq!(res, Err(ErrorCode::RateLimited));
+        assert!(!ran);
+        drop(guard);
+        assert_eq!(
+            gate.with_admission_window(ADMISSION_LOCK_WAIT, || Ok(()))
+                .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn poisoned_artifact_admission_is_still_rejected() {
+        use std::time::Duration;
+        let gate = ArtifactGate::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gate.lock().unwrap();
+            panic!("synthetic poison");
+        }));
+        assert!(caught.is_err());
+        let mut ran = false;
+        let res = gate
+            .with_admission_window(Duration::from_millis(20), || {
+                ran = true;
+                Ok(())
+            })
+            .await;
+        assert_eq!(res, Err(ErrorCode::RateLimited));
+        assert!(!ran);
+        assert!(gate.try_lock().is_err());
+    }
+
     #[test]
     fn independent_bulk_bytes_are_bounded_per_peer_and_node() {
         let mut budget = BulkBudget::default();
