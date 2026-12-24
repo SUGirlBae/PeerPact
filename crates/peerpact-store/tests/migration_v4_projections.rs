@@ -6,7 +6,7 @@ use peerpact_store::event_store::{
 };
 use peerpact_store::schema::{
     self, ADDITIVE_MIGRATIONS, ADDITIVE_TABLES_V2, ADDITIVE_TABLES_V3, ADDITIVE_TABLES_V4,
-    ADDITIVE_TABLES_V5, BASE_TABLES_V1, CURRENT_ADDITIVE_SCHEMA_VERSION,
+    ADDITIVE_TABLES_V5, ADDITIVE_TABLES_V7, BASE_TABLES_V1, CURRENT_ADDITIVE_SCHEMA_VERSION,
 };
 use peerpact_store::{Store, StoreError};
 use serde_json::json;
@@ -77,7 +77,7 @@ async fn v1_frozen_exact_13_and_additive_v4_tables_are_strict() {
         v4.additive_schema_version().await.expect("ver"),
         CURRENT_ADDITIVE_SCHEMA_VERSION
     );
-    assert_eq!(CURRENT_ADDITIVE_SCHEMA_VERSION, 6);
+    assert_eq!(CURRENT_ADDITIVE_SCHEMA_VERSION, 7);
     assert!(v4.has_additive_event_store().await.expect("has v2"));
     // local_device.schema_version stays "1" (v1 compatibility floor).
     assert_eq!(
@@ -91,9 +91,8 @@ async fn v1_frozen_exact_13_and_additive_v4_tables_are_strict() {
     let all = all_table_strict_flags(&v4).await;
     assert_eq!(
         all.len(),
-        13 + 3 + 4 + 2 + 2,
-        // OD-01 v4: 13 v1 + 3 v2 + 4 v3 + 2 v4 (checkpoint_projections, worktree_projections)
-        "expected 24 tables total, got {all:?}"
+        13 + 3 + 4 + 2 + 2 + 2,
+        "expected 26 tables total, got {all:?}"
     );
     assert!(
         all.iter().all(|(_, strict)| *strict == 1),
@@ -109,6 +108,7 @@ async fn v1_frozen_exact_13_and_additive_v4_tables_are_strict() {
         .chain(ADDITIVE_TABLES_V3.iter())
         .chain(ADDITIVE_TABLES_V4.iter())
         .chain(ADDITIVE_TABLES_V5.iter())
+        .chain(ADDITIVE_TABLES_V7.iter())
     {
         assert!(
             names.iter().any(|n| n == add),
@@ -134,7 +134,11 @@ async fn v1_frozen_exact_13_and_additive_v4_tables_are_strict() {
         schema::SCHEMA_V5_SQL.matches(") STRICT;").count(),
         ADDITIVE_TABLES_V5.len()
     );
-    assert_eq!(ADDITIVE_MIGRATIONS.len(), 5);
+    assert_eq!(
+        schema::SCHEMA_V7_SQL.matches(") STRICT;").count(),
+        ADDITIVE_TABLES_V7.len()
+    );
+    assert_eq!(ADDITIVE_MIGRATIONS.len(), 6);
 }
 
 #[tokio::test]
@@ -157,18 +161,18 @@ async fn additive_migration_v4_stepwise_and_idempotent() {
         3
     );
     assert_eq!(v1.table_names().await.expect("t").len(), 20);
-    // Step to v4.
-    assert_eq!(v1.apply_additive_migrations().await.expect("to v6"), 6);
-    assert_eq!(v1.additive_schema_version().await.expect("ver"), 6);
-    assert_eq!(v1.table_names().await.expect("t").len(), 24);
+    // Step to v7.
+    assert_eq!(v1.apply_additive_migrations().await.expect("to v7"), 7);
+    assert_eq!(v1.additive_schema_version().await.expect("ver"), 7);
+    assert_eq!(v1.table_names().await.expect("t").len(), 26);
     drop(v1);
 
     // Re-open with additive migrations repeated is idempotent.
     let again = Store::open_with_additive_migrations(&path)
         .await
         .expect("reopen");
-    assert_eq!(again.additive_schema_version().await.expect("ver"), 6);
-    assert_eq!(again.table_names().await.expect("t").len(), 24);
+    assert_eq!(again.additive_schema_version().await.expect("ver"), 7);
+    assert_eq!(again.table_names().await.expect("t").len(), 26);
 }
 
 #[tokio::test]
@@ -187,8 +191,8 @@ async fn concurrent_open_with_additive_migrations_v4_succeeds() {
     }
     for h in handles {
         let store = h.await.expect("join").expect("concurrent open");
-        assert_eq!(store.additive_schema_version().await.expect("ver"), 6);
-        assert_eq!(store.table_names().await.expect("t").len(), 24);
+        assert_eq!(store.additive_schema_version().await.expect("ver"), 7);
+        assert_eq!(store.table_names().await.expect("t").len(), 26);
     }
 }
 
