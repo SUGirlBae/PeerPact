@@ -1,0 +1,87 @@
+{
+  "scope": "two distinct Linux x86_64 hosts, private authenticated SSH forwarded relay only; synthetic fresh lab, no model/wake, no direct WAN P2P, no Windows",
+  "source_commit": "c7915b86a68e35255ddd088d5663fb311f737dc6",
+  "candidate_approval": "LAB_ONLY: no release approval",
+  "checks": [
+    {
+      "check": "remote and local exact package, relay loopback-only SSH forwarded",
+      "status": "PASS"
+    },
+    {
+      "check": "active same-data-dir second serve on fresh ports rejected on both hosts; originals healthy",
+      "status": "PASS"
+    },
+    {
+      "check": "fresh V2 signed pair, exact full pins",
+      "status": "PASS"
+    },
+    {
+      "check": "server-only policy active, same V2 identities after restart",
+      "status": "PASS"
+    },
+    {
+      "check": "Board exact-once local->remote",
+      "status": "PASS",
+      "message_id_sha256": "54a56a4620069804cebec9d42335ca04cfea328c7158643e83f7779dadd88d90",
+      "frame_sha256": "02801abfa2fe017c71a200756cb317fce299dcfa571dc6c373d60a7bf7480c61",
+      "recipient_rows": 1,
+      "relay_ack": true,
+      "signed_recipient_proof": "NOT_VERIFIED"
+    },
+    {
+      "check": "Board exact-once remote->local",
+      "status": "PASS",
+      "message_id_sha256": "b1df671cd8c3e6631e8102e9c66e6aaa4c5dcf7552884a3b1e8672eea6933c8e",
+      "frame_sha256": "29ea860411aca6b0fa31d4515f6d4a748b7e6e02c5dd0f6e3f264fc42e5afe1d",
+      "recipient_rows": 1,
+      "relay_ack": true,
+      "signed_recipient_proof": "NOT_VERIFIED"
+    },
+    {
+      "check": "relay transport ACK while remote receiver stopped, receiver row absent",
+      "status": "PASS",
+      "message_id_sha256": "4a66db15142b138c53bb788c81ed88cb7b1cc3253ee36c67d7c14edf2a601ca6",
+      "frame_sha256": "5ce66cd12ed0ac303f59de171665b156f9566f38a3e9e145ef95a133a072335d",
+      "recipient_rows": 0,
+      "relay_ack": true
+    },
+    {
+      "check": "remote recovered durable mailbox from restart while original sender stopped",
+      "status": "PASS",
+      "message_id_sha256": "4a66db15142b138c53bb788c81ed88cb7b1cc3253ee36c67d7c14edf2a601ca6",
+      "recipient_rows": 1
+    },
+    {
+      "check": "both replicas retain all exact IDs, zero duplicates, zero pending, same full pins",
+      "status": "PASS",
+      "ids_per_replica": 3,
+      "message_ids_sha256": [
+        "4a66db15142b138c53bb788c81ed88cb7b1cc3253ee36c67d7c14edf2a601ca6",
+        "54a56a4620069804cebec9d42335ca04cfea328c7158643e83f7779dadd88d90",
+        "b1df671cd8c3e6631e8102e9c66e6aaa4c5dcf7552884a3b1e8672eea6933c8e"
+      ],
+      "duplicates": 0,
+      "pending_each": 0
+    }
+  ],
+  "artifact_sha256": {
+    "peerpact-node": "f48ca082feba4d75b556b0f05f7a6fcb9b150dfcfb4dfca711971a278a48747a",
+    "peerpact-relay": "b742031b49f69d610b0f28c589425de59c2fa79f9b4cebbe9515b72719e4b78f",
+    "wake-wait-mcp.mjs": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+  },
+  "status": "PASS",
+  "cleanup": {
+    "local_scratch_removed": true,
+    "remote_scratch_removed": true,
+    "remote_owned_lab_children_remaining": 0,
+    "local_and_remote_children_stopped": true,
+    "ssh_forward_closed": true
+  },
+  "setup_observation": {
+    "initial_scp_banner_timeout": 0,
+    "remote_sha256sum_verified_package_files": 3
+  },
+  "manifest_sha256": "73a7c175adb17bc34e7cdc721aa626479e3b7e7ee5494521792288de65e3a061",
+  "adapter_scope": "hashed only; never invoked",
+  "signed_recipient_proof": "NOT_VERIFIED"
+}
