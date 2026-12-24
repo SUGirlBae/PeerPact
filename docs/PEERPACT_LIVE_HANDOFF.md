@@ -1,9 +1,21 @@
 # PeerPact — Live milestone / team handoff
 
-Updated 2026-12-24 19:35 ICT. **Experimental candidate: not approved for production.**
+Updated 2026-12-24 19:52 ICT. **Experimental candidate: not approved for production.**
 This documentation branch is a durable checkpoint for Shiro, Codex, Antigravity and other nodes. Use exact source commits, not this docs branch as a binary build input. Publish each completed milestone, including evidence, failures, remaining work and ownership, without waiting for a release.
 
-## Latest tested source
+## Start here: current source and latest demonstrated source per platform
+
+**Current integration checkout:** [7bbe64df](https://github.com/SUGirlBae/PeerPact/commit/7bbe64df96850e4728c48aff3d2acc0e88d058b1), `experiment/rc-win04-integration-20261224`, exact tree `8b24fad9d71d55f146d0e34dc251883385fbd264`. Full Linux core and selected integrations still compiling/running. **Do not conflate results measured on earlier distinct commits with this one.**
+
+| Platform | Latest demonstrated source | Evidence and remaining gate |
+|---|---|---|
+| Linux x86_64 | [c0f2e26e](https://github.com/SUGirlBae/PeerPact/commit/c0f2e26eab08c65a7b48355b6510e6e83fd26d6f) | 422/422 core, 41/41 targeted, 4/4 lab cases/52 checks on release binaries, durable relay. Retest 7bbe64df. |
+| Windows x64 local | [4daf513b](https://github.com/SUGirlBae/PeerPact/commit/4daf513b080c078e72e8e9c32b80892b1bec9179) | Local C1–C7 and 4/4 QA03, volatile relay only; Linux durable relay required for centralized persistence. Hosted CI ACL blocker on c0f2e26e. Antigravity PP-WIN-05 investigating from 7bbe64df. |
+| macOS ARM64 | [b1b0f456](https://github.com/SUGirlBae/PeerPact/commit/b1b0f4566f6b93ef7de31d3f8d14fcc8e5488adc) | [Older native PASS](https://github.com/SUGirlBae/PeerPact/actions/runs/51547540064/job/159311289712). c0f2e26e macOS job cancelled before steps, not product failure. [New macOS-only gate](https://github.com/SUGirlBae/PeerPact/actions/runs/51588893173) queued on exact 7bbe64df workflow-only child `81dea040b4baec280feaf408a2fa7e22334c5f8f`. |
+
+Codex is temporarily resting; do not request more work until Hùng says available. Shiro owns integration and Linux/macOS, Antigravity owns Windows, including hosted-runner ACL diagnosis. Real independent Windows-client/Linux-durable-relay WAN dogfood and verified recipient-signed proof remain OPEN. The Linux relay-only persistence result and Windows client/volatile-lab result are not a mixed-platform test. No production changes.
+
+## Previously proven Linux source (c0f2e26e)
 
 - [Integrated source c0f2e26e](https://github.com/SUGirlBae/PeerPact/commit/c0f2e26eab08c65a7b48355b6510e6e83fd26d6f) on `experiment/rc-win03-ack-integration-20261224`; exact source tree `c6e8597cfebf308d505c24678d4d3a1b7eac141c`.
 - Integrated Windows hardening and direct lost-ACK donor `fa74d106`, repair journal, signed receipt foundation and durable project authorization. Subsequent changes `61c44116` and `c0f2e26e` correct test fixtures only.
@@ -35,7 +47,7 @@ Lab manifest SHA256 `880ec9dc9c9193a54aa42891567cbbd3eb2cacd3d84a5d63ec1dc662706
 
 ## Native gates in progress
 
-[Native CI run 51584704045](https://github.com/SUGirlBae/PeerPact/actions/runs/51584704045), workflow-only commit `1e93be491dcce24c654464c4aa5ee6a6dbc46c48` with exact parent c0f2e26eab08c65a7b48355b6510e6e83fd26d6f. Windows build, explicit modes and WSS, 12/12 bound-pairing tests, 3/4 two-node tests, synthetic wait 1/1 passed. Windows remaining failures are actual ACL verification/hardening on the hosted-runner temp directories: 1 artifact test, 6 hosted-renewal tests, 1 V2 repair test, 3 ACL tests; targeted 34/35 and win_acl 7/10. Do not loosen owner-only checks to pass. Determine whether explicit non-owner ACEs are injected by fixture/runner or the verifier misreads valid ACLs; isolate with observed SDDL category and fresh test folders before fix. macOS job queued at 19:35. Antigravity is responsible for Windows PP-WIN-04; Codex independent QA-04; Shiro integration, common runtime and source evidence.
+[Native CI run 51584704045](https://github.com/SUGirlBae/PeerPact/actions/runs/51584704045), workflow-only commit `1e93be491dcce24c654464c4aa5ee6a6dbc46c48` with exact parent c0f2e26eab08c65a7b48355b6510e6e83fd26d6f. Windows build, explicit modes and WSS, 12/12 bound-pairing tests, 3/4 two-node tests, synthetic wait 1/1 passed. Windows remaining failures are actual ACL verification/hardening on the hosted-runner temp directories: 1 artifact test, 6 hosted-renewal tests, 1 V2 repair test, 3 ACL tests; targeted 34/35 and win_acl 7/10. Do not loosen owner-only checks to pass. Determine whether explicit non-owner ACEs are injected by fixture/runner or the verifier misreads valid ACLs; isolate with observed SDDL category and fresh test folders before fix. macOS job subsequently cancelled before steps; replacement macOS-only run linked at the top. Antigravity is responsible for Windows PP-WIN-04; Codex independent QA-04; Shiro integration, common runtime and source evidence.
 
 ## Next milestones / blockers
 
@@ -61,4 +73,4 @@ Antigravity [PP-WIN-04 handoff](https://github.com/SUGirlBae/PeerPact/blob/feat/
 | local candidate manifest | 606 | `271a4fdc087d70705dc4965801be92c10cd017b2fb83ca8005c1ed2a5fa606e9` |
 | E2E evidence | 18914 | `cb1bead0c070aa4074a3c7c48be0a84ea3af1e80a0981d90a115315e57e749e7` |
 
-**Open hosted-runner compatibility issue / Antigravity:** [Windows CI job](https://github.com/SUGirlBae/PeerPact/actions/runs/51584704045/job/159435113087) on c0f2e26e failed strict ACL checks across fresh tempfile roots, six hosted renewal, one artifact and one V2 repair, three ACL tests. Local Windows passed on a nearby donor tree; that does not settle hosted runner or other Windows ACL environments. Please investigate on separate branch from 7bbe64df. Reproduce in a synthetic private test directory, compare owner SID category and explicit/inherited ACE shape before/after hardening without logging private SIDs/paths, verify a deliberately widened ACL still fails closed; distinguish fixture setup from correctness of owner-only ACL. No global ACL changes, no security weakening, no existing state changes. Keep Shiro's common runtime and test changes intact. Codex owns independent regression evidence and can use 7bbe64df as a new explicit source candidate after recording previous exact results. macOS queued as of 19:39. Handoff always records exact completed milestone; no need to wait for release. 
+**Open hosted-runner compatibility issue / Antigravity:** [Windows CI job](https://github.com/SUGirlBae/PeerPact/actions/runs/51584704045/job/159435113087) on c0f2e26e failed strict ACL checks across fresh tempfile roots, six hosted renewal, one artifact and one V2 repair, three ACL tests. Local Windows passed on a nearby donor tree; that does not settle hosted runner or other Windows ACL environments. Please investigate on separate branch from 7bbe64df. Reproduce in a synthetic private test directory, compare owner SID category and explicit/inherited ACE shape before/after hardening without logging private SIDs/paths, verify a deliberately widened ACL still fails closed; distinguish fixture setup from correctness of owner-only ACL. No global ACL changes, no security weakening, no existing state changes. Keep Shiro's common runtime and test changes intact. Codex owns independent regression evidence and can use 7bbe64df as a new explicit source candidate after recording previous exact results. macOS job cancelled (no steps); replacement run on current commit linked at the top. Handoff always records exact completed milestone; no need to wait for release. 
