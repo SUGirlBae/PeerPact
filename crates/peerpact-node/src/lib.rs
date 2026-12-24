@@ -44,6 +44,7 @@ pub mod handoff_capsule;
 #[cfg(any(unix, windows))]
 pub(crate) mod hosted_renewal;
 pub mod identity;
+pub mod inbound_receipt;
 pub mod killswitch;
 pub mod manual_auth;
 pub mod mcp;
