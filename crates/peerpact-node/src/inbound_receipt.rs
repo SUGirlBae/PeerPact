@@ -371,6 +371,7 @@ mod tests {
             ref_msg_id: None,
             thread_id: None,
             attachments: Vec::new(),
+            wake_target: None,
         }
     }
 
