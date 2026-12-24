@@ -241,7 +241,12 @@
     push('host', member.os_arch, 'OS / architecture');
     push('host', member.github_username ? `@${member.github_username}` : '', 'GitHub username');
     push('role', member.role, 'Role');
-    push('trust', member.trust_state, 'Trust state');
+    const trustTitle = member.trust_state === 'revoked'
+      ? 'Locally revoked trust (this node only; distinct from authorized project-wide ejection)'
+      : member.trust_state === 'ejected'
+        ? 'Authorized project-wide ejection'
+        : 'Trust state';
+    push('trust', member.trust_state, trustTitle);
     push('activity', member.activity_state, 'Activity');
     if (member.stalled) push('activity', 'stalled', 'Assigned work is idle');
     push('transport', member.transport_path || member.transport_state, 'Transport path');
@@ -813,8 +818,32 @@
     setText('handoff-v2-omission-report', typeof omission === 'string' ? omission : JSON.stringify(omission || {}));
   }
 
+  function formatDeliveryState(state) {
+    const raw = String(state || '').trim();
+    if (!raw) return '';
+    return {
+      queued: 'queued',
+      relay_acked: 'relay acked',
+      peer_acked: 'peer acked',
+      recipient_persisted: 'recipient persisted',
+      replied: 'replied',
+      rejected: 'rejected',
+      local_persisted: 'local only',
+    }[raw] || raw;
+  }
+
+  function deliveryStateClass(state) {
+    const raw = String(state || '').trim();
+    if (raw === 'replied' || raw === 'recipient_persisted') return 'ok';
+    if (raw === 'queued' || raw === 'relay_acked' || raw === 'peer_acked') return 'warning';
+    if (raw === 'rejected') return 'error';
+    return '';
+  }
+
   const logicApi = {
     createEventController,
+    formatDeliveryState,
+    deliveryStateClass,
     canPauseTask,
     canResumeTask,
     parseTaskDeps,
@@ -1753,6 +1782,15 @@
         const channel = msg.channel_id || msg.channel || 'general';
         const tag = msg.project_id && !String(channel).startsWith(msg.project_id + ':') ? msg.project_id + ':' + channel : channel;
         head.appendChild(el('span', 'badge mono', msg.seq ? `#${msg.seq} · ${tag}` : tag));
+        const deliveryLabel = formatDeliveryState(msg.delivery_state);
+        if (deliveryLabel) {
+          const badge = el('span', `badge delivery-state ${deliveryStateClass(msg.delivery_state)}`.trim(), deliveryLabel);
+          badge.dataset.deliveryState = String(msg.delivery_state);
+          if (msg.delivery_evidence_label || msg.delivery_evidence) {
+            badge.title = String(msg.delivery_evidence_label || msg.delivery_evidence);
+          }
+          head.appendChild(badge);
+        }
         const seq = Number(msg.seq);
         if (Number.isInteger(seq) && seq > 0) {
           const baseId = `board-msg-${seq}`;
@@ -4327,7 +4365,7 @@
   syncCloudflareModeFields();
   eventController = createEventController({
     apiGet, apiPost, refreshDeck, refreshActivePanel, getProjectId: () => uiState.projectFilter.trim(),
-    shouldReconcile: () => uiState.tab === 'board',
+    shouldReconcile: () => ['board', 'graph', 'tasks', 'peers', 'workflow'].includes(uiState.tab),
     // Sidecar fetch reaches the daemon host; a viewer-local WebSocket does not.
     setLiveStatus, WebSocketCtor: !window.sidecar?.fetch && typeof WebSocket === 'function' ? WebSocket : null,
     documentRef: document, windowRef: window,

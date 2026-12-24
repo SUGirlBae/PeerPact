@@ -289,6 +289,8 @@ fn mirrored_panel_name(kind: &str) -> &'static str {
         || kind.starts_with("telemetry.")
     {
         "peers"
+    } else if kind.starts_with("graph.") {
+        "graph"
     } else if kind.starts_with("boost.")
         || kind.starts_with("goal.")
         || kind.starts_with("workflow.")
@@ -468,9 +470,11 @@ impl EventQueue {
     pub async fn wait_for(&self, since_seq: i64, timeout: std::time::Duration) -> Option<Event> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            // Register interest *before* checking, so an event pushed between the
-            // check and the await is not slept through.
+            // Register and enable interest *before* checking, so an event pushed
+            // between the check and the await is never slept through.
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(event) = self
                 .inner
                 .events
@@ -634,5 +638,19 @@ mod tests {
         assert_eq!(queue.allocate_seq(), 2);
         queue.advance_seq_floor(10);
         assert_eq!(queue.allocate_seq(), 11);
+    }
+
+    #[test]
+    fn ui_mirror_maps_graph_and_board_panels() {
+        let ui = UiEventStream::new();
+        let queue = EventQueue::with_ui_mirror(ui.clone(), "aabbccdd".into());
+        let mut ev = event(1);
+        ev.kind = "graph.updated".into();
+        queue.push(ev);
+        queue.push(event(2));
+        let mirrored = ui.pending_after(0, 10);
+        assert_eq!(mirrored.len(), 2);
+        assert_eq!(mirrored[0].panel, "graph");
+        assert_eq!(mirrored[1].panel, "board");
     }
 }

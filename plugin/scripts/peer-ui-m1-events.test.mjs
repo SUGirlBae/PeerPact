@@ -85,3 +85,32 @@ test('board WS handshake timeout falls back to project-scoped long poll; no idle
  const c=sandbox.__PEER_UI_LOGIC__.createEventController({apiPost:async()=>({ok:true,body:{data:{ws_url:'ws://127.0.0.1:8787/ui/events/ws'}}}),apiGet:async url=>{polls++;assert.match(url,/project_id=project-two/);return new Promise(()=>{})},refreshDeck:async()=>{decks++;return{event_head_seq:0}},getProjectId:()=> 'project-two',shouldReconcile:()=>true,WebSocketCtor:Socket,setTimeoutFn:st,clearTimeoutFn:ct});
  c.start();await flush();ws.readyState=1;ws.onopen();const timeout=timers.find(t=>t.ms===5000&&!t.cleared);assert.ok(timeout);timeout.fn();await flush();assert.equal(polls,1);assert.equal(decks,0);assert.equal(c.getState().mode,'poll');c.stop();
 });
+
+test('m1_c_ui_invitation_vs_membership_hints_and_delivery_states', () => {
+ const html = readFileSync(join(process.cwd(), 'plugin/sidecars/peer_ui/index.html'), 'utf8');
+ assert.match(html, /id="transport-mode"/);
+ assert.match(html, /id="conversation-pool-card"/);
+ assert.match(html, /href="#open-in-browser"/);
+ assert.match(html, /Refresh Local Conversation Catalog/);
+ assert.match(html, /Invitation lifetime/);
+ assert.match(html, /established peer membership does not expire with it/);
+ assert.match(html, /Local revocation removes trust only on this node; authorized project-wide ejection requires a signed project-authority revocation record/);
+
+ const sandbox = { globalThis: null, URLSearchParams, AbortController, setTimeout, clearTimeout, Math, JSON, Set, Map, Number, String, Boolean, Object, Array, RegExp, Date };
+ sandbox.globalThis = sandbox;
+ vm.runInNewContext(readFileSync(join(process.cwd(), 'plugin/sidecars/peer_ui/app.js'), 'utf8'), sandbox);
+ const logic = sandbox.__PEER_UI_LOGIC__;
+ assert.equal(logic.formatDeliveryState('queued'), 'queued');
+ assert.equal(logic.formatDeliveryState('relay_acked'), 'relay acked');
+ assert.equal(logic.formatDeliveryState('recipient_persisted'), 'recipient persisted');
+ assert.equal(logic.formatDeliveryState('replied'), 'replied');
+ assert.equal(logic.deliveryStateClass('queued'), 'warning');
+ assert.equal(logic.deliveryStateClass('relay_acked'), 'warning');
+ assert.equal(logic.deliveryStateClass('recipient_persisted'), 'ok');
+ assert.equal(logic.deliveryStateClass('replied'), 'ok');
+
+ const revokedPill = logic.memberPills({ is_self: false, trust_state: 'revoked', channels: [] }).find(p => p.kind === 'trust');
+ assert.match(revokedPill.title, /Locally revoked trust.*distinct from authorized project-wide ejection/);
+ const ejectedPill = logic.memberPills({ is_self: false, trust_state: 'ejected', channels: [] }).find(p => p.kind === 'trust');
+ assert.match(ejectedPill.title, /Authorized project-wide ejection/);
+});
