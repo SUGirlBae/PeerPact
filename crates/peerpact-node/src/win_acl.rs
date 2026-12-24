@@ -190,7 +190,12 @@ fn verify_sddl_owner_only(sddl: &str, sid: &str, is_dir: bool) -> bool {
     let fields: Vec<&str> = aces[0].split(';').collect();
     if fields.len() != 6 || fields[0] != "A" || !fields[3].is_empty() || !fields[4].is_empty() { return false; }
     let flags = fields[1];
-    if flags.contains("ID") || (is_dir && !(flags.contains("OI") && flags.contains("CI"))) || (!is_dir && !flags.is_empty()) { return false; }
+    let flags_ok = if is_dir {
+        flags == "OICI" || flags == "CIOI"
+    } else {
+        flags.is_empty()
+    };
+    if !flags_ok { return false; }
     if fields[2] != "FA" && fields[2].to_ascii_lowercase() != "0x1f01ff" { return false; }
     fields[5] == sid || alias_matches(fields[5], sid)
 }
@@ -255,8 +260,14 @@ mod tests {
     fn sddl_requires_exact_protected_owner_ace() {
         let sid = "S-1-5-21-1-2-3-500";
         assert!(verify_sddl_owner_only("D:PAI(A;OICI;FA;;;LA)", sid, true));
+        assert!(verify_sddl_owner_only("D:PAI(A;CIOI;FA;;;LA)", sid, true));
         assert!(!verify_sddl_owner_only("D:(A;OICI;FA;;;LA)", sid, true));
         assert!(!verify_sddl_owner_only("D:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;WD)", sid, true));
+        assert!(!verify_sddl_owner_only("D:PAI(A;OICIIO;FA;;;LA)", sid, true));
+        assert!(!verify_sddl_owner_only("D:PAI(A;OICINP;FA;;;LA)", sid, true));
+        assert!(!verify_sddl_owner_only("D:PAI(A;OICIOI;FA;;;LA)", sid, true));
+        assert!(!verify_sddl_owner_only("D:PAI(A;OICIID;FA;;;LA)", sid, true));
+        assert!(!verify_sddl_owner_only("D:PAI(A;OI;FA;;;LA)", sid, false));
         assert!(!verify_sddl_owner_only("D:P(A;ID;FA;;;LA)", sid, true));
         assert!(!verify_sddl_owner_only("D:P(A;;FA;;;LA)", sid, true));
     }
@@ -281,6 +292,16 @@ mod tests {
         );
         let child = temp.path().join("inherited_child");
         std::fs::write(&child, b"test").expect("write child");
+        let raw_child_sddl = sddl_for(&child).expect("read raw inherited child SDDL");
+        let raw_child_sddl = raw_child_sddl.trim_matches(['\u{feff}', '\0', '\r', '\n', ' ']);
+        let raw_trustee = raw_child_sddl
+            .strip_prefix("D:AI(A;ID;FA;;;")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .expect("raw child must have single inherited owner FA ACE");
+        assert!(
+            raw_trustee == sid || alias_matches(raw_trustee, sid),
+            "unexpected raw inherited child trustee: {raw_child_sddl}"
+        );
         harden_private_file(&child).expect("harden child");
         let child_sddl = sddl_for(&child).expect("read child SDDL");
         assert!(
