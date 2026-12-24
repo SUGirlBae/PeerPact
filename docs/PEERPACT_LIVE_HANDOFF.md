@@ -164,3 +164,16 @@ TCP_NODELAY experiment c2a3eaab locked release build PASS (15m32s); node SHA256 
 ## 21:40 ICT checkpoint — same-source Windows/Linux package gate in progress
 
 As P1 local handoff was still pending, launched independent hosted [exact d665383a lab package/QA03 run 51606676272](https://github.com/SUGirlBae/PeerPact/actions/runs/51606676272), both Windows native and Ubuntu x64 standard runners now in progress. Workflow-only child `336ad27a18a44af5141288d1dca55a32d081cddd`, verifies exact source parent/tree and original independent harness commit 453504a3, changes only baseline anchor, offline contract tests then 4 fresh local pairs each. Windows volatile relay, Linux durable; explicitly TEST-ONLY, hash-pinned baseline package, no release tag/official RC manifest. If all pass, generates short-retention GitHub Actions artifacts with only binaries, adapter, hash list and independently observed QA03 evidence; no user data or secrets. This is additional fallback evidence, not replacement for local Windows P1 or actual two-machine WAN gate.
+
+
+## 21:41 ICT benchmark milestone — 8/8 paired artifact trials PASS; hold optimization
+
+[Full sanitized A/B evidence](evidence/PEERPACT_NODELAY_AB_7bbe64df_c2a3eaab.json) (recorded original evidence hashes). Same host, identical harness four verified blobs from ca43ed94; control 7bbe64df exact release node SHA9a8f55da, experiment c2a3eaab exact release node SHAfcaa6f0e. All eight direct trials interrupted at ~60% and restarted receiver, exact persisted cursor/resume, matching hash/materialized bytes and zero duplicate or pending rows, no lingering children; 64 MiB both 614/1024 chunks at interrupt, receiver cursor 614. 8 MiB independent Python BLAKE3 + SHA256; 64 MiB node BLAKE3 cross-check + independent SHA256. All relay/agent identity/security mechanisms unchanged.
+
+| Metric | Control | TCP_NODELAY | Delta |
+|---|---:|---:|---:|
+| 8 MiB effective throughput (3-run median) | 0.2172 MiB/s | 0.2392 MiB/s | +10.13% |
+| 64 MiB effective throughput (one each) | 0.3798 MiB/s | 0.3952 MiB/s | +4.05% |
+| 64 MiB pre-interrupt steady rate | 0.3813 MiB/s | 0.3615 MiB/s | -5.19% |
+
+**Decision: retain experimental branch, do not integrate in deadline RC yet.** End-to-end gain is modest, 64 MiB steady result regressed, likely measurement variation or recovery differences; no proof of substantial throughput gain. Repeat later with additional samples and profile stop-and-wait/encoding; preserve fsync/ACK/limit behavior. Experiment's independent QA03 contract tests 18/18 PASS and live 4-case safety rerun in progress, not release gate. Prior original artifact 2 GiB acceptance remains distinct; current exact 2 GiB HELD unless Remote completes bounded test. Focus matching d665383a packages, native acceptance and actual mixed-host transport first.
