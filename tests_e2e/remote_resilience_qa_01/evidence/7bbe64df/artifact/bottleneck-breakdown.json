@@ -1,0 +1,119 @@
+{
+  "schema": "pp-remote-qa-01.artifact-bottleneck.v1",
+  "scope": "single_host_loopback_synthetic",
+  "release_approval": "BLOCKED",
+  "decision_2gib": "HELD_PENDING_COORDINATOR_DECISION",
+  "gate_summary": {
+    "8mib_direct_status": "PASS",
+    "8mib_relay_gap_status": "PASS",
+    "64mib_direct_status": "PASS",
+    "free_disk_gib_observed_min": 80.062,
+    "gate_min_free_gib": 10.0,
+    "gate_disk_ok": true,
+    "extrapolated_2gib_steady_minutes_from_64mib": 71.66,
+    "extrapolated_2gib_offer_minutes_from_64mib": 3.96,
+    "extrapolated_2gib_total_minutes_est": 75.62,
+    "gate_max_minutes": 25.0,
+    "gate_time_ok": false
+  },
+  "observed_runs": {
+    "8mib_direct": {
+      "steady_ms_per_chunk": 127.244,
+      "steady_mib_per_s": 0.4912,
+      "total_active_ms_per_chunk": 263.386,
+      "offer_elapsed_s": 0.9414,
+      "materialize_elapsed_s": 0.0731,
+      "receipts_a": 129,
+      "receipts_b": 129,
+      "receipts_json_bytes_max": 52484,
+      "peak_rss_hwm_mib": {
+        "node_a": 33.88,
+        "node_b": 28.22
+      }
+    },
+    "8mib_relay_gap": {
+      "steady_ms_per_chunk": 166.913,
+      "steady_mib_per_s": 0.3744,
+      "total_active_ms_per_chunk": 306.26,
+      "drop_inflight_chunk_fired": true,
+      "dropped_submit_body_bytes": 526313,
+      "wire_bloat_ratio_relay_vs_raw_chunk": 8.03,
+      "offer_elapsed_s": 0.9222,
+      "materialize_elapsed_s": 0.0717,
+      "receipts_a": 130,
+      "receipts_b": 129,
+      "receipts_json_bytes_max": 52891,
+      "peak_rss_hwm_mib": {
+        "node_a": 42.68,
+        "node_b": 32.19,
+        "relay": 15.74
+      }
+    },
+    "64mib_direct": {
+      "steady_ms_per_chunk": 131.217,
+      "steady_mib_per_s": 0.4763,
+      "total_active_ms_per_chunk": 133.079,
+      "total_active_mib_per_s": 0.4696,
+      "offer_elapsed_s": 7.4182,
+      "offer_rate_mib_per_s": 8.627,
+      "materialize_elapsed_s": 0.1379,
+      "materialize_rate_mib_per_s": 464.104,
+      "receipts_a": 256,
+      "receipts_b": 256,
+      "receipts_json_bytes_max": 104474,
+      "wal_bytes_max": 4400192,
+      "outbox_compacted_acked_a": 1024,
+      "outbox_compacted_acked_b": 0,
+      "peak_rss_hwm_mib": {
+        "node_a": 42.52,
+        "node_b": 32.84
+      }
+    }
+  },
+  "isolated_microbench_ms": {
+    "save_json_create_fsync_rename_ms": 6.323,
+    "save_json_x3_per_chunk_ms": 18.97,
+    "part_write_64k_ftruncate_fsync_ms": 6.088,
+    "total_4x_artifact_fsync_per_chunk_ms": 25.058,
+    "hardcoded_pull_sleep_ms": 20.0,
+    "sqlite_rmw_normal": [
+      {
+        "entries": 1,
+        "json_bytes": 407,
+        "sync": "NORMAL",
+        "rmw_ms": 0.792
+      },
+      {
+        "entries": 129,
+        "json_bytes": 52523,
+        "sync": "NORMAL",
+        "rmw_ms": 2.36
+      },
+      {
+        "entries": 256,
+        "json_bytes": 104339,
+        "sync": "NORMAL",
+        "rmw_ms": 3.555
+      }
+    ],
+    "sqlite_rmw_full_256": {
+      "entries": 256,
+      "json_bytes": 104339,
+      "sync": "FULL",
+      "rmw_ms": 7.195
+    },
+    "sqlite_rmw_x2_per_chunk_256_normal_ms": 7.11,
+    "estimated_fixed_floor_direct_256_normal_ms": 52.168,
+    "relay_overhead_vs_direct_ms": 39.669,
+    "residual_crypto_hex_tcp_outbox_session_ms": 79.049
+  },
+  "attribution_notes": [
+    "record_committed_receipt (inbound_commit.v1.<peer_fp>, WAL + synchronous=NORMAL) is capped at 256 entries (~104.5 KiB JSON) and adds only ~+3.97 ms/chunk between 8 MiB (127.24 ms) and 64 MiB (131.22 ms), matching the isolated ~2-3 ms/side RMW delta (~7.1 ms total = 5.4% of 131.2 ms). It is NOT the primary bottleneck.",
+    "artifact_transfer.rs:1079 hard-codes tokio::time::sleep(20ms) on every Packet::Pull (20.0 ms = 15.2% of 131.2 ms; caps theoretical stop-and-wait throughput at 3.125 MiB/s vs 8 MiB/s PEER_BYTES_PER_SECOND).",
+    "artifact_transfer.rs calls sync_all() 4x per chunk round-trip (sender save() L948, receiver .part L1014, receiver save() L1020, redundant second receiver save() L1026): ~25.06 ms/chunk (19.1% of 131.2 ms).",
+    "Residual ~79.05 ms/chunk (60.2% of 131.2 ms) is strict single-chunk stop-and-wait overhead across outbox SQLite insert/read/compact of ~262 KiB double-hex Data frames (bytes_hex + hex_bytes), save_peer_session writes, Ed25519 sign/verify + ChaCha20-Poly1305, spawn_blocking hops, and direct TCP framing (no set_nodelay found in node/transport).",
+    "Relay HTTP+WS adds ~39.67 ms/chunk on top of direct_tcp due to wire.rs:1019 hex-encoding SealedFrame JSON into a 526,313 B POST body (8.03x raw 64 KiB chunk) plus durable relay state.v1 commit.",
+    "Secondary observation: node_a compacted 1024/1024 Data outbox rows, while node_b compacted 0/1025 small Pull/Complete outbox rows (DB grew to 1.35 MiB for 64 MiB transfer)."
+  ],
+  "routing": "Shiro (runtime performance/protocol optimization: stop-and-wait 20ms sleep, redundant save() fsync, double-hex encoding, TCP_NODELAY, small-frame outbox compaction, optional per-peer committed receipt compaction)"
+}

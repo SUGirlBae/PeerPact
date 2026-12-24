@@ -1,0 +1,263 @@
+{
+  "binaries_after": {
+    "peerpact_node": {
+      "name": "peerpact-node",
+      "sha256": "0ce37e9fa619f38052328a98959a5e18a12017fcc7a7b12286be07407fe1aff8",
+      "size_bytes": 44196712
+    },
+    "peerpact_relay": {
+      "name": "peerpact-relay",
+      "sha256": "e73271729a706a61dc33ab1f89fce541e70d2c2467abf6c893c127ac4e1f3b87",
+      "size_bytes": 5060584
+    }
+  },
+  "binaries_before": {
+    "peerpact_node": {
+      "name": "peerpact-node",
+      "sha256": "0ce37e9fa619f38052328a98959a5e18a12017fcc7a7b12286be07407fe1aff8",
+      "size_bytes": 44196712
+    },
+    "peerpact_relay": {
+      "name": "peerpact-relay",
+      "sha256": "e73271729a706a61dc33ab1f89fce541e70d2c2467abf6c893c127ac4e1f3b87",
+      "size_bytes": 5060584
+    }
+  },
+  "binaries_unchanged": true,
+  "cleanup": {
+    "children_spawned": 4,
+    "children_stopped": true,
+    "final_free_disk_gib": 80.261,
+    "leftover_pids": [],
+    "scratch_removed": true
+  },
+  "config": {
+    "chunk_bytes": 65536,
+    "drop_inflight_chunk": true,
+    "interrupt_fraction": 0.6,
+    "max_rss_gib": 2.0,
+    "min_free_gib": 1.5,
+    "node_bytes_per_second_cap": 16777216,
+    "peer_bytes_per_second_cap": 8388608,
+    "probe_interval_s": 0,
+    "project_id": "pp-remote-qa-01-artifact",
+    "receiver_pull_sleep_ms": 20,
+    "size_bytes": 8388608,
+    "theoretical_sleep_ceiling_mib_s": 3.125,
+    "total_chunks_expected": 128,
+    "transport": "relay",
+    "wall_timeout_s": 360.0
+  },
+  "extrapolation_2gib": {
+    "avg_ms_per_chunk": 166.913,
+    "basis_chunks": 76,
+    "basis_size_bytes": 4980736,
+    "basis_steady_elapsed_s": 12.685,
+    "eligible_for_2gib": false,
+    "estimated_peak_disk_gib_single_host": 8.5,
+    "extrapolated_2gib_chunks": 32768,
+    "extrapolated_2gib_minutes": 91.16,
+    "extrapolated_2gib_seconds": 5469.4,
+    "gate_disk_ok": true,
+    "gate_max_minutes": 25.0,
+    "gate_min_free_gib": 10.0,
+    "gate_time_ok": false,
+    "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+  },
+  "extrapolation_2gib_including_restart": {
+    "avg_ms_per_chunk": 306.26,
+    "basis_chunks": 128,
+    "basis_size_bytes": 8388608,
+    "basis_steady_elapsed_s": 39.201,
+    "eligible_for_2gib": false,
+    "estimated_peak_disk_gib_single_host": 8.5,
+    "extrapolated_2gib_chunks": 32768,
+    "extrapolated_2gib_minutes": 167.26,
+    "extrapolated_2gib_seconds": 10035.5,
+    "gate_disk_ok": true,
+    "gate_max_minutes": 25.0,
+    "gate_min_free_gib": 10.0,
+    "gate_time_ok": false,
+    "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+  },
+  "finished_at_utc": "2026-12-24T13:34:09Z",
+  "integrity": {
+    "artifact_blob_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "artifact_blobs_complete_count_b": 1,
+    "blake3_verification_mode": "independent_python_blake3_and_node_cross_check",
+    "duplicate_messages_a": 0,
+    "duplicate_messages_b": 0,
+    "materialized_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "materialized_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+    "offer_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "outbox_pending_a": 0,
+    "outbox_pending_b": 0,
+    "receiver_part_cleaned": true,
+    "receiver_status_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "sender_part_cleaned": true,
+    "sha256_match": true,
+    "size_bytes_match": true,
+    "source_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "source_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e"
+  },
+  "interrupt": {
+    "drop_inflight_chunk_fired": true,
+    "drop_inflight_chunk_requested": true,
+    "observed_chunks_pre_kill": 76,
+    "persisted_chunks_on_disk": 76,
+    "receiver_cursor_after_restart": 76,
+    "receiver_part_bytes_at_interrupt": 4980736,
+    "sender_part_existed_at_interrupt": true,
+    "target_chunks": 76
+  },
+  "label": "8mib-relay-gap",
+  "not_covered": [
+    "multi_machine_wan",
+    "public_relay",
+    "real_ai_model_calls",
+    "windows_acl_dpapi"
+  ],
+  "pairing": {
+    "mode_a": "server_only",
+    "mode_b": "server_only",
+    "node_a_fp": "a1d5bc3d",
+    "node_b_fp": "7929e125"
+  },
+  "payload_generation": {
+    "blake3_py_elapsed_s": 18.6883,
+    "generation_elapsed_s": 0.0938,
+    "sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+    "size_bytes": 8388608
+  },
+  "performance": {
+    "active_transfer_elapsed_s": 39.2012,
+    "avg_ms_per_chunk": 306.26,
+    "effective_mib_per_s": 0.2041,
+    "interrupt_downtime_s": 0.1082,
+    "materialize_elapsed_s": 0.0717,
+    "min_free_disk_gib": 80.228,
+    "offer_elapsed_s": 0.9222,
+    "pct_of_20ms_sleep_ceiling": 6.53,
+    "pct_of_20ms_sleep_ceiling_steady": 11.98,
+    "pct_of_peer_cap_8mib_s": 2.55,
+    "pct_of_peer_cap_8mib_s_steady": 4.68,
+    "peak_rss_hwm_kib": {
+      "node_a": 43704,
+      "node_b": 32960,
+      "relay": 16120
+    },
+    "peak_scratch_bytes": 35265288,
+    "pre_interrupt_avg_ms_per_chunk": 166.913,
+    "pre_interrupt_elapsed_s": 12.6854,
+    "pre_interrupt_mib_per_s": 0.3744,
+    "recovery_elapsed_s": 25.7847,
+    "total_transfer_elapsed_s": 39.3095
+  },
+  "release_approval": "BLOCKED",
+  "schema": "pp-remote-qa-01.artifact.v1",
+  "scope": "single_host_loopback_synthetic",
+  "sqlite_and_receipts": {
+    "node_a": {
+      "artifact_blobs_matching": [],
+      "artifact_blobs_total": 0,
+      "db_bytes": 929792,
+      "duplicate_messages_count": 0,
+      "journal_mode": "wal",
+      "messages_total_project": 0,
+      "outbox_compacted_acked": 129,
+      "outbox_pending": 0,
+      "outbox_total": 131,
+      "page_count": 229,
+      "page_size": 4096,
+      "peer_pins": [
+        {
+          "fingerprint": "7929e125",
+          "pubkey_len": 32,
+          "role": "collaborator",
+          "trust_state": "pinned"
+        }
+      ],
+      "receipts": {
+        "count": 130,
+        "frame_kinds": {
+          "chunk": 130
+        },
+        "json_bytes": 52891,
+        "max_counter": 76,
+        "min_counter": 0,
+        "present": true,
+        "within_cap_256": true
+      },
+      "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+      "shm_bytes": 32768,
+      "wal_autocheckpoint": 1000,
+      "wal_bytes": 4400192
+    },
+    "node_b": {
+      "artifact_blobs_matching": [
+        {
+          "complete": 1,
+          "hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "size_bytes": 8388608
+        }
+      ],
+      "artifact_blobs_total": 1,
+      "db_bytes": 413696,
+      "duplicate_messages_count": 0,
+      "journal_mode": "wal",
+      "messages_total_project": 0,
+      "outbox_compacted_acked": 0,
+      "outbox_pending": 0,
+      "outbox_total": 131,
+      "page_count": 122,
+      "page_size": 4096,
+      "peer_pins": [
+        {
+          "fingerprint": "a1d5bc3d",
+          "pubkey_len": 32,
+          "role": "collaborator",
+          "trust_state": "pinned"
+        }
+      ],
+      "receipts": {
+        "count": 129,
+        "frame_kinds": {
+          "chunk": 129
+        },
+        "json_bytes": 52484,
+        "max_counter": 76,
+        "min_counter": 0,
+        "present": true,
+        "within_cap_256": true
+      },
+      "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+      "shm_bytes": 32768,
+      "wal_autocheckpoint": 1000,
+      "wal_bytes": 4161232
+    }
+  },
+  "started_at_utc": "2026-12-24T13:32:49Z",
+  "status": "PASS",
+  "transport": {
+    "configured_transport": "relay",
+    "observed_path_a": "relay_ws_http",
+    "observed_path_b": "relay_ws_http",
+    "relay_proxy_stats": {
+      "data_submits_seen": 129,
+      "drop_armed": false,
+      "drop_count": 1,
+      "dropped_body_lens": [
+        526313
+      ],
+      "dropped_watermarks": [
+        78
+      ],
+      "request_histogram": {
+        "GET /v1/relay/drain": 9,
+        "GET /v1/relay/ws": 9,
+        "POST /v1/relay/register": 9,
+        "POST /v1/relay/submit": 263
+      }
+    }
+  }
+}

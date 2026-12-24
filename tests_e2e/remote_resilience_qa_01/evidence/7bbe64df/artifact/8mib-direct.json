@@ -1,0 +1,247 @@
+{
+  "binaries_after": {
+    "peerpact_node": {
+      "name": "peerpact-node",
+      "sha256": "0ce37e9fa619f38052328a98959a5e18a12017fcc7a7b12286be07407fe1aff8",
+      "size_bytes": 44196712
+    },
+    "peerpact_relay": {
+      "name": "peerpact-relay",
+      "sha256": "e73271729a706a61dc33ab1f89fce541e70d2c2467abf6c893c127ac4e1f3b87",
+      "size_bytes": 5060584
+    }
+  },
+  "binaries_before": {
+    "peerpact_node": {
+      "name": "peerpact-node",
+      "sha256": "0ce37e9fa619f38052328a98959a5e18a12017fcc7a7b12286be07407fe1aff8",
+      "size_bytes": 44196712
+    },
+    "peerpact_relay": {
+      "name": "peerpact-relay",
+      "sha256": "e73271729a706a61dc33ab1f89fce541e70d2c2467abf6c893c127ac4e1f3b87",
+      "size_bytes": 5060584
+    }
+  },
+  "binaries_unchanged": true,
+  "cleanup": {
+    "children_spawned": 3,
+    "children_stopped": true,
+    "final_free_disk_gib": 80.261,
+    "leftover_pids": [],
+    "scratch_removed": true
+  },
+  "config": {
+    "chunk_bytes": 65536,
+    "drop_inflight_chunk": false,
+    "interrupt_fraction": 0.6,
+    "max_rss_gib": 2.0,
+    "min_free_gib": 1.5,
+    "node_bytes_per_second_cap": 16777216,
+    "peer_bytes_per_second_cap": 8388608,
+    "probe_interval_s": 0,
+    "project_id": "pp-remote-qa-01-artifact",
+    "receiver_pull_sleep_ms": 20,
+    "size_bytes": 8388608,
+    "theoretical_sleep_ceiling_mib_s": 3.125,
+    "total_chunks_expected": 128,
+    "transport": "direct",
+    "wall_timeout_s": 300.0
+  },
+  "extrapolation_2gib": {
+    "avg_ms_per_chunk": 127.244,
+    "basis_chunks": 76,
+    "basis_size_bytes": 4980736,
+    "basis_steady_elapsed_s": 9.671,
+    "eligible_for_2gib": false,
+    "estimated_peak_disk_gib_single_host": 8.5,
+    "extrapolated_2gib_chunks": 32768,
+    "extrapolated_2gib_minutes": 69.49,
+    "extrapolated_2gib_seconds": 4169.5,
+    "gate_disk_ok": true,
+    "gate_max_minutes": 25.0,
+    "gate_min_free_gib": 10.0,
+    "gate_time_ok": false,
+    "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+  },
+  "extrapolation_2gib_including_restart": {
+    "avg_ms_per_chunk": 263.386,
+    "basis_chunks": 128,
+    "basis_size_bytes": 8388608,
+    "basis_steady_elapsed_s": 33.713,
+    "eligible_for_2gib": false,
+    "estimated_peak_disk_gib_single_host": 8.5,
+    "extrapolated_2gib_chunks": 32768,
+    "extrapolated_2gib_minutes": 143.84,
+    "extrapolated_2gib_seconds": 8630.6,
+    "gate_disk_ok": true,
+    "gate_max_minutes": 25.0,
+    "gate_min_free_gib": 10.0,
+    "gate_time_ok": false,
+    "theoretical_20ms_sleep_floor_minutes_2gib": 10.92
+  },
+  "finished_at_utc": "2026-12-24T13:32:25Z",
+  "integrity": {
+    "artifact_blob_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "artifact_blobs_complete_count_b": 1,
+    "blake3_verification_mode": "independent_python_blake3_and_node_cross_check",
+    "duplicate_messages_a": 0,
+    "duplicate_messages_b": 0,
+    "materialized_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "materialized_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+    "offer_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "outbox_pending_a": 0,
+    "outbox_pending_b": 0,
+    "receiver_part_cleaned": true,
+    "receiver_status_hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "sender_part_cleaned": true,
+    "sha256_match": true,
+    "size_bytes_match": true,
+    "source_blake3_py": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+    "source_sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e"
+  },
+  "interrupt": {
+    "drop_inflight_chunk_fired": false,
+    "drop_inflight_chunk_requested": false,
+    "observed_chunks_pre_kill": 76,
+    "persisted_chunks_on_disk": 76,
+    "receiver_cursor_after_restart": 76,
+    "receiver_part_bytes_at_interrupt": 4980736,
+    "sender_part_existed_at_interrupt": true,
+    "target_chunks": 76
+  },
+  "label": "8mib-direct",
+  "not_covered": [
+    "multi_machine_wan",
+    "public_relay",
+    "real_ai_model_calls",
+    "windows_acl_dpapi"
+  ],
+  "pairing": {
+    "mode_a": "p2p_only",
+    "mode_b": "p2p_only",
+    "node_a_fp": "62b0a75a",
+    "node_b_fp": "1a188c1e"
+  },
+  "payload_generation": {
+    "blake3_py_elapsed_s": 18.4295,
+    "generation_elapsed_s": 0.0965,
+    "sha256": "964218caf4503d4d08fd1b4147d482679c48379da3125d636838fc27ba4d274e",
+    "size_bytes": 8388608
+  },
+  "performance": {
+    "active_transfer_elapsed_s": 33.7134,
+    "avg_ms_per_chunk": 263.386,
+    "effective_mib_per_s": 0.2373,
+    "interrupt_downtime_s": 0.1081,
+    "materialize_elapsed_s": 0.0731,
+    "min_free_disk_gib": 80.228,
+    "offer_elapsed_s": 0.9414,
+    "pct_of_20ms_sleep_ceiling": 7.59,
+    "pct_of_20ms_sleep_ceiling_steady": 15.72,
+    "pct_of_peer_cap_8mib_s": 2.97,
+    "pct_of_peer_cap_8mib_s_steady": 6.14,
+    "peak_rss_hwm_kib": {
+      "node_a": 34688,
+      "node_b": 28900,
+      "relay": null
+    },
+    "peak_scratch_bytes": 35125406,
+    "pre_interrupt_avg_ms_per_chunk": 127.244,
+    "pre_interrupt_elapsed_s": 9.6705,
+    "pre_interrupt_mib_per_s": 0.4912,
+    "recovery_elapsed_s": 24.0428,
+    "total_transfer_elapsed_s": 33.8214
+  },
+  "release_approval": "BLOCKED",
+  "schema": "pp-remote-qa-01.artifact.v1",
+  "scope": "single_host_loopback_synthetic",
+  "sqlite_and_receipts": {
+    "node_a": {
+      "artifact_blobs_matching": [],
+      "artifact_blobs_total": 0,
+      "db_bytes": 929792,
+      "duplicate_messages_count": 0,
+      "journal_mode": "wal",
+      "messages_total_project": 0,
+      "outbox_compacted_acked": 128,
+      "outbox_pending": 0,
+      "outbox_total": 130,
+      "page_count": 229,
+      "page_size": 4096,
+      "peer_pins": [
+        {
+          "fingerprint": "1a188c1e",
+          "pubkey_len": 32,
+          "role": "collaborator",
+          "trust_state": "pinned"
+        }
+      ],
+      "receipts": {
+        "count": 129,
+        "frame_kinds": {
+          "chunk": 129
+        },
+        "json_bytes": 52484,
+        "max_counter": 75,
+        "min_counter": 0,
+        "present": true,
+        "within_cap_256": true
+      },
+      "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+      "shm_bytes": 32768,
+      "wal_autocheckpoint": 1000,
+      "wal_bytes": 4400192
+    },
+    "node_b": {
+      "artifact_blobs_matching": [
+        {
+          "complete": 1,
+          "hash": "1f5b7a9a3ecbdcd2d81cb24bd0f78801d5345052605e4e0b0aa09acec5272670",
+          "size_bytes": 8388608
+        }
+      ],
+      "artifact_blobs_total": 1,
+      "db_bytes": 413696,
+      "duplicate_messages_count": 0,
+      "journal_mode": "wal",
+      "messages_total_project": 0,
+      "outbox_compacted_acked": 0,
+      "outbox_pending": 0,
+      "outbox_total": 130,
+      "page_count": 121,
+      "page_size": 4096,
+      "peer_pins": [
+        {
+          "fingerprint": "62b0a75a",
+          "pubkey_len": 32,
+          "role": "collaborator",
+          "trust_state": "pinned"
+        }
+      ],
+      "receipts": {
+        "count": 129,
+        "frame_kinds": {
+          "chunk": 129
+        },
+        "json_bytes": 52484,
+        "max_counter": 76,
+        "min_counter": 0,
+        "present": true,
+        "within_cap_256": true
+      },
+      "receipts_key_prefix": "inbound_commit.v1.<peer_fp>",
+      "shm_bytes": 32768,
+      "wal_autocheckpoint": 1000,
+      "wal_bytes": 4148872
+    }
+  },
+  "started_at_utc": "2026-12-24T13:31:11Z",
+  "status": "PASS",
+  "transport": {
+    "configured_transport": "direct",
+    "observed_path_a": "direct_tcp",
+    "observed_path_b": "direct_tcp",
+    "relay_proxy_stats": null
+  }
+}

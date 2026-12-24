@@ -1,0 +1,18 @@
+test_empty_vector (test_artifact_qa.TestBlake3Ref.test_empty_vector) ... ok
+test_input_len_3_official_vector (test_artifact_qa.TestBlake3Ref.test_input_len_3_official_vector) ... ok
+test_multi_chunk_vectors (test_artifact_qa.TestBlake3Ref.test_multi_chunk_vectors) ... ok
+test_streaming_matches_oneshot (test_artifact_qa.TestBlake3Ref.test_streaming_matches_oneshot) ... ok
+test_binary_tamper_detection (test_artifact_qa.TestQaHelpers.test_binary_tamper_detection) ... ok
+test_deterministic_nonzero_payload (test_artifact_qa.TestQaHelpers.test_deterministic_nonzero_payload) ... ok
+test_extrapolation_gate_2gib (test_artifact_qa.TestQaHelpers.test_extrapolation_gate_2gib) ... ok
+test_forbidden_marker_rejected (test_artifact_qa.TestQaHelpers.test_forbidden_marker_rejected) ... ok
+test_loopback_validators (test_artifact_qa.TestQaHelpers.test_loopback_validators) ... ok
+test_secret_redaction_preserves_hashes (test_artifact_qa.TestQaHelpers.test_secret_redaction_preserves_hashes) ... ok
+test_vm_hwm_and_receipt_analysis (test_artifact_qa.TestQaHelpers.test_vm_hwm_and_receipt_analysis) ... ok
+test_proxy_forwards_and_drops_one_data_submit (test_artifact_qa.TestRelayProxy.test_proxy_forwards_and_drops_one_data_submit) ... ok
+test_proxy_rejects_non_loopback (test_artifact_qa.TestRelayProxy.test_proxy_rejects_non_loopback) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.656s
+
+OK
