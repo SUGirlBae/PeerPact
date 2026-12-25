@@ -387,33 +387,70 @@ async fn opening_and_bound_session_survive_restart_without_counter_reset() {
 
 #[tokio::test]
 async fn established_membership_outlives_invitation_and_restart() {
+    use peerpact_node::manual_auth::AuthError;
+
+    const SETUP_TTL_SECS: &[i64] = &[2, 5, 10, 20, 40];
     let relay = Relay::new();
-    let mut opener = make(&relay).await;
-    let mut issuer = make(&relay).await;
-    let mut short = opts();
-    short.ttl_secs = 2;
-    let opening = open_bound_auth(&opener.node, short).await.unwrap();
-    let reply = reply_bound_auth(&issuer.node, &opening, opts(), "collaborator")
-        .await
-        .unwrap();
-    import_bound_reply(&opener.node, &reply, PROJECT, "collaborator")
-        .await
-        .unwrap();
+    // Under parallel SQLite contention, a 2s opening can expire before
+    // reply_bound_auth + import_bound_reply commit. Retry strictly on
+    // AuthError::Expired with fresh nodes and bounded valid TTLs (1..=600)
+    // without relaxing production TTL checks.
+    let (mut opener, mut issuer, opening, reply) = {
+        let mut last_idx = 0;
+        loop {
+            let ttl_secs = SETUP_TTL_SECS[last_idx];
+            let opener = make(&relay).await;
+            let issuer = make(&relay).await;
+            let mut short = opts();
+            short.ttl_secs = ttl_secs;
+            let opening = open_bound_auth(&opener.node, short).await.unwrap();
+            let replied = reply_bound_auth(&issuer.node, &opening, opts(), "collaborator").await;
+            if matches!(replied, Err(AuthError::Expired(_))) && last_idx + 1 < SETUP_TTL_SECS.len()
+            {
+                last_idx += 1;
+                continue;
+            }
+            let reply = replied.expect("reply_bound_auth failed");
+            let imported = import_bound_reply(&opener.node, &reply, PROJECT, "collaborator").await;
+            if matches!(imported, Err(AuthError::Expired(_))) && last_idx + 1 < SETUP_TTL_SECS.len()
+            {
+                last_idx += 1;
+                continue;
+            }
+            imported.expect("import_bound_reply failed");
+            break (opener, issuer, opening, reply);
+        }
+    };
     assert_eq!(
         send(&relay, &issuer, &opener, "before-expiry")
             .await
             .unwrap(),
         "before-expiry"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
-    assert!(opening.verify(peerpact_store::now_ms()).is_err());
+    let expires_at_ms = opening
+        .issuer()
+        .expires_at_ms
+        .expect("bound opening has expiry");
+    loop {
+        let now = peerpact_store::now_ms();
+        if now > expires_at_ms {
+            break;
+        }
+        let remaining_ms = u64::try_from(expires_at_ms.saturating_sub(now))
+            .unwrap_or(0)
+            .saturating_add(50);
+        tokio::time::sleep(std::time::Duration::from_millis(remaining_ms)).await;
+    }
+    assert!(matches!(
+        opening.verify(peerpact_store::now_ms()),
+        Err(AuthError::Expired(_))
+    ));
     restart(&mut opener).await;
     restart(&mut issuer).await;
-    assert!(
-        import_bound_reply(&opener.node, &reply, PROJECT, "collaborator")
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        import_bound_reply(&opener.node, &reply, PROJECT, "collaborator").await,
+        Err(AuthError::Expired(_))
+    ));
     assert_eq!(
         send(&relay, &issuer, &opener, "after-expiry")
             .await
