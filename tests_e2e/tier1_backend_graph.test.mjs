@@ -12,6 +12,18 @@ import {
   waitFor,
 } from './lib/harness.mjs';
 
+async function startNodes(specs) {
+  const settled = await Promise.allSettled(specs.map((spec) => startNode(spec)));
+  const rejected = settled.find((r) => r.status === 'rejected');
+  if (rejected) {
+    await Promise.allSettled(
+      settled.filter((r) => r.status === 'fulfilled').map((r) => r.value.stop()),
+    );
+    throw rejected.reason;
+  }
+  return settled.map((r) => r.value);
+}
+
 // ============================================================================
 // Area 1: Member Tags & Cross-Node Sync (F1, F2, F3) — >= 5 Core Tests
 // ============================================================================
@@ -59,8 +71,7 @@ test('tier1_area1_peer_local_tags_preserve_separation_from_peer_self_tags', asyn
   let nodeA = null;
   let nodeB = null;
   try {
-    nodeA = await startNode({ name: 'Alpha' });
-    nodeB = await startNode({ name: 'Beta' });
+    [nodeA, nodeB] = await startNodes([{ name: 'Alpha' }, { name: 'Beta' }]);
     await pairTwoNodes(nodeA, nodeB, { projectId: 'proj-sep' });
 
     // B sets its authoritative self_tags.
@@ -116,8 +127,7 @@ test('tier1_area1_cross_node_member_tags_sync_and_emit_pending_event', async () 
   let nodeA = null;
   let nodeB = null;
   try {
-    nodeA = await startNode({ name: 'Alpha' });
-    nodeB = await startNode({ name: 'Beta' });
+    [nodeA, nodeB] = await startNodes([{ name: 'Alpha' }, { name: 'Beta' }]);
     await pairTwoNodes(nodeA, nodeB, { projectId: 'proj-sync' });
 
     const bUpdate = await nodeB.httpJson('POST', '/v1/members/tags', {
@@ -169,9 +179,7 @@ test('tier1_area1_peer_list_filtering_mutation_and_status_local_tags', async () 
   let nodeB = null;
   let nodeC = null;
   try {
-    nodeA = await startNode({ name: 'Alpha' });
-    nodeB = await startNode({ name: 'Beta' });
-    nodeC = await startNode({ name: 'Gamma' });
+    [nodeA, nodeB, nodeC] = await startNodes([{ name: 'Alpha' }, { name: 'Beta' }, { name: 'Gamma' }]);
     await pairTwoNodes(nodeA, nodeB, { projectId: 'default' });
     await pairTwoNodes(nodeA, nodeC, { projectId: 'default' });
 
@@ -235,9 +243,11 @@ test('tier1_area1_tag_mention_resolution_targets_only_matching_peers', async () 
   let nodeB = null;
   let nodeC = null;
   try {
-    nodeA = await startNode({ name: 'Lead' });
-    nodeB = await startNode({ name: 'RustWorker' });
-    nodeC = await startNode({ name: 'FrontendWorker' });
+    [nodeA, nodeB, nodeC] = await startNodes([
+      { name: 'Lead' },
+      { name: 'RustWorker' },
+      { name: 'FrontendWorker' },
+    ]);
     await pairTwoNodes(nodeA, nodeB, { projectId: 'proj-mention' });
     await pairTwoNodes(nodeA, nodeC, { projectId: 'proj-mention' });
 
@@ -324,8 +334,7 @@ test('tier1_area2_deck_preserves_baseline_and_adds_enriched_swarm_fields', async
   let nodeA = null;
   let nodeB = null;
   try {
-    nodeA = await startNode({ name: 'DeckHost' });
-    nodeB = await startNode({ name: 'DeckPeer' });
+    [nodeA, nodeB] = await startNodes([{ name: 'DeckHost' }, { name: 'DeckPeer' }]);
     await pairTwoNodes(nodeA, nodeB, { projectId: 'proj-deck' });
     const tagRes = await nodeA.httpJson('POST', '/v1/members/tags', {
       body: { project_id: 'proj-deck', tags: ['coord'] },
@@ -408,8 +417,7 @@ test('tier1_area2_graph_endpoint_returns_complete_graph_snapshot_schema', async 
   let nodeA = null;
   let nodeB = null;
   try {
-    nodeA = await startNode({ name: 'GraphSelf' });
-    nodeB = await startNode({ name: 'GraphPeer' });
+    [nodeA, nodeB] = await startNodes([{ name: 'GraphSelf' }, { name: 'GraphPeer' }]);
     await pairTwoNodes(nodeA, nodeB, { projectId: 'proj-graph' });
     const aTag = await nodeA.httpJson('POST', '/v1/members/tags', {
       body: { project_id: 'proj-graph', tags: ['lead'] },
@@ -475,8 +483,10 @@ test('tier1_area2_graph_captures_transport_board_task_boost_and_lease_edges', as
   let nodeB = null;
   try {
     relay = await startRelay({ token: 'e2e-relay-tok' });
-    nodeA = await startNode({ name: 'EdgeA', relayUrl: relay.url, relayToken: relay.token });
-    nodeB = await startNode({ name: 'EdgeB', relayUrl: relay.url, relayToken: relay.token });
+    [nodeA, nodeB] = await startNodes([
+      { name: 'EdgeA', relayUrl: relay.url, relayToken: relay.token },
+      { name: 'EdgeB', relayUrl: relay.url, relayToken: relay.token },
+    ]);
     // Pair directly (direct_tcp path).
     await pairTwoNodes(nodeA, nodeB, { projectId: 'proj-edges', mode: 'direct' });
 
@@ -595,8 +605,10 @@ test('tier1_area2_board_messages_and_pending_events_resolve_author_name_across_n
   let nodeA = null;
   let nodeB = null;
   try {
-    nodeA = await startNode({ name: 'AliceCoordinator' });
-    nodeB = await startNode({ name: 'BobSpecialist' });
+    [nodeA, nodeB] = await startNodes([
+      { name: 'AliceCoordinator' },
+      { name: 'BobSpecialist' },
+    ]);
     await pairTwoNodes(nodeA, nodeB, { projectId: 'proj-names' });
 
     const msgText = `Author name resolution test @${nodeA.deviceFp}`;
@@ -659,8 +671,7 @@ test('tier1_area2_graph_flows_chronological_replay_stream', async () => {
   let nodeA = null;
   let nodeB = null;
   try {
-    nodeA = await startNode({ name: 'FlowA' });
-    nodeB = await startNode({ name: 'FlowB' });
+    [nodeA, nodeB] = await startNodes([{ name: 'FlowA' }, { name: 'FlowB' }]);
     await pairTwoNodes(nodeA, nodeB, { projectId: 'proj-flows' });
 
     const p1 = await nodeA.toolCall('peerpact_board_post', {

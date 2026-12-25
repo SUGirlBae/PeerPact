@@ -940,7 +940,9 @@ test('tier2_r4_quick_connect_tunnel_url_injection_ui_import_and_two_node_e2ee_re
       `#tab-connect should display active tunnel URL ${cf.quickUrl}`,
     );
 
-    const genBtn = findButtonByTextOrDataset(connectPanelA, [/generate/i, /export/i]);
+    const authExportCard = connectPanelA.querySelector('#auth-export-card') || connectPanelA;
+    const genBtn = authExportCard.querySelector('#auth-export-btn')
+      || findButtonByTextOrDataset(authExportCard, [/generate/i, /export/i]);
     assert.ok(genBtn, '#tab-connect missing Generate peerpact-auth button');
     const genForm = genBtn.closest('form');
     if (genForm && genBtn.type === 'submit') await uiA.submit(genForm);
@@ -1005,18 +1007,21 @@ test('tier2_r4_quick_connect_tunnel_url_injection_ui_import_and_two_node_e2ee_re
     assert.ok(connectTabB, 'Node B Connect tab missing');
     await uiB.click(connectTabB);
     const connectPanelB = uiB.getById('tab-connect');
-    const pasteAreas = connectPanelB.querySelectorAll('textarea');
-    const importTextarea = pasteAreas[pasteAreas.length - 1];
+    const authImportCard = connectPanelB.querySelector('#auth-import-card') || connectPanelB;
+    const pasteAreas = authImportCard.querySelectorAll('textarea');
+    const importTextarea = authImportCard.querySelector('#auth-import-input') || pasteAreas[pasteAreas.length - 1];
     assert.ok(importTextarea, '#tab-connect missing paste textarea for import');
     setFieldAndDispatch(uiB, importTextarea, expAForRelay.json.data.card_text);
 
-    const roleSelect = [...connectPanelB.querySelectorAll('select')].find((sel) =>
-      sel.querySelectorAll('option').some((opt) => (opt.value || opt.textContent).includes('collaborator')),
-    );
+    const roleSelect = authImportCard.querySelector('#auth-import-role')
+      || [...authImportCard.querySelectorAll('select')].find((sel) =>
+        sel.querySelectorAll('option').some((opt) => (opt.value || opt.textContent).includes('collaborator')),
+      );
     assert.ok(roleSelect, '#tab-connect missing canonical role selector (observer/collaborator/owner)');
     setFieldAndDispatch(uiB, roleSelect, 'collaborator');
 
-    const connectBtn = findButtonByTextOrDataset(connectPanelB, [/connect.*pair/i, /import/i, /^connect$/i]);
+    const connectBtn = authImportCard.querySelector('#auth-import-btn')
+      || findButtonByTextOrDataset(authImportCard, [/connect.*pair/i, /import/i, /^connect$/i]);
     assert.ok(connectBtn, '#tab-connect missing Connect & Pair button');
     const connectForm = connectBtn.closest('form');
     if (connectForm && connectBtn.type === 'submit') await uiB.submit(connectForm);
@@ -1185,9 +1190,13 @@ test('tier2_r5_update_apply_incremental_and_clean_reinstall_modes_and_symlink_gu
   let peerUi = null;
   let ui = null;
   const savedAllowTestPaths = process.env.PEERPACT_ALLOW_TEST_UPDATE_PATHS;
+  const savedPluginSourceDir = process.env.PEERPACT_PLUGIN_SOURCE_DIR;
+  const savedUpdateSource = process.env.PEERPACT_UPDATE_SOURCE;
   const savedHome = process.env.HOME;
   const savedUserProfile = process.env.USERPROFILE;
   try {
+    delete process.env.PEERPACT_PLUGIN_SOURCE_DIR;
+    delete process.env.PEERPACT_UPDATE_SOURCE;
     tmpRoot = createTempDir('peerpact-e2e-updater-');
     const env = buildIsolatedEnv(tmpRoot);
     const incTarget = path.join(tmpRoot, 'inc-target', 'peerpact');
@@ -1353,6 +1362,10 @@ test('tier2_r5_update_apply_incremental_and_clean_reinstall_modes_and_symlink_gu
     else process.env.USERPROFILE = savedUserProfile;
     if (savedAllowTestPaths === undefined) delete process.env.PEERPACT_ALLOW_TEST_UPDATE_PATHS;
     else process.env.PEERPACT_ALLOW_TEST_UPDATE_PATHS = savedAllowTestPaths;
+    if (savedPluginSourceDir === undefined) delete process.env.PEERPACT_PLUGIN_SOURCE_DIR;
+    else process.env.PEERPACT_PLUGIN_SOURCE_DIR = savedPluginSourceDir;
+    if (savedUpdateSource === undefined) delete process.env.PEERPACT_UPDATE_SOURCE;
+    else process.env.PEERPACT_UPDATE_SOURCE = savedUpdateSource;
     if (ui) ui.dispose();
     if (peerUi) await peerUi.close();
     if (node) await node.stop();
