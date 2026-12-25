@@ -9,9 +9,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,9 @@ const MAX_DPAPI_STDERR: usize = 8_192;
 const MAX_PATH_HEX: usize = 65_536;
 const DPAPI_TIMEOUT: Duration = Duration::from_secs(15);
 const ACL_TIMEOUT: Duration = Duration::from_secs(10);
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const WORKER_REAP_POLL: Duration = Duration::from_millis(500);
+const WORKER_EXIT_WAIT: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 const POST_KILL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const POST_EXIT_DRAIN_MIN: Duration = Duration::from_millis(250);
@@ -60,6 +63,7 @@ $e=[System.Text.Encoding]::ASCII.GetBytes('peerpact-hosted-renewal-v1');\
 $o=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$e,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);\
 [Console]::Out.Write([BitConverter]::ToString($o).Replace('-','').ToLowerInvariant())";
 
+#[cfg(test)]
 const ACL_QUERY_SCRIPT: &str = "\
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$PSModuleAutoLoadingPreference='None';\
 $h=[Console]::In.ReadToEnd().Trim();\
@@ -72,6 +76,7 @@ $owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;\
 $dacl=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);\
 [Console]::Out.Write($owner + [char]10 + $dacl)";
 
+#[cfg(test)]
 const ACL_HARDEN_SCRIPT: &str = "\
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$PSModuleAutoLoadingPreference='None';\
 $lines=[Console]::In.ReadToEnd().Trim().Split([char]10);\
@@ -92,6 +97,63 @@ $id=[System.Security.Principal.SecurityIdentifier]::new($sid);\
 $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($id,[System.Security.AccessControl.FileSystemRights]::FullControl,$inh,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow);\
 $sec.AddAccessRule($rule);\
 if($kind -eq '1'){[System.IO.Directory]::SetAccessControl($p,$sec)}else{[System.IO.File]::SetAccessControl($p,$sec)}";
+
+const ACL_WORKER_SCRIPT: &str = "\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$PSModuleAutoLoadingPreference='None';\
+while(($raw=[Console]::In.ReadLine()) -ne $null){\
+$raw=$raw.Trim();if($raw.Length -eq 0){continue};\
+$parts=$raw.Split(' ');\
+try{\
+$op=$parts[0];\
+if($op -ceq 'Q' -and $parts.Length -eq 2){\
+$h=$parts[1];\
+if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z'){[Console]::Out.WriteLine('ERR 2');[Console]::Out.Flush();continue};\
+$b=[byte[]]::new($h.Length/2);for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
+$p=[System.Text.Encoding]::UTF8.GetString($b);\
+if([System.IO.Directory]::Exists($p)){$acl=[System.IO.Directory]::GetAccessControl($p)}elseif([System.IO.File]::Exists($p)){$acl=[System.IO.File]::GetAccessControl($p)}else{[Console]::Out.WriteLine('ERR 4');[Console]::Out.Flush();continue};\
+$o=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;\
+$d=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);\
+[Console]::Out.WriteLine(('OKQ' + [char]9 + $o + [char]9 + $d));[Console]::Out.Flush()\
+}elseif($op -ceq 'A' -and $parts.Length -eq 4){\
+$h=$parts[1];$sid=$parts[2];$kind=$parts[3];\
+if($h.Length -eq 0 -or ($h.Length % 2) -ne 0 -or $h -cnotmatch '\\A[0-9a-f]+\\z' -or $sid -cnotmatch '\\AS-1-[0-9]+-[0-9]+(?:-[0-9]+)+\\z' -or ($kind -cne '0' -and $kind -cne '1')){[Console]::Out.WriteLine('ERR 2');[Console]::Out.Flush();continue};\
+$b=[byte[]]::new($h.Length/2);for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)};\
+$p=[System.Text.Encoding]::UTF8.GetString($b);\
+if(($kind -eq '1' -and -not [System.IO.Directory]::Exists($p)) -or ($kind -eq '0' -and -not [System.IO.File]::Exists($p))){[Console]::Out.WriteLine('ERR 4');[Console]::Out.Flush();continue};\
+if($kind -eq '1'){$cur=[System.IO.Directory]::GetAccessControl($p)}else{$cur=[System.IO.File]::GetAccessControl($p)};\
+$ob=$cur.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;\
+$db=$cur.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);\
+$ok=$true;\
+if($db -cnotmatch '\\AD:(P|AI|AR|PAI|PAR|ARAI|PARAI)?(\\(|\\z)'){$ok=$false};\
+if($ok){foreach($r in $cur.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])){if(-not $r.IsInherited -and ($r.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or $r.IdentityReference.Value -cne $sid)){$ok=$false;break}}};\
+if(-not $ok){[Console]::Out.WriteLine(('SKIP' + [char]9 + $ob + [char]9 + $db));[Console]::Out.Flush();continue};\
+if($kind -eq '1'){$sec=[System.Security.AccessControl.DirectorySecurity]::new();$inh=[System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit}else{$sec=[System.Security.AccessControl.FileSecurity]::new();$inh=[System.Security.AccessControl.InheritanceFlags]::None};\
+$sec.SetAccessRuleProtection($true,$false);\
+$id=[System.Security.Principal.SecurityIdentifier]::new($sid);\
+$rule=[System.Security.AccessControl.FileSystemAccessRule]::new($id,[System.Security.AccessControl.FileSystemRights]::FullControl,$inh,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow);\
+$sec.AddAccessRule($rule);\
+if($kind -eq '1'){[System.IO.Directory]::SetAccessControl($p,$sec);$aft=[System.IO.Directory]::GetAccessControl($p)}else{[System.IO.File]::SetAccessControl($p,$sec);$aft=[System.IO.File]::GetAccessControl($p)};\
+$oa=$aft.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;\
+$da=$aft.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);\
+[Console]::Out.WriteLine(('APPLY' + [char]9 + $ob + [char]9 + $db + [char]9 + $oa + [char]9 + $da));[Console]::Out.Flush()\
+}else{[Console]::Out.WriteLine('ERR 2');[Console]::Out.Flush()}\
+}catch{[Console]::Out.WriteLine('ERR 1');[Console]::Out.Flush()}\
+}";
+
+struct PsWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_rx: mpsc::Receiver<io::Result<String>>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct PsWorkerSlot {
+    worker: Option<PsWorker>,
+    reaper_running: bool,
+}
+
+static ACL_WORKER: OnceLock<Arc<Mutex<PsWorkerSlot>>> = OnceLock::new();
 
 static CURRENT_SID: OnceLock<String> = OnceLock::new();
 
@@ -670,6 +732,219 @@ pub fn verify_single_hardlink(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn read_bounded_line<R: Read>(mut reader: R, limit: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader.read(&mut byte)?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if buf.len() >= limit {
+            return Err(invalid("helper stdout line exceeded limit"));
+        }
+        if byte[0] != b'\r' {
+            buf.push(byte[0]);
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| invalid("helper stdout line is not UTF-8"))
+}
+
+fn spawn_acl_worker() -> io::Result<PsWorker> {
+    let mut cmd = powershell_command()?;
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        ACL_WORKER_SCRIPT,
+    ]);
+    let mut child = cmd
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let Some(stdin) = child.stdin.take() else {
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(invalid("ACL worker stdin unavailable"));
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(invalid("ACL worker stdout unavailable"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        drop(stdin);
+        drop(stdout);
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(invalid("ACL worker stderr unavailable"));
+    };
+
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || loop {
+        match read_bounded_line(&mut stdout, MAX_OUTPUT) {
+            Ok(Some(line)) => {
+                if stdout_tx.send(Ok(line)).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let _sent = stdout_tx.send(Err(err));
+                break;
+            }
+        }
+    });
+
+    let stderr_oversize = Arc::new(AtomicBool::new(false));
+    thread::spawn(move || {
+        let _ignored = read_bounded_stream(
+            stderr,
+            MAX_OUTPUT,
+            &stderr_oversize,
+            "ACL worker stderr exceeded limit",
+        );
+    });
+
+    Ok(PsWorker {
+        child,
+        stdin,
+        stdout_rx,
+        last_used: Instant::now(),
+    })
+}
+
+fn shutdown_acl_worker(mut worker: PsWorker) {
+    drop(worker.stdin);
+    let deadline = Instant::now() + WORKER_EXIT_WAIT;
+    loop {
+        match worker.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+            _ => break,
+        }
+    }
+    let _killed = worker.child.kill();
+    let _waited = worker.child.wait();
+}
+
+fn spawn_acl_reaper(slot: Arc<Mutex<PsWorkerSlot>>) {
+    thread::spawn(move || loop {
+        thread::sleep(WORKER_REAP_POLL);
+        let reaped = {
+            let Ok(mut guard) = slot.lock() else {
+                return;
+            };
+            match guard.worker.as_ref() {
+                Some(worker) if worker.last_used.elapsed() >= WORKER_IDLE_TIMEOUT => {
+                    guard.worker.take()
+                }
+                Some(_) => continue,
+                None => {
+                    guard.reaper_running = false;
+                    return;
+                }
+            }
+        };
+        if let Some(worker) = reaped {
+            shutdown_acl_worker(worker);
+            let Ok(mut guard) = slot.lock() else {
+                return;
+            };
+            if guard.worker.is_none() {
+                guard.reaper_running = false;
+                return;
+            }
+        }
+    });
+}
+
+fn acl_worker_request(req_line: &str) -> io::Result<String> {
+    let slot = Arc::clone(ACL_WORKER.get_or_init(|| Arc::new(Mutex::new(PsWorkerSlot::default()))));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| invalid("ACL worker mutex poisoned"))?;
+
+    for attempt in 0..2 {
+        let had_worker = guard.worker.is_some();
+        if !had_worker {
+            guard.worker = Some(spawn_acl_worker()?);
+            if !guard.reaper_running {
+                guard.reaper_running = true;
+                spawn_acl_reaper(Arc::clone(&slot));
+            }
+        }
+
+        let worker = guard
+            .worker
+            .as_mut()
+            .ok_or_else(|| invalid("ACL worker missing"))?;
+        let write_ok = worker
+            .stdin
+            .write_all(req_line.as_bytes())
+            .and_then(|()| worker.stdin.write_all(b"\n"))
+            .and_then(|()| worker.stdin.flush());
+        if let Err(err) = write_ok {
+            if let Some(dead) = guard.worker.take() {
+                shutdown_acl_worker(dead);
+            }
+            if had_worker && attempt == 0 {
+                continue;
+            }
+            return Err(err);
+        }
+
+        match worker.stdout_rx.recv_timeout(ACL_TIMEOUT) {
+            Ok(Ok(line)) => {
+                worker.last_used = Instant::now();
+                let trimmed = line
+                    .trim_matches(['\u{feff}', '\0', '\r', '\n', ' '])
+                    .to_owned();
+                if trimmed.starts_with("ERR ") {
+                    return Err(invalid("ACL worker operation failed"));
+                }
+                return Ok(trimmed);
+            }
+            Ok(Err(err)) => {
+                if let Some(dead) = guard.worker.take() {
+                    shutdown_acl_worker(dead);
+                }
+                return Err(err);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(dead) = guard.worker.take() {
+                    shutdown_acl_worker(dead);
+                }
+                if had_worker && attempt == 0 {
+                    continue;
+                }
+                return Err(invalid("ACL worker exited unexpectedly"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(dead) = guard.worker.take() {
+                    shutdown_acl_worker(dead);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ACL worker request timed out",
+                ));
+            }
+        }
+    }
+    Err(invalid("ACL worker retry exhausted"))
+}
+
 fn owner_and_dacl_sddl(path: &Path) -> io::Result<(String, String)> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -683,33 +958,26 @@ fn owner_and_dacl_sddl(path: &Path) -> io::Result<(String, String)> {
     if path_hex.is_empty() || path_hex.len() > MAX_PATH_HEX {
         return Err(invalid("ACL path length out of bounds"));
     }
-    let mut cmd = powershell_command()?;
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        ACL_QUERY_SCRIPT,
-    ]);
-    let stdout = run_bounded_process(
-        cmd,
-        Some(path_hex.as_bytes()),
-        ACL_TIMEOUT,
-        MAX_OUTPUT,
-        MAX_OUTPUT,
-    )?;
-    let text = String::from_utf8(stdout).map_err(|_| invalid("ACL query output is not UTF-8"))?;
-    let trimmed = text.trim_matches(['\u{feff}', '\0', '\r', '\n', ' ']);
-    let mut lines = trimmed.lines().filter(|line| !line.trim().is_empty());
-    let owner = lines
+    let req = format!("Q {path_hex}");
+    let line = acl_worker_request(&req)?;
+    let mut parts = line.split('\t');
+    let tag = parts
+        .next()
+        .ok_or_else(|| invalid("ACL query missing tag"))?
+        .trim();
+    if tag != "OKQ" {
+        return Err(invalid("ACL query returned unexpected tag"));
+    }
+    let owner = parts
         .next()
         .ok_or_else(|| invalid("ACL query missing owner SID"))?
         .trim();
-    let dacl = lines
+    let dacl = parts
         .next()
         .ok_or_else(|| invalid("ACL query missing DACL SDDL"))?
         .trim();
-    if lines.next().is_some() {
-        return Err(invalid("ACL query returned unexpected extra lines"));
+    if parts.next().is_some() {
+        return Err(invalid("ACL query returned unexpected extra fields"));
     }
     if !valid_sid(owner) {
         return Err(invalid("ACL query returned invalid owner SID"));
@@ -746,15 +1014,6 @@ fn apply(path: &Path, is_dir: bool) -> io::Result<()> {
     } else {
         std::env::current_dir()?.join(path)
     };
-    let (owner_sid, dacl_sddl) = owner_and_dacl_sddl(&absolute)?;
-    if !dacl_allows_harden(&dacl_sddl, &sid) {
-        return Err(remediation_error(
-            path,
-            &sid,
-            is_dir,
-            "private ACL verification failed",
-        ));
-    }
     let path_str = absolute
         .to_str()
         .ok_or_else(|| invalid("ACL path is not valid UTF-8"))?;
@@ -763,26 +1022,65 @@ fn apply(path: &Path, is_dir: bool) -> io::Result<()> {
         return Err(invalid("ACL path length out of bounds"));
     }
     let kind = if is_dir { "1" } else { "0" };
-    let payload = format!("{path_hex}\n{sid}\n{kind}");
-    // Replace the DACL atomically with a protected owner-only DACL BEFORE
-    // changing owner: avoids both `icacls /inheritance:r /grant:r` converting
-    // inherited non-AI ACEs into explicit ACEs and `icacls /setowner`
+    let req = format!("A {path_hex} {sid} {kind}");
+    // Inspect and atomically replace the DACL with a protected owner-only DACL
+    // BEFORE changing owner: avoids both `icacls /inheritance:r /grant:r`
+    // converting inherited non-AI ACEs into explicit ACEs and `icacls /setowner`
     // converting inherited ACEs into explicit ACEs.
-    let mut cmd = powershell_command()?;
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        ACL_HARDEN_SCRIPT,
-    ]);
-    let _output = run_bounded_process(
-        cmd,
-        Some(payload.as_bytes()),
-        ACL_TIMEOUT,
-        MAX_OUTPUT,
-        MAX_OUTPUT,
-    )?;
-    if owner_sid != sid {
+    let line = acl_worker_request(&req)?;
+    let mut parts = line.split('\t');
+    let mode = parts
+        .next()
+        .ok_or_else(|| invalid("ACL apply missing mode"))?
+        .trim();
+    let owner_sid = parts
+        .next()
+        .ok_or_else(|| invalid("ACL apply missing owner SID"))?
+        .trim();
+    let dacl_sddl = parts
+        .next()
+        .ok_or_else(|| invalid("ACL apply missing DACL SDDL"))?
+        .trim();
+    if !valid_sid(owner_sid) {
+        return Err(invalid("ACL apply returned invalid owner SID"));
+    }
+    if mode == "SKIP" {
+        if parts.next().is_some() {
+            return Err(invalid("ACL apply returned unexpected extra fields"));
+        }
+        return Err(remediation_error(
+            path,
+            &sid,
+            is_dir,
+            "private ACL verification failed",
+        ));
+    }
+    if mode != "APPLY" {
+        return Err(invalid("ACL apply returned unexpected mode"));
+    }
+    let after_owner = parts
+        .next()
+        .ok_or_else(|| invalid("ACL apply missing post-apply owner SID"))?
+        .trim();
+    let after_dacl = parts
+        .next()
+        .ok_or_else(|| invalid("ACL apply missing post-apply DACL SDDL"))?
+        .trim();
+    if parts.next().is_some() {
+        return Err(invalid("ACL apply returned unexpected extra fields"));
+    }
+    if !valid_sid(after_owner) {
+        return Err(invalid("ACL apply returned invalid post-apply owner SID"));
+    }
+    if !dacl_allows_harden(dacl_sddl, &sid) {
+        return Err(remediation_error(
+            path,
+            &sid,
+            is_dir,
+            "private ACL verification failed",
+        ));
+    }
+    let (verified_owner, verified_dacl) = if owner_sid != sid {
         let _output = run_tool(
             "icacls.exe",
             &[
@@ -791,8 +1089,10 @@ fn apply(path: &Path, is_dir: bool) -> io::Result<()> {
                 OsString::from(format!("*{sid}")),
             ],
         )?;
-    }
-    let (verified_owner, verified_dacl) = owner_and_dacl_sddl(&absolute)?;
+        owner_and_dacl_sddl(&absolute)?
+    } else {
+        (after_owner.to_owned(), after_dacl.to_owned())
+    };
     if !verify_owner_and_sddl(&verified_owner, &verified_dacl, &sid, is_dir) {
         return Err(remediation_error(
             path,

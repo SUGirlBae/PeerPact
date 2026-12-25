@@ -5,7 +5,7 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 ## 1. Calling Conventions & Closed Contract Counts
 
 - **Closed Surface Counts (`mcp_contract.rs`, `agent_adapters.rs`):**
-  - **51** `peerpact_*` MCP tools in exact `SPEC_NAMES` order (`6 + 5 + 2 + 6 + 3 + 4 + 7 + 2 + 5 + 4 + 5 + 2`), mirrored 1:1 in `plugin/adapters/deepseek/tools-openai.json`.
+  - **52** `peerpact_*` MCP tools in exact `SPEC_NAMES` order (`6 + 5 + 2 + 6 + 3 + 5 + 7 + 2 + 5 + 4 + 5 + 2`), mirrored 1:1 in `plugin/adapters/deepseek/tools-openai.json`.
   - **12** `ErrorCode` variants, **12** `FrameKind` variants (`PROTOCOL_VERSION = 1`), **8** `TelemetryKind` variants, **13** `STRICT` SQLite tables (`schema.sql`), **4**-field `plugin/plugin.json` (`author`, `homepage`, `name`, `repository`).
 - **Argument Passing:** Pass **top-level JSON parameters** as canonical. While `Node::call` checks `required` arguments in both top-level fields and nested `args: { ... }`, three handlers bypass `*_arg` helpers and read top-level fields only — **silently ignoring nested `args: { ... }`**: `peerpact_kill_switch` (`engage`, defaults to `true` so nested `{"args":{"engage":false}}` fails to release), `peerpact_task_propose` (`owned_paths`, `acceptance` silently drop to `[]`), and `peerpact_telemetry_report` (`detail` silently drops to `""`). Missing required arguments fail with `error.code = "consent_required"`.
 - **Response Envelope:**
@@ -15,13 +15,13 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 
 ---
 
-## 2. All 51 `peerpact_*` MCP Tools (`SPEC_NAMES` Order)
+## 2. All 52 `peerpact_*` MCP Tools (`SPEC_NAMES` Order)
 
 ### Group 1 — Lifecycle & Pairing (6 tools)
 
 | # | Tool Name | Required Args | Optional Args (Type & Default) | Kill-Switch | Key Return Fields (`data`) |
 |---:|---|---|---|---|---|
-| 1 | `peerpact_status` | — | `project_id?: string` *(defaults to `"default"` for `local_tags`)* | Allowed | `device_fp`, `project_id`, `local_tags`, `killed`, `transport`, `transport_state`, `peers_online`, `workspace_bound`, `listening`, `dropped_events`, `ports: { mcp, peer, metrics }`, `tools: 51`, `limits: { msg_per_min_per_peer: 30, msg_per_hour_per_project: 600 }` |
+| 1 | `peerpact_status` | — | `project_id?: string` *(defaults to `"default"` for `local_tags`)* | Allowed | `device_fp`, `project_id`, `local_tags`, `killed`, `transport`, `transport_state`, `peers_online`, `workspace_bound`, `listening`, `dropped_events`, `ports: { mcp, peer, metrics }`, `tools: 52`, `limits: { msg_per_min_per_peer: 30, msg_per_hour_per_project: 600 }` |
 | 2 | `peerpact_pair_create` | `project_id` *(strictly required at `Node::call`; `consent_required` if omitted)* | `role?: string` (`"owner"\|"collaborator"\|"observer"`, default `"observer"`) | Blocked | `code` (6 chars, TTL `600s`, max `5` attempts), `code_len`, `project_id`, `expires_at`, `ttl_s`, `max_attempts`, `attempts`, `spake2_share`, `role`, `identity`, `note` |
 | 3 | `peerpact_pair_join` | `code` | `project_id?: string` (`"default"`), `github_username?: string`, `repo?: string`, `response?: string` | Blocked | Round 1: `code`, `request`, `state: "awaiting_host_answer"`. Round 2: `fingerprint`, `role`, `trust_state: "pending"`, `proof`, `github` |
 | 4 | `peerpact_pair_approve` | `fingerprint`, `role` | `project_id?: string` (`"default"`) | Blocked | `fingerprint`, `role`, `approved: true`, `trusted_peers_file` (writes `.peerpact/trusted-peers.toml` if workspace bound) |
@@ -127,6 +127,7 @@ Authoritative reference matching `crates/peerpact-node/src/{mcp.rs,tools.rs,serv
 |---:|---|---|---|---|---|
 | 50 | `peerpact_auth_export` | `format` (`"md"` \| `"txt"` \| `"json"`) | `project_id?: string` (`active_project`), `path?: string`, `display_name?: string`, `endpoint?: string`, `relay_url?: string`, `github_username?: string`, `include_pair_code?: boolean`, `ttl_secs?: integer` | Allowed | `format`, `card` (`peerpact-peer-auth-v1`), `content`, `path` |
 | 51 | `peerpact_auth_import` | — *(requires `content` or `path`)* | `content?: string`, `path?: string`, `format?: string`, `role?: string` (`"observer"` default; `owner\|collaborator\|observer` only), `accept_pair?: boolean` (`false`) | Allowed if `accept_pair: false`; Blocked if `true` | `fingerprint`, `project_id`, `role`, `trust_state: "pinned"`, `display_name`, `peer_endpoint`, `relay_url`, `session_established`, `pair_hello_queued` |
+| 52 | `peerpact_artifact_transfer` | `action`, `project_id` | `peer_fp?: string`, `id?: string`, `auto?: boolean`, `rel_path?: string` | Allowed for read-only status/list; Blocked for mutating offer/pull/materialize | Scoped explicit artifact transfer lifecycle (`offer`, `accept`, `pull`, `pause`, `resume`, `status`, `list`, `cancel`, `materialize`, `reoffer`) |
 
 ---
 
@@ -157,7 +158,7 @@ Middleware `guard_control_request` validates in order: `Host` loopback (`403 for
 | `GET /v1/events/pending` | `wait-event.mjs --drain` / `--stop` | Read unacked events (`?since=N` or `?cursor=auto&consumer=<name>`) |
 | `GET /v1/events/next` | `coldstart-daemon.mjs`, `--block` | Long-poll (`?since=N&timeout=240`) |
 | `POST /v1/events/ack` | Hooks & daemon (`PEERPACT_ACK_CURSOR`) | Monotonic `MAX` cursor checkpoint (`{ seq, consumer }`) |
-| `GET /v1/tools` | REST adapters (`deepseek/adapter.mjs`) | List all 51 tool schemas |
+| `GET /v1/tools` | REST adapters (`deepseek/adapter.mjs`) | List all 52 tool schemas |
 | `POST /v1/tools/:name` | REST adapters, `PeerUI` proxy | Invoke any `peerpact_*` tool directly |
 | `GET /v1/probe/status` | `PeerUI` | Read persisted peer probe status and recent probe logs |
 | `POST /v1/probe` | `PeerUI` | Run `peerpact_probe`; statuses are `200` ok, `404` not paired/unknown, `408` timeout, `5xx` peer error; records ops logs without waking an agent |

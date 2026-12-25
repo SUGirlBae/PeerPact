@@ -21,7 +21,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import {
-  CANONICAL_51_TOOLS,
+  CANONICAL_52_TOOLS,
   PLUGIN_ROOT,
   REPO_ROOT,
   buildIsolatedEnv,
@@ -187,7 +187,7 @@ test('tier1_area3_stdio_bridge_round_trips_against_authenticated_node', async ()
     assert.equal(res.responses[1].id, 2);
     const listedTools = res.responses[1].result?.tools || [];
     assert.equal(listedTools.length, 52);
-    assert.deepEqual(listedTools.map((t) => t.name), [...CANONICAL_51_TOOLS]);
+    assert.deepEqual(listedTools.map((t) => t.name), [...CANONICAL_52_TOOLS]);
 
     assert.equal(res.responses[2].id, 3);
     assert.equal(res.responses[2].result?.isError, false);
@@ -578,13 +578,13 @@ test('tier1_area4_tools_openai_json_51_tool_parity_and_m1_args_match_live_node',
     assert.equal(liveToolsRes.status, 200, liveToolsRes.text);
     const liveTools = liveToolsRes.json?.tools || [];
     assert.equal(liveTools.length, 52);
-    assert.deepEqual(liveTools.map((t) => t.name), [...CANONICAL_51_TOOLS]);
+    assert.deepEqual(liveTools.map((t) => t.name), [...CANONICAL_52_TOOLS]);
 
     const openAiTools = JSON.parse(
       readFileSync(path.join(PLUGIN_ROOT, 'adapters', 'deepseek', 'tools-openai.json'), 'utf8'),
     );
     assert.equal(openAiTools.length, 52);
-    assert.deepEqual(openAiTools.map((t) => t.function?.name), [...CANONICAL_51_TOOLS]);
+    assert.deepEqual(openAiTools.map((t) => t.function?.name), [...CANONICAL_52_TOOLS]);
 
     // Check M1 optional args on peerpact_peer_list and peerpact_status in BOTH live node & tools-openai.json.
     const livePeerListProps = liveTools.find((t) => t.name === 'peerpact_peer_list')?.inputSchema?.properties || {};
@@ -617,7 +617,7 @@ test('tier1_area4_modular_core_peerpact_skill_and_references_exist_with_all_51_t
   }
 
   const toolsRef = readFileSync(path.join(skillDir, 'references', 'tools-reference.md'), 'utf8');
-  for (const toolName of CANONICAL_51_TOOLS) {
+  for (const toolName of CANONICAL_52_TOOLS) {
     assert.ok(toolsRef.includes(toolName), `tools-reference.md missing tool '${toolName}'`);
   }
 });

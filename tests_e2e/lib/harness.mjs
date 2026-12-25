@@ -26,8 +26,8 @@ export const REPO_ROOT = path.resolve(TESTS_E2E_DIR, '..');
 export const PLUGIN_ROOT = path.join(REPO_ROOT, 'plugin');
 export const PEER_UI_DIR = path.join(PLUGIN_ROOT, 'sidecars', 'peer_ui');
 
-/** Exact 51 canonical MCP tool names in SPEC_NAMES order (crates/peerpact-node/src/mcp.rs). */
-export const CANONICAL_51_TOOLS = Object.freeze([
+/** Exact 52 canonical MCP tool names in SPEC_NAMES order (crates/peerpact-node/src/mcp.rs). */
+export const CANONICAL_52_TOOLS = Object.freeze([
   'peerpact_status',
   'peerpact_pair_create',
   'peerpact_pair_join',
@@ -79,7 +79,11 @@ export const CANONICAL_51_TOOLS = Object.freeze([
   'peerpact_git_sync',
   'peerpact_auth_export',
   'peerpact_auth_import',
+  'peerpact_artifact_transfer',
 ]);
+
+/** Backward-compatible alias for callers not yet renamed to CANONICAL_52_TOOLS. */
+export const CANONICAL_51_TOOLS = CANONICAL_52_TOOLS;
 
 /** Programmatically assembled ToS patterns matching tos_guard.rs without embedding forbidden literals. */
 export const FORBIDDEN_TOS_MATCHERS = Object.freeze([
@@ -272,7 +276,22 @@ export function createTempDir(prefix = 'peerpact-e2e-') {
 export function removeTempDir(dir) {
   if (!dir) return;
   trackedTempDirs.delete(dir);
-  rmSync(dir, { recursive: true, force: true });
+  const waitArray = typeof SharedArrayBuffer === 'function'
+    ? new Int32Array(new SharedArrayBuffer(4))
+    : null;
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = err && typeof err === 'object' ? err.code : '';
+      if ((code === 'ENOTEMPTY' || code === 'EBUSY' || code === 'EPERM') && attempt < 14) {
+        if (waitArray) Atomics.wait(waitArray, 0, 0, 20);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 export function buildIsolatedEnv(baseDir, extraEnv = {}) {
@@ -433,17 +452,29 @@ export async function initGitRepo(wsDir, files = {}) {
 export async function stopChildProcess(child, timeoutMs = 2_000) {
   if (!child) return;
   trackedChildren.delete(child);
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closeStreams = () => {
+    try { child.stdin?.destroy(); } catch { /* Ignore. */ }
+    try { child.stdout?.destroy(); } catch { /* Ignore. */ }
+    try { child.stderr?.destroy(); } catch { /* Ignore. */ }
+  };
+  if (child.exitCode !== null || child.signalCode !== null) {
+    closeStreams();
+    return;
+  }
 
   await new Promise((resolve) => {
     let settled = false;
+    let timer = null;
+    let killTimer = null;
     const done = () => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      closeStreams();
       resolve();
     };
     child.once('close', done);
-    child.once('exit', done);
 
     try {
       child.kill('SIGTERM');
@@ -452,7 +483,7 @@ export async function stopChildProcess(child, timeoutMs = 2_000) {
       return;
     }
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGKILL');
@@ -460,7 +491,8 @@ export async function stopChildProcess(child, timeoutMs = 2_000) {
       } catch {
         // Ignore.
       }
-      setTimeout(done, 250).unref?.();
+      killTimer = setTimeout(done, 250);
+      killTimer.unref?.();
     }, timeoutMs);
     timer.unref?.();
   });
@@ -1124,7 +1156,10 @@ export async function startPeerUiHttpServer(nodeOrOpts = {}) {
       };
 
   const nodeClient = createNodeClient(clientOpts);
-  const handler = createPeerUiHandler({ nodeClient });
+  const handler = createPeerUiHandler({
+    nodeClient,
+    ...(opts.handlerEnv && typeof opts.handlerEnv === 'object' ? { env: opts.handlerEnv } : {}),
+  });
 
   const server = http.createServer((req, res) => {
     const chunks = [];
