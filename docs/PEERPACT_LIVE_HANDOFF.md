@@ -361,13 +361,13 @@ All `93` unique `origin/*` branches (plus `13` matching local `refs/heads/*` mir
 - **`TO_INTEGRATE` (`7`):** Selective file/commit cherry-picks only after independent Agent F review (`feat/membership-lifetime-ux`, `fix/windows-reliability-06`, `docs/peerpact-team-rc-plan-20261224`, `docs/peerpact-live-progress-20261224`, `test/peerpact-live-acceptance-03`, `test/remote-resilience-qa-02`, `experiment/artifact-2g-stress-fixture`).
 - **`HOLD` (`2`):** Held outside RC (`experiment/artifact-tcp-nodelay-20261224`, `test/remote-resilience-qa-01`).
 
-### Active Parallel Task DAG (Completed through `M2` + `Gate 1` at `003e10ff73be3f5ce3124e946ba4528007a93464`)
-`M0` (Inventory & Handoff Anchor, `2cda842b`) -> `M1.0` (Agent A: `a25bcd20`, merged `7e5b59f`) -> Parallel `M1.B` (`b474c44a`, merged `dde0415`) | `M1.C` (`d964862a`, merged `35e39c3`) | `M1.D` (`fde9a35c`, merged `3e73cc3`) | `M1.E` (`b1f8d4ce`, merged `ad4e4e7`) -> `M2` (`395a8cf8`, merged `5edd0915`) + `Gate 1` repairs (`03e5ee61`, merged `003e10ff73be3f5ce3124e946ba4528007a93464`, `tree aa7a03a3fff8abdd9133f3b853884545f4cd86e6`) -> **Next: `M3` (Ordered `G2–G10` real-node gates) -> `M4` (Real-user dogfood loop & final RC handoff)**.
+### Active Parallel Task DAG (Completed through `M4 / G10` at `c7ce2439b284983e3628510a7585ee0ea631c76f`)
+`M0` (Inventory & Handoff Anchor, `2cda842b`) -> `M1.0` (Agent A: `a25bcd20`, merged `7e5b59f`) -> Parallel `M1.B` (`b474c44a`, merged `dde0415`) | `M1.C` (`d964862a`, merged `35e39c3`) | `M1.D` (`fde9a35c`, merged `3e73cc3`) | `M1.E` (`b1f8d4ce`, merged `ad4e4e7`) -> `M2` (`395a8cf8`, merged `5edd0915`) + `Gate 1` repairs (`03e5ee61`, merged `003e10ff`, docs pushed `d944bf7a`) -> `M3` (`G1–G7` + partial `G8`/`G9` local Windows verified on `003e10ff`) -> `M4 / G10` Dogfood Fixes (`bd5f5c37`, merged `c7ce2439b284983e3628510a7585ee0ea631c76f`, `tree 74c0cfd9c5352cf3bccf35cc16980da4d2ec7304`, full Gate 1 + Gate 2 Delta + 3x real 3-node Dogfood PASS) -> **Next: Await Hùng's approval for `G1-XH`, `G5-LLM`, hosted GitHub CI (`PR`/`main`/tag), or `main` merge/release**.
 
 
 ## M2 Integration & Gate 1/2 Checkpoint (`003e10ff73be3f5ce3124e946ba4528007a93464`)
 
-- **Integrated Commit (`integration/peerpact-win06-writer-renewal-20261224`):** `003e10ff73be3f5ce3124e946ba4528007a93464` (`tree aa7a03a3fff8abdd9133f3b853884545f4cd86e6`)
+- **Integrated Commit (`integration/peerpact-win06-writer-renewal-20261224`):** `003e10ff73be3f5ce3124e946ba4528007a93464` (`tree aa7a03a3fff8abdd9133f3b853884545f4cd86e6`, docs pushed at `d944bf7a50322945142883cf966354399464c3d6`)
   - `M0` (`feat/m0-inventory-handoff`): `2ab12268` -> `2cda842b` (Agent F `APPROVE 1b892e4c`)
   - `M1.0` (`feat/unified-config-schema-v7`): `a25bcd20` -> `7e5b59fc` (Agent F `APPROVE 1b892e4c`)
   - `M1.C` (`feat/board-graph-wake-unification`): `d964862a` -> `35e39c33` (Agent F Shard 2 `APPROVE 5d2c06a2`)
@@ -375,20 +375,38 @@ All `93` unique `origin/*` branches (plus `13` matching local `refs/heads/*` mir
   - `M1.B` (`feat/membership-and-transport-hardening`): `b474c44a` -> `dde04150` (Agent F `APPROVE 1b892e4c`)
   - `M1.D` (`feat/git-team-artifact-unification`): `fde9a35c` -> `3e73cc3c` (Agent F Shard 2 `APPROVE 5d2c06a2`)
   - `M2 Wiring` (`feat/m2-integration-wiring`): `395a8cf8` -> `5edd0915` (Agent F `APPROVE 1b892e4c`)
-  - `Gate 1 Repairs` (`feat/gate1-e2e-repairs`): `03e5ee61` -> `003e10ff` (Agent F `APPROVE 1b892e4c`, Gate 1 `GATE_RESULT.md` PASS, Gate 2 delta re-check `5d2c06a2` + `40964b77` PASS)
-- **Verified Gate 1 & Gate 2 Evidence (bound to `003e10ff73be3f5ce3124e946ba4528007a93464`):**
-  - `tests_e2e/run_all.mjs --tier all` (`PEERPACT_UPDATE_OFFLINE=1`): **101/101 PASS** (`338s`)
-  - `tests_e2e/meta/*.test.mjs` (`PEERPACT_UPDATE_OFFLINE=1`): **24/24 PASS**
-  - `node --test plugin/scripts/*.test.mjs` (`PEERPACT_UPDATE_OFFLINE=1`): **577/577 PASS**
-  - `cargo test --workspace --all-features --locked -- --test-threads=4`: **1253/1253 PASS** (75 suites)
-  - `cargo test -p peerpact-node --lib win_acl:: --locked -- --test-threads=1`: **13/13 PASS**
-  - `cargo test -p peerpact-node --test tos_guard --test mcp_contract --test win_subprocess_git_cache --test safety_rules_r1_r8 --locked`: **55/55 PASS** (4 suites)
-  - `cargo fmt --all -- --check`: **PASS**
-  - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS** (`0` warnings)
-  - `git diff-tree --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD` & `secret-scan`: **PASS**
-  - Release binaries built on `003e10ff73be3f5ce3124e946ba4528007a93464`:
-    - `target/release/peerpact-node.exe` SHA-256: `A5167B03A18B366A130C92A48D19E222AE58313E16CEF7DD46790259A5D35726`
-    - `target/release/peerpact-relay.exe` SHA-256: `82A8252DF839401EDDA290E4C0B42F3837A11E9E4E09F65484007876400BBB87`
-- **Operator-Gated (`BLOCKED / NOT_RUN`):**
-  - `G1-XH` (`Windows↔Linux` cross-host transport lab): `BLOCKED / NOT_RUN` until Hùng grants scope.
-  - `G5-LLM` (single bounded real-model wake turn): `BLOCKED / NOT_RUN` until Hùng grants scope.
+  - `Gate 1 Repairs` (`feat/gate1-e2e-repairs`): `03e5ee61` -> `003e10ff` (Agent F `APPROVE 1b892e4c`, Gate 1 PASS, Gate 2 delta re-check `5d2c06a2` + `40964b77` PASS)
+- **M2 Baseline (`003e10ff`) Verification Summary:** `101/101` E2E (`338s`), `24/24` meta, `577/577` offline plugin tests, `1253/1253` workspace Rust tests (`--test-threads=4`), `13/13` `win_acl::` (`--test-threads=1`), `55/55` contract/guard suites, `fmt`/`clippy` clean.
+
+## M3 (`G1–G9` on `003e10ff`) & Final M4 / G10 Checkpoint (`c7ce2439b284983e3628510a7585ee0ea631c76f`)
+
+- **Final Verified Code Candidate (`integration/peerpact-win06-writer-renewal-20261224`):** `c7ce2439b284983e3628510a7585ee0ea631c76f` (`tree 74c0cfd9c5352cf3bccf35cc16980da4d2ec7304`) — merges `feat/m4-dogfood-fixes` (`bd5f5c375a733ff3949eca20cdd12a6f751d6de9`, Agent F `APPROVE 1b892e4c`).
+- **Release Binaries Built & Verified on `c7ce2439` (`cargo build --workspace --bins --release --locked`):**
+  - `target/release/peerpact-node.exe` SHA-256: `66DBF2E22CD1EA30263F2BE04281E1A067DF79DA880422F438BD4A0CE924110D`
+  - `target/release/peerpact-relay.exe` SHA-256: `82A8252DF839401EDDA290E4C0B42F3837A11E9E4E09F65484007876400BBB87`
+- **M4 Dogfood Defect Fixes (`bd5f5c37` -> `c7ce2439`) & Regression Tests:**
+  1. Serialized live membership clock checks and deferred outbox sends on non-terminal `ClockRollback` instead of deleting outbox rows (`roster::tests::outbox_check_defers_on_clock_rollback_and_live_checks_serialize`, `timed_membership::multi_peer_flush_outbox_under_concurrent_watermark_updates_drops_zero_rows`).
+  2. Synchronized `direct_wake::bound_pin` / `peers.role` on signed membership role upgrades (`"observer" -> "collaborator"/"owner"`) (`direct_wake::tests::timed_membership_role_upgrade_updates_bound_pin_and_insert_board_avoids_sqlite_busy`).
+  3. Avoided `SQLITE_BUSY` inside `direct_wake::insert_board` write transaction under active timed membership (`direct_wake::tests::timed_membership_role_upgrade_updates_bound_pin_and_insert_board_avoids_sqlite_busy`).
+- **Full Gate 1 + Gate 2 Delta + M4/G10 Re-Verification (Executed Directly on `c7ce2439`):**
+  - `PEERPACT_UPDATE_OFFLINE=1 node tests_e2e/run_all.mjs --tier all` (`66DBF2E2...`, `82A8252D...`): **101/101 PASS** (`350.56s`, `7` files; 1 optional subtest skip in `tier1_area6` without devbox pair)
+  - `node --test tests_e2e/run_all.meta.test.mjs`: **24/24 PASS** (`0.74s`)
+  - `PEERPACT_UPDATE_OFFLINE=1 node --test plugin/scripts/*.test.mjs`: **577/577 PASS** (`160.57s`)
+  - `cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=4`: **1246/1246 PASS** (`0` failed, `0` ignored, `520.19s`, clean full pass after 2 initial `--test-threads=4` wall-clock contention flakes in `bound_auth::established_membership_outlives_invitation_and_restart` and `realtime_control_ws::p0_ui_long_poll_next_returns_immediate_resync_required_for_stale_cursor`)
+  - `cargo test -p peerpact-node --lib win_acl:: --locked -- --test-threads=1`: **13/13 PASS** (`42.29s`)
+  - `cargo test -p peerpact-node --test tos_guard --test mcp_contract --test win_subprocess_git_cache --test safety_rules_r1_r8 --locked`: **55/55 PASS** (`164.02s`)
+  - `cargo fmt --all -- --check`: **PASS**; `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS** (`0` warnings)
+  - `git diff-tree --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD`: **PASS**; CI `secret-scan` (`0aed1929..HEAD` + `429` tracked files): **PASS** (`0` findings)
+  - **Gate 2 Holistic Delta (`5d2c06a2`):** **PASS**
+  - **M4 / G10 Real-User 3-Node Dogfood Re-Run (`40964b77`):** **3/3 consecutive real 3-node runs PASS** (`Owner` + `Worker` + `Observer`, PeerUI DOM V2 exchange, `"observer" -> "collaborator"/"owner"` upgrade, Board + `@mention` + `direct_wake` + Graph observation + `flush_outbox` `0` spurious deletes / `0` `hash_mismatch`, disjoint DAG + lease + git worktree + checkpoint + SHA-256 test verification + independent verify, `taskkill /F` offline catchup + `project-export`/`project-restore`, `/v1/handoff/v2/prepare` + `/receive` replay `409`).
+- **M3 `G1–G9` Baseline Scope (Executed on `003e10ff` prior to `bd5f5c37` merge):**
+  - `G1–G7` local real-node acceptance suites (`bound_auth_ui` + `tier2_tunnel_connect_graph_update` `9/9`, `tier2_backend_graph` `10/10`, `tier1_backend_graph` + `tier3_pairwise` + `tier4_workflows` `41/41`, `live_acceptance_03/run.py --volatile-relay` `52` checks across 4 cases, `G4` policy + timed expiry + `project-export`/`restore`, `G5` `direct_wake`, `G6` 4-node Graph + `SIGKILL` catchup, `G7` `test_writer_lock.py` `5/5` + real git worktree/checkpoint/R8 review) **PASS**.
+  - `G8`: `16 MiB` 60% `taskkill /F` auto-resume (`BLAKE3` match, `0.1125 MiB/s`, `29.04/25.88 MiB` RSS), `2 GiB` file `b3check` + `offer()` (`22.78/22.14 MiB` RSS), and `8`-node (`p95=259.24ms`, `207.75 MiB` RSS) + `50`-node (`100%` WSS, `0` idle polls, `50/50` delivery, `p95=1002.3ms`, relay `15.99 MiB` RSS, aggregate `1251.11 MiB` RSS, `4/4` restart recovery) local synthetic loopback WSS scale **PASS**.
+  - `G9`: Windows `v6 -> v7` SQLite migration + `get.ps1` + `install-antigravity.mjs` + `.peerpact-tx` atomic rollback + Ed25519 tamper/downgrade refusal + `128/128` installer/updater/trust tests **PASS**.
+- **Explicit `BLOCKED` / `NOT_RUN` / `HELD` Ledger:**
+  - `G1-XH` (`Windows↔Linux` cross-host transport): **`BLOCKED / NOT_RUN`** (awaiting authorized remote host details from Hùng).
+  - `G5-LLM` (single bounded real-model wake call): **`BLOCKED / NOT_RUN`** (awaiting explicit single-call scope from Hùng).
+  - `G8` full `2 GiB` (`32,768`-chunk) Windows loopback chunk loop: **`HELD`** (`~5.06h` extrapolated > `90m` gate budget; `16 MiB` 60% kill-resume, `2 GiB` BLAKE3+`offer`, and `8`/`50`-node WSS scale passed); `crates/peerpact-node/tests/artifact_stress.rs`: **`NOT_RUN`** on Windows (`#![cfg(target_os = "linux")]`).
+  - `G2` / `G3` `peerpact-relay server` / `archive-export` & `run_durable_e2e.py`: **`NOT_RUN`** on Windows (Linux-only `#[cfg(unix)]` / `systemd`).
+  - `G9` hosted GitHub Actions CI (`Linux / Windows x64 / macOS Intel & ARM`): **`NOT_RUN`** on branch until PR / `main` / tag trigger (with Hùng's approval).
+- **Next Steps:** Present final verification & ledger to Hùng and await explicit approval before running `G1-XH`, `G5-LLM`, triggering hosted PR/CI runs, merging to `main`, or issuing a release.
