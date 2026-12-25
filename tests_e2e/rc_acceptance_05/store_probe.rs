@@ -206,6 +206,73 @@ async fn scoped(sibling: &str) -> Result<Value> {
     )
 }
 
+async fn stale_snapshot() -> Result<Value> {
+    let db = Store::open_in_memory_with_additive_migrations().await?;
+    seed(&db, "qa", 2).await?;
+    let snapshot = db.export_project_scope("qa").await?;
+    snapshot.verify_integrity()?;
+    for _ in 0..5 {
+        db.next_seq("qa", "qa:general").await?;
+    }
+    let before = db.high_seq("qa", "qa:general").await?;
+    let accepted = db.restore_project_scope(&snapshot).await.is_ok();
+    let after = db.high_seq("qa", "qa:general").await?;
+    let ok = before == 7 && after == before;
+    Ok(json!({"status": if ok {"PASS"} else {"FAIL"},
+        "snapshot_high_seq":2,"restore_accepted":accepted,
+        "high_seq_before":before,"high_seq_after":after}))
+}
+
+async fn older_destination() -> Result<Value> {
+    let from = Store::open_in_memory_with_additive_migrations().await?;
+    seed(&from, "qa", 2).await?;
+    let backup = from.export_project_scope("qa").await?;
+    backup.verify_integrity()?;
+    let into = Store::open_in_memory().await?;
+    let version = into.apply_additive_migrations_up_to(6).await?;
+    seed(&into, "other", 7).await?;
+    let rejected = matches!(
+        into.restore_project_scope(&backup).await,
+        Err(peerpact_store::StoreError::UnsupportedSchemaVersion {
+            found: 7,
+            max_supported: 6
+        })
+    );
+    let target_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE project_id='qa'")
+            .fetch_one(into.pool())
+            .await?;
+    let untouched = into.high_seq("other", "other:general").await? == 7
+        && into.additive_schema_version().await? == 6;
+    let ok = version == 6 && rejected && untouched && target_rows == 0;
+    Ok(json!({"status": if ok {"PASS"} else {"FAIL"},
+        "source_version":backup.payload.additive_schema_version,"target_version":version,
+        "unsupported_schema":rejected,"target_rows":target_rows,
+        "existing_state_intact":untouched}))
+}
+
+async fn reverse_scope() -> Result<Value> {
+    let from = Store::open_in_memory_with_additive_migrations().await?;
+    seed(&from, "qa", 3).await?;
+    seed(&from, "qa.other", 2).await?;
+    let into = Store::open_in_memory_with_additive_migrations().await?;
+    seed(&into, "qa", 7).await?;
+    let backup = from.export_project_scope("qa.other").await?;
+    backup.verify_integrity()?;
+    let counters = &backup.payload.channel_seqs;
+    let accepted = into.restore_project_scope(&backup).await.is_ok();
+    let own = into.high_seq("qa.other", "qa.other:general").await?;
+    let sibling = into.high_seq("qa", "qa:general").await?;
+    let ok = counters.len() == 1
+        && counters[0].key == "seq.qa.other.qa.other:general"
+        && accepted
+        && own == 2
+        && sibling == 7;
+    Ok(json!({"status": if ok {"PASS"} else {"FAIL"},
+        "restore_accepted":accepted,"exported_counters":counters.len(),
+        "target_high_seq":own,"unrelated_high_seq_after":sibling}))
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut cases = serde_json::Map::new();
@@ -214,6 +281,9 @@ async fn main() {
         ("separate_projects", scoped("other").await),
         ("dotted_sibling", scoped("qa.other").await),
         ("wildcard_sibling", scoped("qa_1%").await),
+        ("reverse_dotted", reverse_scope().await),
+        ("stale_snapshot", stale_snapshot().await),
+        ("v7_into_v6", older_destination().await),
     ] {
         let value =
             result.unwrap_or_else(|_| json!({"status":"ERROR","reason":"fixture_or_store_error"}));

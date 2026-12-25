@@ -1,0 +1,40 @@
+{
+  "status": "DIAGNOSTIC_ONLY",
+  "adapter_sha256": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d",
+  "model_invoked": false,
+  "wake_wait_live": "NOT_RUN",
+  "measurements": [
+    {
+      "adapter_imported": true,
+      "tools_called": 0,
+      "node_ready_ms": 274,
+      "import_to_init_ms": 40,
+      "overall_ms": 314
+    },
+    {
+      "adapter_imported": false,
+      "tools_called": 0,
+      "node_ready_ms": 103
+    },
+    {
+      "adapter_imported": true,
+      "tools_called": 0,
+      "node_ready_ms": 150,
+      "import_to_init_ms": 9,
+      "overall_ms": 159
+    },
+    {
+      "adapter_imported": false,
+      "tools_called": 0,
+      "node_ready_ms": 152
+    },
+    {
+      "adapter_imported": true,
+      "tools_called": 0,
+      "node_ready_ms": 71,
+      "import_to_init_ms": 32,
+      "overall_ms": 102
+    }
+  ],
+  "cleanup": "PASS"
+}

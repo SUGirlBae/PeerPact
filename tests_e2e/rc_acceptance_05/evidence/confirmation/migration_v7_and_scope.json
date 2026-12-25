@@ -1,0 +1,15 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "94f30e8c67a410e04ebe4381d9dc685e22518593c79a0a3f61ecd0f61f3a6f1b",
+  "tests": {
+    "bounded_acked_pull_compaction_preserves_durability_and_unrelated_rows": "ok",
+    "explain_query_plan_proves_idx_outbox_pending_used": "ok",
+    "membership_tables_enforce_strict_types_and_check_constraints": "ok",
+    "scoped_project_export_and_restore_isolates_projects_and_private_keys": "ok",
+    "v6_to_v7_upgrade_idempotency_and_downgrade_fail_closed": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 0,
+  "cleanup": "PASS"
+}

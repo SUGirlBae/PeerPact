@@ -125,6 +125,8 @@ class Gate:
     def confirmed_rows(response, header):
         if response.get("ok") is not True:
             return None
+        if response.get("code") not in (None, "") or response.get("error") is not None:
+            raise ValueError("conflicting ACK and error")
         if not header.get("recipient") or response.get("by") != header["recipient"]:
             raise ValueError("wrong ACK source")
         written = response.get("written")

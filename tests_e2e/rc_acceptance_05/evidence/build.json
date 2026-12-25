@@ -1,0 +1,59 @@
+{
+  "platform": "Linux/WSL Arch x86_64",
+  "toolchain": {
+    "python": "3.14.8",
+    "node_js": "v26.12.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "git": "git version 2.56.0",
+    "git_windows": "git version 2.44.0.windows.1"
+  },
+  "integration_tree": "e84eec5b4c5079b8e7381ffdd8c655e3859ac8b6",
+  "archive": "c8d4cf61dc10843151e4164ad4aacbd77901813aaf196b22a2b11ae0e2f62946",
+  "archive_bytes": 10967040,
+  "cargo_lock_before": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+  "cargo_lock_after": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+  "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d",
+  "adapter_bytes": 5748,
+  "profile": {
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_PROFILE_TEST_DEBUG": "0",
+    "CARGO_BUILD_JOBS": "4"
+  },
+  "targets": {
+    "migration_v7_and_scope": {
+      "command": "cargo test --offline --locked -j4 -p peerpact-store --test migration_v7_and_scope --no-run --message-format=json",
+      "started_utc": "2026-12-25T00:04:20Z",
+      "ended_utc": "2026-12-25T00:07:25Z",
+      "exit": 0,
+      "sha256": "94f30e8c67a410e04ebe4381d9dc685e22518593c79a0a3f61ecd0f61f3a6f1b",
+      "bytes": 6283640,
+      "error_codes": []
+    },
+    "peerpact_config": {
+      "command": "cargo test --offline --locked -j4 -p peerpact-sync --test peerpact_config --no-run --message-format=json",
+      "started_utc": "2026-12-25T00:07:25Z",
+      "ended_utc": "2026-12-25T00:07:53Z",
+      "exit": 0,
+      "sha256": "e2a2129698747854695380cb4cc26d8f1b2122b75bacfc96d6c20605f77fa4ae",
+      "bytes": 1764888,
+      "error_codes": []
+    },
+    "bound_auth_cli": {
+      "command": "cargo test --offline --locked -j4 -p peerpact-node --test bound_auth_cli --no-run --message-format=json",
+      "started_utc": "2026-12-25T00:07:53Z",
+      "ended_utc": "2026-12-25T00:16:48Z",
+      "exit": 0,
+      "sha256": "2c583ccaceecc5cb580459191478f01efa3d1985bb6de69e6efae944ecbc77c0",
+      "bytes": 5829824,
+      "error_codes": []
+    }
+  },
+  "node": {
+    "sha256": "6a08f90f49c245639987be38b753e84e4c14e2504db98679c47cab8c8f372e1d",
+    "bytes": 44575160
+  },
+  "relay": "NOT_RUN",
+  "independent_full_builds": 0
+}

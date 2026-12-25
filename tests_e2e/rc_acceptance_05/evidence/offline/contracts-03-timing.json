@@ -1,0 +1,18 @@
+[
+  {
+    "test": "test_wake_wait_mock.WaitMock.test_call_cannot_change_recipient_or_bounds",
+    "setup_ms": 6079
+  },
+  {
+    "test": "test_wake_wait_mock.WaitMock.test_denied_or_extra_content_does_not_produce_notice",
+    "setup_ms": 227
+  },
+  {
+    "test": "test_wake_wait_mock.WaitMock.test_one_bounded_notice_then_timeout_no_automatic_rearm",
+    "setup_ms": 106
+  },
+  {
+    "test": "test_wake_wait_mock.WaitMock.test_only_one_active_wait",
+    "setup_ms": 127
+  }
+]
