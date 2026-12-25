@@ -390,6 +390,7 @@ class MembershipScenario(Scenario):
             ok = (
                 refused
                 and code in {"not_paired", "peer_revoked", "consent_required"}
+                and delta == 0
                 and not any(added)
                 and not local
                 and not remote

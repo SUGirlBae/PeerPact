@@ -25,6 +25,9 @@ from rust_checks import (
 )
 from source_gate import ADAPTER, WAIT, create_archive, select, unchanged, unpack, validate
 
+NOT_RUN=dict.fromkeys(("windows_acl","windows_dpapi","macos","wan_cross_host","two_machines",
+                "real_model_wake","wake_wait_live","old_binary_downgrade","rc_approval"),"NOT_RUN")
+
 RUST_TARGETS = {
     "tos_guard": ("peerpact-node", "tos_guard", ["--test", "tos_guard"]),
     "timed_membership": ("peerpact-node", "timed_membership", ["--test", "timed_membership"]),
@@ -272,6 +275,7 @@ def run_full(repository, commit, tree, output, *, measure_transitions=False):
         {
             "status": verdict,
             "release_approved": False,
+            "not_run": NOT_RUN,
             "signed_recipient_receipt": "NOT_VERIFIED",
             "model_invoked": False,
         },
