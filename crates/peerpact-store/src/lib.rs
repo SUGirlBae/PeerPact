@@ -2616,6 +2616,22 @@ impl Store {
             let mut incoming_mem_gens: BTreeMap<String, i64> = BTreeMap::new();
             if target_ver >= 7 {
                 for row in &p.membership_watermarks {
+                    let wm_subjects: Vec<String> = sqlx::query_scalar(
+                        "SELECT subject_pubkey FROM membership_watermarks
+                         WHERE project_id = ? AND LOWER(subject_pubkey) = LOWER(?)",
+                    )
+                    .bind(pid)
+                    .bind(&row.subject_pubkey)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    for live_subj in wm_subjects {
+                        if live_subj != row.subject_pubkey {
+                            return Err(restore_version_unsupported(format!(
+                                "case-mismatched watermark subject_pubkey {} conflicts with live {}",
+                                row.subject_pubkey, live_subj
+                            )));
+                        }
+                    }
                     sqlx::query(
                         "INSERT INTO membership_watermarks (
                             project_id, subject_pubkey, max_observed_at_ms, max_generation,
@@ -2638,12 +2654,12 @@ impl Store {
 
                 for row in &p.project_memberships {
                     let wm_max_gen: Option<i64> = sqlx::query_scalar(
-                        "SELECT max_generation FROM membership_watermarks
-                         WHERE project_id = ? AND subject_pubkey = ?",
+                        "SELECT MAX(max_generation) FROM membership_watermarks
+                         WHERE project_id = ? AND LOWER(subject_pubkey) = LOWER(?)",
                     )
                     .bind(pid)
                     .bind(&row.subject_pubkey)
-                    .fetch_optional(&mut *conn)
+                    .fetch_one(&mut *conn)
                     .await?;
                     if let Some(max_gen) = wm_max_gen {
                         if row.generation < max_gen {
@@ -2654,17 +2670,24 @@ impl Store {
                         }
                     }
 
-                    let existing_mem = sqlx::query(
-                        "SELECT subject_fp, authority_pubkey, generation, op, role,
+                    let existing_mems = sqlx::query(
+                        "SELECT subject_pubkey, subject_fp, authority_pubkey, generation, op, role,
                                 issued_at_ms, expires_at_ms, record_json, signature_hex
                          FROM project_memberships
-                         WHERE project_id = ? AND subject_pubkey = ?",
+                         WHERE project_id = ? AND LOWER(subject_pubkey) = LOWER(?)",
                     )
                     .bind(pid)
                     .bind(&row.subject_pubkey)
-                    .fetch_optional(&mut *conn)
+                    .fetch_all(&mut *conn)
                     .await?;
-                    if let Some(live) = existing_mem {
+                    for live in existing_mems {
+                        let live_subj: String = live.try_get("subject_pubkey")?;
+                        if live_subj != row.subject_pubkey {
+                            return Err(restore_version_unsupported(format!(
+                                "case-mismatched membership subject_pubkey {} conflicts with live {live_subj}",
+                                row.subject_pubkey
+                            )));
+                        }
                         let live_gen: i64 = live.try_get("generation")?;
                         let live_op: String = live.try_get("op")?;
                         if row.generation < live_gen {
@@ -2743,16 +2766,17 @@ impl Store {
             }
 
             for row in &p.peers {
-                let existing_peer = sqlx::query(
-                    "SELECT pubkey, trust_state FROM peers
-                     WHERE project_id = ? AND fingerprint = ?",
+                let existing_peers = sqlx::query(
+                    "SELECT fingerprint, pubkey, trust_state FROM peers
+                     WHERE project_id = ? AND LOWER(fingerprint) = LOWER(?)",
                 )
                 .bind(pid)
                 .bind(&row.fingerprint)
-                .fetch_optional(&mut *conn)
+                .fetch_all(&mut *conn)
                 .await?;
-                let had_existing_peer = existing_peer.is_some();
-                if let Some(live) = existing_peer {
+                let had_existing_peer = !existing_peers.is_empty();
+                for live in existing_peers {
+                    let live_fp: String = live.try_get("fingerprint")?;
                     let live_pubkey: Vec<u8> = live.try_get("pubkey")?;
                     let live_trust: String = live.try_get("trust_state")?;
                     if live_pubkey != row.pubkey {
@@ -2765,6 +2789,12 @@ impl Store {
                         return Err(restore_version_unsupported(format!(
                             "cannot downgrade revoked peer ({pid}, {}) to {}",
                             row.fingerprint, row.trust_state
+                        )));
+                    }
+                    if live_fp != row.fingerprint {
+                        return Err(restore_path_conflict(format!(
+                            "peer fingerprint case mismatch for ({pid}, {}) vs live {live_fp}",
+                            row.fingerprint
                         )));
                     }
                 }
@@ -3284,15 +3314,13 @@ fn restore_version_unsupported(detail: String) -> StoreError {
 }
 
 fn parse_channel_seq(key: &str, raw: &str) -> Result<i64, StoreError> {
-    let parsed: i64 = raw
-        .parse()
-        .map_err(|_| StoreError::Corrupt(format!("invalid sequence counter {key}: {raw}")))?;
-    if parsed < 0 {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(StoreError::Corrupt(format!(
-            "negative sequence counter {key}: {raw}"
+            "invalid sequence counter {key}: {raw}"
         )));
     }
-    Ok(parsed)
+    raw.parse::<i64>()
+        .map_err(|_| StoreError::Corrupt(format!("invalid sequence counter {key}: {raw}")))
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
