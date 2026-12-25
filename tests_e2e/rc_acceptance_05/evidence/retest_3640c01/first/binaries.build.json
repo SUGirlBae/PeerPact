@@ -1,0 +1,8 @@
+{
+  "command": "cargo build --offline --locked -j4 -p peerpact-node --bin peerpact-node -p peerpact-relay --bin peerpact-relay --message-format=json",
+  "started_utc": "2026-12-25T15:47:32+00:00",
+  "ended_utc": "2026-12-25T15:50:50+00:00",
+  "status": "PASS",
+  "exit": 0,
+  "rust_error_codes": []
+}

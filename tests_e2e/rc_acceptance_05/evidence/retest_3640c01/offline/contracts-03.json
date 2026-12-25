@@ -1,0 +1,108 @@
+{
+  "status": "PASS",
+  "groups": {
+    "test_contract": 27,
+    "test_wake_wait_mock": 4
+  },
+  "started_utc": "2026-12-25T15:51:03+00:00",
+  "ended_utc": "2026-12-25T15:51:04+00:00",
+  "tests": {
+    "test_contract.GraphTests.test_no_payload_session_or_original_id": {
+      "status": "PASS"
+    },
+    "test_contract.GraphTests.test_requires_both_phases": {
+      "status": "PASS"
+    },
+    "test_contract.GraphTests.test_wrong_project_direction_or_duplicate_fails": {
+      "status": "PASS"
+    },
+    "test_contract.MembershipContractTests.test_no_guard_can_gain_board_ack_or_wake": {
+      "status": "PASS"
+    },
+    "test_contract.MembershipContractTests.test_reject_incomplete_or_duplicated_route_matrix": {
+      "status": "PASS"
+    },
+    "test_contract.MembershipContractTests.test_require_revocation_and_clock_evidence": {
+      "status": "PASS"
+    },
+    "test_contract.MembershipContractTests.test_transport_custody_is_not_delivery": {
+      "status": "PASS"
+    },
+    "test_contract.ProbeTests.test_counts_both_directions": {
+      "status": "PASS"
+    },
+    "test_contract.ProbeTests.test_matrix_requires_four_clean_phases": {
+      "status": "PASS"
+    },
+    "test_contract.ProbeTests.test_no_false_pass_on_skipped_probe_or_residue": {
+      "status": "PASS"
+    },
+    "test_contract.ProbeTests.test_retry_never_hides_429": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_all_lab_cases_require_post_m2_inventory": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_drift_and_missing_pins": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_head_change_does_not_fall_back": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_incomplete_build_does_not_prove_pass": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_inventory_rejected_before_stage": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_m1_recognized_only_at_exact_tree": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_modified_archive_rejected_before_extraction": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_no_cargo_or_lab_on_m1": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_private_environment": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_requires_exact_merge_subject_beyond_m1": {
+      "status": "PASS"
+    },
+    "test_contract.SourceTests.test_reviewed_rust_targets": {
+      "status": "PASS"
+    },
+    "test_contract.WriterAndAckTests.test_drop_only_first_accepted_board_ack": {
+      "status": "PASS"
+    },
+    "test_contract.WriterAndAckTests.test_duplicate_ack_source_and_count_required": {
+      "status": "PASS"
+    },
+    "test_contract.WriterAndAckTests.test_exactly_nine_cases": {
+      "status": "PASS"
+    },
+    "test_contract.WriterAndAckTests.test_no_ack_on_rejection": {
+      "status": "PASS"
+    },
+    "test_contract.WriterAndAckTests.test_only_writer_diagnostic_counts": {
+      "status": "PASS"
+    },
+    "test_wake_wait_mock.WaitMock.test_call_cannot_change_recipient_or_bounds": {
+      "status": "PASS"
+    },
+    "test_wake_wait_mock.WaitMock.test_denied_or_extra_content_does_not_produce_notice": {
+      "status": "PASS"
+    },
+    "test_wake_wait_mock.WaitMock.test_one_bounded_notice_then_timeout_no_automatic_rearm": {
+      "status": "PASS"
+    },
+    "test_wake_wait_mock.WaitMock.test_only_one_active_wait": {
+      "status": "PASS"
+    }
+  },
+  "scope": "offline harness contracts and adapter with private HTTP mock",
+  "model_invoked": false,
+  "wake_wait_live": "NOT_RUN",
+  "cleanup": "PASS"
+}
