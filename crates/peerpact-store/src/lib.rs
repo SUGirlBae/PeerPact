@@ -1753,9 +1753,10 @@ impl Store {
             // Step 1: reclaim any acked Pull rows that still hold non-empty blobs.
             let uncompacted: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
                 "SELECT o.msg_id, o.frame_blob, o.acked_at
-                 FROM outbox o
-                 INNER JOIN local_device d ON d.k = 'artifact.pull.outbox.' || o.msg_id
-                 WHERE o.acked_at IS NOT NULL AND length(o.frame_blob) > 0",
+                 FROM local_device d
+                 INNER JOIN outbox o ON o.msg_id = substr(d.k, 22)
+                 WHERE d.k >= 'artifact.pull.outbox.' AND d.k < 'artifact.pull.outbox/'
+                   AND o.acked_at IS NOT NULL AND length(o.frame_blob) > 0",
             )
             .fetch_all(&mut *conn)
             .await?;
@@ -1797,9 +1798,10 @@ impl Store {
             // Step 2: prune oldest acked Pull rows beyond `retain_recent`, bounded by `max_prune`.
             let acked_pulls: Vec<(String, i64, String)> = sqlx::query_as(
                 "SELECT o.msg_id, o.acked_at, d.v
-                 FROM outbox o
-                 INNER JOIN local_device d ON d.k = 'artifact.pull.outbox.' || o.msg_id
-                 WHERE o.acked_at IS NOT NULL AND length(o.frame_blob) = 0
+                 FROM local_device d
+                 INNER JOIN outbox o ON o.msg_id = substr(d.k, 22)
+                 WHERE d.k >= 'artifact.pull.outbox.' AND d.k < 'artifact.pull.outbox/'
+                   AND o.acked_at IS NOT NULL AND length(o.frame_blob) = 0
                  ORDER BY o.acked_at ASC, o.rowid ASC",
             )
             .fetch_all(&mut *conn)
