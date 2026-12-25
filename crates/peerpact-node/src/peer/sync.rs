@@ -106,7 +106,7 @@ pub(crate) async fn apply_with_prev_hello(
     body: &PeerFrame,
     opened_via_prev_id: Option<u64>,
 ) -> Result<InboundOutcome, ErrorCode> {
-    apply_with_prev_hello_locked(node, author_fp, body, opened_via_prev_id, None, None).await
+    apply_with_prev_hello_locked(node, author_fp, body, opened_via_prev_id, None, None, None).await
 }
 
 async fn log_inbound_probe(node: &Node, level: OpsLogLevel, message: String) {
@@ -136,6 +136,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
     opened_via_prev_id: Option<u64>,
     enqueue_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
     wake_auth: Option<&crate::direct_wake::AuthenticatedBoard>,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<InboundOutcome, ErrorCode> {
     if let PeerFrame::Telemetry {
         project_id,
@@ -259,6 +260,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 wake_target.as_ref(),
                 wake_auth,
                 body,
+                storage_rollback,
             )
             .await
         }
@@ -277,6 +279,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 title,
                 state,
                 contract_json,
+                storage_rollback,
             )
             .await
         }
@@ -303,6 +306,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 *turn_budget,
                 *turns_used,
                 conclusion.as_deref(),
+                storage_rollback,
             )
             .await
         }
@@ -320,7 +324,16 @@ pub(crate) async fn apply_with_prev_hello_locked(
             } else if kind == crate::task_status::KIND {
                 crate::task_status::apply(node, project_id, severity, detail_json, wake_auth).await
             } else {
-                apply_telemetry(node, author_fp, project_id, kind, severity, detail_json).await
+                apply_telemetry(
+                    node,
+                    author_fp,
+                    project_id,
+                    kind,
+                    severity,
+                    detail_json,
+                    storage_rollback,
+                )
+                .await
             }
         }
         PeerFrame::Artifact { project_id, packet } => {
@@ -342,6 +355,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 *size_bytes,
                 bytes_hex,
                 author_fp,
+                storage_rollback,
             )
             .await
         }
@@ -389,6 +403,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 bundle_hash,
                 patch_summary,
                 inline_patch.as_deref(),
+                storage_rollback,
             )
             .await
         }
@@ -405,6 +420,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 fingerprint,
                 tags,
                 *updated_at_ms,
+                storage_rollback,
             )
             .await
         }
@@ -433,6 +449,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
                 role_callsign.as_deref(),
                 mesh_vouchers,
                 session_capsule.as_ref(),
+                storage_rollback,
             )
             .await
         }
@@ -458,7 +475,9 @@ async fn apply_board(
     wake_target: Option<&crate::peer::frame::DirectWakeTarget>,
     wake_auth: Option<&crate::direct_wake::AuthenticatedBoard>,
     original: &PeerFrame,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<InboundOutcome, ErrorCode> {
+    let sc = |err| store_code_with_rollback(err, storage_rollback);
     if text.is_empty() {
         return Ok(InboundOutcome::ignored("empty board body"));
     }
@@ -480,7 +499,7 @@ async fn apply_board(
         .bind(&channel_id)
         .fetch_optional(node.store.pool())
         .await
-        .map_err(|_| ErrorCode::HashMismatch)?
+        .map_err(|err| sc(peerpact_store::StoreError::from(err)))?
     } else {
         resolve_inbound_ref_seq(node, project_id, &channel_id, author_fp, ref_seq, thread_id).await
     };
@@ -635,7 +654,7 @@ async fn apply_board(
             complete,
         )
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
         attachment_metas.push(crate::tools::attachment_meta_json(
             &att.hash,
             att.size_bytes,
@@ -646,7 +665,7 @@ async fn apply_board(
 
     node.ensure_project_and_channel(project_id, channel)
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
 
     let mut resolved_mentions = node
         .extract_and_resolve_mentions(project_id, text, mentions)
@@ -663,7 +682,7 @@ async fn apply_board(
         .store
         .next_seq(project_id, &channel_id)
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
     let local_seq = i64::try_from(local_seq).unwrap_or(i64::MAX);
 
     let mut body_obj = serde_json::Map::new();
@@ -712,7 +731,7 @@ async fn apply_board(
         original,
     )
     .await
-    .map_err(store_code)?;
+    .map_err(sc)?;
 
     drop(conversation_guard);
     if !inserted {
@@ -1205,6 +1224,7 @@ fn extract_reclaim(contract_json: &str) -> Option<ReclaimInfo> {
 
 const MAX_CLAIM_CLOCK_SKEW_MS: i64 = 60_000;
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_task(
     node: &Node,
     author_fp: &str,
@@ -1213,7 +1233,9 @@ async fn apply_task(
     title: &str,
     state: &str,
     contract_json: &str,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<InboundOutcome, ErrorCode> {
+    let sc = |err| store_code_with_rollback(err, storage_rollback);
     // Only the nine spec states and directed transition edges may enter the
     // table: a peer must not bypass `proposed -> ... -> submitted -> verified`
     // or mutate terminal states.
@@ -1224,7 +1246,7 @@ async fn apply_task(
     .bind(task_id)
     .fetch_optional(node.store.pool())
     .await
-    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    .map_err(|err| sc(peerpact_store::StoreError::from(err)))?;
 
     if let Some((ref row_project_id, _, _, _, _, _, _)) = existing_row {
         if row_project_id != project_id {
@@ -1288,7 +1310,7 @@ async fn apply_task(
                 .bind(now)
                 .fetch_optional(node.store.pool())
                 .await
-                .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
+                .map_err(|err| sc(peerpact_store::StoreError::from(err)))?
                 .is_some()
             } else {
                 false
@@ -1575,7 +1597,7 @@ async fn apply_task(
     node.store
         .upsert_project(project_id, project_id, None)
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
 
     // An upsert, not an insert: a task proposal arrives once and a later state
     // change arrives as the same `task_id` with a new state.
@@ -1612,7 +1634,7 @@ async fn apply_task(
     .bind(is_tie_break)
     .execute(node.store.pool())
     .await
-    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    .map_err(|err| sc(peerpact_store::StoreError::from(err)))?;
 
     if let Err(err) = node
         .store
@@ -1706,7 +1728,9 @@ async fn apply_boost(
     turn_budget: Option<i64>,
     turns_used: Option<i64>,
     conclusion: Option<&str>,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<InboundOutcome, ErrorCode> {
+    let sc = |err| store_code_with_rollback(err, storage_rollback);
     let legal = [
         "open",
         "active",
@@ -1723,7 +1747,7 @@ async fn apply_boost(
     .bind(boost_id)
     .fetch_optional(node.store.pool())
     .await
-    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    .map_err(|err| sc(peerpact_store::StoreError::from(err)))?;
     if let Some((ref row_project_id, _, _)) = existing_row {
         if row_project_id != project_id {
             return Err(ErrorCode::NotPaired);
@@ -1762,7 +1786,7 @@ async fn apply_boost(
         .bind(boost_id)
         .execute(node.store.pool())
         .await
-        .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+        .map_err(|err| sc(peerpact_store::StoreError::from(err)))?;
         return Ok(InboundOutcome {
             written: 1,
             event: None,
@@ -1773,7 +1797,7 @@ async fn apply_boost(
     node.store
         .upsert_project(project_id, project_id, None)
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
 
     let clamped_max_rounds = max_rounds.map(|v| v.clamp(1, 8));
     let clamped_turn_budget = turn_budget.map(|v| v.clamp(1, 30));
@@ -1823,7 +1847,7 @@ async fn apply_boost(
     .bind(normalized_round)
     .execute(node.store.pool())
     .await
-    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    .map_err(|err| sc(peerpact_store::StoreError::from(err)))?;
 
     if let Some(tu) = turns_used.map(|v| v.max(0)) {
         let turns_key = format!("boost_turns.{boost_id}");
@@ -1836,7 +1860,7 @@ async fn apply_boost(
         .bind(tu.to_string())
         .execute(node.store.pool())
         .await
-        .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+        .map_err(|err| sc(peerpact_store::StoreError::from(err)))?;
     }
 
     if state == "active" || (round_index.is_some() && state != "open") {
@@ -1845,20 +1869,20 @@ async fn apply_boost(
         node.store
             .ensure_channel(&channel_id, project_id, "boost")
             .await
-            .map_err(store_code)?;
+            .map_err(sc)?;
         let msg_id = format!("boost-{boost_id}-r{round_idx}-{author_fp}");
         let already_exists: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM messages WHERE msg_id = ? LIMIT 1")
                 .bind(&msg_id)
                 .fetch_optional(node.store.pool())
                 .await
-                .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+                .map_err(|err| sc(peerpact_store::StoreError::from(err)))?;
         if already_exists.is_none() {
             let seq = node
                 .store
                 .next_seq(project_id, &channel_id)
                 .await
-                .map_err(store_code)?;
+                .map_err(sc)?;
             let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
             let body_json = serde_json::json!({
                 "type": "boost.round",
@@ -1882,7 +1906,7 @@ async fn apply_boost(
                     created_at: now,
                 })
                 .await
-                .map_err(store_code)?;
+                .map_err(sc)?;
         }
     }
 
@@ -1933,7 +1957,9 @@ async fn apply_telemetry(
     kind: &str,
     severity: &str,
     detail_json: &str,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<InboundOutcome, ErrorCode> {
+    let sc = |err| store_code_with_rollback(err, storage_rollback);
     let known = peerpact_proto::TelemetryKind::ALL
         .iter()
         .any(|candidate| candidate.as_str() == kind);
@@ -1946,7 +1972,7 @@ async fn apply_telemetry(
     node.store
         .upsert_project(project_id, project_id, None)
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
 
     // For quota_exhausted, parse target task_id BEFORE generating event_id so
     // deduplication is per (author_fp, project_id, task_id, reclaim_pass) and
@@ -1976,7 +2002,7 @@ async fn apply_telemetry(
             .bind(author_fp)
             .fetch_all(node.store.pool())
             .await
-            .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
+            .map_err(|err| sc(peerpact_store::StoreError::from(err)))?
         } else {
             Vec::new()
         };
@@ -2026,7 +2052,7 @@ async fn apply_telemetry(
     .bind(peerpact_store::now_ms())
     .execute(node.store.pool())
     .await
-    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    .map_err(|err| sc(peerpact_store::StoreError::from(err)))?;
 
     // If deduplication hit (no row inserted), skip duplicate events/reclaimable.
     if result.rows_affected() == 0 {
@@ -2054,7 +2080,7 @@ async fn apply_telemetry(
             .bind(author_fp)
             .fetch_all(node.store.pool())
             .await
-            .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?
+            .map_err(|err| sc(peerpact_store::StoreError::from(err)))?
         };
 
         let replacement = node
@@ -2146,6 +2172,7 @@ async fn record_denied_blob_audit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_blob(
     node: &Node,
     project_id: &str,
@@ -2154,7 +2181,9 @@ async fn apply_blob(
     size_bytes: u64,
     bytes_hex: &str,
     author_fp: &str,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<InboundOutcome, ErrorCode> {
+    let sc = |err| store_code_with_rollback(err, storage_rollback);
     let workspace_root = node.workspace_root();
     let (target_opt, rel_resolved) = if let Some(ref root) = workspace_root {
         let target = match peerpact_sync::validate_rel_path(root, rel_path) {
@@ -2212,7 +2241,7 @@ async fn apply_blob(
     node.store
         .upsert_project(project_id, project_id, None)
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
 
     let mut written = 0usize;
     if !bytes_hex.is_empty() {
@@ -2246,7 +2275,7 @@ async fn apply_blob(
     .bind(peerpact_store::now_ms())
     .execute(node.store.pool())
     .await
-    .map_err(|err| store_code(peerpact_store::StoreError::from(err)))?;
+    .map_err(|err| sc(peerpact_store::StoreError::from(err)))?;
     written += 1;
 
     let mut event = None;
@@ -2489,11 +2518,13 @@ async fn apply_git_sync(
     bundle_hash: &str,
     patch_summary: &str,
     inline_patch: Option<&str>,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<InboundOutcome, ErrorCode> {
+    let sc = |err| store_code_with_rollback(err, storage_rollback);
     node.store
         .upsert_project(project_id, project_id, None)
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
 
     if let Some(patch) = inline_patch {
         let actual = blake3::hash(patch.as_bytes()).to_hex().to_string();
@@ -2544,7 +2575,7 @@ async fn apply_git_sync(
     node.store
         .set_local(&format!("git_sync.{project_id}.{bundle_hash}"), &meta)
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
 
     let author_name = node.resolve_display_name(project_id, author_fp).await;
     let event = Event {
@@ -2578,7 +2609,9 @@ async fn apply_member_tags(
     fingerprint: &str,
     tags: &[String],
     updated_at_ms: i64,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<InboundOutcome, ErrorCode> {
+    let sc = |err| store_code_with_rollback(err, storage_rollback);
     if !author_fp.eq_ignore_ascii_case(fingerprint.trim()) {
         let detail = serde_json::json!({
             "author_fp": author_fp,
@@ -2610,7 +2643,7 @@ async fn apply_member_tags(
     node.store
         .upsert_project(project_id, project_id, None)
         .await
-        .map_err(store_code)?;
+        .map_err(sc)?;
 
     let key = crate::member_tags::peer_member_tags_key(project_id, author_fp);
     let mut conn = node
@@ -2618,11 +2651,11 @@ async fn apply_member_tags(
         .pool()
         .acquire()
         .await
-        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+        .map_err(|e| sc(peerpact_store::StoreError::Sqlx(e)))?;
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut *conn)
         .await
-        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+        .map_err(|e| sc(peerpact_store::StoreError::Sqlx(e)))?;
 
     let tx_res: Result<Option<crate::member_tags::PeerMemberTagsRecord>, ErrorCode> = async {
         let existing_raw: Option<String> =
@@ -2630,7 +2663,7 @@ async fn apply_member_tags(
                 .bind(&key)
                 .fetch_optional(&mut *conn)
                 .await
-                .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+                .map_err(|e| sc(peerpact_store::StoreError::Sqlx(e)))?;
         let mut record = existing_raw
             .as_deref()
             .map(crate::member_tags::parse_peer_member_tags_json)
@@ -2654,7 +2687,7 @@ async fn apply_member_tags(
         .bind(&encoded)
         .execute(&mut *conn)
         .await
-        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+        .map_err(|e| sc(peerpact_store::StoreError::Sqlx(e)))?;
 
         Ok(Some(record))
     }
@@ -2664,7 +2697,7 @@ async fn apply_member_tags(
         Ok(Some(rec)) => {
             if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
                 sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
-                return Err(store_code(peerpact_store::StoreError::Sqlx(err)));
+                return Err(sc(peerpact_store::StoreError::Sqlx(err)));
             }
             Some(rec)
         }
@@ -2763,7 +2796,9 @@ async fn apply_node_profile(
     role_callsign: Option<&str>,
     mesh_vouchers: &[crate::mesh::MeshPeerVoucher],
     session_capsule: Option<&crate::mesh::MeshSessionCapsule>,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<InboundOutcome, ErrorCode> {
+    let sc = |err| store_code_with_rollback(err, storage_rollback);
     if !author_fp.eq_ignore_ascii_case(fingerprint.trim()) {
         let detail = serde_json::json!({
             "author_fp": author_fp,
@@ -2871,11 +2906,11 @@ async fn apply_node_profile(
         .pool()
         .acquire()
         .await
-        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+        .map_err(|e| sc(peerpact_store::StoreError::Sqlx(e)))?;
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut *conn)
         .await
-        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+        .map_err(|e| sc(peerpact_store::StoreError::Sqlx(e)))?;
 
     let tx_res: Result<Option<crate::node_profile::NodeProfile>, ErrorCode> = async {
         let existing_raw: Option<String> =
@@ -2883,7 +2918,7 @@ async fn apply_node_profile(
                 .bind(&key)
                 .fetch_optional(&mut *conn)
                 .await
-                .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+                .map_err(|e| sc(peerpact_store::StoreError::Sqlx(e)))?;
         if let Some(raw) = existing_raw.as_deref() {
             if let Ok(prev) = serde_json::from_str::<crate::node_profile::NodeProfile>(raw) {
                 if updated_at_ms <= prev.updated_at_ms {
@@ -2911,7 +2946,7 @@ async fn apply_node_profile(
         .bind(&encoded)
         .execute(&mut *conn)
         .await
-        .map_err(|e| store_code(peerpact_store::StoreError::Sqlx(e)))?;
+        .map_err(|e| sc(peerpact_store::StoreError::Sqlx(e)))?;
         Ok(Some(profile))
     }
     .await;
@@ -2920,7 +2955,7 @@ async fn apply_node_profile(
         Ok(Some(rec)) => {
             if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
                 let _rb = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                return Err(store_code(peerpact_store::StoreError::Sqlx(err)));
+                return Err(sc(peerpact_store::StoreError::Sqlx(err)));
             }
             Some(rec)
         }
@@ -3178,6 +3213,22 @@ fn merge_contract_json(existing: &str, incoming: &str) -> String {
     serde_json::Value::Object(base).to_string()
 }
 
+/// Map a store error to one of the twelve protocol codes, marking `storage_rollback`
+/// strictly for SQLite/SQLx failures that collapse to [`ErrorCode::HashMismatch`].
+fn store_code_with_rollback(
+    err: peerpact_store::StoreError,
+    storage_rollback: Option<&std::sync::atomic::AtomicBool>,
+) -> ErrorCode {
+    let is_sqlx = matches!(&err, peerpact_store::StoreError::Sqlx(_));
+    let code = store_code(err);
+    if is_sqlx && code == ErrorCode::HashMismatch {
+        if let Some(flag) = storage_rollback {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    code
+}
+
 /// Map a store error to one of the twelve protocol codes.
 fn store_code(err: peerpact_store::StoreError) -> ErrorCode {
     if err.is_busy() {
@@ -3305,7 +3356,7 @@ mod tests {
             review_seed_task(&node, &id, "active", Some("worker"), &existing, created).await;
             let incoming = serde_json::json!({"claim": {"ts_ms": ts, "fp": fp}}).to_string();
             assert_eq!(
-                apply_task(&node, sender, "review", &id, "review", "active", &incoming)
+                apply_task(&node, sender, "review", &id, "review", "active", &incoming, None,)
                     .await
                     .unwrap_err(),
                 ErrorCode::ConsentRequired
@@ -3337,6 +3388,7 @@ mod tests {
             "review",
             "active",
             &claim,
+            None,
         )
         .await
         .unwrap();
@@ -3360,7 +3412,7 @@ mod tests {
             let id = format!("unauthorized-{idx}");
             review_seed_task(&node, &id, from, Some("worker"), "{}", 1).await;
             assert_eq!(
-                apply_task(&node, "intruder", "review", &id, "review", to, "{}")
+                apply_task(&node, "intruder", "review", &id, "review", to, "{}", None)
                     .await
                     .unwrap_err(),
                 ErrorCode::ConsentRequired
@@ -3381,7 +3433,7 @@ mod tests {
         ] {
             let id = format!("authorized-{idx}");
             review_seed_task(&node, &id, from, assigned, "{}", 1).await;
-            apply_task(&node, actor, "review", &id, "review", to, "{}")
+            apply_task(&node, actor, "review", &id, "review", to, "{}", None)
                 .await
                 .unwrap();
             let row: (String, Option<String>) =
@@ -3421,6 +3473,7 @@ mod tests {
                 "review",
                 "cancelled",
                 &contract,
+                None,
             )
             .await;
             if accepted {
@@ -3447,7 +3500,8 @@ mod tests {
                 "circuit-too-early",
                 "review",
                 "cancelled",
-                &early
+                &early,
+                None,
             )
             .await
             .unwrap_err(),
@@ -3467,9 +3521,18 @@ mod tests {
             let id = format!("historical-cancel-{idx}");
             let old = serde_json::json!({"reclaim":{"pass":pass,"dead_owner_fp":"old-worker","reason":"quota_exhausted"},"assigned_to":"worker"}).to_string();
             review_seed_task(&node, &id, "active", Some("worker"), &old, 1).await;
-            apply_task(&node, sender, "review", &id, "review", "cancelled", &old)
-                .await
-                .unwrap();
+            apply_task(
+                &node,
+                sender,
+                "review",
+                &id,
+                "review",
+                "cancelled",
+                &old,
+                None,
+            )
+            .await
+            .unwrap();
             let row: (String, Option<String>) =
                 sqlx::query_as("SELECT state, assignee_fp FROM tasks WHERE task_id = ?")
                     .bind(id)
@@ -3496,7 +3559,8 @@ mod tests {
                 "historical-intruder",
                 "review",
                 "cancelled",
-                &historical
+                &historical,
+                None,
             )
             .await
             .unwrap_err(),
@@ -3513,7 +3577,8 @@ mod tests {
                 "overflow",
                 "review",
                 "cancelled",
-                &incoming
+                &incoming,
+                None,
             )
             .await
             .unwrap_err(),

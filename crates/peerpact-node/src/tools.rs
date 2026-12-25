@@ -5549,6 +5549,46 @@ impl Node {
         } else {
             None
         };
+        let board_auth_guard = if !managed {
+            let guard = self.auth_membership_lock.lock().await;
+            if let Some(ref target_fp) = to {
+                if let Err(code) =
+                    crate::roster::enforce_node_peer_fp_boundary(self, &project_id, target_fp).await
+                {
+                    return mcp::err(code, format!("unicast delivery to {target_fp} denied"));
+                }
+                let sealable = match self.peer.state.lock() {
+                    Ok(state) => match state.find_session(target_fp) {
+                        Some(session) if session.state == SessionState::Revoked => {
+                            Err(ErrorCode::PeerRevoked)
+                        }
+                        Some(session)
+                            if session.state == SessionState::Established
+                                && session.project_id == project_id
+                                && session.session.is_some() =>
+                        {
+                            Ok(())
+                        }
+                        _ => Err(ErrorCode::NotPaired),
+                    },
+                    Err(_) => Err(ErrorCode::NotPaired),
+                };
+                if let Err(code) = sealable {
+                    return mcp::err(code, format!("unicast delivery to {target_fp} failed"));
+                }
+            } else if let Err(code) = crate::roster::enforce_identity_membership(
+                &self.store,
+                &project_id,
+                &self.public_identity(),
+            )
+            .await
+            {
+                return mcp::err(code, "local project membership is not active");
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let thread_id = parent_thread.or(explicit_thread_id);
         // Managed conversation metadata is private by default. Project-wide
         // sharing or a caller-supplied marker is not conversation consent.
@@ -5922,25 +5962,32 @@ impl Node {
             attachments: frame_attachments,
         };
         if let Some(ref target_fp) = to {
-            if managed {
-                // Commit local Board and sealed outbox while membership is fenced,
-                // then release the guard before any network flush.
-                let queued = self.enqueue_frame_to(&project_id, target_fp, &frame).await;
-                drop(conversation_guard);
-                match queued {
-                    Ok(true) => {
-                        let _flushed = self.flush_outbox().await;
-                    }
-                    Ok(false) => {}
-                    Err(code) => {
-                        return mcp::err(code, format!("unicast delivery to {target_fp} failed"))
-                    }
+            // Commit local Board and sealed outbox while membership is fenced,
+            // then release the guard before any network flush.
+            let queued = self.enqueue_frame_to(&project_id, target_fp, &frame).await;
+            drop(conversation_guard);
+            drop(board_auth_guard);
+            match queued {
+                Ok(true) => {
+                    let _flushed = self.flush_outbox().await;
                 }
-            } else if let Err(code) = self.send_frame_to(&project_id, target_fp, &frame).await {
-                return mcp::err(code, format!("unicast delivery to {target_fp} failed"));
+                Ok(false) => {}
+                Err(code) => {
+                    return mcp::err(code, format!("unicast delivery to {target_fp} failed"))
+                }
             }
-        } else if let Err(code) = self.send_frame(&project_id, &frame).await {
-            tracing::debug!(code = code.as_str(), "board frame stayed in the outbox");
+        } else {
+            let queued = self.enqueue_frame(&project_id, &frame).await;
+            drop(board_auth_guard);
+            match queued {
+                Ok(n) if n > 0 => {
+                    let _flushed = self.flush_outbox().await;
+                }
+                Ok(_) => {}
+                Err(code) => {
+                    tracing::debug!(code = code.as_str(), "board frame stayed in the outbox");
+                }
+            }
         }
 
         // A positive tool result establishes local persistence only.
@@ -14288,6 +14335,7 @@ impl Node {
             None
         };
 
+        let storage_rollback = std::sync::atomic::AtomicBool::new(false);
         let apply_res: Result<InboundOutcome, ErrorCode> = async {
             let role_check = match opened_identity.as_ref() {
                 Some(identity) => {
@@ -14435,6 +14483,7 @@ impl Node {
                 opened_prev_hello_id,
                 enqueue_guard_opt.as_ref(),
                 wake_auth.as_ref(),
+                Some(&storage_rollback),
             )
             .await
             {
@@ -14506,7 +14555,11 @@ impl Node {
         let transient_failure = matches!(
             &apply_res,
             Err(ErrorCode::RateLimited | ErrorCode::Killed | ErrorCode::LeaseHeld)
-        );
+        ) || (matches!(&apply_res, Err(ErrorCode::HashMismatch))
+            && storage_rollback.load(std::sync::atomic::Ordering::Relaxed)
+            && !is_hello_body
+            && promoted_meta.is_none()
+            && confirmed_meta.is_none());
         if !transient_failure {
             if let Some(new_epoch) = new_epoch_opt {
                 let promoted_key = promoted_meta.as_ref().map(|meta| {
