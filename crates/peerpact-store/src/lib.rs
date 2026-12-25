@@ -25,7 +25,7 @@ pub mod projections;
 mod repair_journal_fixture;
 pub mod schema;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -832,6 +832,73 @@ impl ScopedProjectBackup {
                 return Err(StoreError::Corrupt(format!(
                     "scoped project backup contains non-project local_device key: {}",
                     seq.key
+                )));
+            }
+        }
+        let mut channel_projects: BTreeMap<&str, &str> = BTreeMap::new();
+        for ch in &self.payload.channels {
+            if ch.project_id != pid {
+                return Err(StoreError::Corrupt(
+                    "scoped project backup contains cross-project rows".to_owned(),
+                ));
+            }
+            channel_projects.insert(ch.channel_id.as_str(), ch.project_id.as_str());
+        }
+        for msg in &self.payload.messages {
+            if let Some(&ch_pid) = channel_projects.get(msg.channel_id.as_str()) {
+                if ch_pid != pid {
+                    return Err(StoreError::Corrupt(format!(
+                        "scoped project backup message {} references cross-project channel {}",
+                        msg.msg_id, msg.channel_id
+                    )));
+                }
+            }
+        }
+        let thread_keys: BTreeSet<(&str, &str)> = self
+            .payload
+            .thread_projections
+            .iter()
+            .map(|t| (t.owner_fp.as_str(), t.thread_id.as_str()))
+            .collect();
+        let turn_keys: BTreeSet<(&str, &str, &str)> = self
+            .payload
+            .turn_projections
+            .iter()
+            .map(|t| {
+                (
+                    t.owner_fp.as_str(),
+                    t.thread_id.as_str(),
+                    t.turn_id.as_str(),
+                )
+            })
+            .collect();
+        for turn in &self.payload.turn_projections {
+            if !thread_keys.contains(&(turn.owner_fp.as_str(), turn.thread_id.as_str())) {
+                return Err(StoreError::Corrupt(format!(
+                    "scoped project backup contains orphan turn_projection ({}, {}, {})",
+                    turn.owner_fp, turn.thread_id, turn.turn_id
+                )));
+            }
+        }
+        for item in &self.payload.turn_item_projections {
+            if !thread_keys.contains(&(item.owner_fp.as_str(), item.thread_id.as_str()))
+                || !turn_keys.contains(&(
+                    item.owner_fp.as_str(),
+                    item.thread_id.as_str(),
+                    item.turn_id.as_str(),
+                ))
+            {
+                return Err(StoreError::Corrupt(format!(
+                    "scoped project backup contains orphan turn_item_projection ({}, {}, {}, {})",
+                    item.owner_fp, item.thread_id, item.turn_id, item.item_id
+                )));
+            }
+        }
+        for ck in &self.payload.checkpoint_projections {
+            if !thread_keys.contains(&(ck.owner_fp.as_str(), ck.thread_id.as_str())) {
+                return Err(StoreError::Corrupt(format!(
+                    "scoped project backup contains orphan checkpoint_projection ({}, {}, {}, {})",
+                    ck.owner_fp, ck.thread_id, ck.turn_id, ck.checkpoint_id
                 )));
             }
         }
@@ -2513,6 +2580,7 @@ impl Store {
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
+        let pid = p.project_id.as_str();
         let outcome = async {
             sqlx::query(
                 "INSERT INTO projects (
@@ -2526,8 +2594,9 @@ impl Store {
                     repo_name = excluded.repo_name,
                     content_key_wrapped = excluded.content_key_wrapped,
                     sequencer_peer = excluded.sequencer_peer,
-                    last_seq = excluded.last_seq,
-                    updated_at = excluded.updated_at",
+                    last_seq = MAX(projects.last_seq, excluded.last_seq),
+                    updated_at = MAX(projects.updated_at, excluded.updated_at)
+                 WHERE projects.project_id = excluded.project_id",
             )
             .bind(&p.project.project_id)
             .bind(&p.project.name)
@@ -2542,7 +2611,219 @@ impl Store {
             .execute(&mut *conn)
             .await?;
 
+            // Apply monotonic watermarks BEFORE memberships and peers so stale
+            // generations fail closed and cannot resurrect revoked identities.
+            let mut incoming_mem_gens: BTreeMap<String, i64> = BTreeMap::new();
+            if target_ver >= 7 {
+                for row in &p.membership_watermarks {
+                    sqlx::query(
+                        "INSERT INTO membership_watermarks (
+                            project_id, subject_pubkey, max_observed_at_ms, max_generation,
+                            updated_at_ms
+                         ) VALUES (?, ?, ?, ?, ?)
+                         ON CONFLICT(project_id, subject_pubkey) DO UPDATE SET
+                            max_observed_at_ms = MAX(membership_watermarks.max_observed_at_ms, excluded.max_observed_at_ms),
+                            max_generation = MAX(membership_watermarks.max_generation, excluded.max_generation),
+                            updated_at_ms = MAX(membership_watermarks.updated_at_ms, excluded.updated_at_ms)
+                         WHERE membership_watermarks.project_id = excluded.project_id",
+                    )
+                    .bind(&row.project_id)
+                    .bind(&row.subject_pubkey)
+                    .bind(row.max_observed_at_ms)
+                    .bind(row.max_generation)
+                    .bind(row.updated_at_ms)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+
+                for row in &p.project_memberships {
+                    let wm_max_gen: Option<i64> = sqlx::query_scalar(
+                        "SELECT max_generation FROM membership_watermarks
+                         WHERE project_id = ? AND subject_pubkey = ?",
+                    )
+                    .bind(pid)
+                    .bind(&row.subject_pubkey)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    if let Some(max_gen) = wm_max_gen {
+                        if row.generation < max_gen {
+                            return Err(restore_version_unsupported(format!(
+                                "stale membership generation {} below watermark {} for {}",
+                                row.generation, max_gen, row.subject_pubkey
+                            )));
+                        }
+                    }
+
+                    let existing_mem = sqlx::query(
+                        "SELECT subject_fp, authority_pubkey, generation, op, role,
+                                issued_at_ms, expires_at_ms, record_json, signature_hex
+                         FROM project_memberships
+                         WHERE project_id = ? AND subject_pubkey = ?",
+                    )
+                    .bind(pid)
+                    .bind(&row.subject_pubkey)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    if let Some(live) = existing_mem {
+                        let live_gen: i64 = live.try_get("generation")?;
+                        let live_op: String = live.try_get("op")?;
+                        if row.generation < live_gen {
+                            return Err(restore_version_unsupported(format!(
+                                "stale membership generation {} below live generation {} for {}",
+                                row.generation, live_gen, row.subject_pubkey
+                            )));
+                        }
+                        if row.generation == live_gen {
+                            if live_op == "revoke" && row.op != "revoke" {
+                                return Err(restore_version_unsupported(format!(
+                                    "cannot overwrite live revoke at generation {} for {}",
+                                    live_gen, row.subject_pubkey
+                                )));
+                            }
+                            let live_fp: String = live.try_get("subject_fp")?;
+                            let live_auth: String = live.try_get("authority_pubkey")?;
+                            let live_role: String = live.try_get("role")?;
+                            let live_issued: i64 = live.try_get("issued_at_ms")?;
+                            let live_expires: Option<i64> = live.try_get("expires_at_ms")?;
+                            let live_record: String = live.try_get("record_json")?;
+                            let live_sig: String = live.try_get("signature_hex")?;
+                            let identical = live_fp == row.subject_fp
+                                && live_auth == row.authority_pubkey
+                                && live_op == row.op
+                                && live_role == row.role
+                                && live_issued == row.issued_at_ms
+                                && live_expires == row.expires_at_ms
+                                && live_record == row.record_json
+                                && live_sig == row.signature_hex;
+                            if !identical {
+                                return Err(restore_version_unsupported(format!(
+                                    "conflicting membership record at generation {} for {}",
+                                    live_gen, row.subject_pubkey
+                                )));
+                            }
+                        }
+                    }
+
+                    sqlx::query(
+                        "INSERT INTO project_memberships (
+                            project_id, subject_pubkey, subject_fp, authority_pubkey, generation,
+                            op, role, issued_at_ms, expires_at_ms, record_json, signature_hex,
+                            recorded_at_ms
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(project_id, subject_pubkey) DO UPDATE SET
+                            subject_fp = excluded.subject_fp,
+                            authority_pubkey = excluded.authority_pubkey,
+                            generation = excluded.generation,
+                            op = excluded.op,
+                            role = excluded.role,
+                            issued_at_ms = excluded.issued_at_ms,
+                            expires_at_ms = excluded.expires_at_ms,
+                            record_json = excluded.record_json,
+                            signature_hex = excluded.signature_hex,
+                            recorded_at_ms = MAX(project_memberships.recorded_at_ms, excluded.recorded_at_ms)
+                         WHERE project_memberships.project_id = excluded.project_id",
+                    )
+                    .bind(&row.project_id)
+                    .bind(&row.subject_pubkey)
+                    .bind(&row.subject_fp)
+                    .bind(&row.authority_pubkey)
+                    .bind(row.generation)
+                    .bind(&row.op)
+                    .bind(&row.role)
+                    .bind(row.issued_at_ms)
+                    .bind(row.expires_at_ms)
+                    .bind(&row.record_json)
+                    .bind(&row.signature_hex)
+                    .bind(row.recorded_at_ms)
+                    .execute(&mut *conn)
+                    .await?;
+
+                    incoming_mem_gens.insert(row.subject_pubkey.to_ascii_lowercase(), row.generation);
+                }
+            }
+
             for row in &p.peers {
+                let existing_peer = sqlx::query(
+                    "SELECT pubkey, trust_state FROM peers
+                     WHERE project_id = ? AND fingerprint = ?",
+                )
+                .bind(pid)
+                .bind(&row.fingerprint)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let had_existing_peer = existing_peer.is_some();
+                if let Some(live) = existing_peer {
+                    let live_pubkey: Vec<u8> = live.try_get("pubkey")?;
+                    let live_trust: String = live.try_get("trust_state")?;
+                    if live_pubkey != row.pubkey {
+                        return Err(restore_path_conflict(format!(
+                            "peer pubkey mismatch for ({pid}, {})",
+                            row.fingerprint
+                        )));
+                    }
+                    if live_trust == "revoked" && row.trust_state != "revoked" {
+                        return Err(restore_version_unsupported(format!(
+                            "cannot downgrade revoked peer ({pid}, {}) to {}",
+                            row.fingerprint, row.trust_state
+                        )));
+                    }
+                }
+                if target_ver >= 7 && row.trust_state != "revoked" {
+                    let pubkey_hex_lower = encode_hex_lower(&row.pubkey);
+                    let mem_rows = sqlx::query(
+                        "SELECT subject_pubkey, generation, op FROM project_memberships
+                         WHERE project_id = ?
+                           AND (LOWER(subject_fp) = LOWER(?) OR LOWER(subject_pubkey) = ?)",
+                    )
+                    .bind(pid)
+                    .bind(&row.fingerprint)
+                    .bind(&pubkey_hex_lower)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    for mem in mem_rows {
+                        let subj_pubkey: String = mem.try_get("subject_pubkey")?;
+                        let mem_gen: i64 = mem.try_get("generation")?;
+                        let mem_op: String = mem.try_get("op")?;
+                        if mem_op != "grant" {
+                            return Err(restore_version_unsupported(format!(
+                                "cannot resurrect peer ({pid}, {}) with live membership op {mem_op}",
+                                row.fingerprint
+                            )));
+                        }
+                        let subj_lower = subj_pubkey.to_ascii_lowercase();
+                        let allowed = incoming_mem_gens
+                            .get(&subj_lower)
+                            .is_some_and(|&g| g >= mem_gen);
+                        if !allowed {
+                            return Err(restore_version_unsupported(format!(
+                                "cannot restore peer ({pid}, {}) without membership generation >= {mem_gen}",
+                                row.fingerprint
+                            )));
+                        }
+                    }
+                    if !had_existing_peer {
+                        let wm_max_gen: Option<i64> = sqlx::query_scalar(
+                            "SELECT MAX(max_generation) FROM membership_watermarks
+                             WHERE project_id = ? AND LOWER(subject_pubkey) = ?",
+                        )
+                        .bind(pid)
+                        .bind(&pubkey_hex_lower)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                        if let Some(max_gen) = wm_max_gen.filter(|&g| g > 0) {
+                            let allowed = incoming_mem_gens
+                                .get(&pubkey_hex_lower)
+                                .is_some_and(|&g| g >= max_gen);
+                            if !allowed {
+                                return Err(restore_version_unsupported(format!(
+                                    "cannot resurrect peer ({pid}, {}) below watermark generation {max_gen}",
+                                    row.fingerprint
+                                )));
+                            }
+                        }
+                    }
+                }
+
                 sqlx::query(
                     "INSERT INTO peers (
                         project_id, fingerprint, display_name, github_username, os_arch, role,
@@ -2555,8 +2836,13 @@ impl Store {
                         role = excluded.role,
                         pubkey = excluded.pubkey,
                         paired_at = excluded.paired_at,
-                        last_seen_at = excluded.last_seen_at,
-                        trust_state = excluded.trust_state",
+                        last_seen_at = CASE
+                            WHEN peers.last_seen_at IS NULL THEN excluded.last_seen_at
+                            WHEN excluded.last_seen_at IS NULL THEN peers.last_seen_at
+                            ELSE MAX(peers.last_seen_at, excluded.last_seen_at)
+                        END,
+                        trust_state = excluded.trust_state
+                     WHERE peers.project_id = excluded.project_id",
                 )
                 .bind(&row.project_id)
                 .bind(&row.fingerprint)
@@ -2573,11 +2859,21 @@ impl Store {
             }
 
             for row in &p.channels {
+                ensure_row_project_matches(
+                    &mut conn,
+                    "SELECT project_id FROM channels WHERE channel_id = ?",
+                    &row.channel_id,
+                    pid,
+                    "channels",
+                    &row.channel_id,
+                )
+                .await?;
                 sqlx::query(
                     "INSERT INTO channels (channel_id, project_id, name, created_at)
                      VALUES (?, ?, ?, ?)
                      ON CONFLICT(channel_id) DO UPDATE SET
-                        name = excluded.name",
+                        name = excluded.name
+                     WHERE channels.project_id = excluded.project_id",
                 )
                 .bind(&row.channel_id)
                 .bind(&row.project_id)
@@ -2588,6 +2884,24 @@ impl Store {
             }
 
             for row in &p.messages {
+                ensure_row_project_matches(
+                    &mut conn,
+                    "SELECT project_id FROM messages WHERE msg_id = ?",
+                    &row.msg_id,
+                    pid,
+                    "messages",
+                    &row.msg_id,
+                )
+                .await?;
+                ensure_row_project_matches(
+                    &mut conn,
+                    "SELECT project_id FROM channels WHERE channel_id = ?",
+                    &row.channel_id,
+                    pid,
+                    "channels",
+                    &row.channel_id,
+                )
+                .await?;
                 sqlx::query(
                     "INSERT INTO messages (
                         msg_id, project_id, channel_id, seq, author_fp, kind, body_json,
@@ -2610,6 +2924,15 @@ impl Store {
             }
 
             for row in &p.tasks {
+                ensure_row_project_matches(
+                    &mut conn,
+                    "SELECT project_id FROM tasks WHERE task_id = ?",
+                    &row.task_id,
+                    pid,
+                    "tasks",
+                    &row.task_id,
+                )
+                .await?;
                 sqlx::query(
                     "INSERT INTO tasks (
                         task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
@@ -2621,7 +2944,8 @@ impl Store {
                         state = excluded.state,
                         assignee_fp = excluded.assignee_fp,
                         verifier_fp = excluded.verifier_fp,
-                        updated_at = excluded.updated_at",
+                        updated_at = excluded.updated_at
+                     WHERE tasks.project_id = excluded.project_id",
                 )
                 .bind(&row.task_id)
                 .bind(&row.project_id)
@@ -2638,6 +2962,15 @@ impl Store {
             }
 
             for row in &p.boost_sessions {
+                ensure_row_project_matches(
+                    &mut conn,
+                    "SELECT project_id FROM boost_sessions WHERE boost_id = ?",
+                    &row.boost_id,
+                    pid,
+                    "boost_sessions",
+                    &row.boost_id,
+                )
+                .await?;
                 sqlx::query(
                     "INSERT INTO boost_sessions (
                         boost_id, project_id, requester_fp, responder_fp, question, max_rounds,
@@ -2647,7 +2980,8 @@ impl Store {
                         rounds_used = excluded.rounds_used,
                         state = excluded.state,
                         conclusion = excluded.conclusion,
-                        updated_at = excluded.updated_at",
+                        updated_at = excluded.updated_at
+                     WHERE boost_sessions.project_id = excluded.project_id",
                 )
                 .bind(&row.boost_id)
                 .bind(&row.project_id)
@@ -2674,7 +3008,8 @@ impl Store {
                         holder_fp = excluded.holder_fp,
                         acquired_at = excluded.acquired_at,
                         expires_at = excluded.expires_at,
-                        reason = excluded.reason",
+                        reason = excluded.reason
+                     WHERE file_leases.project_id = excluded.project_id",
                 )
                 .bind(&row.project_id)
                 .bind(&row.rel_path)
@@ -2687,6 +3022,15 @@ impl Store {
             }
 
             for row in &p.telemetry_events {
+                ensure_row_project_matches(
+                    &mut conn,
+                    "SELECT project_id FROM telemetry_events WHERE event_id = ?",
+                    &row.event_id,
+                    pid,
+                    "telemetry_events",
+                    &row.event_id,
+                )
+                .await?;
                 sqlx::query(
                     "INSERT INTO telemetry_events (
                         event_id, project_id, kind, severity, peer_fp, detail_json, created_at
@@ -2706,6 +3050,22 @@ impl Store {
 
             if target_ver >= 3 {
                 for row in &p.thread_projections {
+                    let existing_pid: Option<String> = sqlx::query_scalar(
+                        "SELECT project_id FROM thread_projections
+                         WHERE owner_fp = ? AND thread_id = ?",
+                    )
+                    .bind(&row.owner_fp)
+                    .bind(&row.thread_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    if let Some(existing_pid) = existing_pid {
+                        if existing_pid != pid {
+                            return Err(restore_path_conflict(format!(
+                                "thread_projections ({}, {}) belongs to project {existing_pid}, not {pid}",
+                                row.owner_fp, row.thread_id
+                            )));
+                        }
+                    }
                     sqlx::query(
                         "INSERT INTO thread_projections (
                             owner_fp, thread_id, project_id, worktree_id, title, state,
@@ -2717,7 +3077,8 @@ impl Store {
                             state = excluded.state,
                             active_turn_id = excluded.active_turn_id,
                             last_event_seq = excluded.last_event_seq,
-                            updated_at = excluded.updated_at",
+                            updated_at = excluded.updated_at
+                         WHERE thread_projections.project_id = excluded.project_id",
                     )
                     .bind(&row.owner_fp)
                     .bind(&row.thread_id)
@@ -2734,6 +3095,14 @@ impl Store {
                 }
 
                 for row in &p.turn_projections {
+                    ensure_thread_parent_matches_project(
+                        &mut conn,
+                        &row.owner_fp,
+                        &row.thread_id,
+                        pid,
+                        "turn_projections",
+                    )
+                    .await?;
                     sqlx::query(
                         "INSERT INTO turn_projections (
                             owner_fp, thread_id, turn_id, provider_session_id, ordinal, state,
@@ -2762,6 +3131,14 @@ impl Store {
                 }
 
                 for row in &p.turn_item_projections {
+                    ensure_thread_parent_matches_project(
+                        &mut conn,
+                        &row.owner_fp,
+                        &row.thread_id,
+                        pid,
+                        "turn_item_projections",
+                    )
+                    .await?;
                     sqlx::query(
                         "INSERT INTO turn_item_projections (
                             owner_fp, thread_id, turn_id, item_id, item_kind, redacted_summary,
@@ -2786,6 +3163,14 @@ impl Store {
 
             if target_ver >= 4 {
                 for row in &p.checkpoint_projections {
+                    ensure_thread_parent_matches_project(
+                        &mut conn,
+                        &row.owner_fp,
+                        &row.thread_id,
+                        pid,
+                        "checkpoint_projections",
+                    )
+                    .await?;
                     sqlx::query(
                         "INSERT INTO checkpoint_projections (
                             owner_fp, thread_id, turn_id, checkpoint_id, baseline_turn_id,
@@ -2821,7 +3206,8 @@ impl Store {
                             head_checkpoint = excluded.head_checkpoint,
                             state = excluded.state,
                             last_event_seq = excluded.last_event_seq,
-                            updated_at = excluded.updated_at",
+                            updated_at = excluded.updated_at
+                         WHERE worktree_projections.project_id = excluded.project_id",
                     )
                     .bind(&row.owner_fp)
                     .bind(&row.project_id)
@@ -2837,70 +3223,23 @@ impl Store {
                 }
             }
 
-            if target_ver >= 7 {
-                for row in &p.project_memberships {
-                    sqlx::query(
-                        "INSERT INTO project_memberships (
-                            project_id, subject_pubkey, subject_fp, authority_pubkey, generation,
-                            op, role, issued_at_ms, expires_at_ms, record_json, signature_hex,
-                            recorded_at_ms
-                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                         ON CONFLICT(project_id, subject_pubkey) DO UPDATE SET
-                            subject_fp = excluded.subject_fp,
-                            authority_pubkey = excluded.authority_pubkey,
-                            generation = excluded.generation,
-                            op = excluded.op,
-                            role = excluded.role,
-                            issued_at_ms = excluded.issued_at_ms,
-                            expires_at_ms = excluded.expires_at_ms,
-                            record_json = excluded.record_json,
-                            signature_hex = excluded.signature_hex,
-                            recorded_at_ms = excluded.recorded_at_ms",
-                    )
-                    .bind(&row.project_id)
-                    .bind(&row.subject_pubkey)
-                    .bind(&row.subject_fp)
-                    .bind(&row.authority_pubkey)
-                    .bind(row.generation)
-                    .bind(&row.op)
-                    .bind(&row.role)
-                    .bind(row.issued_at_ms)
-                    .bind(row.expires_at_ms)
-                    .bind(&row.record_json)
-                    .bind(&row.signature_hex)
-                    .bind(row.recorded_at_ms)
-                    .execute(&mut *conn)
-                    .await?;
-                }
-
-                for row in &p.membership_watermarks {
-                    sqlx::query(
-                        "INSERT INTO membership_watermarks (
-                            project_id, subject_pubkey, max_observed_at_ms, max_generation,
-                            updated_at_ms
-                         ) VALUES (?, ?, ?, ?, ?)
-                         ON CONFLICT(project_id, subject_pubkey) DO UPDATE SET
-                            max_observed_at_ms = MAX(membership_watermarks.max_observed_at_ms, excluded.max_observed_at_ms),
-                            max_generation = MAX(membership_watermarks.max_generation, excluded.max_generation),
-                            updated_at_ms = excluded.updated_at_ms",
-                    )
-                    .bind(&row.project_id)
-                    .bind(&row.subject_pubkey)
-                    .bind(row.max_observed_at_ms)
-                    .bind(row.max_generation)
-                    .bind(row.updated_at_ms)
-                    .execute(&mut *conn)
-                    .await?;
-                }
-            }
-
             for seq in &p.channel_seqs {
+                let incoming = parse_channel_seq(&seq.key, &seq.value)?;
+                let existing_raw: Option<String> =
+                    sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                        .bind(&seq.key)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                let merged = match existing_raw {
+                    Some(raw) => parse_channel_seq(&seq.key, &raw)?.max(incoming),
+                    None => incoming,
+                };
                 sqlx::query(
                     "INSERT INTO local_device (k, v) VALUES (?, ?)
                      ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                 )
                 .bind(&seq.key)
-                .bind(&seq.value)
+                .bind(merged.to_string())
                 .execute(&mut *conn)
                 .await?;
             }
@@ -2928,6 +3267,90 @@ impl Store {
             }
         }
     }
+}
+
+fn restore_path_conflict(detail: String) -> StoreError {
+    StoreError::Protocol(peerpact_proto::ProtoError::new(
+        ErrorCode::PathConflict,
+        detail,
+    ))
+}
+
+fn restore_version_unsupported(detail: String) -> StoreError {
+    StoreError::Protocol(peerpact_proto::ProtoError::new(
+        ErrorCode::VersionUnsupported,
+        detail,
+    ))
+}
+
+fn parse_channel_seq(key: &str, raw: &str) -> Result<i64, StoreError> {
+    let parsed: i64 = raw
+        .parse()
+        .map_err(|_| StoreError::Corrupt(format!("invalid sequence counter {key}: {raw}")))?;
+    if parsed < 0 {
+        return Err(StoreError::Corrupt(format!(
+            "negative sequence counter {key}: {raw}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        if let Some(&hi) = HEX.get(usize::from(b >> 4)) {
+            out.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(b & 0x0f)) {
+            out.push(char::from(lo));
+        }
+    }
+    out
+}
+
+async fn ensure_row_project_matches(
+    conn: &mut sqlx::SqliteConnection,
+    sql: &str,
+    row_key: &str,
+    expected_pid: &str,
+    table: &str,
+    id: &str,
+) -> Result<(), StoreError> {
+    let existing_pid: Option<String> = sqlx::query_scalar(sql)
+        .bind(row_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(existing_pid) = existing_pid {
+        if existing_pid != expected_pid {
+            return Err(restore_path_conflict(format!(
+                "{table} {id} belongs to project {existing_pid}, not {expected_pid}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_thread_parent_matches_project(
+    conn: &mut sqlx::SqliteConnection,
+    owner_fp: &str,
+    thread_id: &str,
+    expected_pid: &str,
+    child_table: &str,
+) -> Result<(), StoreError> {
+    let owner_pid: Option<String> = sqlx::query_scalar(
+        "SELECT project_id FROM thread_projections WHERE owner_fp = ? AND thread_id = ?",
+    )
+    .bind(owner_fp)
+    .bind(thread_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if owner_pid.as_deref() != Some(expected_pid) {
+        return Err(restore_path_conflict(format!(
+            "{child_table} parent thread ({owner_fp}, {thread_id}) missing or owned by another project"
+        )));
+    }
+    Ok(())
 }
 
 async fn retry_on_busy<T, F, Fut>(mut op: F) -> Result<T, StoreError>
