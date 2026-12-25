@@ -2016,8 +2016,10 @@ const MAX_KILLED_DRAIN_BYTES: usize = MAX_PEER_FRAME_BYTES.saturating_add(4);
 async fn write_ack(stream: &mut tokio::net::TcpStream, ack: &str) -> std::io::Result<()> {
     let bytes = ack.as_bytes();
     let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(bytes).await?;
+    let mut packet = Vec::with_capacity(4usize.saturating_add(bytes.len()));
+    packet.extend_from_slice(&len.to_be_bytes());
+    packet.extend_from_slice(bytes);
+    stream.write_all(&packet).await?;
     stream.flush().await
 }
 
@@ -2087,6 +2089,8 @@ pub async fn serve_peer(node: SharedNode) -> std::io::Result<tokio::task::JoinHa
 /// The acknowledgement is the recipient's fingerprint, so a sender learns nothing
 /// it could not already derive and a wrong peer does not get a useful probe back.
 async fn handle_connection(node: SharedNode, mut stream: tokio::net::TcpStream) {
+    // Avoid Nagle + delayed-ACK stalls on length-prefixed ACKs; ignore unsupported socket options.
+    let _ignored = stream.set_nodelay(true);
     loop {
         if node.kill_switch.guard().is_err() {
             reject_killed_connection(stream).await;

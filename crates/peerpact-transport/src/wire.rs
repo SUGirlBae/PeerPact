@@ -1319,6 +1319,8 @@ impl DirectTcpTransport {
         .await
         .map_err(|_| WireError::Io(format!("{} connect timed out", self.endpoint)))?;
         let stream = attempt.map_err(|err| WireError::Io(err.to_string()))?;
+        // Avoid Nagle + delayed-ACK stalls on length-prefixed frames; ignore unsupported socket options.
+        let _ignored = stream.set_nodelay(true);
         *guard = Some(stream);
         let mut heartbeat = self.heartbeat.lock().await;
         heartbeat.on_datagram(now_ms());
@@ -1434,13 +1436,12 @@ impl Transport for DirectTcpTransport {
             };
             let len = u32::try_from(frame.len())
                 .map_err(|_| WireError::BadEndpoint("frame does not fit in u32".to_owned()))?;
+            let mut packet = Vec::with_capacity(4usize.saturating_add(frame.len()));
+            packet.extend_from_slice(&len.to_be_bytes());
+            packet.extend_from_slice(frame);
             tokio::time::timeout(CONTROL_TIMEOUT, async {
                 stream
-                    .write_all(&len.to_be_bytes())
-                    .await
-                    .map_err(|err| WireError::Io(err.to_string()))?;
-                stream
-                    .write_all(frame)
+                    .write_all(&packet)
                     .await
                     .map_err(|err| WireError::Io(err.to_string()))?;
                 stream
