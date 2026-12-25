@@ -4300,3 +4300,590 @@ async fn assert_peer_offline(n: &Arc<Node>, proj: &str, fp_b: &str, label: &str)
         "{label}: {deck}"
     );
 }
+
+#[tokio::test]
+async fn direct_tcp_four_node_graph_observer_concurrent_catchup_and_revoke() {
+    use peerpact_node::bound_auth::{
+        import_bound_reply, open_bound_auth, reply_bound_auth, BoundAuthOptions,
+    };
+    use peerpact_node::roster::{
+        apply_node_membership_record_at, pin_project_authority, MembershipApplyOutcome,
+        MembershipRole, MembershipTerm, SignedMembershipRecord,
+    };
+    use std::time::Duration;
+
+    const PROJ: &str = "graph-m53-direct-tcp";
+    const OBS_KIND: &str = "graph.board.observe.v1";
+    const OBS_MARKER: &str = "graph.observe.alpha.v1";
+    const CTRL_TOKEN: &str = "synthetic-graph-m53-token";
+
+    async fn spawn_tcp_node(
+        alias: &str,
+    ) -> (
+        Arc<Node>,
+        Identity,
+        u16,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+        let peer_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_with_additive_migrations(&dir.path().join("replica.db"))
+            .await
+            .expect("store");
+        let identity = Identity::generate();
+        let id_clone = Identity::from_secret_bytes(
+            &identity.signing_secret_bytes(),
+            &identity.static_secret_bytes(),
+        )
+        .expect("clone identity");
+        let node = Arc::new(
+            Node::with_identity(
+                store,
+                Ports {
+                    mcp: 0,
+                    peer: peer_port,
+                    metrics: 0,
+                },
+                identity,
+                None,
+                dir.path().join("blobs"),
+            )
+            .expect("node"),
+        );
+        node.store.set_local("alias", alias).await.expect("alias");
+        node.set_sink(node.direct_sink());
+        let peer_task = peerpact_node::peer::server::serve_peer(Arc::clone(&node))
+            .await
+            .expect("start serve_peer");
+        (node, id_clone, peer_port, peer_task, dir)
+    }
+
+    async fn reopen_tcp_node(
+        old: Option<Arc<Node>>,
+        id: &Identity,
+        port: u16,
+        dir: &std::path::Path,
+        peer_task: Option<tokio::task::JoinHandle<()>>,
+    ) -> (Arc<Node>, tokio::task::JoinHandle<()>) {
+        if let Some(task) = peer_task {
+            task.abort();
+            let _aborted = task.await;
+        }
+        drop(old);
+        let store = Store::open_with_additive_migrations(&dir.join("replica.db"))
+            .await
+            .expect("reopen store");
+        let own =
+            Identity::from_secret_bytes(&id.signing_secret_bytes(), &id.static_secret_bytes())
+                .expect("clone id");
+        let node = Arc::new(
+            Node::with_identity(
+                store,
+                Ports {
+                    mcp: 0,
+                    peer: port,
+                    metrics: 0,
+                },
+                own,
+                None,
+                dir.join("blobs"),
+            )
+            .expect("reopen node"),
+        );
+        node.set_sink(node.direct_sink());
+        node.restore_persisted_sessions().await.unwrap();
+        let task = peerpact_node::peer::server::serve_peer(Arc::clone(&node))
+            .await
+            .expect("restart serve_peer");
+        (node, task)
+    }
+
+    fn bound_opts(project: &str, name: &str, port: u16) -> BoundAuthOptions {
+        BoundAuthOptions {
+            project_id: project.to_owned(),
+            display_name: name.to_owned(),
+            peer_endpoint: Some(format!("127.0.0.1:{port}")),
+            relay_url: None,
+            ttl_secs: 600,
+        }
+    }
+
+    async fn pair_v2(
+        opener: &Node,
+        opener_name: &str,
+        opener_port: u16,
+        responder: &Node,
+        responder_name: &str,
+        responder_port: u16,
+    ) {
+        let open = open_bound_auth(opener, bound_opts(PROJ, opener_name, opener_port))
+            .await
+            .unwrap();
+        let reply = reply_bound_auth(
+            responder,
+            &open,
+            bound_opts(PROJ, responder_name, responder_port),
+            "collaborator",
+        )
+        .await
+        .unwrap();
+        import_bound_reply(opener, &reply, PROJ, "collaborator")
+            .await
+            .unwrap();
+        assert!(opener.direct_sink().has_endpoint(&responder.device_fp));
+        assert!(responder.direct_sink().has_endpoint(&opener.device_fp));
+    }
+
+    async fn set_policy(node: &Arc<Node>, body: Value) -> StatusCode {
+        let app = control_router(ApiState::with_control_token(
+            Arc::clone(node),
+            Some(CTRL_TOKEN.to_owned()),
+        ));
+        let (status, _) = http_json(
+            app,
+            "POST",
+            "/v1/graph/observation-policy",
+            Some(CTRL_TOKEN),
+            Some("application/json"),
+            &body.to_string(),
+        )
+        .await;
+        status
+    }
+
+    async fn observed_edges(node: &Arc<Node>) -> Vec<Value> {
+        let app = control_router(ApiState::with_control_token(
+            Arc::clone(node),
+            Some(CTRL_TOKEN.to_owned()),
+        ));
+        let (status, body) = http_json(
+            app,
+            "GET",
+            &format!("/v1/graph?project_id={PROJ}"),
+            Some(CTRL_TOKEN),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["data"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("observed:"))
+            })
+            .cloned()
+            .collect()
+    }
+
+    async fn obs_count(node: &Node) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM telemetry_events WHERE project_id=? AND kind=?")
+            .bind(PROJ)
+            .bind(OBS_KIND)
+            .fetch_one(node.store.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn wait_outbox_empty(nodes: &[&Arc<Node>], label: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut pending = 0i64;
+            for n in nodes {
+                let _flushed = n.flush_outbox().await;
+                pending += n.store.pending_count().await.unwrap();
+            }
+            if pending == 0 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: outbox stayed non-empty (pending={pending})"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn assert_no_hash_mismatch(nodes: &[(&str, &Arc<Node>)], label: &str) {
+        for (name, n) in nodes {
+            let diag = n.call("peerpact_diagnostics", &json!({})).await;
+            let text = diag.to_string();
+            assert!(
+                !text.contains("hash_mismatch"),
+                "{label}: node {name} recorded hash_mismatch in diagnostics: {text}"
+            );
+        }
+    }
+
+    let (a, _id_a, port_a, task_a, _dir_a) = spawn_tcp_node("AliceObs").await;
+    let (b, id_b, port_b, task_b, _dir_b) = spawn_tcp_node("BobObs").await;
+    let (c, id_c, port_c, task_c, dir_c) = spawn_tcp_node("CarolObs").await;
+    let (d, _id_d, _port_d, task_d, _dir_d) = spawn_tcp_node("DaveUnpaired").await;
+
+    pair_v2(&a, "AliceObs", port_a, &b, "BobObs", port_b).await;
+    pair_v2(&a, "AliceObs", port_a, &c, "CarolObs", port_c).await;
+    pair_v2(&b, "BobObs", port_b, &c, "CarolObs", port_c).await;
+
+    // Install observation policies; deny wrong project and unpaired peer D.
+    assert_eq!(
+        set_policy(
+            &a,
+            json!({
+                "project_id": PROJ,
+                "share_board_edges": true,
+                "share_with": [c.public_identity()],
+                "accept_from": [],
+            }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_policy(
+            &b,
+            json!({
+                "project_id": PROJ,
+                "share_board_edges": true,
+                "share_with": [c.public_identity()],
+                "accept_from": [],
+            }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_policy(
+            &c,
+            json!({
+                "project_id": PROJ,
+                "share_board_edges": false,
+                "share_with": [],
+                "accept_from": [a.public_identity(), b.public_identity()],
+            }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_policy(
+            &c,
+            json!({
+                "project_id": "wrong-project",
+                "share_board_edges": false,
+                "share_with": [],
+                "accept_from": [a.public_identity()],
+            }),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        set_policy(
+            &c,
+            json!({
+                "project_id": PROJ,
+                "share_board_edges": false,
+                "share_with": [],
+                "accept_from": [d.public_identity()],
+            }),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        set_policy(
+            &a,
+            json!({
+                "project_id": PROJ,
+                "share_board_edges": true,
+                "share_with": [d.public_identity()],
+                "accept_from": [],
+            }),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // Concurrent burst of directed Board posts A->B and B->A, forcing simultaneous
+    // local_persisted + recipient_persisted direct-TCP observation writes on C.
+    let burst_per_dir = 8usize;
+    let total_burst = burst_per_dir * 2;
+    let mut joins = tokio::task::JoinSet::new();
+    for i in 0..burst_per_dir {
+        let a_c = Arc::clone(&a);
+        let b_fp = b.device_fp.clone();
+        joins.spawn(async move {
+            let res = a_c
+                .call(
+                    "peerpact_board_post",
+                    &json!({
+                        "project_id": PROJ,
+                        "to": b_fp,
+                        "channel": "general",
+                        "text": format!("PRIVATE_AB_BURST_{i}"),
+                        "markers": [OBS_MARKER],
+                        "thread_id": format!("priv-ab-{i}"),
+                    }),
+                )
+                .await;
+            assert_eq!(res["ok"], true, "{res}");
+        });
+        let b_c = Arc::clone(&b);
+        let a_fp = a.device_fp.clone();
+        joins.spawn(async move {
+            let res = b_c
+                .call(
+                    "peerpact_board_post",
+                    &json!({
+                        "project_id": PROJ,
+                        "to": a_fp,
+                        "channel": "general",
+                        "text": format!("PRIVATE_BA_BURST_{i}"),
+                        "markers": [OBS_MARKER],
+                        "thread_id": format!("priv-ba-{i}"),
+                    }),
+                )
+                .await;
+            assert_eq!(res["ok"], true, "{res}");
+        });
+    }
+    while let Some(joined) = joins.join_next().await {
+        joined.unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_fa, _fb, _fc) = tokio::join!(a.flush_outbox(), b.flush_outbox(), c.flush_outbox());
+        let rows = obs_count(&c).await;
+        let pend = a.store.pending_count().await.unwrap()
+            + b.store.pending_count().await.unwrap()
+            + c.store.pending_count().await.unwrap();
+        if rows == (total_burst * 2) as i64 && pend == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "concurrent burst did not converge on C: obs_rows={rows} expected={} pending={pend} diag_a={} diag_b={} diag_c={}",
+            total_burst * 2,
+            a.call("peerpact_diagnostics", &json!({})).await,
+            b.call("peerpact_diagnostics", &json!({})).await,
+            c.call("peerpact_diagnostics", &json!({})).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_no_hash_mismatch(&[("a", &a), ("b", &b), ("c", &c)], "concurrent burst").await;
+
+    let edges = observed_edges(&c).await;
+    assert_eq!(edges.len(), total_burst, "{edges:?}");
+    assert!(edges.iter().all(|e| e["state"] == "recipient_reported"));
+    let c_boards: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE project_id=? AND kind='board'")
+            .bind(PROJ)
+            .fetch_one(c.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(c_boards, 0);
+    let c_wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM direct_wake_projections")
+        .fetch_one(c.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(c_wakes, 0);
+    assert_eq!(c.events.head_seq(), 0);
+    let details: Vec<String> =
+        sqlx::query_scalar("SELECT detail_json FROM telemetry_events WHERE kind=?")
+            .bind(OBS_KIND)
+            .fetch_all(c.store.pool())
+            .await
+            .unwrap();
+    assert!(details.iter().all(|d| !d.contains("PRIVATE_AB_BURST_")
+        && !d.contains("PRIVATE_BA_BURST_")
+        && !d.contains("priv-ab-")
+        && !d.contains("priv-ba-")));
+
+    // Stop C (offline observer) -> B->A reply -> restart C -> catch-up replay.
+    let fp_c_orig = c.device_fp.clone();
+    task_c.abort();
+    let _aborted_c = task_c.await;
+    drop(c);
+
+    let reply_post = b
+        .call(
+            "peerpact_board_post",
+            &json!({
+                "project_id": PROJ,
+                "to": a.device_fp,
+                "channel": "general",
+                "text": "PRIVATE_OFFLINE_REPLY",
+                "markers": [OBS_MARKER],
+            }),
+        )
+        .await;
+    assert_eq!(reply_post["ok"], true, "{reply_post}");
+    // Deliver B->A while C is down (direct TCP to C fails and stays in outbox).
+    let off_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_fa, _fb) = tokio::join!(a.flush_outbox(), b.flush_outbox());
+        let a_got: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE project_id=? AND msg_id=?")
+                .bind(PROJ)
+                .bind(reply_post["data"]["msg_id"].as_str().unwrap())
+                .fetch_one(a.store.pool())
+                .await
+                .unwrap();
+        if a_got == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < off_deadline,
+            "B->A reply did not deliver while C offline"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (c, task_c) = reopen_tcp_node(None, &id_c, port_c, dir_c.path(), None).await;
+    assert_eq!(c.device_fp, fp_c_orig);
+    // Let the normal 1s peer retry backoff elapse without private helpers.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (_fa, _fb) = tokio::join!(a.flush_outbox(), b.flush_outbox());
+        if obs_count(&c).await == ((total_burst + 1) * 2) as i64 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < catchup_deadline,
+            "C catch-up failed: obs_rows={}",
+            obs_count(&c).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_outbox_empty(&[&a, &b, &c], "after C catch-up").await;
+    assert_no_hash_mismatch(&[("a", &a), ("b", &b), ("c", &c)], "after C catch-up").await;
+
+    let mut ids_before: BTreeSet<String> = observed_edges(&c)
+        .await
+        .into_iter()
+        .map(|e| e["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids_before.len(), total_burst + 1);
+    let rows_before = obs_count(&c).await;
+
+    // Second restart of C: identity, observed edge IDs, and telemetry row count stay identical.
+    let (c, task_c) = reopen_tcp_node(Some(c), &id_c, port_c, dir_c.path(), Some(task_c)).await;
+    assert_eq!(c.device_fp, fp_c_orig);
+    let ids_after: BTreeSet<String> = observed_edges(&c)
+        .await
+        .into_iter()
+        .map(|e| e["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids_after, ids_before);
+    assert_eq!(obs_count(&c).await, rows_before);
+
+    // Policy withdrawal hides edges; re-approval restores them with pins preserved.
+    assert_eq!(
+        set_policy(
+            &c,
+            json!({
+                "project_id": PROJ,
+                "share_board_edges": false,
+                "share_with": [],
+                "accept_from": [],
+            }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert!(observed_edges(&c).await.is_empty());
+    assert_eq!(
+        set_policy(
+            &c,
+            json!({
+                "project_id": PROJ,
+                "share_board_edges": false,
+                "share_with": [],
+                "accept_from": [a.public_identity(), b.public_identity()],
+            }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    ids_before = observed_edges(&c)
+        .await
+        .into_iter()
+        .map(|e| e["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids_before.len(), total_burst + 1);
+
+    // Timed membership revocation of A blocks subsequent A->C observations.
+    let t_auth = peerpact_store::now_ms();
+    pin_project_authority(&c.store, PROJ, &id_b.public(), t_auth)
+        .await
+        .unwrap();
+    let grant_a = SignedMembershipRecord::create_grant(
+        &id_b,
+        PROJ,
+        a.public_identity(),
+        1,
+        t_auth,
+        MembershipTerm::Days15,
+        MembershipRole::Collaborator,
+    )
+    .unwrap();
+    assert_eq!(
+        apply_node_membership_record_at(&c, &grant_a, t_auth)
+            .await
+            .unwrap(),
+        MembershipApplyOutcome::Applied
+    );
+    let t_revoke = peerpact_store::now_ms().max(t_auth + 50);
+    let revoke_a = SignedMembershipRecord::create_revoke(
+        &id_b,
+        PROJ,
+        a.public_identity(),
+        2,
+        t_revoke,
+        MembershipRole::Collaborator,
+    )
+    .unwrap();
+    assert_eq!(
+        apply_node_membership_record_at(&c, &revoke_a, t_revoke)
+            .await
+            .unwrap(),
+        MembershipApplyOutcome::Applied
+    );
+    assert!(observed_edges(&c).await.is_empty());
+    let rows_pre_revoked = obs_count(&c).await;
+    let fake_edge = blake3::hash(b"post-revoke-edge").to_hex().to_string();
+    let obs_after_revoke = json!({
+        "schema": 1,
+        "project_id": PROJ,
+        "edge_id": fake_edge,
+        "from": a.public_identity(),
+        "to": b.public_identity(),
+        "phase": "local_persisted",
+        "created_at_ms": peerpact_store::now_ms(),
+    });
+    let frame = PeerFrame::Telemetry {
+        project_id: PROJ.to_owned(),
+        kind: OBS_KIND.to_owned(),
+        severity: "info".to_owned(),
+        detail_json: obs_after_revoke.to_string(),
+    };
+    let sealed = a.seal_for(PROJ, &c.device_fp, &frame).unwrap().unwrap();
+    assert_eq!(
+        c.handle_inbound_frame(&sealed).await.unwrap_err(),
+        ErrorCode::PeerRevoked
+    );
+    assert_eq!(obs_count(&c).await, rows_pre_revoked);
+
+    for t in [task_a, task_b, task_c, task_d] {
+        t.abort();
+        let _done = t.await;
+    }
+}

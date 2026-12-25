@@ -95,9 +95,83 @@ fn policy_key(p: &str) -> String {
         blake3::hash(p.as_bytes()).to_hex()
     )
 }
-fn db(_: impl std::fmt::Debug) -> ErrorCode {
+fn is_sqlite_busy_err(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db_err) => {
+            if matches!(
+                db_err.code().as_deref(),
+                Some("5" | "6" | "261" | "517" | "518")
+            ) {
+                return true;
+            }
+            let msg = db_err.message().to_ascii_lowercase();
+            msg.contains("database is locked")
+                || msg.contains("database is busy")
+                || msg.contains("table is locked")
+        }
+        _ => false,
+    }
+}
+
+fn classify_db_err(err: sqlx::Error, op: &'static str) -> ErrorCode {
+    if is_sqlite_busy_err(&err) {
+        tracing::warn!(
+            diag = "graph_obs.db_busy",
+            op,
+            "graph observation deferred on sqlite busy"
+        );
+        ErrorCode::RateLimited
+    } else {
+        tracing::warn!(
+            diag = "graph_obs.db_storage",
+            op,
+            "graph observation storage error"
+        );
+        ErrorCode::HashMismatch
+    }
+}
+
+fn serialize_err(_: serde_json::Error, op: &'static str) -> ErrorCode {
+    tracing::warn!(
+        diag = "graph_obs.db_storage",
+        op,
+        "graph observation serialization error"
+    );
     ErrorCode::HashMismatch
 }
+
+async fn begin_immediate_write_tx<'a>(
+    node: &'a Node,
+    op: &'static str,
+) -> Result<Transaction<'a, Sqlite>> {
+    let mut tx = node
+        .store
+        .pool()
+        .begin()
+        .await
+        .map_err(|err| classify_db_err(err, op))?;
+    // Acquire RESERVED before any SELECT (matching roster::begin_live_membership_tx)
+    // so SQLite honors busy_timeout instead of returning SQLITE_BUSY_SNAPSHOT.
+    sqlx::query("UPDATE local_device SET v = v WHERE k = ?")
+        .bind("__peerpact_graph_obs_write_lock__")
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| classify_db_err(err, op))?;
+    Ok(tx)
+}
+
+async fn begin_immediate_store_tx<'a>(
+    node: &'a Node,
+) -> std::result::Result<Transaction<'a, Sqlite>, StoreError> {
+    let mut tx = node.store.pool().begin().await?;
+    sqlx::query("UPDATE local_device SET v = v WHERE k = ?")
+        .bind("__peerpact_graph_obs_write_lock__")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 fn allowed_role(role: &str) -> bool {
     matches!(role, "collaborator" | "owner")
 }
@@ -107,6 +181,7 @@ async fn current_pin(
     node: &Node,
     project: &str,
     identity: &PublicIdentity,
+    op: &'static str,
 ) -> Result<bool> {
     let Ok((actual, role, scope)) = node.pinned_peer_identity(&identity.fingerprint.to_hex())
     else {
@@ -117,7 +192,17 @@ async fn current_pin(
     }
     bound_pin(tx, node, project, identity, &role)
         .await
-        .map_err(db)
+        .map_err(|err| match err {
+            StoreError::Sqlx(sqlx_err) => classify_db_err(sqlx_err, op),
+            _ => {
+                tracing::warn!(
+                    diag = "graph_obs.db_storage",
+                    op,
+                    "graph observation storage error"
+                );
+                ErrorCode::HashMismatch
+            }
+        })
 }
 
 fn valid_policy(node: &Node, p: &Policy) -> bool {
@@ -141,9 +226,9 @@ pub(crate) async fn install_policy(node: &Node, p: Policy) -> Result<()> {
         return Err(ErrorCode::ConsentRequired);
     }
     let _reconcile = node.graph_pending_lock.lock().await;
-    let mut tx = node.store.pool().begin().await.map_err(db)?;
+    let mut tx = begin_immediate_write_tx(node, "install_policy").await?;
     for id in p.share_with.iter().chain(&p.accept_from) {
-        if !current_pin(&mut tx, node, &p.project_id, id).await? {
+        if !current_pin(&mut tx, node, &p.project_id, id, "install_policy").await? {
             return Err(ErrorCode::ConsentRequired);
         }
     }
@@ -151,11 +236,13 @@ pub(crate) async fn install_policy(node: &Node, p: Policy) -> Result<()> {
         "INSERT INTO local_device(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
     )
     .bind(policy_key(&p.project_id))
-    .bind(serde_json::to_string(&p).map_err(db)?)
+    .bind(serde_json::to_string(&p).map_err(|err| serialize_err(err, "install_policy"))?)
     .execute(&mut *tx)
     .await
-    .map_err(db)?;
-    tx.commit().await.map_err(db)?;
+    .map_err(|err| classify_db_err(err, "install_policy"))?;
+    tx.commit()
+        .await
+        .map_err(|err| classify_db_err(err, "install_policy"))?;
     node.notify_ui(
         &p.project_id,
         "graph",
@@ -171,12 +258,13 @@ async fn policy(
     tx: &mut Transaction<'_, Sqlite>,
     node: &Node,
     project: &str,
+    op: &'static str,
 ) -> Result<Option<Policy>> {
     let raw: Option<String> = sqlx::query_scalar("SELECT v FROM local_device WHERE k=?")
         .bind(policy_key(project))
         .fetch_optional(&mut **tx)
         .await
-        .map_err(db)?;
+        .map_err(|err| classify_db_err(err, op))?;
     Ok(raw
         .and_then(|s| serde_json::from_str::<Policy>(&s).ok())
         .filter(|p| p.project_id == project && valid_policy(node, p)))
@@ -205,7 +293,7 @@ pub(crate) async fn prepare_markers(
             Ok(v) => v,
             Err(_) => return,
         };
-        let enabled = policy(&mut tx, node, project)
+        let enabled = policy(&mut tx, node, project, "prepare_markers")
             .await
             .ok()
             .flatten()
@@ -294,12 +382,15 @@ async fn stage(
     phase: Phase,
 ) -> std::result::Result<bool, StoreError> {
     let project = message.project_id;
-    let Some(p) = policy(tx, node, project).await.map_err(store_code)? else {
+    let Some(p) = policy(tx, node, project, "stage")
+        .await
+        .map_err(store_code)?
+    else {
         return Ok(false);
     };
     let own = node.public_identity();
     let other = if own == from { &to } else { &from };
-    if !current_pin(tx, node, project, other)
+    if !current_pin(tx, node, project, other, "stage")
         .await
         .map_err(store_code)?
     {
@@ -335,7 +426,7 @@ async fn stage(
     for id in p.share_with {
         if id == obs.from
             || id == obs.to
-            || !current_pin(tx, node, project, &id)
+            || !current_pin(tx, node, project, &id, "stage")
                 .await
                 .map_err(store_code)?
         {
@@ -392,7 +483,7 @@ pub(crate) async fn insert_local(
     let Some((target, _, _)) = target else {
         return node.store.insert_message(message).await;
     };
-    let mut tx = node.store.pool().begin().await?;
+    let mut tx = begin_immediate_store_tx(node).await?;
     let inserted = insert_row(&mut tx, message).await?;
     let staged = if inserted {
         stage(
@@ -459,7 +550,7 @@ pub(crate) async fn insert_inbound(
     if receipt.is_none() && inbound_consent(message, auth).is_none() {
         return node.store.insert_message_if_new(message).await;
     }
-    let mut tx = node.store.pool().begin().await?;
+    let mut tx = begin_immediate_store_tx(node).await?;
     let inserted = insert_row(&mut tx, message).await?;
     let staged = inserted && stage_inbound(&mut tx, node, message, auth).await?;
     if let Some(receipt) = receipt {
@@ -488,17 +579,31 @@ async fn approved(node: &Node, pending: &PendingObservation) -> Result<bool> {
     {
         return Ok(false);
     }
-    let mut tx = node.store.pool().begin().await.map_err(db)?;
-    let found = if let Some(p) = policy(&mut tx, node, &obs.project_id).await? {
+    let mut tx = node
+        .store
+        .pool()
+        .begin()
+        .await
+        .map_err(|err| classify_db_err(err, "approved"))?;
+    let found = if let Some(p) = policy(&mut tx, node, &obs.project_id, "approved").await? {
         p.share_with.contains(&pending.observer)
             && pending.observer != obs.from
             && pending.observer != obs.to
-            && current_pin(&mut tx, node, &obs.project_id, other).await?
-            && current_pin(&mut tx, node, &obs.project_id, &pending.observer).await?
+            && current_pin(&mut tx, node, &obs.project_id, other, "approved").await?
+            && current_pin(
+                &mut tx,
+                node,
+                &obs.project_id,
+                &pending.observer,
+                "approved",
+            )
+            .await?
     } else {
         false
     };
-    tx.commit().await.map_err(db)?;
+    tx.commit()
+        .await
+        .map_err(|err| classify_db_err(err, "approved"))?;
     Ok(found)
 }
 
@@ -625,47 +730,108 @@ pub(crate) async fn apply(
 ) -> Result<InboundOutcome> {
     let now = peerpact_store::now_ms();
     if severity != "info" || detail.len() > 2048 {
+        tracing::debug!(
+            diag = "graph_obs.invalid_severity",
+            "graph observation rejected"
+        );
         return Err(ErrorCode::ConsentRequired);
     }
-    let raw: serde_json::Value =
-        serde_json::from_str(detail).map_err(|_| ErrorCode::ConsentRequired)?;
+    let raw: serde_json::Value = serde_json::from_str(detail).map_err(|_| {
+        tracing::debug!(
+            diag = "graph_obs.malformed_payload",
+            "graph observation json malformed"
+        );
+        ErrorCode::ConsentRequired
+    })?;
     for key in ["from", "to"] {
         let obj = raw
             .get(key)
             .and_then(serde_json::Value::as_object)
-            .ok_or(ErrorCode::ConsentRequired)?;
+            .ok_or_else(|| {
+                tracing::debug!(
+                    diag = "graph_obs.malformed_payload",
+                    "graph observation endpoint missing"
+                );
+                ErrorCode::ConsentRequired
+            })?;
         if obj.len() != 3
             || !["signing_key", "static_key", "fingerprint"]
                 .iter()
                 .all(|k| obj.get(*k).is_some_and(serde_json::Value::is_string))
         {
+            tracing::debug!(
+                diag = "graph_obs.malformed_payload",
+                "graph observation endpoint invalid"
+            );
             return Err(ErrorCode::ConsentRequired);
         }
     }
-    let o: Observation = serde_json::from_value(raw).map_err(|_| ErrorCode::ConsentRequired)?;
-    let auth = auth.ok_or(ErrorCode::ConsentRequired)?;
+    let o: Observation = serde_json::from_value(raw).map_err(|_| {
+        tracing::debug!(
+            diag = "graph_obs.malformed_payload",
+            "graph observation schema invalid"
+        );
+        ErrorCode::ConsentRequired
+    })?;
+    let auth = auth.ok_or_else(|| {
+        tracing::debug!(
+            diag = "graph_obs.unauthenticated",
+            "graph observation missing auth"
+        );
+        ErrorCode::ConsentRequired
+    })?;
     let reporter = match o.phase {
         Phase::LocalPersisted => &o.from,
         Phase::RecipientPersisted => &o.to,
     };
-    if o.project_id != project
-        || auth.project_id != project
-        || &auth.identity != reporter
-        || !allowed_role(&auth.role)
-        || !observation_valid(node, &o, now)
-    {
+    if o.project_id != project || auth.project_id != project {
+        tracing::debug!(
+            diag = "graph_obs.project_mismatch",
+            "graph observation project mismatch"
+        );
         return Err(ErrorCode::ConsentRequired);
     }
-    let mut tx = node.store.pool().begin().await.map_err(db)?;
-    let p = policy(&mut tx, node, project)
+    if &auth.identity != reporter || !allowed_role(&auth.role) {
+        tracing::debug!(
+            diag = "graph_obs.unauthenticated",
+            "graph observation reporter mismatch"
+        );
+        return Err(ErrorCode::ConsentRequired);
+    }
+    if !observation_valid(node, &o, now) {
+        tracing::debug!(
+            diag = "graph_obs.malformed_payload",
+            "graph observation failed validation"
+        );
+        return Err(ErrorCode::ConsentRequired);
+    }
+    let mut tx = begin_immediate_write_tx(node, "apply").await?;
+    let p = policy(&mut tx, node, project, "apply")
         .await?
-        .ok_or(ErrorCode::ConsentRequired)?;
+        .ok_or_else(|| {
+            tracing::debug!(
+                diag = "graph_obs.policy_denied",
+                "graph observation policy absent"
+            );
+            ErrorCode::ConsentRequired
+        })?;
     if !p.accept_from.contains(reporter)
         || !p.accept_from.contains(&o.from)
         || !p.accept_from.contains(&o.to)
-        || !current_pin(&mut tx, node, project, &o.from).await?
-        || !current_pin(&mut tx, node, project, &o.to).await?
     {
+        tracing::debug!(
+            diag = "graph_obs.policy_denied",
+            "graph observation peer not accepted"
+        );
+        return Err(ErrorCode::ConsentRequired);
+    }
+    if !current_pin(&mut tx, node, project, &o.from, "apply").await?
+        || !current_pin(&mut tx, node, project, &o.to, "apply").await?
+    {
+        tracing::debug!(
+            diag = "graph_obs.pin_mismatch",
+            "graph observation pin mismatch"
+        );
         return Err(ErrorCode::ConsentRequired);
     }
     // The write and bound retention check serialize through SQLite. Do not
@@ -676,16 +842,18 @@ pub(crate) async fn apply(
         .bind(now.saturating_sub(TTL_MS))
         .execute(&mut *tx)
         .await
-        .map_err(db)?;
+        .map_err(|err| classify_db_err(err, "apply"))?;
     let id = event_id(&o);
     let existing: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM telemetry_events WHERE event_id=?")
             .bind(&id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(db)?;
+            .map_err(|err| classify_db_err(err, "apply"))?;
     if existing != 0 {
-        tx.commit().await.map_err(db)?;
+        tx.commit()
+            .await
+            .map_err(|err| classify_db_err(err, "apply"))?;
         return Ok(InboundOutcome::ignored("graph observation duplicate"));
     }
     let count: i64 =
@@ -694,15 +862,24 @@ pub(crate) async fn apply(
             .bind(KIND)
             .fetch_one(&mut *tx)
             .await
-            .map_err(db)?;
+            .map_err(|err| classify_db_err(err, "apply"))?;
     if count >= MAX_ROWS {
         return Err(ErrorCode::RateLimited);
     }
-    let row=sqlx::query("INSERT INTO telemetry_events(event_id,project_id,kind,severity,peer_fp,detail_json,created_at) VALUES(?,?,?,'info',?,?,?)")
-        .bind(&id).bind(project).bind(KIND).bind(reporter.fingerprint.to_hex()).bind(serde_json::to_string(&o).map_err(db)?).bind(o.created_at_ms)
-        .execute(&mut *tx).await.map_err(db)?;
+    let row = sqlx::query("INSERT INTO telemetry_events(event_id,project_id,kind,severity,peer_fp,detail_json,created_at) VALUES(?,?,?,'info',?,?,?)")
+        .bind(&id)
+        .bind(project)
+        .bind(KIND)
+        .bind(reporter.fingerprint.to_hex())
+        .bind(serde_json::to_string(&o).map_err(|err| serialize_err(err, "apply"))?)
+        .bind(o.created_at_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| classify_db_err(err, "apply"))?;
     let _seq = row.last_insert_rowid();
-    tx.commit().await.map_err(db)?;
+    tx.commit()
+        .await
+        .map_err(|err| classify_db_err(err, "apply"))?;
     // Actual durable write precedes notification; no raw frame/body or model event.
     node.notify_ui(
         project,
@@ -723,24 +900,36 @@ pub(crate) async fn apply(
 /// every read; no general telemetry view, no unscoped cross-project graph.
 pub(crate) async fn visible(node: &Node, project: &str) -> Result<Vec<VisibleEdge>> {
     let now = peerpact_store::now_ms();
-    let mut tx = node.store.pool().begin().await.map_err(db)?;
-    let Some(p) = policy(&mut tx, node, project).await? else {
+    let mut tx = node
+        .store
+        .pool()
+        .begin()
+        .await
+        .map_err(|err| classify_db_err(err, "visible"))?;
+    let Some(p) = policy(&mut tx, node, project, "visible").await? else {
         return Ok(Vec::new());
     };
     // At most 16 exact peer verifications per project snapshot, not two
     // Ed25519 transcript verifications per historical report.
     let mut approved = Vec::new();
     for identity in p.accept_from {
-        if current_pin(&mut tx, node, project, &identity).await? {
+        if current_pin(&mut tx, node, project, &identity, "visible").await? {
             approved.push(identity);
         }
     }
-    let rows=sqlx::query("SELECT rowid,detail_json FROM telemetry_events WHERE kind=? AND project_id=? AND created_at>? ORDER BY rowid LIMIT 512")
-        .bind(KIND).bind(project).bind(now.saturating_sub(TTL_MS)).fetch_all(&mut *tx).await.map_err(db)?;
+    let rows = sqlx::query("SELECT rowid,detail_json FROM telemetry_events WHERE kind=? AND project_id=? AND created_at>? ORDER BY rowid LIMIT 512")
+        .bind(KIND)
+        .bind(project)
+        .bind(now.saturating_sub(TTL_MS))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| classify_db_err(err, "visible"))?;
     let mut intents: BTreeMap<String, (Observation, i64)> = BTreeMap::new();
     let mut receipts: BTreeMap<String, Observation> = BTreeMap::new();
     for row in rows {
-        let detail: String = row.try_get("detail_json").map_err(db)?;
+        let detail: String = row
+            .try_get("detail_json")
+            .map_err(|err| classify_db_err(err, "visible"))?;
         let Ok(o) = serde_json::from_str::<Observation>(&detail) else {
             continue;
         };
@@ -754,14 +943,23 @@ pub(crate) async fn visible(node: &Node, project: &str) -> Result<Vec<VisibleEdg
         let key = o.edge_id.clone();
         match o.phase {
             Phase::LocalPersisted => {
-                intents.insert(key, (o, row.try_get("rowid").map_err(db)?));
+                intents.insert(
+                    key,
+                    (
+                        o,
+                        row.try_get("rowid")
+                            .map_err(|err| classify_db_err(err, "visible"))?,
+                    ),
+                );
             }
             Phase::RecipientPersisted => {
                 receipts.insert(key, o);
             }
         }
     }
-    tx.commit().await.map_err(db)?;
+    tx.commit()
+        .await
+        .map_err(|err| classify_db_err(err, "visible"))?;
     Ok(intents
         .into_iter()
         .map(|(id, (a, seq))| VisibleEdge {
