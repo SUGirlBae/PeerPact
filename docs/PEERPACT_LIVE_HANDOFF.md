@@ -361,5 +361,34 @@ All `93` unique `origin/*` branches (plus `13` matching local `refs/heads/*` mir
 - **`TO_INTEGRATE` (`7`):** Selective file/commit cherry-picks only after independent Agent F review (`feat/membership-lifetime-ux`, `fix/windows-reliability-06`, `docs/peerpact-team-rc-plan-20261224`, `docs/peerpact-live-progress-20261224`, `test/peerpact-live-acceptance-03`, `test/remote-resilience-qa-02`, `experiment/artifact-2g-stress-fixture`).
 - **`HOLD` (`2`):** Held outside RC (`experiment/artifact-tcp-nodelay-20261224`, `test/remote-resilience-qa-01`).
 
-### Active Parallel Task DAG
-`M0` (Inventory & Handoff Anchor, `feat/m0-inventory-handoff` from `0aed1929`) -> `M1.0` (Agent A: additive `PeerPactConfig`, sample configs, self-host docs, `schema_v7` with `idx_outbox_pending` + `Pull` compaction + membership ledger, scoped project export/restore) -> Parallel `M1.B` (Agent B: transport modes, ACK/V2, proxy/relay, timed 15/30/365d/no-expiry membership) | `M1.C` (Agent C: Board, 3-node Graph metadata, SSE/WS realtime, conversation/session mapping, `wake_wait`) | `M1.D` (Agent D: Git/team/worktree/checkpoint/handoff, 2 GiB artifact stress, parameterized QA02/03 runners) | `M1.E` (Agent E: cross-OS packaging, `win_acl` hardening, updater/rollback, container, signed manifest, CI/CD matrix) -> `M2` (Sequential Agent F independent review + Lead cross-crate integration-wiring pass + full locked verification) -> `M3` (Ordered `G1–G10` real-node gates) -> `M4` (Real-user dogfood loop & final RC handoff).
+### Active Parallel Task DAG (Completed through `M2` + `Gate 1` at `003e10ff73be3f5ce3124e946ba4528007a93464`)
+`M0` (Inventory & Handoff Anchor, `2cda842b`) -> `M1.0` (Agent A: `a25bcd20`, merged `7e5b59f`) -> Parallel `M1.B` (`b474c44a`, merged `dde0415`) | `M1.C` (`d964862a`, merged `35e39c3`) | `M1.D` (`fde9a35c`, merged `3e73cc3`) | `M1.E` (`b1f8d4ce`, merged `ad4e4e7`) -> `M2` (`395a8cf8`, merged `5edd0915`) + `Gate 1` repairs (`03e5ee61`, merged `003e10ff73be3f5ce3124e946ba4528007a93464`, `tree aa7a03a3fff8abdd9133f3b853884545f4cd86e6`) -> **Next: `M3` (Ordered `G2–G10` real-node gates) -> `M4` (Real-user dogfood loop & final RC handoff)**.
+
+
+## M2 Integration & Gate 1/2 Checkpoint (`003e10ff73be3f5ce3124e946ba4528007a93464`)
+
+- **Integrated Commit (`integration/peerpact-win06-writer-renewal-20261224`):** `003e10ff73be3f5ce3124e946ba4528007a93464` (`tree aa7a03a3fff8abdd9133f3b853884545f4cd86e6`)
+  - `M0` (`feat/m0-inventory-handoff`): `2ab12268` -> `2cda842b` (Agent F `APPROVE 1b892e4c`)
+  - `M1.0` (`feat/unified-config-schema-v7`): `a25bcd20` -> `7e5b59fc` (Agent F `APPROVE 1b892e4c`)
+  - `M1.C` (`feat/board-graph-wake-unification`): `d964862a` -> `35e39c33` (Agent F Shard 2 `APPROVE 5d2c06a2`)
+  - `M1.E` (`feat/cross-os-packaging-and-ci`): `b1f8d4ce` -> `ad4e4e7c` (Agent F `APPROVE 1b892e4c`)
+  - `M1.B` (`feat/membership-and-transport-hardening`): `b474c44a` -> `dde04150` (Agent F `APPROVE 1b892e4c`)
+  - `M1.D` (`feat/git-team-artifact-unification`): `fde9a35c` -> `3e73cc3c` (Agent F Shard 2 `APPROVE 5d2c06a2`)
+  - `M2 Wiring` (`feat/m2-integration-wiring`): `395a8cf8` -> `5edd0915` (Agent F `APPROVE 1b892e4c`)
+  - `Gate 1 Repairs` (`feat/gate1-e2e-repairs`): `03e5ee61` -> `003e10ff` (Agent F `APPROVE 1b892e4c`, Gate 1 `GATE_RESULT.md` PASS, Gate 2 delta re-check `5d2c06a2` + `40964b77` PASS)
+- **Verified Gate 1 & Gate 2 Evidence (bound to `003e10ff73be3f5ce3124e946ba4528007a93464`):**
+  - `tests_e2e/run_all.mjs --tier all` (`PEERPACT_UPDATE_OFFLINE=1`): **101/101 PASS** (`338s`)
+  - `tests_e2e/meta/*.test.mjs` (`PEERPACT_UPDATE_OFFLINE=1`): **24/24 PASS**
+  - `node --test plugin/scripts/*.test.mjs` (`PEERPACT_UPDATE_OFFLINE=1`): **577/577 PASS**
+  - `cargo test --workspace --all-features --locked -- --test-threads=4`: **1253/1253 PASS** (75 suites)
+  - `cargo test -p peerpact-node --lib win_acl:: --locked -- --test-threads=1`: **13/13 PASS**
+  - `cargo test -p peerpact-node --test tos_guard --test mcp_contract --test win_subprocess_git_cache --test safety_rules_r1_r8 --locked`: **55/55 PASS** (4 suites)
+  - `cargo fmt --all -- --check`: **PASS**
+  - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS** (`0` warnings)
+  - `git diff-tree --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD` & `secret-scan`: **PASS**
+  - Release binaries built on `003e10ff73be3f5ce3124e946ba4528007a93464`:
+    - `target/release/peerpact-node.exe` SHA-256: `A5167B03A18B366A130C92A48D19E222AE58313E16CEF7DD46790259A5D35726`
+    - `target/release/peerpact-relay.exe` SHA-256: `82A8252DF839401EDDA290E4C0B42F3837A11E9E4E09F65484007876400BBB87`
+- **Operator-Gated (`BLOCKED / NOT_RUN`):**
+  - `G1-XH` (`Windows↔Linux` cross-host transport lab): `BLOCKED / NOT_RUN` until Hùng grants scope.
+  - `G5-LLM` (single bounded real-model wake turn): `BLOCKED / NOT_RUN` until Hùng grants scope.
