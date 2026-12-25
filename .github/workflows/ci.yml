@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'integration/**']
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
   workflow_call:
 
 permissions:
@@ -86,6 +87,8 @@ jobs:
           node-version: '22'
       - run: cargo build --workspace --bins --locked
       - run: node tests_e2e/run_all.mjs --tier all
+      - name: Durable relay E2E harness unit tests
+        run: python3 -m unittest tests_e2e/remote_resilience_qa_02/durable_e2e/test_durable_e2e.py
       - run: cargo test -p peerpact-node --test two_node_e2e --test p0_hardening --test p1_orchestration --test p1_5_hardening --test dogfood_two_node --locked
 
   tos-guard:
