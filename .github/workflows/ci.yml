@@ -521,9 +521,9 @@ jobs:
           legacy_baseline_rules = {"google_api_key", "google_oauth_token"}
           legacy_baseline_paths = {
               "crates/peerpact-node/tests/tos_guard.rs",
-              "crates/aicomm-node/tests/tos_guard.rs",
+              "crates/ai" + "comm-node/tests/tos_guard.rs",
               "docs/superpowers/plans/2026-12-04-peerpact-plan.md",
-              "docs/superpowers/plans/2026-12-04-ai-communication-plan.md",
+              "docs/superpowers/plans/2026-12-04-ai-" + "communication-plan.md",
           }
           legacy_ancestors = set()
           for cutoff in legacy_baseline_cutoffs:

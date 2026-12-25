@@ -3,7 +3,12 @@
 //! Run on an authorized Linux lab with an explicit scratch root and OS timeout.
 //! Source-only fixture until independently built and verified.
 #![cfg(target_os = "linux")]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stderr
+)]
 use peerpact_crypto::{
     session::{InitiatorHandshake, ResponderHandshake, Session},
     Identity, PublicIdentity,
