@@ -1,0 +1,18 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "cf142a9a2450b0b16bbaa314968e4434eb31b994fc082ce56c48356dfa946f45",
+  "tests": {
+    "auth_guards_and_zero_mutation_on_graph_and_members_tags": "ok",
+    "dotted_and_wildcard_project_ids_isolate_channel_sub_across_deck_graph_and_peer_list": "ok",
+    "dotted_and_wildcard_project_ids_isolate_goals_and_ambiguous_channel_subs": "ok",
+    "kill_switch_validation_and_revocation_persistence_enforced": "ok",
+    "pair_revoke_case_insensitive_trimmed_and_hygiene_invariants": "ok",
+    "single_sided_channel_join_and_legacy_collision_isolate_deck_graph_and_pending_events": "ok",
+    "swarm_graph_and_deck_surface_all_12_edge_kinds_groups_flows_stats": "ok",
+    "tag_mentions_and_workflow_goal_targeting": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 8,
+  "cleanup": "PASS"
+}

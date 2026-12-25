@@ -11,6 +11,7 @@ from unittest.mock import patch
 from source_gate import RECORDINGS, recorded_selection, select, M1, M1_TREE
 
 from evidence_checks import check_case, check_graph, check_guard, check_guards, check_process
+from evidence_checks import check_recorded_scope
 from membership import REQUIRED
 from pairs import GRAPH, MEMBER
 from publish_scan import safe_keys
@@ -166,6 +167,20 @@ class RecordedEvidence(unittest.TestCase):
         row["checks"]["stale_snapshot"]["status"] = "PASS"
         with self.assertRaises(RuntimeError):
             check_store(row, True)
+
+    def test_partial_restore_fix_cannot_erase_scope_error(self):
+        path = EVIDENCE.parent / "integration" / "first" / "store-probe.json"
+        checks = load(path)["checks"]
+        check_recorded_scope(checks)
+        checks["dotted_lower"]["unrelated_high_seq_after"] = 1
+        with self.assertRaises(RuntimeError):
+            check_recorded_scope(checks)
+
+    def test_matched_experiment_requires_correct_build(self):
+        inv = recording("QA05-BUILD")
+        case = load(EVIDENCE.parent / "observer_comparison" / "integration" / "poll.json")
+        with self.assertRaises(RuntimeError):
+            check_process(case, GRAPH, inv, PUBLISHED["m2"][2])
 
     def test_private_fields_rejected_recursively(self):
         for key in ("body", "native_session_id", "control_token", "msg_id", "signing_key"):

@@ -1,0 +1,14 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "b8c7c707127dd24d39200e40b124ad23db71e4b6a532472d395d694e30b5706a",
+  "tests": {
+    "p0_1_cross_project_collisions_fail_closed_and_leave_proj_b_untouched": "ok",
+    "p0_1_verify_integrity_rejects_orphan_child_projections_and_tampering": "ok",
+    "p0_2_stale_snapshot_cannot_rollback_revoke_watermark_peer_or_seq": "ok",
+    "positive_clean_roundtrip_and_idempotent_rerestore_succeed": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 0,
+  "cleanup": "PASS"
+}

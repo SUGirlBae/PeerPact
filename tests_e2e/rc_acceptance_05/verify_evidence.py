@@ -14,6 +14,7 @@ from diagnostics import GRAPH_REPEATS, CLOCK_COHORT, clock_stats
 from full import RESTORE_TARGETS, RUST_TARGETS, allowlists, reviewed_rust, rollup, NOT_RUN
 from evidence_checks import (
     ARTIFACTS,
+    check_recorded_integration,
     check_process,
     check_case,
     check_graph,
@@ -766,6 +767,8 @@ def full_results(root, published=None):
             )
             if published:
                 check_mock(folder)
+            if published == "integration":
+                check_recorded_integration(folder, load)
             statuses.extend([*extensions.values(), focus, *rust.values()])
         require(rollup(statuses) == info["status"], "false pass verdict")
         verdicts.append(info["status"])
@@ -814,7 +817,12 @@ def main():
     )
     opts = cli.parse_args()
     try:
-        status = full_results(opts.full_output) if opts.full_output else snapshot()
+        if opts.full_output:
+            folder = opts.full_output.resolve()
+            known = {EVIDENCE.parent / tag: tag for tag in PUBLISHED}
+            status = full_results(folder, known.get(folder))
+        else:
+            status = snapshot()
         return int(opts.require_pass and status != "PASS")
     except Exception as exc:
         print("Integrity FAIL", type(exc).__name__, file=sys.stderr)

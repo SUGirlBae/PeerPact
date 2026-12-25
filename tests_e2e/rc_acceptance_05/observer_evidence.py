@@ -80,3 +80,23 @@ def verify_comparison(root, load):
         case_dir = root / "observer_comparison" / label
         verdict = compare(case_dir, get)
         require(verdict == ("PASS" if label == "m2" else "FAIL"), "matched comparison lost")
+        for mode, missing, attempts in (("poll", "B", 37), ("storage-first", "A", 36)):
+            row = load(case_dir / (mode + ".json"))
+            final = row["graph_progress"][0][-1]
+            if label == "m2":
+                require(
+                    row["status"] == "PASS"
+                    and final["sender_phases"] == final["recipient_phases"] == 1,
+                    "historical matched control missing",
+                )
+            else:
+                peer = final["reporters"][missing]
+                require(
+                    row["status"] == "FAIL"
+                    and peer["to_c_direct"] == {"hash_mismatch": attempts}
+                    and peer["attempts_to_c"] == attempts
+                    and peer["waiting_to_c"] == 1
+                    and final["sender_phases"] == int(missing == "B")
+                    and final["recipient_phases"] == int(missing == "A"),
+                    "matched observer failure evidence drift",
+                )

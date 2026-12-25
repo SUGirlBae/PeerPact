@@ -1,0 +1,164 @@
+{
+  "status": "FAIL",
+  "exit": 1,
+  "sha256": "3e8b762fb88b8729db000bb7e7ba00a3ef83bbd40c4246157be925310be9de7d",
+  "cleanup": "PASS",
+  "checks": {
+    "dotted_lower": {
+      "backup_verified": true,
+      "exported_counters": 2,
+      "foreign_counters": 1,
+      "local_canaries_absent": true,
+      "private_destination_intact": true,
+      "restore_accepted": true,
+      "scope_only": false,
+      "status": "FAIL",
+      "target_high_seq": 2,
+      "unrelated_high_seq_after": 3,
+      "unrelated_high_seq_before": 1
+    },
+    "dotted_sibling": {
+      "backup_verified": true,
+      "exported_counters": 2,
+      "foreign_counters": 1,
+      "local_canaries_absent": true,
+      "private_destination_intact": true,
+      "restore_accepted": true,
+      "scope_only": false,
+      "status": "FAIL",
+      "target_high_seq": 2,
+      "unrelated_high_seq_after": 7,
+      "unrelated_high_seq_before": 7
+    },
+    "reverse_dotted": {
+      "exported_counters": 1,
+      "restore_accepted": true,
+      "status": "PASS",
+      "target_high_seq": 2,
+      "unrelated_high_seq_after": 7
+    },
+    "schema_and_plan": {
+      "flush_selected": 16,
+      "membership_tables": 2,
+      "pending": [
+        16,
+        16
+      ],
+      "pending_partial_indexes": 1,
+      "sqlite": "3.46.0",
+      "status": "PASS",
+      "total_rows": 65536,
+      "v6": [
+        {
+          "full_outbox_scan": true,
+          "plan": [
+            "SCAN outbox"
+          ],
+          "query": "pending_count",
+          "uses_pending_index": false
+        },
+        {
+          "full_outbox_scan": true,
+          "plan": [
+            "SCAN outbox",
+            "USE TEMP B-TREE FOR ORDER BY"
+          ],
+          "query": "pending_poll",
+          "uses_pending_index": false
+        },
+        {
+          "full_outbox_scan": true,
+          "plan": [
+            "CO-ROUTINE ranked",
+            "CO-ROUTINE (subquery-3)",
+            "SCAN o",
+            "USE TEMP B-TREE FOR ORDER BY",
+            "SCAN (subquery-3)",
+            "SCAN ranked",
+            "USE TEMP B-TREE FOR ORDER BY"
+          ],
+          "query": "flush_outbox_once",
+          "uses_pending_index": false
+        }
+      ],
+      "v7": [
+        {
+          "full_outbox_scan": false,
+          "plan": [
+            "SCAN outbox USING INDEX idx_outbox_pending"
+          ],
+          "query": "pending_count",
+          "uses_pending_index": true
+        },
+        {
+          "full_outbox_scan": false,
+          "plan": [
+            "SEARCH outbox USING INDEX idx_outbox_pending (next_attempt_at<?)"
+          ],
+          "query": "pending_poll",
+          "uses_pending_index": true
+        },
+        {
+          "full_outbox_scan": false,
+          "plan": [
+            "CO-ROUTINE ranked",
+            "CO-ROUTINE (subquery-3)",
+            "SCAN o USING INDEX idx_outbox_pending",
+            "USE TEMP B-TREE FOR ORDER BY",
+            "SCAN (subquery-3)",
+            "SCAN ranked",
+            "USE TEMP B-TREE FOR ORDER BY"
+          ],
+          "query": "flush_outbox_once",
+          "uses_pending_index": true
+        }
+      ],
+      "versions": [
+        6,
+        7,
+        7
+      ]
+    },
+    "separate_projects": {
+      "backup_verified": true,
+      "exported_counters": 1,
+      "foreign_counters": 0,
+      "local_canaries_absent": true,
+      "private_destination_intact": true,
+      "restore_accepted": true,
+      "scope_only": true,
+      "status": "PASS",
+      "target_high_seq": 2,
+      "unrelated_high_seq_after": 7,
+      "unrelated_high_seq_before": 7
+    },
+    "stale_snapshot": {
+      "high_seq_after": 7,
+      "high_seq_before": 7,
+      "restore_accepted": true,
+      "snapshot_high_seq": 2,
+      "status": "PASS"
+    },
+    "v7_into_v6": {
+      "existing_state_intact": true,
+      "source_version": 7,
+      "status": "PASS",
+      "target_rows": 0,
+      "target_version": 6,
+      "unsupported_schema": true
+    },
+    "wildcard_sibling": {
+      "backup_verified": true,
+      "exported_counters": 1,
+      "foreign_counters": 0,
+      "local_canaries_absent": true,
+      "private_destination_intact": true,
+      "restore_accepted": true,
+      "scope_only": true,
+      "status": "PASS",
+      "target_high_seq": 2,
+      "unrelated_high_seq_after": 7,
+      "unrelated_high_seq_before": 7
+    }
+  }
+}

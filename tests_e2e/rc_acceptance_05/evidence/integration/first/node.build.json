@@ -1,0 +1,8 @@
+{
+  "command": "cargo test --offline --locked -j4 -p peerpact-node --lib --no-run --message-format=json",
+  "started_utc": "2026-12-25T14:55:53+00:00",
+  "ended_utc": "2026-12-25T14:57:16+00:00",
+  "status": "PASS",
+  "exit": 0,
+  "rust_error_codes": []
+}

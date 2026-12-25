@@ -1,0 +1,15 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "10a8e7fc7902dc38818a5cba6713a8740a8c5c599e8679dd721e48dd12dd4906",
+  "tests": {
+    "cli_project_export_and_restore_refuse_symlink_and_non_regular_inputs": "ok",
+    "cli_project_restore_preserves_monotonic_seq_and_project_watermarks": "ok",
+    "cli_project_restore_refuses_cross_project_collision_with_json_error": "ok",
+    "cli_project_restore_refuses_stale_snapshot_rollback_and_allows_idempotent_rerestore": "ok",
+    "cli_project_restore_refuses_while_serve_holds_writer_lock_and_recovers_after_stop": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 0,
+  "cleanup": "PASS"
+}

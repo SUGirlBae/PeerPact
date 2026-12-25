@@ -402,3 +402,104 @@ def check_guards(reports, summary, *, legacy=False, frozen=False):
             "published guard failures omitted",
         )
     return total
+
+
+def check_recorded_scope(checks):
+    """The two destination sequence controls have different outcomes."""
+    require(
+        checks["stale_snapshot"]["status"] == "PASS"
+        and checks["stale_snapshot"]["restore_accepted"] is True,
+        "stale snapshot result changed",
+    )
+    for key, before, after in (("dotted_sibling", 7, 7), ("dotted_lower", 1, 3)):
+        item = checks[key]
+        require(
+            item["status"] == "FAIL"
+            and item["foreign_counters"] == 1
+            and item["exported_counters"] == 2
+            and item["scope_only"] is False
+            and item["unrelated_high_seq_before"] == before
+            and item["unrelated_high_seq_after"] == after
+            and item["backup_verified"] is item["restore_accepted"] is True
+            and item["local_canaries_absent"] is item["private_destination_intact"] is True,
+            "recorded dotted-project failure omitted",
+        )
+
+
+def check_recorded_integration(folder, load):
+    """Freeze the published measurements, never use expected failures for a fresh run."""
+    check_recorded_scope(load(folder / "store-probe.json")["checks"])
+    ids = set()
+    for group in ("", "recheck"):
+        root = folder / group
+        stats = load(root / (MEMBER + ".json"))
+        require(
+            stats["active_controls"] == stats["inbound_denied"] == stats["restart_denied"] == 7
+            and stats["sender_denied"] == 1,
+            "incorrect partial membership denominator",
+        )
+        for route, guard in sorted(REQUIRED):
+            r = load(root / "membership" / f"{route}-{guard}.json")
+            if (route, guard) == ("p2p", "clock_rollback"):
+                require(
+                    r["status"] == "FAIL"
+                    and not r["steps"]
+                    and r["active_control"] is False
+                    and r["fixture_exit"] == 0,
+                    "setup incorrectly credited",
+                )
+                if group:
+                    require(
+                        r["control_http_status"] == 500
+                        and "membership_lab.py#84" in r["locations"],
+                        "authority setup error omitted",
+                    )
+                else:
+                    require(
+                        r["exception"] == "TimeoutError"
+                        and "membership_lab.py#50" in r["locations"],
+                        "startup timeout omitted",
+                    )
+                continue
+            check_guard(r, frozen=True)
+            for step in r["steps"]:
+                for value in step.get("exact_local_ids", []):
+                    require(value not in ids, "duplicate ID across cohorts")
+                    ids.add(value)
+    require(len(ids) == 28, "wrong number of denied rows across independent trials")
+    probes = load(folder / "clock-probes" / "summary.json")
+    require(
+        probes["status"] == "PASS" and probes["observed_clock_guards"] == 3,
+        "clock control coverage lost",
+    )
+    baseline = load(folder / (GRAPH + ".json"))
+    require(
+        baseline["status"] == "FAIL"
+        and "graph_lab.py#251" in baseline["locations"]
+        and len(baseline["checks"]) == 2,
+        "untraced graph failure omitted",
+    )
+    for i, phases in enumerate(((0, 1), (0, 0), (0, 0)), 1):
+        entry = load(folder / "recheck" / f"graph-{i:02}.json")
+        sample = entry["graph_progress"][0][-1]
+        require(
+            entry["status"] == "FAIL"
+            and len(entry["checks"]) == 2
+            and len(entry["graph_progress"]) == 1
+            and (sample["sender_phases"], sample["recipient_phases"]) == phases
+            and sample["observer_board_rows"] == sample["observer_wakes"] == 0
+            and not sample["api_complete"],
+            "graph timeout or phase coverage drift",
+        )
+    trace = load(folder / "graph-transport.json")
+    last = trace["graph_progress"][0][-1]
+    require(
+        trace["status"] == "FAIL"
+        and last["reporters"]["A"]["to_c_direct"] == {"hash_mismatch": 37}
+        and last["reporters"]["A"]["waiting_to_c"] == 1
+        and last["reporters"]["B"]["to_c_direct"] == {"ok": 1}
+        and last["reporters"]["B"]["waiting_to_c"] == 0
+        and last["sender_phases"] == 0
+        and last["recipient_phases"] == 1,
+        "direct reporter observations missing",
+    )

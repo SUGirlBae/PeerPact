@@ -1,0 +1,260 @@
+{
+  "schema": 1,
+  "case": "timed-membership-guards",
+  "scope": "linux-loopback-disposable-processes",
+  "relay_storage": "durable",
+  "started_utc": "2026-12-25T14:42:43+00:00",
+  "checks": [
+    {
+      "check": "loopback daemons and authenticated relay",
+      "status": "PASS"
+    },
+    {
+      "check": "one code pairing, two pinned collaborators",
+      "status": "PASS",
+      "pairing": "short_code",
+      "bound_v2": false
+    },
+    {
+      "check": "initial bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "server-only bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "active member control",
+      "status": "PASS",
+      "message_id_sha256": "06c1c1572aee0ef61c33988440a1c09d204d57094d43fa91d5c149fb81c7c62b",
+      "route": "server",
+      "direction": "A->B",
+      "board_exact_count": 1,
+      "transport": "relay_accepted",
+      "frame_sha256": "1d4fe4379cc9c817488b7ecc858d59b205a6e882eb686d37fc96b2ffea25b50d",
+      "recipient_receipt": "NOT_VERIFIED",
+      "sender_acked_at_present": true
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "cleanup": "PASS",
+  "status": "FAIL",
+  "children_remaining": 0,
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": true,
+      "/v1/wake/wait": true,
+      "wake_wait.v1.": true,
+      "adapter_name": true,
+      "adapter_wait_route": true
+    },
+    "kind": "source-candidate",
+    "source": {
+      "commit": "1f04238f5ede9db1a80aef4c53521b18032222d7",
+      "tree": "c0aadcd0dada1adc30a50d249796e44150fdf14b",
+      "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+      "archive": "af2b74d251c4a7ed28622012c708ef63a93fa43c517f5479bf33231c039105e6",
+      "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+      "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "manifest_sha256": "f2e895a944ec340dd2ae280598312f49574f4a2cc419863c52a76c57d87d6e76",
+    "os": "linux",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "619e43e6fbedd003899e2057dc954981220cac8af8ff727461f613a635a3d236",
+      "relay": "5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8",
+      "wake_wait": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "bytes": {
+      "node": 74161000,
+      "relay": 15432144,
+      "wake_wait": 5748
+    }
+  },
+  "route": "relay",
+  "guard": "expired",
+  "helper_sha256": "9bd440670452dd73100c9a0fe21d2521acb17a307474a7559179b5624dc4e60b",
+  "active_control": true,
+  "steps": [
+    {
+      "phase": "grants",
+      "both_replicas": [
+        "15d",
+        "30d",
+        "365d",
+        "no_expiry"
+      ]
+    },
+    {
+      "phase": "policy",
+      "side": "B",
+      "observed": "expired",
+      "can_communicate": false
+    },
+    {
+      "phase": "inbound",
+      "id_sha256": "f7adfae44cc3aa77268fee2180e32c4554fa98064549f61fbe4b8726d758fdaa",
+      "direct_attempts": 0,
+      "peer_replies": [],
+      "peer_ack": false,
+      "relay_accepted": true,
+      "sender_transport_acked": true,
+      "recipient_rows": 0,
+      "commit_rows": 0,
+      "events": 0,
+      "mentions": 0,
+      "rejection_delta": {
+        "permanent_rejected": 1,
+        "transient_deferred": 0,
+        "recipient_board_persisted": 0
+      }
+    },
+    {
+      "phase": "policy",
+      "side": "A",
+      "observed": "expired",
+      "can_communicate": false
+    },
+    {
+      "phase": "synced_live",
+      "side": "A",
+      "result": "consent_required",
+      "denied": true,
+      "local_rows": 1,
+      "recipient_rows": 0,
+      "new_outbox_rows": 0,
+      "exact_local_ids": [
+        "bcf59b4273ca5d01443a8b858ac2f823ec76edaee77b866ae329754529d313dd"
+      ],
+      "exact_remote_ids": [],
+      "sequence_delta": 1,
+      "new_transport_acks": 0,
+      "new_frame_on_link": false,
+      "clean_denial": false
+    },
+    {
+      "phase": "synced_live",
+      "side": "B",
+      "result": "consent_required",
+      "denied": true,
+      "local_rows": 1,
+      "recipient_rows": 0,
+      "new_outbox_rows": 0,
+      "exact_local_ids": [
+        "51bfa8226d35a39f316fc7c8b6164dbf662084996e9fd1ecf4b3ce958913ebea"
+      ],
+      "exact_remote_ids": [],
+      "sequence_delta": 1,
+      "new_transport_acks": 0,
+      "new_frame_on_link": false,
+      "clean_denial": false
+    },
+    {
+      "phase": "synced_restart",
+      "side": "A",
+      "result": "consent_required",
+      "denied": true,
+      "local_rows": 1,
+      "recipient_rows": 0,
+      "new_outbox_rows": 0,
+      "exact_local_ids": [
+        "e8cf9fce73d352a5d1a6e20c69888f6b47769ab7d0dac25a8417666f61277541"
+      ],
+      "exact_remote_ids": [],
+      "sequence_delta": 1,
+      "new_transport_acks": 0,
+      "new_frame_on_link": false,
+      "clean_denial": false
+    },
+    {
+      "phase": "synced_restart",
+      "side": "B",
+      "result": "peer_revoked",
+      "denied": true,
+      "local_rows": 0,
+      "recipient_rows": 0,
+      "new_outbox_rows": 0,
+      "exact_local_ids": [],
+      "exact_remote_ids": [],
+      "sequence_delta": 0,
+      "new_transport_acks": 0,
+      "new_frame_on_link": false,
+      "clean_denial": true
+    },
+    {
+      "phase": "reopened",
+      "source_phase": "synced_live",
+      "side": "A",
+      "same_local_ids": true,
+      "same_remote_ids": true,
+      "persisted_on_sender": 1,
+      "persisted_on_recipient": 0
+    },
+    {
+      "phase": "reopened",
+      "source_phase": "synced_live",
+      "side": "B",
+      "same_local_ids": true,
+      "same_remote_ids": true,
+      "persisted_on_sender": 1,
+      "persisted_on_recipient": 0
+    },
+    {
+      "phase": "reopened",
+      "source_phase": "synced_restart",
+      "side": "A",
+      "same_local_ids": true,
+      "same_remote_ids": true,
+      "persisted_on_sender": 1,
+      "persisted_on_recipient": 0
+    },
+    {
+      "phase": "reopened",
+      "source_phase": "synced_restart",
+      "side": "B",
+      "same_local_ids": true,
+      "same_remote_ids": true,
+      "persisted_on_sender": 0,
+      "persisted_on_recipient": 0
+    }
+  ],
+  "inbound_denied": true,
+  "restart_denied": true,
+  "persisted_denied_rows": 3,
+  "synced_live_clean": false,
+  "synced_restart_clean": false,
+  "pins_preserved": true,
+  "denied_wake_projections": 0,
+  "denied_inbound_rows_after_reopen": 0,
+  "fixture_exit": 0,
+  "children_stopped": true,
+  "exception": "Failure",
+  "locations": [
+    "pairs.py#147",
+    "membership_lab.py#423",
+    "membership_lab.py#295",
+    "lab.py#33"
+  ],
+  "first_probe_reliability": "PASS",
+  "ended_utc": "2026-12-25T14:43:21+00:00"
+}

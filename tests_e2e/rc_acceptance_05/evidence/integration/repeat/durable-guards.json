@@ -1,0 +1,186 @@
+{
+  "schema": 1,
+  "case": "durable-guards",
+  "scope": "linux-loopback-disposable-processes",
+  "relay_storage": "durable",
+  "started_utc": "2026-12-25T14:49:13+00:00",
+  "checks": [
+    {
+      "check": "loopback daemons and authenticated relay",
+      "status": "PASS"
+    },
+    {
+      "check": "one code pairing, two pinned collaborators",
+      "status": "PASS",
+      "pairing": "short_code",
+      "bound_v2": false
+    },
+    {
+      "check": "initial bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "p2p-only bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "authorized Board delivery before controls",
+      "status": "PASS",
+      "message_id_sha256": "a8729f08d77c5973cfc8b8ccf673b4b9bd6628b4ee4e48edd3f99feb9c7b68f3",
+      "route": "direct",
+      "direction": "A->B",
+      "board_exact_count": 1,
+      "transport": "peer_ack",
+      "frame_sha256": "1e7dba719d74d9aadb6e987bc27196d02a86e91901b7bbae21c07aea3655e794",
+      "recipient_receipt": "NOT_VERIFIED",
+      "sender_acked_at_present": true
+    },
+    {
+      "check": "exact committed repeat",
+      "status": "PASS",
+      "exact_frame": true,
+      "response": "ok",
+      "ack": true,
+      "board_exact_count": 1,
+      "commit_records": 1,
+      "mentions": 1,
+      "sender_ack_unchanged": true,
+      "pins_unchanged": true
+    },
+    {
+      "check": "wrong project header",
+      "status": "PASS",
+      "exact_frame": false,
+      "response": "hash_mismatch",
+      "ack": false,
+      "board_exact_count": 1,
+      "commit_records": 1,
+      "mentions": 1,
+      "sender_ack_unchanged": true,
+      "pins_unchanged": true
+    },
+    {
+      "check": "altered replay",
+      "status": "PASS",
+      "exact_frame": false,
+      "response": "hash_mismatch",
+      "ack": false,
+      "board_exact_count": 1,
+      "commit_records": 1,
+      "mentions": 1,
+      "sender_ack_unchanged": true,
+      "pins_unchanged": true
+    },
+    {
+      "check": "unchanged repeat after invalid frames",
+      "status": "PASS",
+      "exact_frame": true,
+      "response": "ok",
+      "ack": true,
+      "board_exact_count": 1,
+      "commit_records": 1,
+      "mentions": 1,
+      "sender_ack_unchanged": true,
+      "pins_unchanged": true
+    },
+    {
+      "check": "intact frame, durable project changed",
+      "status": "PASS",
+      "exact_frame": true,
+      "response": "not_paired",
+      "ack": false,
+      "board_exact_count": 1,
+      "commit_records": 1,
+      "mentions": 1,
+      "sender_ack_unchanged": true,
+      "pins_unchanged": true
+    },
+    {
+      "check": "intact frame, durable observer role",
+      "status": "PASS",
+      "exact_frame": true,
+      "response": "consent_required",
+      "ack": false,
+      "board_exact_count": 1,
+      "commit_records": 1,
+      "mentions": 1,
+      "sender_ack_unchanged": true,
+      "pins_unchanged": true
+    },
+    {
+      "check": "intact frame, durable revocation",
+      "status": "PASS",
+      "exact_frame": true,
+      "response": "not_paired",
+      "ack": false,
+      "board_exact_count": 1,
+      "commit_records": 1,
+      "mentions": 1,
+      "sender_ack_unchanged": true,
+      "pins_unchanged": true
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "cleanup": "PASS",
+  "status": "PASS",
+  "children_remaining": 0,
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": true,
+      "/v1/wake/wait": true,
+      "wake_wait.v1.": true,
+      "adapter_name": true,
+      "adapter_wait_route": true
+    },
+    "kind": "source-candidate",
+    "source": {
+      "commit": "1f04238f5ede9db1a80aef4c53521b18032222d7",
+      "tree": "c0aadcd0dada1adc30a50d249796e44150fdf14b",
+      "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+      "archive": "af2b74d251c4a7ed28622012c708ef63a93fa43c517f5479bf33231c039105e6",
+      "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+      "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "manifest_sha256": "f2e895a944ec340dd2ae280598312f49574f4a2cc419863c52a76c57d87d6e76",
+    "os": "linux",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "619e43e6fbedd003899e2057dc954981220cac8af8ff727461f613a635a3d236",
+      "relay": "5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8",
+      "wake_wait": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "bytes": {
+      "node": 74161000,
+      "relay": 15432144,
+      "wake_wait": 5748
+    }
+  },
+  "direct_wake": {
+    "enabled": false,
+    "grants": 0,
+    "projections": 0
+  },
+  "children_stopped": true,
+  "first_probe_reliability": "PASS",
+  "ended_utc": "2026-12-25T14:49:28+00:00"
+}

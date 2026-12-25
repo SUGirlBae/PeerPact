@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "9ef130eb7d13a3ef3b074840456eb7c15eaf9ee3f0e8f93a4d7101eb574e6abe",
+  "tests": {
+    "graph_observation::tests::reporter_restart_recovers_atomic_staging_and_semantic_dedup": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 434,
+  "cleanup": "PASS"
+}

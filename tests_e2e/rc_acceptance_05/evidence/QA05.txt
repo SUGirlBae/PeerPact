@@ -1,0 +1,231 @@
+QA05 | Linux x86_64 / WSL | single-host loopback | filtered event log
+model_invoked=false  live_wake=NOT_RUN  two_machines=NOT_RUN  signed_recipient_receipt=NOT_VERIFIED
+A trial can clean up successfully and fail assertions. Counts refer to independent disposable replicas.
+A timestamp is the recorded UTC field for that stage, not a duration estimate.
+
+M1 7e5b59fce5c9586dfa8b35296108edc0f30baf98 WAITING_FOR_M2_PUSH historical
+initial store FAIL exit 1 failed dotted_sibling
+confirmation store FAIL exit 1 failed dotted_sibling
+extended store FAIL exit 1 failed dotted_sibling,stale_snapshot
+contracts-01 2026-12-25T00:29:57+00:00 FAIL cleanup PASS
+  FAIL test_wake_wait_mock.WaitMock.test_call_cannot_change_recipient_or_bounds TimeoutError test_wake_wait_mock.py#80,test_wake_wait_mock.py#169,test_wake_wait_mock.py#156
+contracts-02 2026-12-25T00:30:45+00:00 PASS cleanup PASS
+contracts-03 2026-12-25T00:32:29+00:00 FAIL cleanup PASS
+  FAIL test_wake_wait_mock.WaitMock.test_call_cannot_change_recipient_or_bounds TimeoutError test_wake_wait_mock.py#80,test_wake_wait_mock.py#169,test_wake_wait_mock.py#156
+contracts-04 2026-12-25T00:34:28+00:00 PASS cleanup PASS
+
+m2 d944bf7a50322945142883cf966354399464c3d6 overall FAIL
+first 2026-12-25T05:05:14+00:00 cargo build --offline --locked -j4 -p peerpact-node --bin peerpact-node -p peerpact-relay --bin peerpact-relay --message-format=json
+  archive a6bd9db88b5348b0e8e097c3298a0fd480b13fdeb33015e33aa65f8e06ca3f67
+  node 73758152 57d77062201c365124a062d87b85fbf8dd416cb68cfef514ac5268b6f75acbe7
+  relay 15432144 5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8
+  wake_wait 5748 446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d
+  2026-12-25T05:09:11+00:00 lost-peer-ack-warm PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:09:24+00:00 lost-peer-ack PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:09:44+00:00 lost-server-ack PASS first_probe PASS cleanup PASS children 0
+   relay_http [409, 200] board 1
+  2026-12-25T05:10:05+00:00 matrix PASS first_probe PASS cleanup PASS children 0
+   ids 12 acked 12 pending 0 duplicates 0 reply_links 3
+  2026-12-25T05:10:51+00:00 durable-guards PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:11:08+00:00 default-guards PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:11:17+00:00 uncommitted PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:11:29+00:00 observer-new PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:11:39+00:00 revoked-new PASS first_probe PASS cleanup PASS children 0
+  rust migration_v7_and_scope PASS tests 5 exit 0
+  rust peerpact_config PASS tests 5 exit 0
+  rust bound_auth_cli PASS tests 1 exit 0
+  rust crypto.tests PASS tests 18 exit 0
+  rust graph.tests PASS tests 8 exit 0
+  rust m2_crypto.tests PASS tests 3 exit 0
+  rust m2_delivery.tests PASS tests 5 exit 0
+  rust m2_roster.tests PASS tests 4 exit 0
+  rust node.tests PASS tests 44 exit 0
+  rust store.tests PASS tests 6 exit 0
+  rust timed_membership.tests PASS tests 2 exit 0
+  rust tos_guard.tests PASS tests 11 exit 0
+  rust v2_cli.tests PASS tests 1 exit 0
+  rust v2_journal.tests PASS tests 10 exit 0
+  rust v2_receipt.tests PASS tests 8 exit 0
+  writer PASS started 6 remaining 0
+  store dotted_sibling FAIL foreign_counters=1 unrelated_high_seq_before=7 unrelated_high_seq_after=3
+  store reverse_dotted PASS unrelated_high_seq_after=7
+  store schema_and_plan PASS
+  store separate_projects PASS foreign_counters=0 unrelated_high_seq_before=7 unrelated_high_seq_after=7
+  store stale_snapshot FAIL high_seq_before=7 high_seq_after=2
+  store v7_into_v6 PASS
+  store wildcard_sibling PASS foreign_counters=0 unrelated_high_seq_before=7 unrelated_high_seq_after=7
+  fresh pairs 10   first {'200': 20, '429': 0, 'other': 0, 'missing': 0}
+  confirmation/membership/p2p-clock_rollback.json PASS cleanup PASS children 0 persisted_denied_rows 0
+  confirmation/membership/p2p-expired.json FAIL cleanup PASS children 0 persisted_denied_rows 3
+    Failure pairs.py#136,membership_lab.py#422,membership_lab.py#295,lab.py#33 control_http unrecorded
+  confirmation/membership/p2p-left.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#136,membership_lab.py#422,membership_lab.py#295,lab.py#33 control_http unrecorded
+  confirmation/membership/p2p-signed_revocation.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#136,membership_lab.py#420,membership_lab.py#84,lab.py#440,lab.py#33 control_http unrecorded
+  membership/p2p-clock_rollback.json PASS cleanup PASS children 0 persisted_denied_rows unmeasured
+  membership/p2p-expired.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#132,membership_lab.py#247,membership_lab.py#232,lab.py#33 control_http unrecorded
+  membership/p2p-left.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#132,membership_lab.py#247,membership_lab.py#232,lab.py#33 control_http unrecorded
+   anomaly p2p-only B 429
+  membership/p2p-signed_revocation.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#132,membership_lab.py#247,membership_lab.py#232,lab.py#33 control_http unrecorded
+  membership/relay-clock_rollback.json PASS cleanup PASS children 0 persisted_denied_rows unmeasured
+  membership/relay-expired.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#132,membership_lab.py#247,membership_lab.py#232,lab.py#33 control_http unrecorded
+  membership/relay-left.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#132,membership_lab.py#247,membership_lab.py#232,lab.py#33 control_http unrecorded
+   anomaly server-only B 408
+   anomaly server-only B 408
+  membership/relay-signed_revocation.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#132,membership_lab.py#247,membership_lab.py#232,lab.py#33 control_http unrecorded
+  recheck/membership/p2p-clock_rollback.json PASS cleanup PASS children 0 persisted_denied_rows 0
+  recheck/membership/p2p-expired.json FAIL cleanup PASS children 0 persisted_denied_rows 3
+    Failure pairs.py#140,membership_lab.py#422,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/p2p-left.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#140,membership_lab.py#422,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/p2p-signed_revocation.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#140,membership_lab.py#422,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/relay-clock_rollback.json PASS cleanup PASS children 0 persisted_denied_rows 0
+  recheck/membership/relay-expired.json FAIL cleanup PASS children 0 persisted_denied_rows 3
+    Failure pairs.py#140,membership_lab.py#422,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/relay-left.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#140,membership_lab.py#422,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/relay-signed_revocation.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#140,membership_lab.py#422,membership_lab.py#295,lab.py#33 control_http unrecorded
+  three-node-graph-isolation.json PASS cleanup PASS children 0 persisted_denied_rows unmeasured
+repeat 2026-12-25T05:14:12+00:00 cargo build --offline --locked -j4 -p peerpact-node --bin peerpact-node -p peerpact-relay --bin peerpact-relay --message-format=json
+  archive a6bd9db88b5348b0e8e097c3298a0fd480b13fdeb33015e33aa65f8e06ca3f67
+  node 73758152 57d77062201c365124a062d87b85fbf8dd416cb68cfef514ac5268b6f75acbe7
+  relay 15432144 5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8
+  wake_wait 5748 446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d
+  2026-12-25T05:18:27+00:00 lost-peer-ack-warm PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:18:47+00:00 lost-peer-ack PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:19:15+00:00 lost-server-ack PASS first_probe PASS cleanup PASS children 0
+   relay_http [409, 200] board 1
+  2026-12-25T05:19:35+00:00 matrix PASS first_probe PASS cleanup PASS children 0
+   ids 12 acked 12 pending 0 duplicates 0 reply_links 3
+  2026-12-25T05:20:11+00:00 durable-guards PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:20:22+00:00 default-guards PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:20:30+00:00 uncommitted PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:20:42+00:00 observer-new PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T05:20:51+00:00 revoked-new PASS first_probe PASS cleanup PASS children 0
+
+integration 1f04238f5ede9db1a80aef4c53521b18032222d7 overall FAIL
+first 2026-12-25T14:21:05+00:00 cargo build --offline --locked -j4 -p peerpact-node --bin peerpact-node -p peerpact-relay --bin peerpact-relay --message-format=json
+  archive af2b74d251c4a7ed28622012c708ef63a93fa43c517f5479bf33231c039105e6
+  node 74161000 619e43e6fbedd003899e2057dc954981220cac8af8ff727461f613a635a3d236
+  relay 15432144 5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8
+  wake_wait 5748 446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d
+  2026-12-25T14:24:30+00:00 lost-peer-ack-warm PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:24:53+00:00 lost-peer-ack PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:25:12+00:00 lost-server-ack PASS first_probe PASS cleanup PASS children 0
+   relay_http [409, 200] board 1
+  2026-12-25T14:25:36+00:00 matrix PASS first_probe PASS cleanup PASS children 0
+   ids 12 acked 12 pending 0 duplicates 0 reply_links 3
+  2026-12-25T14:26:17+00:00 durable-guards PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:26:31+00:00 default-guards PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:26:44+00:00 uncommitted PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:26:58+00:00 observer-new PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:27:12+00:00 revoked-new PASS first_probe PASS cleanup PASS children 0
+  rust migration_v7_and_scope PASS tests 5 exit 0
+  rust peerpact_config PASS tests 5 exit 0
+  rust bound_auth_cli PASS tests 1 exit 0
+  rust concurrent_watermark.tests PASS tests 1 exit 0
+  rust crypto.tests PASS tests 18 exit 0
+  rust graph.tests PASS tests 8 exit 0
+  rust graph_recovery.tests PASS tests 1 exit 0
+  rust m2_crypto.tests PASS tests 3 exit 0
+  rust m2_delivery.tests PASS tests 5 exit 0
+  rust m2_roster.tests PASS tests 4 exit 0
+  rust node.tests PASS tests 44 exit 0
+  rust restore_cli.tests PASS tests 5 exit 0
+  rust restore_store.tests PASS tests 4 exit 0
+  rust roster_live.tests PASS tests 3 exit 0
+  rust store.tests PASS tests 6 exit 0
+  rust timed_membership.tests PASS tests 2 exit 0
+  rust tos_guard.tests PASS tests 11 exit 0
+  rust v2_cli.tests PASS tests 1 exit 0
+  rust v2_journal.tests PASS tests 10 exit 0
+  rust v2_receipt.tests PASS tests 8 exit 0
+  writer PASS started 6 remaining 0
+  store dotted_lower FAIL foreign_counters=1 unrelated_high_seq_before=1 unrelated_high_seq_after=3
+  store dotted_sibling FAIL foreign_counters=1 unrelated_high_seq_before=7 unrelated_high_seq_after=7
+  store reverse_dotted PASS unrelated_high_seq_after=7
+  store schema_and_plan PASS
+  store separate_projects PASS foreign_counters=0 unrelated_high_seq_before=7 unrelated_high_seq_after=7
+  store stale_snapshot PASS high_seq_before=7 high_seq_after=7
+  store v7_into_v6 PASS
+  store wildcard_sibling PASS foreign_counters=0 unrelated_high_seq_before=7 unrelated_high_seq_after=7
+  fresh pairs 10   first {'200': 20, '429': 0, 'other': 0, 'missing': 0}
+  clock-probes/sample-01.json PASS cleanup PASS children 0 persisted_denied_rows 0
+  clock-probes/sample-02.json PASS cleanup PASS children 0 persisted_denied_rows 0
+  clock-probes/sample-03.json PASS cleanup PASS children 0 persisted_denied_rows 0
+  graph-transport.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#150,graph_lab.py#416,graph_lab.py#307,lab.py#269 control_http unrecorded
+  membership/p2p-clock_rollback.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    TimeoutError pairs.py#145,membership_lab.py#421,membership_lab.py#73,membership_lab.py#50 control_http unrecorded
+  membership/p2p-expired.json FAIL cleanup PASS children 0 persisted_denied_rows 3
+    Failure pairs.py#145,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  membership/p2p-left.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#145,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  membership/p2p-signed_revocation.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#145,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  membership/relay-clock_rollback.json PASS cleanup PASS children 0 persisted_denied_rows 0
+  membership/relay-expired.json FAIL cleanup PASS children 0 persisted_denied_rows 3
+    Failure pairs.py#145,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  membership/relay-left.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#145,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  membership/relay-signed_revocation.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#145,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/graph-01.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#147,graph_lab.py#397,graph_lab.py#293,lab.py#269 control_http unrecorded
+  recheck/graph-02.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#147,graph_lab.py#397,graph_lab.py#293,lab.py#269 control_http unrecorded
+  recheck/graph-03.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#147,graph_lab.py#397,graph_lab.py#293,lab.py#269 control_http unrecorded
+  recheck/membership/p2p-clock_rollback.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#147,membership_lab.py#421,membership_lab.py#84,lab.py#440,lab.py#33 control_http 500
+  recheck/membership/p2p-expired.json FAIL cleanup PASS children 0 persisted_denied_rows 3
+    Failure pairs.py#147,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/p2p-left.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#147,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/p2p-signed_revocation.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#147,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/relay-clock_rollback.json PASS cleanup PASS children 0 persisted_denied_rows 0
+  recheck/membership/relay-expired.json FAIL cleanup PASS children 0 persisted_denied_rows 3
+    Failure pairs.py#147,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/relay-left.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#147,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  recheck/membership/relay-signed_revocation.json FAIL cleanup PASS children 0 persisted_denied_rows 2
+    Failure pairs.py#147,membership_lab.py#423,membership_lab.py#295,lab.py#33 control_http unrecorded
+  three-node-graph-isolation.json FAIL cleanup PASS children 0 persisted_denied_rows unmeasured
+    Failure pairs.py#145,graph_lab.py#355,graph_lab.py#251,lab.py#269 control_http unrecorded
+repeat 2026-12-25T14:30:15+00:00 cargo build --offline --locked -j4 -p peerpact-node --bin peerpact-node -p peerpact-relay --bin peerpact-relay --message-format=json
+  archive af2b74d251c4a7ed28622012c708ef63a93fa43c517f5479bf33231c039105e6
+  node 74161000 619e43e6fbedd003899e2057dc954981220cac8af8ff727461f613a635a3d236
+  relay 15432144 5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8
+  wake_wait 5748 446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d
+  2026-12-25T14:47:14+00:00 lost-peer-ack-warm PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:47:38+00:00 lost-peer-ack PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:47:58+00:00 lost-server-ack PASS first_probe PASS cleanup PASS children 0
+   relay_http [409, 200] board 1
+  2026-12-25T14:48:25+00:00 matrix PASS first_probe PASS cleanup PASS children 0
+   ids 12 acked 12 pending 0 duplicates 0 reply_links 3
+  2026-12-25T14:49:13+00:00 durable-guards PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:49:28+00:00 default-guards PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:49:41+00:00 uncommitted PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:49:56+00:00 observer-new PASS first_probe PASS cleanup PASS children 0
+  2026-12-25T14:50:08+00:00 revoked-new PASS first_probe PASS cleanup PASS children 0
+matched integration poll FAIL local 1 recipient 0 board_C 0 wakes_C 0
+  A direct {'ok': 1} submit {} waiting 0
+  B direct {'hash_mismatch': 37} submit {} waiting 1
+matched integration storage-first FAIL local 0 recipient 1 board_C 0 wakes_C 0
+  A direct {'hash_mismatch': 36} submit {} waiting 1
+  B direct {'ok': 1} submit {} waiting 0
+matched m2 poll PASS local 1 recipient 1 board_C 0 wakes_C 0
+  A direct {'ok': 1} submit {} waiting 0
+  B direct {'ok': 1} submit {} waiting 0
+matched m2 storage-first PASS local 1 recipient 1 board_C 0 wakes_C 0
+  A direct {'ok': 1} submit {} waiting 0
+  B direct {'ok': 1} submit {} waiting 0
