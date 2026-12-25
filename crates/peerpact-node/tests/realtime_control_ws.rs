@@ -892,23 +892,27 @@ async fn p0_ui_long_poll_next_returns_immediate_resync_required_for_stale_cursor
         true,
         Some(1),
     );
-    let started = tokio::time::Instant::now();
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/v1/events/next?audience=ui&since=999&timeout=30")
-                .header("host", "127.0.0.1:8787")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "must return immediately on stale cursor instead of blocking"
+    let fut = app.oneshot(
+        Request::builder()
+            .method("GET")
+            .uri("/v1/events/next?audience=ui&since=999&timeout=30")
+            .header("host", "127.0.0.1:8787")
+            .body(Body::empty())
+            .unwrap(),
     );
+    // Poll once with a no-op waker instead of checking wall-clock elapsed time
+    // (`tokio`'s `test-util` feature for `time::pause()` is not enabled in this
+    // workspace). The stale-cursor fast path must resolve synchronously without
+    // parking on `wait_for` or any timer, so single-poll readiness is strictly
+    // stronger than `<500ms` and immune to CPU scheduling jitter.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let resp = match std::future::Future::poll(std::pin::pin!(fut), &mut cx) {
+        std::task::Poll::Ready(result) => result.unwrap(),
+        std::task::Poll::Pending => {
+            panic!("must return immediately on stale cursor instead of blocking")
+        }
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["resync_required"], json!(true));
