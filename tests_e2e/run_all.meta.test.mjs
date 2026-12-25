@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { startHubTeam } from './lib/scenario.mjs';
 
 import {
   discoverTests,
@@ -258,3 +259,33 @@ for (const [code, run] of invalidCases) {
     assert.equal(report.ok, false);
   });
 }
+
+// Fixture lifecycle contract only: no transport or node-process simulation evidence.
+test('hub fixture startup failure cannot register a late sibling after cleanup', async () => {
+  const attempted = [];
+  const registered = new Set();
+  let releaseLate;
+  const late = new Promise(resolve => { releaseLate = resolve; });
+  const fleet = {
+    async node({ name }) {
+      attempted.push(name);
+      if (name === 'broken') throw new Error('synthetic startup failure');
+      if (name === 'late') await late;
+      registered.add(name);
+      return { name };
+    },
+  };
+  try {
+    await assert.rejects(startHubTeam(fleet, [
+      { name: 'hub' }, { name: 'broken' }, { name: 'late' },
+    ]), /synthetic startup failure/);
+    // Model the caller's fleet.stopAll() at the rejection boundary.
+    registered.clear();
+  } finally {
+    releaseLate();
+    await late;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(registered.size, 0, 'a sibling registered after cleanup');
+  assert.deepEqual(attempted, ['hub', 'broken']);
+});

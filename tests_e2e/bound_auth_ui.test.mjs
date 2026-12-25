@@ -6,7 +6,7 @@ import {allocatePorts, startNode, startPeerUiHttpServer, evalPeerUiFrontend} fro
 
 test('real bound v2 manual PeerUI exchange and bidirectional Board', {timeout:90000}, async t => {
   const ports=await allocatePorts(8);
-  const envFor=offset=>({PEERPACT_COLDSTART:'off',PEERPACT_UPDATE_OFFLINE:'1',PEERPACT_PORT_TUNNEL_INGRESS:String(ports[offset+3])});
+  const envFor=offset=>({PEERPACT_COLDSTART:'off',PEERPACT_UPDATE_OFFLINE:'1',PEERPACT_PEER_BIND:'127.0.0.1',PEERPACT_PORT_TUNNEL_INGRESS:String(ports[offset+3])});
   const open=await startNode({skipInit:true,mcpPort:ports[0],peerPort:ports[1],metricsPort:ports[2],env:envFor(0)});
   t.after(()=>open.stop());
   const responder=await startNode({skipInit:true,mcpPort:ports[4],peerPort:ports[5],metricsPort:ports[6],env:envFor(4)});
