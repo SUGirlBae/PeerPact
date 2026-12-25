@@ -10460,6 +10460,63 @@ impl Node {
         updated
     }
 
+    /// Immediately evict a revoked or self-left peer session from memory without
+    /// acquiring `auth_membership_lock` or `inbound_peer_lock`.
+    ///
+    /// Safe to call from `handle_inbound_frame` (which already holds
+    /// `inbound_peer_lock(author_fp)`): acquires only the synchronous leaf mutex
+    /// `self.peer.state`, preventing both self-deadlock on self-`Leave` and
+    /// AB-BA inversion against `restore_persisted_sessions` (which locks
+    /// `inbound_peer_lock` in `BTreeMap` order under `auth_membership_lock`).
+    pub(crate) fn evict_revoked_peer_session_reentrant(&self, peer_fp: &str) -> bool {
+        let fp_trimmed = peer_fp.trim();
+        if fp_trimmed.is_empty() {
+            return false;
+        }
+        let fp_canon = fp_trimmed.to_ascii_lowercase();
+        let evicted = if let Ok(mut state) = self.peer.state.lock() {
+            state.bump_session_revision(&fp_canon);
+            let mut found = false;
+            for (k, session) in &mut state.sessions {
+                if k.eq_ignore_ascii_case(fp_trimmed) {
+                    session.state = SessionState::Revoked;
+                    session.session = None;
+                    session.previous_sessions.clear();
+                    session.candidate_sessions.clear();
+                    session.unconfirmed_candidate_spec = None;
+                    session.probe_rollback = None;
+                    session.rotated_by_reply = false;
+                    session.pending_outbox_reseal_snapshots.clear();
+                    session.pending_outbox_purge_revoked = false;
+                    session.session_epoch = session.session_epoch.saturating_add(1);
+                    found = true;
+                }
+            }
+            let pending_keys: Vec<(String, String)> = state
+                .pending_hello
+                .keys()
+                .filter(|(fp, _)| fp.eq_ignore_ascii_case(fp_trimmed))
+                .cloned()
+                .collect();
+            let mut removed_waiters = Vec::new();
+            for pk in pending_keys {
+                if let Some(removed) = state.pending_hello.remove(&pk) {
+                    removed_waiters.push(removed.waiter_id);
+                }
+            }
+            for wid in removed_waiters {
+                state.hello_waiters.remove(&wid);
+            }
+            found
+        } else {
+            false
+        };
+        if evicted {
+            self.notify_relay_projects();
+        }
+        evicted
+    }
+
     /// Rotate an established session to `new_session`, retaining the outgoing
     /// session inside `previous_sessions` (capped to `MAX_PREVIOUS_SESSIONS`)
     /// for in-flight fallback decryption during key transition.

@@ -1144,7 +1144,10 @@ async fn apply_membership_record_impl(
                 .exact_matches(&existing_record)
                 .map_err(|e| map_membership_err(&e))?;
             if same {
-                let new_obs = clock_floor.max(now_ms).max(record.issued_at_ms);
+                // Only advance watermarks with local observed wall time; a remote
+                // sender's clock skew within FUTURE_SKEW_MS must never push the
+                // project clock ahead of now_ms and DoS emergency revokes.
+                let new_obs = clock_floor.max(now_ms);
                 if new_obs > clock_floor {
                     for subj in [PROJECT_CLOCK_SENTINEL, subject_pubkey.as_str()] {
                         sqlx::query(
@@ -1214,7 +1217,10 @@ async fn apply_membership_record_impl(
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
 
-    let new_obs = clock_floor.max(now_ms).max(record.issued_at_ms);
+    // Only advance watermarks with local observed wall time; a remote sender's
+    // clock skew within FUTURE_SKEW_MS must never push the project clock ahead
+    // of now_ms and trigger a temporary ClockRollback DoS on emergency revokes.
+    let new_obs = clock_floor.max(now_ms);
     for (subj, max_g) in [
         (PROJECT_CLOCK_SENTINEL, 0_i64),
         (subject_pubkey.as_str(), gen_i64),
@@ -1441,18 +1447,28 @@ async fn apply_node_membership_record_impl(
     now_ms_override: Option<i64>,
 ) -> Result<MembershipApplyOutcome, ErrorCode> {
     let subject_fp = record.subject.fingerprint.to_hex();
+    let mut purge_failed = false;
     let outcome = {
         let _membership_guard = node.auth_membership_lock.lock().await;
         let outcome = apply_membership_record_impl(&node.store, record, now_ms_override).await?;
         if matches!(record.op, MembershipOp::Revoke | MembershipOp::Leave) {
             crate::manual_auth::retire_export_salts_for_peer(node, &subject_fp).await;
-            let _purged = sqlx::query(
+            if let Err(err) = sqlx::query(
                 "DELETE FROM outbox WHERE acked_at IS NULL AND project_id = ? AND LOWER(peer_fp) = ?",
             )
             .bind(&record.project_id)
             .bind(&subject_fp)
             .execute(node.store.pool())
-            .await;
+            .await
+            {
+                tracing::error!(
+                    error = %err,
+                    project_id = %record.project_id,
+                    subject_fp = %subject_fp,
+                    "failed to purge unacked outbox rows after membership revoke/leave"
+                );
+                purge_failed = true;
+            }
         }
         outcome
     };
@@ -1462,6 +1478,9 @@ async fn apply_node_membership_record_impl(
             Some(ts) => node.restore_persisted_sessions_at(ts).await?,
             None => node.restore_persisted_sessions().await?,
         };
+        if purge_failed {
+            return Err(ErrorCode::HashMismatch);
+        }
     } else if record.op == MembershipOp::Grant {
         let _updated = node
             .update_established_peer_metadata(
@@ -2572,14 +2591,27 @@ pub(crate) async fn apply_membership_telemetry(
     let outcome = apply_membership_record_impl(&node.store, &record, None).await?;
     let subject_fp = record.subject.fingerprint.to_hex();
     if matches!(record.op, MembershipOp::Revoke | MembershipOp::Leave) {
+        // Evict in-memory session synchronously via leaf-mutex helper (no
+        // auth_membership_lock / inbound_peer_lock re-entry) before any await.
+        let _evicted = node.evict_revoked_peer_session_reentrant(&subject_fp);
         crate::manual_auth::retire_export_salts_for_peer(node, &subject_fp).await;
-        let _purged = sqlx::query(
+        let purge_res = sqlx::query(
             "DELETE FROM outbox WHERE acked_at IS NULL AND project_id = ? AND LOWER(peer_fp) = ?",
         )
         .bind(&record.project_id)
         .bind(&subject_fp)
         .execute(node.store.pool())
         .await;
+        node.clear_peer_backoff(&subject_fp).await;
+        if let Err(err) = purge_res {
+            tracing::error!(
+                error = %err,
+                project_id = %record.project_id,
+                subject_fp = %subject_fp,
+                "failed to purge unacked outbox rows after inbound membership revoke/leave"
+            );
+            return Err(ErrorCode::HashMismatch);
+        }
     }
     Ok(crate::peer::sync::InboundOutcome::ignored(match outcome {
         MembershipApplyOutcome::Applied => format!(
@@ -3035,6 +3067,415 @@ mod timed_membership_tests {
         assert_eq!(
             check_outbox_send_allowed(&node, project, &member_fp).await,
             OutboxMembershipCheck::PurgeTerminal
+        );
+    }
+
+    #[tokio::test]
+    async fn future_skewed_issued_at_does_not_advance_clock_watermark_or_block_revoke() {
+        let store = Store::open_in_memory().await.unwrap();
+        let authority = Identity::generate();
+        let member_a = Identity::generate();
+        let member_b = Identity::generate();
+        let t0 = 1_700_000_000_000_i64;
+        let skew_ts = t0 + peerpact_crypto::membership::FUTURE_SKEW_MS;
+        let project = "proj-skew";
+
+        pin_project_authority(&store, project, &authority.public(), t0)
+            .await
+            .unwrap();
+        let grant_a = SignedMembershipRecord::create_grant(
+            &authority,
+            project,
+            member_a.public(),
+            1,
+            t0,
+            MembershipTerm::Days30,
+            MembershipRole::Collaborator,
+        )
+        .unwrap();
+        let grant_b = SignedMembershipRecord::create_grant(
+            &authority,
+            project,
+            member_b.public(),
+            1,
+            t0,
+            MembershipTerm::Days30,
+            MembershipRole::Collaborator,
+        )
+        .unwrap();
+        apply_membership_record_at(&store, &grant_a, t0)
+            .await
+            .unwrap();
+        apply_membership_record_at(&store, &grant_b, t0)
+            .await
+            .unwrap();
+
+        // Member A self-leaves with issued_at_ms at +FUTURE_SKEW_MS (30s ahead).
+        let skewed_leave = SignedMembershipRecord::create_leave(
+            &member_a,
+            &authority.public().signing_key,
+            project,
+            2,
+            skew_ts,
+            MembershipRole::Collaborator,
+        )
+        .unwrap();
+        assert_eq!(
+            apply_membership_record_at(&store, &skewed_leave, t0)
+                .await
+                .unwrap(),
+            MembershipApplyOutcome::Applied
+        );
+        // Idempotent replay with future issued_at_ms also must not advance watermarks.
+        assert_eq!(
+            apply_membership_record_at(&store, &skewed_leave, t0)
+                .await
+                .unwrap(),
+            MembershipApplyOutcome::IdempotentReplay
+        );
+
+        // Global __project_clock__ and member_a watermark remain at local observed time t0.
+        let proj_obs: i64 = sqlx::query_scalar(
+            "SELECT max_observed_at_ms FROM membership_watermarks WHERE project_id = ? AND subject_pubkey = ?",
+        )
+        .bind(project)
+        .bind(PROJECT_CLOCK_SENTINEL)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(proj_obs, t0);
+        let subj_obs: i64 = sqlx::query_scalar(
+            "SELECT max_observed_at_ms FROM membership_watermarks WHERE project_id = ? AND subject_pubkey = ?",
+        )
+        .bind(project)
+        .bind(&member_a.public().signing_key)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(subj_obs, t0);
+
+        // Member B remains Active (no 30s ClockRollback DoS) and member A reports LeftBySubject.
+        let status_b = evaluate_identity_membership_at(&store, project, &member_b.public(), t0)
+            .await
+            .unwrap();
+        assert_eq!(status_b.state, MembershipState::Active);
+        assert!(status_b.can_communicate);
+        let status_a = evaluate_identity_membership_at(&store, project, &member_a.public(), t0)
+            .await
+            .unwrap();
+        assert_eq!(status_a.state, MembershipState::LeftBySubject);
+        assert!(!status_a.can_communicate);
+
+        // Emergency authority revoke at t0 succeeds immediately instead of being blocked.
+        let emergency_revoke = SignedMembershipRecord::create_revoke(
+            &authority,
+            project,
+            member_b.public(),
+            2,
+            t0,
+            MembershipRole::Collaborator,
+        )
+        .unwrap();
+        assert_eq!(
+            apply_membership_record_at(&store, &emergency_revoke, t0)
+                .await
+                .unwrap(),
+            MembershipApplyOutcome::Applied
+        );
+        // True local clock rollback below t0 still fails closed with ClockRollback.
+        let rollback_b =
+            evaluate_identity_membership_at(&store, project, &member_b.public(), t0 - 1)
+                .await
+                .unwrap();
+        assert_eq!(rollback_b.state, MembershipState::ClockRollback);
+        assert!(!rollback_b.can_communicate);
+        assert_eq!(
+            apply_membership_record_at(&store, &grant_b, t0 + 1).await,
+            Err(ErrorCode::VersionUnsupported)
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_membership_telemetry_evicts_live_session_without_deadlock() {
+        use crate::peer::frame::{seal_frame, PeerFrame};
+        use peerpact_crypto::session::{InitiatorHandshake, ResponderHandshake};
+
+        async fn make_node(dir: &std::path::Path, id: &Identity) -> Node {
+            let store = Store::open_with_additive_migrations(&dir.join("replica.db"))
+                .await
+                .unwrap();
+            let own =
+                Identity::from_secret_bytes(&id.signing_secret_bytes(), &id.static_secret_bytes())
+                    .unwrap();
+            Node::with_identity(store, crate::Ports::default(), own, None, dir.join("blobs"))
+                .unwrap()
+        }
+
+        async fn pair_pair(
+            left_node: &Node,
+            left_id: &Identity,
+            right_node: &Node,
+            right_id: &Identity,
+            project: &str,
+        ) -> (Session, Session) {
+            let init = InitiatorHandshake::start(left_id, &right_id.fingerprint());
+            let resp =
+                ResponderHandshake::answer(right_id, &left_id.fingerprint(), init.public_key())
+                    .unwrap();
+            let left_sess = init.finish(resp.public_key()).unwrap();
+            let right_sess = resp.finish().unwrap();
+            let now = peerpact_store::now_ms();
+            for (node, peer_id, sess) in [
+                (
+                    left_node,
+                    right_id,
+                    Session::from_snapshot(&left_sess.snapshot()),
+                ),
+                (
+                    right_node,
+                    left_id,
+                    Session::from_snapshot(&right_sess.snapshot()),
+                ),
+            ] {
+                let pk = hex::decode(peer_id.public().signing_key).unwrap();
+                sqlx::query(
+                    "INSERT INTO projects (project_id, name, last_seq, created_at, updated_at)
+                     VALUES (?, ?, 0, ?, ?) ON CONFLICT(project_id) DO NOTHING",
+                )
+                .bind(project)
+                .bind(project)
+                .bind(now)
+                .bind(now)
+                .execute(node.store.pool())
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO peers
+                        (project_id, fingerprint, display_name, os_arch, role, pubkey,
+                         paired_at, last_seen_at, trust_state)
+                     VALUES (?, ?, 'peer', 'linux/x86_64', 'collaborator', ?, ?, ?, 'pinned')",
+                )
+                .bind(project)
+                .bind(peer_id.fingerprint().to_hex())
+                .bind(&pk)
+                .bind(now)
+                .bind(now)
+                .execute(node.store.pool())
+                .await
+                .unwrap();
+                node.install_persisted_session(&peer_id.public(), project, "collaborator", sess)
+                    .await;
+                node.save_peer_session(&peer_id.fingerprint().to_hex())
+                    .await
+                    .unwrap();
+            }
+            (left_sess, right_sess)
+        }
+
+        let dir_recv = tempfile::tempdir().unwrap();
+        let dir_auth = tempfile::tempdir().unwrap();
+        let dir_mem_a = tempfile::tempdir().unwrap();
+        let dir_mem_b = tempfile::tempdir().unwrap();
+        let receiver_id = Identity::generate();
+        let authority_id = Identity::generate();
+        let member_a_id = Identity::generate();
+        let member_b_id = Identity::generate();
+        let project = "proj-live-evict";
+
+        let receiver = make_node(dir_recv.path(), &receiver_id).await;
+        let auth_node = make_node(dir_auth.path(), &authority_id).await;
+        let mem_a_node = make_node(dir_mem_a.path(), &member_a_id).await;
+        let mem_b_node = make_node(dir_mem_b.path(), &member_b_id).await;
+
+        let t0 = peerpact_store::now_ms();
+        pin_project_authority(&receiver.store, project, &authority_id.public(), t0)
+            .await
+            .unwrap();
+        for peer_pub in [
+            receiver_id.public(),
+            member_a_id.public(),
+            member_b_id.public(),
+        ] {
+            let grant = SignedMembershipRecord::create_grant(
+                &authority_id,
+                project,
+                peer_pub,
+                1,
+                t0,
+                MembershipTerm::Days30,
+                MembershipRole::Collaborator,
+            )
+            .unwrap();
+            apply_node_membership_record(&receiver, &grant)
+                .await
+                .unwrap();
+        }
+
+        let (mut auth_send_sess, _) =
+            pair_pair(&auth_node, &authority_id, &receiver, &receiver_id, project).await;
+        let (mut mem_a_send_sess, _) =
+            pair_pair(&mem_a_node, &member_a_id, &receiver, &receiver_id, project).await;
+        let (mut mem_b_send_sess, _) =
+            pair_pair(&mem_b_node, &member_b_id, &receiver, &receiver_id, project).await;
+
+        let mem_a_fp = member_a_id.fingerprint().to_hex();
+        let mem_b_fp = member_b_id.fingerprint().to_hex();
+        let recv_fp = receiver_id.fingerprint();
+
+        // Queue an unacked outbox row for member_a so purge is exercised.
+        sqlx::query(
+            "INSERT INTO outbox (msg_id, project_id, peer_fp, frame_blob, attempts, next_attempt_at, created_at)
+             VALUES ('pending-a', ?, ?, X'00', 0, ?, ?)",
+        )
+        .bind(project)
+        .bind(&mem_a_fp)
+        .bind(t0)
+        .bind(t0)
+        .execute(receiver.store.pool())
+        .await
+        .unwrap();
+
+        // 1) Authority Revoke for member_a (author_fp != subject_fp).
+        let t1 = peerpact_store::now_ms().max(t0 + 1);
+        let revoke_a = SignedMembershipRecord::create_revoke(
+            &authority_id,
+            project,
+            member_a_id.public(),
+            2,
+            t1,
+            MembershipRole::Collaborator,
+        )
+        .unwrap();
+        let revoke_frame = PeerFrame::Telemetry {
+            project_id: project.to_owned(),
+            kind: MEMBERSHIP_RECORD_KIND.to_owned(),
+            severity: "info".to_owned(),
+            detail_json: serde_json::to_string(&revoke_a).unwrap(),
+        };
+        let sealed_revoke = seal_frame(
+            &mut auth_send_sess,
+            &authority_id,
+            &recv_fp,
+            project,
+            1,
+            t1,
+            &revoke_frame,
+        )
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            receiver.handle_inbound_frame(&sealed_revoke),
+        )
+        .await
+        .expect("inbound authority revoke must not deadlock")
+        .unwrap();
+
+        let status_a = receiver.live_peer_session_status(&mem_a_fp).unwrap();
+        assert!(status_a.revoked);
+        assert!(!status_a.has_session);
+        let outbox_left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outbox WHERE acked_at IS NULL AND project_id = ? AND LOWER(peer_fp) = ?",
+        )
+        .bind(project)
+        .bind(&mem_a_fp)
+        .fetch_one(receiver.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(outbox_left, 0);
+        let follow_a = seal_frame(
+            &mut mem_a_send_sess,
+            &member_a_id,
+            &recv_fp,
+            project,
+            1,
+            t1,
+            &PeerFrame::Board {
+                project_id: project.to_owned(),
+                channel: "general".to_owned(),
+                msg_id: "after-revoke".to_owned(),
+                text: "blocked".to_owned(),
+                seq: Some(1),
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                markers: Vec::new(),
+                ref_seq: None,
+                ref_msg_id: None,
+                thread_id: None,
+                wake_target: None,
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            receiver.handle_inbound_frame(&follow_a).await,
+            Err(ErrorCode::PeerRevoked)
+        );
+
+        // 2) Self-Leave by member_b (author_fp == subject_fp: re-entrant inbound_peer_lock).
+        let t2 = peerpact_store::now_ms().max(t1 + 1);
+        let leave_b = SignedMembershipRecord::create_leave(
+            &member_b_id,
+            &authority_id.public().signing_key,
+            project,
+            2,
+            t2,
+            MembershipRole::Collaborator,
+        )
+        .unwrap();
+        let leave_frame = PeerFrame::Telemetry {
+            project_id: project.to_owned(),
+            kind: MEMBERSHIP_RECORD_KIND.to_owned(),
+            severity: "info".to_owned(),
+            detail_json: serde_json::to_string(&leave_b).unwrap(),
+        };
+        let sealed_leave = seal_frame(
+            &mut mem_b_send_sess,
+            &member_b_id,
+            &recv_fp,
+            project,
+            1,
+            t2,
+            &leave_frame,
+        )
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            receiver.handle_inbound_frame(&sealed_leave),
+        )
+        .await
+        .expect("inbound self-leave must not deadlock")
+        .unwrap();
+
+        let status_b = receiver.live_peer_session_status(&mem_b_fp).unwrap();
+        assert!(status_b.revoked);
+        assert!(!status_b.has_session);
+        let follow_b = seal_frame(
+            &mut mem_b_send_sess,
+            &member_b_id,
+            &recv_fp,
+            project,
+            2,
+            t2,
+            &PeerFrame::Board {
+                project_id: project.to_owned(),
+                channel: "general".to_owned(),
+                msg_id: "after-leave".to_owned(),
+                text: "blocked".to_owned(),
+                seq: Some(1),
+                mentions: Vec::new(),
+                tags: Vec::new(),
+                markers: Vec::new(),
+                ref_seq: None,
+                ref_msg_id: None,
+                thread_id: None,
+                wake_target: None,
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            receiver.handle_inbound_frame(&follow_b).await,
+            Err(ErrorCode::PeerRevoked)
         );
     }
 }
