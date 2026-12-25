@@ -1004,7 +1004,6 @@ mod tests {
             Some(9),
             "synthetic child must be SIGKILLed at commit seam"
         );
-        eprintln!("verified synthetic process SIGKILL after Board + graph intent commit, before telemetry enqueue");
     }
 
     #[tokio::test]

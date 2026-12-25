@@ -317,8 +317,8 @@ pub fn git_read_cache_stats() -> GitReadCacheStats {
 }
 
 fn file_fingerprint(path: &Path) -> FileFingerprint {
-    std::fs::metadata(path).map_or_else(
-        |_| FileFingerprint {
+    std::fs::metadata(path).map_or(
+        FileFingerprint {
             exists: false,
             is_dir: false,
             len: 0,
