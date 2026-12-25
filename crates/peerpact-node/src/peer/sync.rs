@@ -154,13 +154,7 @@ pub(crate) async fn apply_with_prev_hello_locked(
             .await;
         }
     }
-    crate::roster::enforce_node_peer_fp_boundary_at(
-        node,
-        body.project_id(),
-        author_fp,
-        peerpact_store::now_ms(),
-    )
-    .await?;
+    crate::roster::enforce_node_peer_fp_boundary(node, body.project_id(), author_fp).await?;
     match body {
         PeerFrame::Probe {
             project_id,

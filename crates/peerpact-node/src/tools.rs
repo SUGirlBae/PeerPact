@@ -3791,11 +3791,10 @@ impl Node {
                 "peer identity or project conflicts with an existing pairing",
             );
         }
-        if let Err(code) = crate::roster::enforce_re_admission_allowed_at(
+        if let Err(code) = crate::roster::enforce_re_admission_allowed(
             &self.store,
             &response.project_id,
             &response.identity,
-            peerpact_store::now_ms(),
         )
         .await
         {
@@ -10678,13 +10677,19 @@ impl Node {
     ///
     /// Returns [`ErrorCode::HashMismatch`] if querying `local_device` fails.
     pub async fn restore_persisted_sessions(&self) -> Result<usize, ErrorCode> {
-        self.restore_persisted_sessions_at(peerpact_store::now_ms())
-            .await
+        self.restore_persisted_sessions_impl(None).await
     }
 
     pub(crate) async fn restore_persisted_sessions_at(
         &self,
         now_ms: i64,
+    ) -> Result<usize, ErrorCode> {
+        self.restore_persisted_sessions_impl(Some(now_ms)).await
+    }
+
+    async fn restore_persisted_sessions_impl(
+        &self,
+        now_ms_override: Option<i64>,
     ) -> Result<usize, ErrorCode> {
         use sqlx::Row;
         let _membership_guard = self.auth_membership_lock.lock().await;
@@ -10750,7 +10755,7 @@ impl Node {
                     .insert(value);
             }
         }
-        let now = now_ms;
+        let now = now_ms_override.unwrap_or_else(peerpact_store::now_ms);
         let mut parsed_entries: Vec<(String, Result<Persisted, ()>)> =
             Vec::with_capacity(snapshot_values.len());
         let mut timed_membership_checks: HashMap<String, Result<(), ErrorCode>> = HashMap::new();
@@ -10766,13 +10771,25 @@ impl Node {
                 parsed_entries.push((fp_low, Err(())));
                 continue;
             };
-            let check = crate::roster::enforce_identity_membership_at(
-                &self.store,
-                &parsed.project_id,
-                &parsed.identity,
-                now,
-            )
-            .await;
+            let check = match now_ms_override {
+                Some(ts) => {
+                    crate::roster::enforce_identity_membership_at(
+                        &self.store,
+                        &parsed.project_id,
+                        &parsed.identity,
+                        ts,
+                    )
+                    .await
+                }
+                None => {
+                    crate::roster::enforce_identity_membership(
+                        &self.store,
+                        &parsed.project_id,
+                        &parsed.identity,
+                    )
+                    .await
+                }
+            };
             timed_membership_checks.insert(fp_low.clone(), check);
             parsed_entries.push((fp_low, Ok(parsed)));
         }
@@ -12430,13 +12447,7 @@ impl Node {
             PeerFrame::Telemetry { kind, .. } if kind == crate::roster::MEMBERSHIP_RECORD_KIND
         );
         if !is_membership_record {
-            crate::roster::enforce_node_peer_fp_boundary_at(
-                self,
-                project_id,
-                peer_fp,
-                peerpact_store::now_ms(),
-            )
-            .await?;
+            crate::roster::enforce_node_peer_fp_boundary(self, project_id, peer_fp).await?;
         }
         let body = self.gate_outbound_mesh_gossip(project_id, body).await;
         let Some(sealed) = self.seal_for(project_id, peer_fp, body.as_ref())? else {
@@ -12461,13 +12472,10 @@ impl Node {
             PeerFrame::Telemetry { kind, .. } if kind == crate::roster::MEMBERSHIP_RECORD_KIND
         );
         let body = self.gate_outbound_mesh_gossip(project_id, body).await;
-        let now = peerpact_store::now_ms();
         let mut queued = 0usize;
         for peer in peers {
             if !is_membership_record {
-                match crate::roster::enforce_node_peer_fp_boundary_at(self, project_id, peer, now)
-                    .await
-                {
+                match crate::roster::enforce_node_peer_fp_boundary(self, project_id, peer).await {
                     Ok(()) => {}
                     Err(ErrorCode::PeerRevoked | ErrorCode::ConsentRequired) => continue,
                     Err(code) => return Err(code),
@@ -14151,13 +14159,8 @@ impl Node {
                     .checked_durable_peer_role(&session_project, &peer_identity)
                     .await?
                     .unwrap_or(role_str);
-                crate::roster::enforce_node_boundary_at(
-                    self,
-                    &session_project,
-                    &peer_identity,
-                    peerpact_store::now_ms(),
-                )
-                .await?;
+                crate::roster::enforce_node_boundary(self, &session_project, &peer_identity)
+                    .await?;
                 crate::inbound_receipt::verify_committed_receipt(
                     &self.store,
                     frame,
@@ -14255,13 +14258,8 @@ impl Node {
                                 if kind == crate::roster::MEMBERSHIP_RECORD_KIND
                         ) {
                         if let Some(identity) = opened_identity.as_ref() {
-                            crate::roster::enforce_node_boundary_at(
-                                self,
-                                &session_project,
-                                identity,
-                                peerpact_store::now_ms(),
-                            )
-                            .await
+                            crate::roster::enforce_node_boundary(self, &session_project, identity)
+                                .await
                         } else {
                             Err(ErrorCode::NotPaired)
                         }
@@ -15942,11 +15940,9 @@ impl Node {
                 .ok()
                 .is_some_and(|msgs| msgs.contains(&msg_id));
             if !is_membership_record_msg {
-                match crate::roster::enforce_node_peer_fp_boundary_at(self, &project_id, &to, now)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(ErrorCode::PeerRevoked | ErrorCode::ConsentRequired) => {
+                match crate::roster::check_outbox_send_allowed(self, &project_id, &to).await {
+                    crate::roster::OutboxMembershipCheck::Allowed => {}
+                    crate::roster::OutboxMembershipCheck::PurgeTerminal => {
                         let _del =
                             sqlx::query("DELETE FROM outbox WHERE msg_id = ? AND acked_at IS NULL")
                                 .bind(&msg_id)
@@ -15965,7 +15961,11 @@ impl Node {
                         epoch_shifted = true;
                         continue;
                     }
-                    Err(_) => {
+                    crate::roster::OutboxMembershipCheck::DeferTransient => {
+                        prior_unacked_by_peer
+                            .entry(to_norm.clone())
+                            .or_default()
+                            .push(msg_id);
                         skip_peers.insert(to_norm);
                         continue;
                     }
@@ -17071,11 +17071,10 @@ impl Node {
             let _membership_guard = self.auth_membership_lock.lock().await;
             self.verify_legacy_pair_scope(&response.project_id, &response.identity)
                 .await?;
-            crate::roster::enforce_re_admission_allowed_at(
+            crate::roster::enforce_re_admission_allowed(
                 &self.store,
                 &response.project_id,
                 &response.identity,
-                peerpact_store::now_ms(),
             )
             .await?;
             {
@@ -17157,11 +17156,10 @@ impl Node {
         let _membership_guard = self.auth_membership_lock.lock().await;
         self.verify_single_peer_scope(&request.project_id, &request.identity)
             .await?;
-        crate::roster::enforce_re_admission_allowed_at(
+        crate::roster::enforce_re_admission_allowed(
             &self.store,
             &request.project_id,
             &request.identity,
-            peerpact_store::now_ms(),
         )
         .await?;
         let (mut pending, role) = {
@@ -17248,11 +17246,10 @@ impl Node {
                 .ok_or(ErrorCode::NotPaired)?;
             self.verify_legacy_pair_scope(&request.project_id, &request.identity)
                 .await?;
-            crate::roster::enforce_re_admission_allowed_at(
+            crate::roster::enforce_re_admission_allowed(
                 &self.store,
                 &request.project_id,
                 &request.identity,
-                peerpact_store::now_ms(),
             )
             .await?;
         }
@@ -17310,11 +17307,10 @@ impl Node {
                     }
                     return Err(code);
                 }
-                if let Err(code) = crate::roster::enforce_re_admission_allowed_at(
+                if let Err(code) = crate::roster::enforce_re_admission_allowed(
                     &self.store,
                     &request.project_id,
                     &established.peer,
-                    peerpact_store::now_ms(),
                 )
                 .await
                 {
