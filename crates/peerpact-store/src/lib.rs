@@ -826,23 +826,32 @@ impl ScopedProjectBackup {
                 "scoped project backup contains cross-project rows".to_owned(),
             ));
         }
-        let seq_prefix = format!("seq.{pid}.");
-        for seq in &self.payload.channel_seqs {
-            if !seq.key.starts_with(&seq_prefix) || seq.key.len() <= seq_prefix.len() {
-                return Err(StoreError::Corrupt(format!(
-                    "scoped project backup contains non-project local_device key: {}",
-                    seq.key
-                )));
-            }
-        }
         let mut channel_projects: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut own_channel_ids: BTreeSet<&str> = BTreeSet::new();
+        let own_channel_prefix = format!("{pid}:");
         for ch in &self.payload.channels {
             if ch.project_id != pid {
                 return Err(StoreError::Corrupt(
                     "scoped project backup contains cross-project rows".to_owned(),
                 ));
             }
+            if ch.channel_id.contains(':') && !ch.channel_id.starts_with(&own_channel_prefix) {
+                return Err(StoreError::Corrupt(format!(
+                    "scoped project backup channel {} uses foreign project prefix",
+                    ch.channel_id
+                )));
+            }
             channel_projects.insert(ch.channel_id.as_str(), ch.project_id.as_str());
+            own_channel_ids.insert(ch.channel_id.as_str());
+        }
+        for seq in &self.payload.channel_seqs {
+            if !is_scoped_channel_seq_key(pid, &seq.key, &own_channel_ids) {
+                return Err(StoreError::Corrupt(format!(
+                    "scoped project backup contains non-project local_device key: {}",
+                    seq.key
+                )));
+            }
+            parse_channel_seq(&seq.key, &seq.value)?;
         }
         for msg in &self.payload.messages {
             if let Some(&ch_pid) = channel_projects.get(msg.channel_id.as_str()) {
@@ -2515,8 +2524,32 @@ impl Store {
         }
 
         // Export ONLY per-project channel sequence counters (`seq.<project_id>.<channel_id>`),
-        // filtering in Rust to avoid SQL LIKE wildcard surprises on project IDs.
-        let seq_prefix = format!("seq.{pid}.");
+        // filtering in Rust to avoid SQL LIKE wildcard surprises and dotted-prefix sibling leaks.
+        let own_channel_ids: BTreeSet<&str> = channels
+            .iter()
+            .map(|c| c.channel_id.as_str())
+            .chain(messages.iter().map(|m| m.channel_id.as_str()))
+            .collect();
+        let other_projects: Vec<String> =
+            sqlx::query_scalar("SELECT project_id FROM projects WHERE project_id != ?")
+                .bind(pid)
+                .fetch_all(&self.pool)
+                .await?;
+        let dot_prefix = format!("{pid}.");
+        let sibling_seq_prefixes: Vec<String> = other_projects
+            .into_iter()
+            .filter(|op| op.starts_with(&dot_prefix))
+            .map(|op| format!("seq.{op}."))
+            .collect();
+        let other_channel_rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT project_id, channel_id FROM channels WHERE project_id != ?")
+                .bind(pid)
+                .fetch_all(&self.pool)
+                .await?;
+        let other_seq_keys: BTreeSet<String> = other_channel_rows
+            .into_iter()
+            .map(|(op, och)| format!("seq.{op}.{och}"))
+            .collect();
         let seq_rows =
             sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'seq.%' ORDER BY k ASC")
                 .fetch_all(&self.pool)
@@ -2524,7 +2557,10 @@ impl Store {
         let mut channel_seqs = Vec::new();
         for row in seq_rows {
             let k: String = row.try_get("k")?;
-            if k.starts_with(&seq_prefix) && k.len() > seq_prefix.len() {
+            if is_scoped_channel_seq_key(pid, &k, &own_channel_ids)
+                && !other_seq_keys.contains(&k)
+                && !sibling_seq_prefixes.iter().any(|pref| k.starts_with(pref))
+            {
                 channel_seqs.push(ExportedChannelSeq {
                     key: k,
                     value: row.try_get("v")?,
@@ -3255,6 +3291,42 @@ impl Store {
                 }
             }
 
+            if !p.channel_seqs.is_empty() {
+                let other_projects: Vec<String> =
+                    sqlx::query_scalar("SELECT project_id FROM projects WHERE project_id != ?")
+                        .bind(pid)
+                        .fetch_all(&mut *conn)
+                        .await?;
+                let dot_prefix = format!("{pid}.");
+                let sibling_seq_prefixes: Vec<String> = other_projects
+                    .into_iter()
+                    .filter(|op| op.starts_with(&dot_prefix))
+                    .map(|op| format!("seq.{op}."))
+                    .collect();
+                let other_channel_rows: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT project_id, channel_id FROM channels WHERE project_id != ?",
+                )
+                .bind(pid)
+                .fetch_all(&mut *conn)
+                .await?;
+                let other_seq_keys: BTreeSet<String> = other_channel_rows
+                    .into_iter()
+                    .map(|(op, och)| format!("seq.{op}.{och}"))
+                    .collect();
+                for seq in &p.channel_seqs {
+                    if other_seq_keys.contains(&seq.key)
+                        || sibling_seq_prefixes
+                            .iter()
+                            .any(|pref| seq.key.starts_with(pref))
+                    {
+                        return Err(restore_path_conflict(format!(
+                            "channel sequence key {} collides with another project",
+                            seq.key
+                        )));
+                    }
+                }
+            }
+
             for seq in &p.channel_seqs {
                 let incoming = parse_channel_seq(&seq.key, &seq.value)?;
                 let existing_raw: Option<String> =
@@ -3313,6 +3385,29 @@ fn restore_version_unsupported(detail: String) -> StoreError {
         ErrorCode::VersionUnsupported,
         detail,
     ))
+}
+
+fn is_scoped_channel_seq_key(pid: &str, key: &str, own_channel_ids: &BTreeSet<&str>) -> bool {
+    let Some(suffix) = key
+        .strip_prefix("seq.")
+        .and_then(|rest| rest.strip_prefix(pid))
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return false;
+    }
+    if let Some(slug) = suffix
+        .strip_prefix(pid)
+        .and_then(|rest| rest.strip_prefix(':'))
+    {
+        return !slug.is_empty() && !slug.contains('.') && !slug.contains(':');
+    }
+    if !suffix.contains('.') && !suffix.contains(':') {
+        return true;
+    }
+    !suffix.contains(':') && own_channel_ids.contains(suffix)
 }
 
 fn parse_channel_seq(key: &str, raw: &str) -> Result<i64, StoreError> {
