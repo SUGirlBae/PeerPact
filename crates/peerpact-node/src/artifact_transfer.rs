@@ -525,7 +525,9 @@ fn snapshot(src: &Path, dst: &Path) -> Result<(String, u64)> {
         inspect_and_redact(&String::from_utf8_lossy(&overlap), EgressMode::FailClosed)
             .map_err(|_| ErrorCode::ConsentRequired)?;
         let keep = overlap.len().min(CHUNK);
-        overlap = overlap[overlap.len() - keep..].to_vec();
+        if overlap.len() > keep {
+            overlap.drain(..overlap.len() - keep);
+        }
         h.update(&buf[..n]);
         io(to.write_all(&buf[..n]))?;
     }
@@ -887,7 +889,7 @@ pub(crate) async fn inbound(
     let work_peer = peer.clone();
     let work_project = project.to_owned();
     let work_id = id.to_owned();
-    let out = tokio::task::spawn_blocking(move || -> Result<Option<Packet>> {
+    let out = tokio::task::spawn_blocking(move || -> Result<(Option<Packet>, bool)> {
         let node = &work_node;
         let root = work_root;
         let packet = &work_packet;
@@ -906,7 +908,7 @@ pub(crate) async fn inbound(
                     if r.offer != *offer || !r.matches(project, &peer) {
                         return Err(ErrorCode::ConsentRequired);
                     }
-                    None
+                    (None, true)
                 } else {
                     capacity(&root, false)?;
                     save(
@@ -927,7 +929,7 @@ pub(crate) async fn inbound(
                             expires: now() + LIFE_MS,
                         },
                     )?;
-                    None
+                    (None, true)
                 }
             }
             Packet::Pull { index, .. } => {
@@ -953,12 +955,15 @@ pub(crate) async fn inbound(
                     r.retries += 1;
                 }
                 save(&root, &r)?;
-                Some(Packet::Data {
-                    id: id.into(),
-                    index: *index,
-                    hash: peerpact_proto::chunk_hash(&data),
-                    bytes_hex: hex::encode(data),
-                })
+                (
+                    Some(Packet::Data {
+                        id: id.into(),
+                        index: *index,
+                        hash: peerpact_proto::chunk_hash(&data),
+                        bytes_hex: hex::encode(data),
+                    }),
+                    false,
+                )
             }
             Packet::Data {
                 index,
@@ -983,7 +988,7 @@ pub(crate) async fn inbound(
                     {
                         return Err(ErrorCode::HashMismatch);
                     }
-                    return Ok(None);
+                    return Ok((None, false));
                 }
                 if !r.incoming || r.state != State::Receiving {
                     return Err(ErrorCode::ConsentRequired);
@@ -1001,7 +1006,7 @@ pub(crate) async fn inbound(
                     {
                         return Err(ErrorCode::HashMismatch);
                     }
-                    return Ok(None);
+                    return Ok((None, false));
                 }
                 if r.requested != Some(*index)
                     || *index != r.next
@@ -1015,25 +1020,31 @@ pub(crate) async fn inbound(
                 }
                 let mut f = io(OpenOptions::new().write(true).open(partial(&root, id)))?;
                 let offset = *index as u64 * CHUNK as u64;
+                let end = offset + data.len() as u64;
                 io(f.seek(SeekFrom::Start(offset)))?;
                 io(f.write_all(&data))?;
-                io(f.set_len(offset + data.len() as u64))?;
+                if io(f.metadata())?.len() != end {
+                    io(f.set_len(end))?;
+                }
                 io(f.sync_all())?;
                 drop(f);
                 r.next += 1;
                 r.recovery_epoch = None;
                 r.requested = None;
                 r.retries = 0;
-                save(&root, &r)?;
                 if r.next == r.offer.total() {
+                    save(&root, &r)?;
                     finish(node, &root, &mut r)?;
-                    Some(Packet::Complete { id: id.into() })
+                    (Some(Packet::Complete { id: id.into() }), true)
                 } else if r.auto {
                     let p = schedule_pull(&mut r)?;
                     save(&root, &r)?;
-                    p
+                    let compact_due =
+                        p.is_none() || (r.next as usize).is_multiple_of(PULL_COMPACT_RETAIN_RECENT);
+                    (p, compact_due)
                 } else {
-                    None
+                    save(&root, &r)?;
+                    (None, false)
                 }
             }
             Packet::Complete { .. } => {
@@ -1049,7 +1060,7 @@ pub(crate) async fn inbound(
                     save(&root, &r)?;
                     let _cleanup = fs::remove_file(partial(&root, id));
                 }
-                None
+                (None, true)
             }
             Packet::Cancel { .. } => {
                 let mut r = read(&root, id)?;
@@ -1062,14 +1073,19 @@ pub(crate) async fn inbound(
                     save(&root, &r)?;
                     let _ignored = fs::remove_file(partial(&root, id));
                 }
-                None
+                (None, true)
             }
         };
         Ok(response)
     })
     .await
     .map_err(|_| ErrorCode::HashMismatch)??;
-    mark_due(node);
+    let (out, needs_reconcile) = out;
+    if needs_reconcile {
+        mark_due(node);
+    } else {
+        schedule_due(node, now().saturating_add(REQUEST_RETRY_MS));
+    }
     let _ui = node.notify_ui(
         project,
         "artifacts",
@@ -1087,10 +1103,16 @@ pub(crate) async fn inbound(
         }
         let body = frame(project, p.clone());
         let fp = peer.fingerprint.to_hex();
-        if let Some(g) = enqueue_guard {
-            node.enqueue_frame_to_locked(g, project, &fp, &body).await?;
+        let queued = if let Some(g) = enqueue_guard {
+            node.enqueue_frame_to_locked(g, project, &fp, &body)
+                .await
+                .map(|_| ())
         } else {
-            node.enqueue_frame_to(project, &fp, &body).await?;
+            node.enqueue_frame_to(project, &fp, &body).await.map(|_| ())
+        };
+        if let Err(err) = queued {
+            mark_due(node);
+            return Err(err);
         }
         note_receipt_queued(node, project, &p);
     }
@@ -1168,6 +1190,11 @@ pub(crate) async fn admit_bulk(
 fn mark_due(node: &Node) {
     node.artifact_due_ms
         .store(0, std::sync::atomic::Ordering::Release);
+}
+fn schedule_due(node: &Node, at_ms: i64) {
+    let _prior = node
+        .artifact_due_ms
+        .fetch_min(at_ms, std::sync::atomic::Ordering::AcqRel);
 }
 pub(crate) fn maintenance_due(node: &Node) -> bool {
     node.artifact_due_ms
@@ -1266,13 +1293,13 @@ pub(crate) async fn reconcile(node: &Node) {
 
         // Do not accumulate redundant durable requests while earlier delivery is pending.
         let pending = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM outbox WHERE acked_at IS NULL AND project_id=? AND peer_fp=?",
+            "SELECT 1 FROM outbox WHERE acked_at IS NULL AND project_id=? AND peer_fp=? LIMIT 1",
         )
         .bind(&r.project)
         .bind(&fp)
-        .fetch_one(node.store.pool())
+        .fetch_optional(node.store.pool())
         .await;
-        if !pending.is_ok_and(|n| n == 0) {
+        if !pending.is_ok_and(|row| row.is_none()) {
             continue;
         }
         enum RecoveryWork {
@@ -1529,5 +1556,43 @@ mod tests {
             .unwrap();
         let receipt: Value = serde_json::from_str(&receipt_raw).unwrap();
         assert_eq!(receipt["total_pruned"], 5);
+    }
+
+    #[tokio::test]
+    async fn schedule_due_never_delays_earlier_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            peerpact_store::Store::open_with_additive_migrations(&dir.path().join("replica.db"))
+                .await
+                .unwrap();
+        let node = Node::new(
+            store,
+            crate::Ports::default(),
+            "local",
+            None,
+            dir.path().join("blobs"),
+        )
+        .unwrap();
+        node.artifact_due_ms
+            .store(i64::MAX, std::sync::atomic::Ordering::Release);
+        schedule_due(&node, 5_000);
+        assert_eq!(
+            node.artifact_due_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+            5_000
+        );
+        schedule_due(&node, 15_000);
+        assert_eq!(
+            node.artifact_due_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+            5_000
+        );
+        mark_due(&node);
+        schedule_due(&node, 15_000);
+        assert_eq!(
+            node.artifact_due_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
     }
 }
