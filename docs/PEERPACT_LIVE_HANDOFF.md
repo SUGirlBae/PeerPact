@@ -1,7 +1,7 @@
 # PeerPact — Live milestone / team handoff
 
-Updated 2026-12-24 22:30 ICT. **Experimental candidate: not approved for production.**
-This documentation branch is a durable checkpoint for Shiro, Codex, Antigravity and other nodes. Use exact source commits, not this docs branch as a binary build input. Publish each completed milestone, including evidence, failures, remaining work and ownership, without waiting for a release.
+Updated 2026-12-26 03:30 ICT. **Experimental candidate: not approved for production.**
+This documentation ledger tracks checkpoints for Shiro, Codex, Antigravity and other nodes. Use exact source commits, not docs-only commits, as binary build inputs. **Latest verified code & CI candidate (`M5.3`):** [`dfa941c844509f5140aab24a1f87bccb8990db6b`](https://github.com/SUGirlBae/PeerPact/commit/dfa941c844509f5140aab24a1f87bccb8990db6b) (`tree ae665af296fe97c8f73ad3a98233d4cf0c7e976c`) — see the bottom section for the authoritative M5.3 ledger, CI `51836737583` (`23/23` `success`), binary SHA-256s, Issue `#10`/`#11` status, and scope boundaries. Historical sections below remain preserved verbatim.
 
 ## Start here: current source and latest demonstrated source per platform
 
@@ -410,3 +410,34 @@ All `93` unique `origin/*` branches (plus `13` matching local `refs/heads/*` mir
   - `G2` / `G3` `peerpact-relay server` / `archive-export` & `run_durable_e2e.py`: **`NOT_RUN`** on Windows (Linux-only `#[cfg(unix)]` / `systemd`).
   - `G9` hosted GitHub Actions CI (`Linux / Windows x64 / macOS Intel & ARM`): **`NOT_RUN`** on branch until PR / `main` / tag trigger (with Hùng's approval).
 - **Next Steps:** Present final verification & ledger to Hùng and await explicit approval before running `G1-XH`, `G5-LLM`, triggering hosted PR/CI runs, merging to `main`, or issuing a release.
+
+
+## M5–M5.3 Unified Integration, 5-OS Hosted CI & Issue #10/#11 Checkpoint (`dfa941c844509f5140aab24a1f87bccb8990db6b`)
+
+- **Verified Code Candidate SHA:** `dfa941c844509f5140aab24a1f87bccb8990db6b` (`tree ae665af296fe97c8f73ad3a98233d4cf0c7e976c`, branch `integration/peerpact-win06-writer-renewal-20261224`, base `e0072a21`). *This docs-only update sits on top of `dfa941c8` and makes zero code, workflow, or binary changes.*
+- **Milestone Chain:** `e0072a21` -> `1f04238f` (M5 unified batch + live Win↔Linux XH proofs) -> `3640c016` (M5.1 `clippy 1.101`, `artifact_transfer.rs:652` lock wait, `get.ps1` `System32\tar.exe` + PS 5.1 + `.NET SHA256`, `secret-scan` 4-path pre-remediation cutoff baseline) -> `028761db` (M5.2 `artifact_stress.rs` `allow(clippy::print_stderr)` + split legacy CI baseline literals; Shiro CI `51813836010` `23/23` on rerun) -> **`dfa941c8`** (M5.3 QA05 Issue `#11` fixes: `3e08e07e` dotted/wildcard `seq.<pid>.` scope isolation, `9fb54e77` pre-write Board auth + Option A storage-only ratchet rollback, `ec9bb322` `graph_observation` `RESERVED`-first WAL tx + `SQLITE_BUSY_SNAPSHOT -> RateLimited` + non-sensitive `diag` tags, `1398c523` E2E hub fixture startup serialization & port reservation).
+- **5-OS Hosted CI Run `51836737583`:** [`https://github.com/SUGirlBae/PeerPact/actions/runs/51836737583`](https://github.com/SUGirlBae/PeerPact/actions/runs/51836737583) — Attempt 1 `22/23` `success` (`1` failure: `plugin (node, windows-latest)` job `160257913745` wall-clock flake `plugin/scripts/hook-lifecycle.test.mjs:354`, `1923.9202ms`) -> Attempt 2 (`rerun-failed-jobs`, zero code/gate changes) **`23/23` `success`** (job `160266382324`, `19:52:59Z -> 19:56:05Z`). All `5/5` OS `test` suites, `5/5` `plugin-node`, `2/2` `installer-migration-rollback`, `cargo-audit`, `clippy`, `container`, `diff-check`, `e2e`, `installer syntax`, `mcp-contract`, `rustdoc`, `rustfmt`, `secret-scan`, and `tos-guard` passed.
+- **Exact M5.3 Binary SHA-256s:**
+  - Windows `peerpact-node.exe`: `53,932,420` B, `61acb723149ea97327ddad295df4ab700c0f324b23a94aa2c5ce2da31e0b44bd`
+  - Windows `peerpact-relay.exe`: `11,337,172` B, `82a8252df839401edda290e4c0b42f3837a11e9e4e09f65484007876400bbb87`
+  - Linux `peerpact-node` (CI artifact `17868761208`, `19,440,152` B): `48,003,584` B, `7bf29800f6bf7c5796763eb4661935fc44ff3af59823e4fb18040a22dad4282a`
+  - Linux `peerpact-relay` (CI artifact `17868761208`): `5,311,360` B, `b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36`
+- **Local Verification on `dfa941c8`:**
+  - Workspace (`--all-features --locked -j 2 --no-fail-fast -- --test-threads=4`): **`77/77` suites, `1,274/1,274` passed, `0` failed, `0` ignored** (`win_acl::` `13/13`, `peerpact-store` `74/74`, `m10_restore_isolation_and_rollback` `6/6`, `project_backup_restore_security` `5/5`, `member_tags_and_graph` `17/17`, `timed_membership` `5/5`).
+  - Plugin + meta (`PEERPACT_UPDATE_OFFLINE=1`): **`601/601` passed** (`0` fail/cancel/skip/todo).
+  - Full E2E (`run_all.mjs --tier all` on M5.3 release binaries): **`101/101` passed** (`7/7` files).
+  - Clean-room `G10` 3-node dogfood: **`3/3` consecutive PASS** (`91.35s`/`88.91s`/`117.48s`, `30/30` PIDs cleaned).
+  - QA05 Issue `#11` real-process Windows verifiers (M5.3 release binaries): **`16/16` PASS** (`store_probe` `7/7`, `membership_lab` `8/8` across `p2p-only`/`server-only` x `expired`/`signed_revocation`/`left`/`clock_rollback`, `graph_lab` 4-node `PASS` with `4` phase rows, `2` observed edges, `hash_mismatch={A:0,B:0,C:0,D:0}`, `observer_board_rows=0`, `observer_wakes=0`; `109/109` total PIDs stopped).
+- **Pre-Reboot Cross-Host & Scale Baselines on `1f04238f` (node Win `097f2e6d...df50` / Linux `3b2a4d32...d437`, relay Win `82a8252d...bb87` / Linux `b953ede7...2e36`, CI artifact `17842817508`):**
+  - `G1-XH` Part A (Win↔`<AUTHORIZED_LINUX_LAB>` via `<LOOPBACK_SSH_TUNNEL>`): **PASS** (loopback-only, writer-lock refusal on both OSes, V2 bound pairing, 2-way E2EE exact-once, restart pin match).
+  - `G3` / Modes / Archive: **PASS** (`server_only` outage `0` P2P leak, cold offline sender + durable relay restart exact-once, Linux `archive-export` `0600`, `11` opaque hex records, `0` plaintext/token hits).
+  - `G2/G6/G7/G10` 4-node cross-host: **PASS** (channels, ASCII tags, `ref_seq`, VN/mid-line `[done]`=`0`, observer `403`, cross-OS `473` B inline patch worktree apply with `main` untouched, `verifier_fp != assignee_fp` task lifecycle, restart persistence).
+  - `G4` 4-tier delivery: **T1** relay HTTP/WS ACK **PASS**; **T2** recipient SQLite `inbound_commit.v1` **PASS**; **T3** wire `peer.board.persisted` egress **`HELD_FEATURE_GATED_IN_PROD`** (`board_receipt/persistence.rs:389-416` returns `None` outside `#[cfg(test)]`); **T4** bounded `wake_wait` (`0` LLM) **PASS** (`8.063s`, `prose_leaked=false`, plain/replay `timeout`, revoke `200`). **`G5-LLM`:** **`HELD_BY_SCOPE`** (`external_llm_calls=0`).
+  - `G8` bounded interrupt/resume + 64-hex BLAKE3 + `direct_tcp` + PK-range compaction EQP: **PASS** (Win `2x8 MiB`, Linux `4 MiB`); full `2 GiB` on M5/M5.3 NTFS/cgroup: **`NOT_RUN_CEILING_EXCEEDED`** (Win `12.0–34.9 hr`, Linux `43.3 hr`; historical QA02-M4 `d665383a` `2 GiB` = `PASS_WITH_90M_CAP_OVERRUN`, `97.42m`, `0.3504 MiB/s`, `blake3_match=true`).
+  - `G8-Scale` single-host Win loopback WSS: **PASS** (`N=8` `26/26` `312.11 MiB` RSS; `N=50` `27/27` `1,632.43 MiB` RSS, `17th` observer `403`, `0` dup/lost/stuck).
+  - Post-reboot live cross-host rerun on `dfa941c8`: **`NOT_RUN_POST_REBOOT_SSH_DISCONNECTED`**.
+- **Open Issues & Backlog (Kept Untouched):**
+  - **Issue `#10` (OPEN for Shiro):** fixes `eea56e43`, `44ff41a7`, `3e08e07e` verified (`74/74` store, `5/5` CLI, `7/7` `store_probe`); explicitly acknowledges `SHIRO_028761DB_CI_FINAL_20261226.md` boundary that scoped checksum & monotonicity checks alone do not settle higher-level import authorization/signature policy.
+  - **Issue `#11` (OPEN for QA05/Shiro):** all 3 QA05 bugs resolved (`9fb54e77`, `3e08e07e`, `ec9bb322`) and `16/16` real-process Windows verifiers passed; awaiting independent re-verification.
+  - **Shiro test-only backlog branch:** `origin/fix/shiro-028761db-fixture-lifecycle-20261226` tip `f26f98e100675ac5f5c29a396f36b4594681cc82` (on `5ba57448e8d18e3f7a9f4139326fbf58046d43a7`).
+  - **Not approved for `main` merge or public release.**
