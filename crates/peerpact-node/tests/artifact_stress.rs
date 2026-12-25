@@ -199,7 +199,7 @@ async fn run(root: &Path, size: u64) {
         assert_eq!(deliver(&relay, &b).await, 1);
         if i % 256 == 0 {
             guard(root, &mut peak_disk, &mut peak_rss);
-            eprintln!(
+            tracing::info!(
                 "checkpoint progress {}/{} elapsed {:.2?}",
                 i + 1,
                 total,
@@ -231,7 +231,7 @@ async fn run(root: &Path, size: u64) {
         tool(&b, json!({"action":"status","id":id})).await["received_chunks"],
         cutoff
     );
-    eprintln!("interrupted at {cutoff}/{total} chunks, receiver restarted");
+    tracing::info!("interrupted at {cutoff}/{total} chunks, receiver restarted");
     // Drive only the fixture transport/outbox tick. No manual pull/resume,
     // no AI model polling. After recovery the accepted transfer drives itself.
     loop {
@@ -271,13 +271,24 @@ async fn run(root: &Path, size: u64) {
         .unwrap();
     assert_eq!(exact, 1);
     guard(root, &mut peak_disk, &mut peak_rss);
-    eprintln!("PASS private artifact size={size} bytes, BLAKE3={expected}, interrupted={cutoff}/{total}, elapsed={:.2?}, allocated_peak={peak_disk} bytes, RSS_peak={peak_rss} KiB",start.elapsed());
+    tracing::info!("PASS private artifact size={size} bytes, BLAKE3={expected}, interrupted={cutoff}/{total}, elapsed={:.2?}, allocated_peak={peak_disk} bytes, RSS_peak={peak_rss} KiB",start.elapsed());
     server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "explicitly authorized private Linux stress: may take up to 3 hours and require >7GiB free"]
 async fn artifact_private_loopback_stress() {
+    // Preserve progress reporting for the opt-in fixture without printing directly
+    // to stderr or enabling unrelated dependency logs.
+    tracing_subscriber::fmt()
+        .with_env_filter("artifact_stress=info")
+        .with_test_writer()
+        .without_time()
+        .with_target(false)
+        .with_level(false)
+        .with_ansi(false)
+        .try_init()
+        .expect("initialize artifact stress test reporting");
     assert_eq!(
         std::env::var("PEERPACT_ARTIFACT_STRESS").as_deref(),
         Ok("1"),
