@@ -67,12 +67,17 @@ export function createFleet() {
  * Optional per-spec `tags` are set through POST /v1/members/tags and awaited on the hub.
  */
 export async function startHubTeam(fleet, specs, { projectId = 'default', mode = 'direct', relay = null } = {}) {
-  const nodes = await Promise.all(specs.map((spec) => fleet.node({
-    name: spec.name,
-    bindWorkspace: spec.bindWorkspace ?? false,
-    initGit: spec.initGit ?? false,
-    ...(relay ? { relayUrl: relay.url, relayToken: relay.token } : {}),
-  })));
+  // Register each child in the fleet before starting the next. A rejected
+  // startup cannot leave unresolved sibling promises racing fleet cleanup.
+  const nodes = [];
+  for (const spec of specs) {
+    nodes.push(await fleet.node({
+      name: spec.name,
+      bindWorkspace: spec.bindWorkspace ?? false,
+      initGit: spec.initGit ?? false,
+      ...(relay ? { relayUrl: relay.url, relayToken: relay.token } : {}),
+    }));
+  }
   const hub = nodes[0];
   for (let i = 1; i < nodes.length; i += 1) {
     await pairTwoNodes(hub, nodes[i], {

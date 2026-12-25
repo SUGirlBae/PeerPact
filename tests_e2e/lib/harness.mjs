@@ -225,45 +225,52 @@ export function resolveRelayBinary() {
   return resolveBinary('peerpact-relay');
 }
 
+// Never reissue an automatically allocated port within this test process.
+// A closed reservation is not yet a child listener, so tracking allocations
+// also prevents concurrent fixtures from selecting a port during that gap.
+const allocatedFixturePorts = new Set();
+
 /** Allocate a single free ephemeral TCP port on 127.0.0.1. */
-export function allocatePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
-      srv.close((err) => {
-        if (err) reject(err);
-        else resolve(port);
-      });
-    });
-  });
+export async function allocatePort() {
+  const [port] = await allocatePorts(1);
+  return port;
 }
 
 /** Allocate N distinct free ephemeral TCP ports simultaneously. */
 export async function allocatePorts(count) {
   const servers = [];
+  const ports = [];
   try {
-    for (let i = 0; i < count; i += 1) {
+    for (let attempts = 0; ports.length < count; attempts += 1) {
+      if (attempts >= count + 256) throw new Error('Could not allocate distinct fixture ports');
       const srv = net.createServer();
       srv.unref();
       await new Promise((resolve, reject) => {
-        srv.on('error', reject);
+        srv.once('error', reject);
         srv.listen(0, '127.0.0.1', resolve);
       });
       servers.push(srv);
-    }
-    return servers.map((srv) => {
       const addr = srv.address();
-      return typeof addr === 'object' && addr !== null ? addr.port : 0;
-    });
+      const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
+      if (port === 0 || allocatedFixturePorts.has(port)) continue;
+      allocatedFixturePorts.add(port);
+      ports.push(port);
+    }
+    return ports;
   } finally {
     await Promise.all(
       servers.map((srv) => new Promise((resolve) => srv.close(() => resolve()))),
     );
   }
+}
+
+// Serialize allocation through child readiness: the kernel cannot keep a
+// reservation open while a separate node/relay process binds that same port.
+let fixtureStartupTail = Promise.resolve();
+function serializeFixtureStartup(start) {
+  const result = fixtureStartupTail.then(start);
+  fixtureStartupTail = result.catch(() => {});
+  return result;
 }
 
 export function createTempDir(prefix = 'peerpact-e2e-') {
@@ -678,7 +685,11 @@ export async function runCli(args, opts = {}) {
   }
 }
 
-export async function startRelay(opts = {}) {
+export function startRelay(opts = {}) {
+  return serializeFixtureStartup(() => startRelayUnlocked(opts));
+}
+
+async function startRelayUnlocked(opts) {
   registerCleanupTraps();
   const ownsTempDir = !opts.tempDir;
   const tempDir = opts.tempDir || createTempDir('peerpact-relay-');
@@ -768,7 +779,7 @@ export async function startNode(opts = {}) {
     }
   }
 
-  const spawnInstance = async (portOverrides = {}) => {
+  const spawnInstance = (portOverrides = {}) => serializeFixtureStartup(async () => {
     const [mcpPort, peerPort, metricsPort] = (
       portOverrides.mcpPort && portOverrides.peerPort && portOverrides.metricsPort
     )
@@ -822,7 +833,7 @@ export async function startNode(opts = {}) {
       await stopChildProcess(child);
       throw err;
     }
-  };
+  });
 
   let proc;
   try {
