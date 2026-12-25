@@ -1098,3 +1098,317 @@ async fn positive_clean_roundtrip_and_idempotent_rerestore_succeed() {
     // Confirm pubkey helper compiles and matches hex constant cleanly.
     assert_eq!(encode_hex(PUBKEY_PEERA), SUBJECT_PUBKEY_A_HEX);
 }
+
+#[tokio::test]
+async fn issue11_dotted_and_wildcard_project_ids_isolate_channel_seq_scope() {
+    // 1. dotted_sibling: export("qa") excludes qa.other counters and leaves dst qa.other 7 -> 7.
+    {
+        let src = Store::open_in_memory_with_additive_migrations()
+            .await
+            .unwrap();
+        src.upsert_project("qa", "QA", None).await.unwrap();
+        src.upsert_project("qa.other", "QA Other", None)
+            .await
+            .unwrap();
+        src.ensure_channel("qa:general", "qa", "general")
+            .await
+            .unwrap();
+        src.ensure_channel("qa.other:general", "qa.other", "general")
+            .await
+            .unwrap();
+        src.set_local("seq.qa.qa:general", "3").await.unwrap();
+        src.set_local("seq.qa.other.qa.other:general", "9")
+            .await
+            .unwrap();
+
+        let backup = src.export_project_scope("qa").await.unwrap();
+        backup.verify_integrity().unwrap();
+        let encoded = serde_json::to_string(&backup).unwrap();
+        assert!(!encoded.contains("qa.other"), "backup leaked qa.other");
+        assert_eq!(backup.payload.channel_seqs.len(), 1);
+        assert_eq!(backup.payload.channel_seqs[0].key, "seq.qa.qa:general");
+        assert_eq!(backup.payload.channel_seqs[0].value, "3");
+
+        let dst = Store::open_in_memory_with_additive_migrations()
+            .await
+            .unwrap();
+        dst.upsert_project("qa.other", "QA Other Dst", None)
+            .await
+            .unwrap();
+        dst.ensure_channel("qa.other:general", "qa.other", "general")
+            .await
+            .unwrap();
+        dst.set_local("seq.qa.other.qa.other:general", "7")
+            .await
+            .unwrap();
+        let mut other_before = dst.export_project_scope("qa.other").await.unwrap().payload;
+        other_before.exported_at_ms = 0;
+
+        dst.restore_project_scope(&backup).await.unwrap();
+        assert_eq!(
+            dst.get_local("seq.qa.qa:general").await.unwrap().as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            dst.get_local("seq.qa.other.qa.other:general")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("7")
+        );
+        let mut other_after = dst.export_project_scope("qa.other").await.unwrap().payload;
+        other_after.exported_at_ms = 0;
+        assert_eq!(other_after, other_before);
+    }
+
+    // 2. dotted_lower: dst qa.other at 1 must remain 1 when qa (seq 3) is restored.
+    {
+        let src = Store::open_in_memory_with_additive_migrations()
+            .await
+            .unwrap();
+        src.upsert_project("qa", "QA", None).await.unwrap();
+        src.upsert_project("qa.other", "QA Other", None)
+            .await
+            .unwrap();
+        src.ensure_channel("qa:general", "qa", "general")
+            .await
+            .unwrap();
+        src.ensure_channel("qa.other:general", "qa.other", "general")
+            .await
+            .unwrap();
+        src.set_local("seq.qa.qa:general", "3").await.unwrap();
+        src.set_local("seq.qa.other.qa.other:general", "3")
+            .await
+            .unwrap();
+
+        let backup = src.export_project_scope("qa").await.unwrap();
+        backup.verify_integrity().unwrap();
+        assert_eq!(backup.payload.channel_seqs.len(), 1);
+        assert_eq!(backup.payload.channel_seqs[0].key, "seq.qa.qa:general");
+
+        let dst = Store::open_in_memory_with_additive_migrations()
+            .await
+            .unwrap();
+        dst.upsert_project("qa.other", "QA Other Dst", None)
+            .await
+            .unwrap();
+        dst.ensure_channel("qa.other:general", "qa.other", "general")
+            .await
+            .unwrap();
+        dst.set_local("seq.qa.other.qa.other:general", "1")
+            .await
+            .unwrap();
+
+        dst.restore_project_scope(&backup).await.unwrap();
+        assert_eq!(
+            dst.get_local("seq.qa.qa:general").await.unwrap().as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            dst.get_local("seq.qa.other.qa.other:general")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+    }
+
+    // 3. wildcard_sibling: LIKE wildcards (`_`, `%`) in sibling project IDs never leak.
+    {
+        let src = Store::open_in_memory_with_additive_migrations()
+            .await
+            .unwrap();
+        src.upsert_project("qa", "QA", None).await.unwrap();
+        src.upsert_project("qa_1%", "QA Wildcard", None)
+            .await
+            .unwrap();
+        src.ensure_channel("qa:general", "qa", "general")
+            .await
+            .unwrap();
+        src.ensure_channel("qa_1%:general", "qa_1%", "general")
+            .await
+            .unwrap();
+        src.set_local("seq.qa.qa:general", "2").await.unwrap();
+        src.set_local("seq.qa_1%.qa_1%:general", "8").await.unwrap();
+
+        let backup = src.export_project_scope("qa").await.unwrap();
+        backup.verify_integrity().unwrap();
+        let encoded = serde_json::to_string(&backup).unwrap();
+        assert!(!encoded.contains("qa_1%"), "backup leaked qa_1%");
+        assert_eq!(backup.payload.channel_seqs.len(), 1);
+        assert_eq!(backup.payload.channel_seqs[0].key, "seq.qa.qa:general");
+
+        let dst = Store::open_in_memory_with_additive_migrations()
+            .await
+            .unwrap();
+        dst.upsert_project("qa_1%", "QA Wildcard Dst", None)
+            .await
+            .unwrap();
+        dst.ensure_channel("qa_1%:general", "qa_1%", "general")
+            .await
+            .unwrap();
+        dst.set_local("seq.qa_1%.qa_1%:general", "5").await.unwrap();
+
+        dst.restore_project_scope(&backup).await.unwrap();
+        assert_eq!(
+            dst.get_local("seq.qa_1%.qa_1%:general")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("5")
+        );
+    }
+
+    // 4. reverse_dotted: export("qa.other") keeps its own counter and excludes `qa` (stays 7 -> 7).
+    {
+        let src = Store::open_in_memory_with_additive_migrations()
+            .await
+            .unwrap();
+        src.upsert_project("qa", "QA", None).await.unwrap();
+        src.upsert_project("qa.other", "QA Other", None)
+            .await
+            .unwrap();
+        src.ensure_channel("qa:general", "qa", "general")
+            .await
+            .unwrap();
+        src.ensure_channel("qa.other:general", "qa.other", "general")
+            .await
+            .unwrap();
+        src.set_local("seq.qa.qa:general", "4").await.unwrap();
+        src.set_local("seq.qa.other.qa.other:general", "9")
+            .await
+            .unwrap();
+
+        let backup = src.export_project_scope("qa.other").await.unwrap();
+        backup.verify_integrity().unwrap();
+        let encoded = serde_json::to_string(&backup).unwrap();
+        assert!(
+            !encoded.contains("\"seq.qa.qa:general\""),
+            "reverse_dotted leaked qa counter"
+        );
+        assert_eq!(backup.payload.channel_seqs.len(), 1);
+        assert_eq!(
+            backup.payload.channel_seqs[0].key,
+            "seq.qa.other.qa.other:general"
+        );
+        assert_eq!(backup.payload.channel_seqs[0].value, "9");
+
+        let dst = Store::open_in_memory_with_additive_migrations()
+            .await
+            .unwrap();
+        dst.upsert_project("qa", "QA Dst", None).await.unwrap();
+        dst.ensure_channel("qa:general", "qa", "general")
+            .await
+            .unwrap();
+        dst.set_local("seq.qa.qa:general", "7").await.unwrap();
+
+        dst.restore_project_scope(&backup).await.unwrap();
+        assert_eq!(
+            dst.get_local("seq.qa.qa:general").await.unwrap().as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            dst.get_local("seq.qa.other.qa.other:general")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("9")
+        );
+    }
+}
+
+#[tokio::test]
+async fn issue11_forged_dotted_channel_and_seq_aliases_fail_closed() {
+    let src = Store::open_in_memory_with_additive_migrations()
+        .await
+        .unwrap();
+    src.upsert_project("qa", "QA", None).await.unwrap();
+    src.ensure_channel("qa:general", "qa", "general")
+        .await
+        .unwrap();
+    src.set_local("seq.qa.qa:general", "2").await.unwrap();
+    let base_backup = src.export_project_scope("qa").await.unwrap();
+
+    let dst = Store::open_in_memory_with_additive_migrations()
+        .await
+        .unwrap();
+    dst.upsert_project("qa.other", "QA Other", None)
+        .await
+        .unwrap();
+    dst.ensure_channel("qa.other:general", "qa.other", "general")
+        .await
+        .unwrap();
+    dst.set_local("seq.qa.other.qa.other:general", "1")
+        .await
+        .unwrap();
+    let dst_before = snapshot_all_tables(&dst).await;
+
+    // 1. Forged channel_id `"other.qa.other:general"` + matching seq key fails verify_integrity & restore.
+    let mut forged_ch_payload = base_backup.payload.clone();
+    forged_ch_payload.channels[0].channel_id = "other.qa.other:general".to_owned();
+    forged_ch_payload.channel_seqs = vec![ExportedChannelSeq {
+        key: "seq.qa.other.qa.other:general".to_owned(),
+        value: "99".to_owned(),
+    }];
+    let forged_ch = ScopedProjectBackup::seal(forged_ch_payload).unwrap();
+    assert!(matches!(
+        forged_ch.verify_integrity().unwrap_err(),
+        StoreError::Corrupt(_)
+    ));
+    assert!(matches!(
+        dst.restore_project_scope(&forged_ch).await.unwrap_err(),
+        StoreError::Corrupt(_)
+    ));
+    assert_eq!(snapshot_all_tables(&dst).await, dst_before);
+
+    // 2. Clean channel with forged dotted seq key fails verify_integrity & restore.
+    let mut forged_seq_payload = base_backup.payload.clone();
+    forged_seq_payload.channel_seqs = vec![ExportedChannelSeq {
+        key: "seq.qa.other.qa.other:general".to_owned(),
+        value: "99".to_owned(),
+    }];
+    let forged_seq = ScopedProjectBackup::seal(forged_seq_payload).unwrap();
+    assert!(matches!(
+        forged_seq.verify_integrity().unwrap_err(),
+        StoreError::Corrupt(_)
+    ));
+    assert!(matches!(
+        dst.restore_project_scope(&forged_seq).await.unwrap_err(),
+        StoreError::Corrupt(_)
+    ));
+    assert_eq!(snapshot_all_tables(&dst).await, dst_before);
+
+    // 3. Invalid seq value in a valid key fails verify_integrity & restore.
+    let mut bad_val_payload = base_backup.payload.clone();
+    bad_val_payload.channel_seqs = vec![ExportedChannelSeq {
+        key: "seq.qa.qa:general".to_owned(),
+        value: "+5".to_owned(),
+    }];
+    let bad_val = ScopedProjectBackup::seal(bad_val_payload).unwrap();
+    assert!(matches!(
+        bad_val.verify_integrity().unwrap_err(),
+        StoreError::Corrupt(_)
+    ));
+    assert!(matches!(
+        dst.restore_project_scope(&bad_val).await.unwrap_err(),
+        StoreError::Corrupt(_)
+    ));
+    assert_eq!(snapshot_all_tables(&dst).await, dst_before);
+
+    // 4. Valid-on-its-own backup whose dotted non-colon seq key collides with dst sibling `qa.other`
+    //    must fail inside restore_project_scope() transaction with PathConflict and roll back.
+    let mut sibling_collision_payload = base_backup.payload;
+    sibling_collision_payload.channels[0].channel_id = "other.sub".to_owned();
+    sibling_collision_payload.channel_seqs = vec![ExportedChannelSeq {
+        key: "seq.qa.other.sub".to_owned(),
+        value: "9".to_owned(),
+    }];
+    let sibling_collision = ScopedProjectBackup::seal(sibling_collision_payload).unwrap();
+    sibling_collision.verify_integrity().unwrap();
+    let err = dst
+        .restore_project_scope(&sibling_collision)
+        .await
+        .expect_err("restore must reject seq key colliding with sibling project qa.other");
+    assert_eq!(err.code(), Some(ErrorCode::PathConflict));
+    assert_eq!(snapshot_all_tables(&dst).await, dst_before);
+}
