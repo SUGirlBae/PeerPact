@@ -1,3 +1,70 @@
+# QA05 · Nghiệm thu độc lập trên Linux/WSL · FAIL
+
+**Chưa đủ điều kiện duyệt bản tích hợp.** Hai lượt giao tiếp đều qua 9/9. Ba vấn đề còn mở là ghi Board cục bộ sau khi từ chối, bản sao lưu chứa bộ đếm của dự án khác và thiếu pha graph ở observer. Antigravity Teamwork phụ trách tích hợp. Shiro đối chiếu độc lập. Theo dõi từ [QA04 #9](https://github.com/SUGirlBae/PeerPact/issues/9) và [Store #10](https://github.com/SUGirlBae/PeerPact/issues/10).
+
+[Hướng dẫn tái chạy](tests_e2e/rc_acceptance_05/REPRODUCE.md) · [Log tóm tắt](tests_e2e/rc_acceptance_05/evidence/QA05.txt) · [Bằng chứng tích hợp](tests_e2e/rc_acceptance_05/evidence/integration) · [Đối chứng graph](tests_e2e/rc_acceptance_05/evidence/observer_comparison) · [SHA256SUMS](tests_e2e/rc_acceptance_05/SHA256SUMS)
+
+## Mốc đã chạy
+
+| Thành phần | Giá trị |
+| --- | --- |
+| QA độc lập | `test/peerpact-rc-acceptance-05`, mã harness `9c0802c7f0843151e5e19fcffafc723f71e90492` |
+| Commit bằng chứng QA | `f42d054c1893eb1c802c39103f75119bcaac3787` |
+| Nhánh nguồn | `integration/peerpact-win06-writer-renewal-20261224` |
+| Commit / tree khóa khi lấy nguồn | `1f04238f5ede9db1a80aef4c53521b18032222d7` / `c0aadcd0dada1adc30a50d249796e44150fdf14b` |
+| Mốc merge M2 trên first-parent | `003e10ff73be3f5ce3124e946ba4528007a93464` |
+| Hai Git archive sạch, SHA-256 | `af2b74d251c4a7ed28622012c708ef63a93fa43c517f5479bf33231c039105e6` |
+| Cargo.lock, SHA-256 | `eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7` |
+| Node, 74.161.000 byte | `619e43e6fbedd003899e2057dc954981220cac8af8ff727461f613a635a3d236` |
+| Relay, 15.432.144 byte | `5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8` |
+| Adapter nguồn, 5.748 byte | `446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d` |
+| Danh mục QA05-BUILD.json, SHA-256 | `f2e895a944ec340dd2ae280598312f49574f4a2cc419863c52a76c57d87d6e76` |
+| SHA-256 của SHA256SUMS | `bdf73e0056b9aae28664388ee235c9f4243f5e781aebdc1d23121dcf748dd4fb` |
+
+Hai bản dev x86_64 độc lập dùng `cargo build --offline --locked`, source, thư mục target và bản sao chương trình riêng. SHA-256 khớp trên cả hai lượt. Mốc `3640c01630fd465ae75d4ce9defb25b87d61b782` xuất hiện sau khi khóa nguồn. Mốc này và các commit mới hơn **NOT_RUN**. Không dùng hash ở đây để duyệt RC hoặc thay node thật.
+
+## Kết quả trên 1f04238
+
+| Kiểm tra | Kết quả | Bằng chứng |
+| --- | --- | --- |
+| Chín ca QA04 | PASS 9/9 + 9/9 | [first](tests_e2e/rc_acceptance_05/evidence/integration/first/summary.json), [repeat](tests_e2e/rc_acceptance_05/evidence/integration/repeat/summary.json). Probe đầu và cleanup 18/18, còn 0 tiến trình con. 40 ID riêng giữa các ca và lượt. |
+| Mất ACK, bắt lỗi trùng, mất mạng, khởi động lại | PASS | Mỗi matrix có 12 ID, 3 reply đúng cha, 12 ACK, 0 trùng, 0 chờ cuối lượt. Pin giữ nguyên. Frame chưa commit, sai dự án, đầu vào thay đổi, observer và thu hồi không được ACK sai. |
+| Relay bền | PASS | Relay nhận 200 khi Board B còn 0. Tắt A, khởi động lại relay khi B offline, sau đó B lưu đúng 1. Ở ca mất ACK relay, cả hai lượt giữ cả 409 lẫn 200 khi daemon tự gửi lại cùng frame. |
+| Writer fence | PASS | 6 tiến trình, 6 bộ cổng. Ba va chạm `serve`, `init`, `mcp-stdio` đều exit 1 với chẩn đoán khóa, owner healthy. Replica riêng sống song song. Sau SIGKILL mở lại cùng identity. |
+| Schema, truy vấn, downgrade | PASS trong phạm vi đã thử | v6 → v7 → v7, SQLite 3.46.0, 65.536 hàng, 16 pending. Ba truy vấn dùng `idx_outbox_pending`, kể cả SQL flush thực tế. Không còn quét toàn bảng outbox. Từ chối phiên bản tương lai mô phỏng và restore v7 vào v6. Chưa chạy binary cũ. |
+| Sao lưu theo dự án | FAIL | Bộ đếm cùng dự án không còn lùi 7 → 2. Hai ca tên có dấu chấm vẫn mang bộ đếm ngoại lai. |
+| Quyền theo thời hạn | FAIL | Hết hạn, thu hồi có chữ ký và tự rời trên P2P lẫn relay đều còn ghi trái quyền tại máy gửi. Các lần kiểm được phía nhận đều bị chặn. |
+| Lùi đồng hồ | PASS chức năng, FAIL thiết lập được giữ riêng | Relay qua 2/2. P2P gặp timeout khởi tạo và HTTP 500 trước bước thử quyền. Ba cặp P2P bổ sung qua 3/3, không ghi sai. |
+| Graph A/B/C với D không quyền | FAIL | Thiếu ít nhất một pha tại C ở cả 7 lượt trên mốc này. Phần reply, catch-up và lần mở lại C phía sau điểm dừng là NOT_RUN trong các lượt đó. |
+| 10 cặp mới | PASS | 20/20 mã đầu là 200. Có 0 mã 429, 0 mã khác, 0 thiếu. Đây là trạng thái probe do node báo. |
+| Rust chọn lọc | PASS 145/145 | 44 node, 18 repair, 6 Store journal, 8 member tags/graph, 10 V2 journal, 8 receipt và 51 ca bổ sung. Qua cả hai ca graph cục bộ và 9 ca khôi phục Store/CLI. Không có E0063. |
+| Kiểm tra offline | PASS | 27 contract, 4 mock stdio/HTTP, 14 kiểm tra công cụ xác minh. Không gọi model. |
+| Biên nhận có chữ ký | NOT_VERIFIED | Các fixture V2 cục bộ không xác nhận đường trả biên nhận thực tế về sender. ACK relay chỉ xác nhận relay đã nhận. |
+| Nền tảng và phát hành | NOT_RUN | Windows ACL/DPAPI, macOS, WAN/hai máy thật, wake live, model thật, binary downgrade cũ và phê duyệt RC. |
+
+## Việc cần xử lý trước lần nghiệm thu tiếp theo
+
+1. **Teamwork kiểm tra thứ tự ghi Board trên đường gửi đích danh thông thường.** [Bằng chứng sau khi mở lại](tests_e2e/rc_acceptance_05/evidence/integration/first/recheck/membership) đối chiếu marker riêng, tác giả, người nhận, scope và hash ID. Sau đồng bộ, mỗi lượt có 6 ca × 4 yêu cầu bị từ chối, tạo 14 ID cục bộ ngoài ý muốn. Trên mỗi đường, ca hết hạn ghi 3, thu hồi ghi 2, tự rời ghi 2. Các ID vẫn tồn tại khi mở lại. Mỗi lần ghi sai tăng sequence 1. Phía nhận không có bản ghi tương ứng, không có hàng outbox hay ACK mới cho các yêu cầu này. Ở bước riêng khi chỉ B biết chính sách, relay vẫn có thể trả ACK vận chuyển rồi B từ chối.
+
+   Trên mốc đã khóa, [phân phối sequence](https://github.com/SUGirlBae/PeerPact/blob/1f04238f5ede9db1a80aef4c53521b18032222d7/crates/peerpact-node/src/tools.rs#L5815) và [ghi cục bộ](https://github.com/SUGirlBae/PeerPact/blob/1f04238f5ede9db1a80aef4c53521b18032222d7/crates/peerpact-node/src/tools.rs#L5859) diễn ra trước [send_frame_to](https://github.com/SUGirlBae/PeerPact/blob/1f04238f5ede9db1a80aef4c53521b18032222d7/crates/peerpact-node/src/tools.rs#L5939) và bước [kiểm tra quyền đích](https://github.com/SUGirlBae/PeerPact/blob/1f04238f5ede9db1a80aef4c53521b18032222d7/crates/peerpact-node/src/tools.rs#L12507). Đề nghị kiểm tra quyền của cả hai phía trước khi cấp sequence và giữ cùng điều kiện quyền tới khi commit. Shiro đối chiếu rằng mọi từ chối đều giữ nguyên Board, sequence, sự kiện, hàng đợi và bản ghi wake khi mở lại.
+
+2. **Teamwork kiểm tra phạm vi bộ đếm trong [Store](tests_e2e/rc_acceptance_05/evidence/integration/first/store-probe.json).** [Export](https://github.com/SUGirlBae/PeerPact/blob/1f04238f5ede9db1a80aef4c53521b18032222d7/crates/peerpact-store/src/lib.rs#L2517-L2533) và [kiểm tra scope](https://github.com/SUGirlBae/PeerPact/blob/1f04238f5ede9db1a80aef4c53521b18032222d7/crates/peerpact-store/src/lib.rs#L830-L836) vẫn dựa vào tiền tố. Bản xuất hợp lệ của `qa` chứa thêm bộ đếm của `qa.other`. [Restore](https://github.com/SUGirlBae/PeerPact/blob/1f04238f5ede9db1a80aef4c53521b18032222d7/crates/peerpact-store/src/lib.rs#L3258-L3276) giữ mức 7 nếu cao hơn, nhưng dữ liệu ngoại lai làm 1 → 3 nếu thấp hơn. Không phát hiện canary khóa, token hoặc outbox trong bản thử. Giới hạn kết luận vào các canary đã kiểm. Đề nghị đối chiếu đúng cặp project/channel có trong scope trên cả export, kiểm tra tính toàn vẹn và restore. Shiro xác minh chiều ngược, hai mức bộ đếm và restore lặp lại.
+
+3. **Teamwork truy nguyên phản hồi của C ở khâu nhận telemetry.** Cả hai hướng báo cáo đều có thể là bên bị từ chối. [Trace riêng](tests_e2e/rc_acceptance_05/evidence/integration/first/graph-transport.json) ghi 37 lần `hash_mismatch` A→C, B→C nhận một `ok`. [Cặp đối chứng](tests_e2e/rc_acceptance_05/evidence/observer_comparison/integration) ghi 37 lần từ B khi poll và 36 lần từ A khi chỉ đọc API sau khi đủ hai pha. Trong cả ba trace, đường gặp lỗi còn một hàng pending, không có lỗi bộ chuyển tiếp. Đây là số lần tại mẫu cuối, không phải số tin khác nhau. [Cùng phép đo trên M2](tests_e2e/rc_acceptance_05/evidence/observer_comparison/m2) qua 2/2, C nhận đủ hai pha mỗi ID và bắt kịp đúng một lần khi trở lại.
+
+   [Hàm ánh xạ lỗi DB](https://github.com/SUGirlBae/PeerPact/blob/1f04238f5ede9db1a80aef4c53521b18032222d7/crates/peerpact-node/src/graph_observation.rs#L98-L100) cũng trả `HashMismatch`. Mã này chưa xác định được lớp nguyên nhân. Nên ghi riêng loại lỗi không chứa dữ liệu tại bước tiếp nhận, kiểm tra quyền và commit của C. Giữ nguyên nguyên tắc chỉ ACK khi có đủ bằng chứng đã lưu. Shiro kiểm tra lại cả đường qua TCP trực tiếp và bài Rust dùng relay trong bộ nhớ.
+
+## Lịch sử và phạm vi
+
+- [M1](tests_e2e/rc_acceptance_05/evidence/m1) tại `7e5b59fce5c9586dfa8b35296108edc0f30baf98` từng dừng ở `WAITING_FOR_M2_PUSH`. Chỉ chạy phần nền. Giữ hai timeout khởi tạo mock 6 giây ở lần 1 và 3, hai lần 2 và 4 PASS. Scope tên có dấu chấm kéo 7 → 3, snapshot cũ kéo 7 → 2.
+- [M2](tests_e2e/rc_acceptance_05/evidence/m2) tại `d944bf7a50322945142883cf966354399464c3d6`, tree `272020b9f94633d10143ff7a9abb29579fde5b15`. Hai lượt 18/18, 131/131 Rust. Node SHA-256 `57d77062201c365124a062d87b85fbf8dd416cb68cfef514ac5268b6f75acbe7`, relay và adapter cùng digest với mốc mới. Cả hai lỗi Store còn tồn tại tại mốc này. Phần quyền có 6/8 tổ hợp không sạch, một lần thiết lập P2P bị gián đoạn và một lượt xác nhận 14 dòng ghi sai. Giữ lần 429 → 200 của B sau đổi P2P và 408 → 408 → 200 sau đổi Server trong các ca rời dự án. Nhóm đo riêng 10 cặp mới và 20 cặp chuyển chế độ đều sạch.
+- [Lệnh chạy và các lần thất bại](tests_e2e/rc_acceptance_05/REPRODUCE.md) đi kèm JSON đã lọc. Xác minh tĩnh bằng `python3 -B tests_e2e/rc_acceptance_05/verify_evidence.py`. Thêm `--require-pass` để trả mã 1 khi ứng viên chưa đạt. Kiểm tra toàn vẹn đạt không làm thay đổi kết luận FAIL.
+- Chỉ dùng dữ liệu mới trong lab, gồm cặp V2 tạm thời và bản ghi có chữ ký do fixture tự tạo. Không dùng trial, dữ liệu hay thẻ thật, kết nối PeerPact ngoài loopback, cổng công khai, relay cũ, model hoặc wake live. Không xóa hay gửi lại hàng đợi lịch sử. Các thay đổi QA chỉ nằm ở thư mục test và phần đầu handoff này. Không sửa runtime, plugin, Cargo hoặc CI. Không merge, tạo tag hay phát hành.
+
+---
+
+Phần bàn giao của nhánh tích hợp bên dưới được giữ nguyên từ `1f04238`.
+
 # PeerPact Unified Integration Handoff (`HANDOFF.md`)
 
 **Target Integration Branch:** `integration/peerpact-win06-writer-renewal-20261224`
