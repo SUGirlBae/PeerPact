@@ -2023,7 +2023,7 @@ pub async fn load_deck_and_graph(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(&canon)
+            .map(canon)
             .unwrap_or_else(|| canon(&t.author_fp));
         task_owner_by_id.insert((t.project_id.clone(), t.task_id.clone()), owner);
     }
@@ -2038,13 +2038,13 @@ pub async fn load_deck_and_graph(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(&canon);
+            .map(canon);
         let verifier_opt = t
             .verifier_fp
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(&canon);
+            .map(canon);
 
         if let Some(ref assignee) = assignee_opt {
             edges.push(GraphEdge {
@@ -2323,7 +2323,7 @@ pub async fn load_deck_and_graph(
             continue;
         }
         let from_fp = canon(&msg.author_fp);
-        let to_fp = msg.meta.to_fp.as_deref().map(&canon);
+        let to_fp = msg.meta.to_fp.as_deref().map(canon);
         let flow_kind = if msg.meta.to_fp.is_some() {
             "unicast".to_owned()
         } else if msg
@@ -2350,7 +2350,7 @@ pub async fn load_deck_and_graph(
             from_name: resolve_name(&msg.project_id, &from_fp),
             to_name: to_fp.as_deref().map(|fp| resolve_name(&msg.project_id, fp)),
             from_model: resolve_model(&from_fp),
-            to_model: to_fp.as_deref().and_then(&resolve_model),
+            to_model: to_fp.as_deref().and_then(resolve_model),
             to_fp,
             channel: Some(msg.channel.clone()),
             summary: format!(
@@ -2380,7 +2380,7 @@ pub async fn load_deck_and_graph(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(&canon);
+            .map(canon);
         flows.push(GraphFlowItem {
             id: format!("task:{}", t.task_id),
             seq: 0,
@@ -2390,7 +2390,7 @@ pub async fn load_deck_and_graph(
             from_name: resolve_name(&t.project_id, &from_fp),
             to_name: to_fp.as_deref().map(|fp| resolve_name(&t.project_id, fp)),
             from_model: resolve_model(&from_fp),
-            to_model: to_fp.as_deref().and_then(&resolve_model),
+            to_model: to_fp.as_deref().and_then(resolve_model),
             to_fp,
             channel: Some("tasks".to_owned()),
             summary: format!("task {} ({})", t.title, t.state),
@@ -2422,7 +2422,7 @@ pub async fn load_deck_and_graph(
             from_name: resolve_name(&b.project_id, &from_fp),
             to_name: to_fp.as_deref().map(|fp| resolve_name(&b.project_id, fp)),
             from_model: resolve_model(&from_fp),
-            to_model: to_fp.as_deref().and_then(&resolve_model),
+            to_model: to_fp.as_deref().and_then(resolve_model),
             to_fp,
             channel: Some("boost".to_owned()),
             summary: format!(
@@ -2468,12 +2468,12 @@ pub async fn load_deck_and_graph(
             continue;
         }
         let from_fp = canon(&ev.from_fp);
-        let to_fp = ev.to_fp.as_deref().map(&canon);
+        let to_fp = ev.to_fp.as_deref().map(canon);
         if ev.kind == "member_tags" {
             let target_key = ev
                 .ref_id
                 .as_deref()
-                .map(&canon)
+                .map(canon)
                 .or_else(|| to_fp.clone())
                 .unwrap_or_else(|| from_fp.clone())
                 .to_ascii_lowercase();
@@ -2495,7 +2495,7 @@ pub async fn load_deck_and_graph(
             from_name: resolve_name(&ev.project_id, &from_fp),
             to_name: to_fp.as_deref().map(|fp| resolve_name(&ev.project_id, fp)),
             from_model: resolve_model(&from_fp),
-            to_model: to_fp.as_deref().and_then(&resolve_model),
+            to_model: to_fp.as_deref().and_then(resolve_model),
             to_fp,
             channel: ev.channel,
             summary: ev.summary,
@@ -2558,7 +2558,7 @@ pub async fn load_deck_and_graph(
             let target_fp = entry
                 .target
                 .as_deref()
-                .map(&canon)
+                .map(canon)
                 .unwrap_or_else(|| node.device_fp.clone());
             let from_fp = if entry.action == "member.tags_receive" {
                 target_fp.clone()
@@ -2792,7 +2792,7 @@ pub async fn load_deck_and_graph(
                     title: s.title.clone(),
                     status: s.state.clone(),
                     assignee_fp: s.assigned_to.clone(),
-                    assignee_model: s.assigned_to.as_deref().and_then(&resolve_model),
+                    assignee_model: s.assigned_to.as_deref().and_then(resolve_model),
                     depends_on: s.depends_on.clone(),
                 })
                 .collect(),
@@ -2852,7 +2852,7 @@ pub async fn load_deck_and_graph(
                         author_name: resolve_name(&m.project_id, &author_fp),
                         author_model: resolve_model(&author_fp),
                         author_fp,
-                        to_fp: m.meta.to_fp.as_deref().map(&canon),
+                        to_fp: m.meta.to_fp.as_deref().map(canon),
                         body_preview,
                         markers: m.meta.markers.clone(),
                         ts_ms: m.created_at,
