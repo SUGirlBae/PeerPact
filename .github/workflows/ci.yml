@@ -374,6 +374,25 @@ jobs:
             fs.rmSync(root, { recursive: true, force: true });
           }
           NODE
+      - name: Generate Linux x86_64 release checksums
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd target/release
+          sha256sum peerpact-node peerpact-relay > SHA256SUMS.linux-x64.txt
+          sha256sum -c SHA256SUMS.linux-x64.txt
+      - name: Upload Linux x86_64 release binaries
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: peerpact-linux-x86_64-release
+          path: |
+            target/release/peerpact-node
+            target/release/peerpact-relay
+            target/release/SHA256SUMS.linux-x64.txt
+          if-no-files-found: error
+          retention-days: 1
 
   installer-syntax:
     name: installer syntax
