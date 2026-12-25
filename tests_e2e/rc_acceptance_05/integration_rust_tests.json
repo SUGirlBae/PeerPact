@@ -1,0 +1,26 @@
+{
+  "restore_store": [
+    "p0_1_cross_project_collisions_fail_closed_and_leave_proj_b_untouched",
+    "p0_1_verify_integrity_rejects_orphan_child_projections_and_tampering",
+    "p0_2_stale_snapshot_cannot_rollback_revoke_watermark_peer_or_seq",
+    "positive_clean_roundtrip_and_idempotent_rerestore_succeed"
+  ],
+  "restore_cli": [
+    "cli_project_export_and_restore_refuse_symlink_and_non_regular_inputs",
+    "cli_project_restore_refuses_while_serve_holds_writer_lock_and_recovers_after_stop",
+    "cli_project_restore_refuses_cross_project_collision_with_json_error",
+    "cli_project_restore_refuses_stale_snapshot_rollback_and_allows_idempotent_rerestore",
+    "cli_project_restore_preserves_monotonic_seq_and_project_watermarks"
+  ],
+  "roster_live": [
+    "roster::timed_membership_tests::outbox_check_defers_on_clock_rollback_and_live_checks_serialize",
+    "roster::timed_membership_tests::future_skewed_issued_at_does_not_advance_clock_watermark_or_block_revoke",
+    "roster::timed_membership_tests::inbound_membership_telemetry_evicts_live_session_without_deadlock"
+  ],
+  "concurrent_watermark": [
+    "multi_peer_flush_outbox_under_concurrent_watermark_updates_drops_zero_rows"
+  ],
+  "graph_recovery": [
+    "graph_observation::tests::reporter_restart_recovers_atomic_staging_and_semantic_dedup"
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "source": {
+    "commit": "d944bf7a50322945142883cf966354399464c3d6",
+    "tree": "272020b9f94633d10143ff7a9abb29579fde5b15",
+    "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+    "archive": "a6bd9db88b5348b0e8e097c3298a0fd480b13fdeb33015e33aa65f8e06ca3f67",
+    "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+    "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+  },
+  "started_utc": "2026-12-25T05:18:48+00:00",
+  "scope": "P0_M1_ONLY",
+  "status": "FAIL",
+  "node": {
+    "sha256": "57d77062201c365124a062d87b85fbf8dd416cb68cfef514ac5268b6f75acbe7",
+    "bytes": 73758152
+  },
+  "platform": "linux",
+  "arch": "x86_64",
+  "groups": {
+    "migration_v7_and_scope": "PASS",
+    "peerpact_config": "PASS",
+    "bound_auth_cli": "PASS",
+    "writer-fence": "PASS",
+    "store-probe": "FAIL"
+  },
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "model_invoked": false,
+  "ended_utc": "2026-12-25T05:19:12+00:00"
+}

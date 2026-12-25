@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "aef308ad8a2e12df2c8d75ef957fdc9c97e50601f46a1b50a8a43171e59e08a4",
+  "tests": {
+    "cli_bound_open_reply_import_then_actual_two_way_board": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 1,
+  "cleanup": "PASS"
+}

@@ -1,0 +1,18 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "817fd2230abd78dce1ef3dd4bf8b9e03b3fb71b297bfda5c3c6e0c9f46559f4c",
+  "tests": {
+    "board_receipt::persistence::tests::actual_authenticated_board_receipt_shares_wake_graph_commit_and_rolls_back": "ok",
+    "board_receipt::persistence::tests::actual_inbound_receipt_default_off_and_no_legacy_backfill": "ok",
+    "board_receipt::persistence::tests::actual_observer_author_cannot_mint_receipt_or_wake": "ok",
+    "board_receipt::persistence::tests::recipient_receipt_atomic_rollback_restart_and_duplicate_no_reissue": "ok",
+    "board_receipt::persistence::tests::recipient_receipt_rejects_legacy_collision_and_revoked_new_write": "ok",
+    "board_receipt::persistence::tests::recipient_receipt_rejects_scope_transcript_identity_and_storage_tampering": "ok",
+    "board_receipt::tests::committed_pair_is_cryptographically_verified_not_a_claimed_digest": "ok",
+    "board_receipt::tests::original_pair_supports_true_reply_in_reverse_direction": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 422,
+  "cleanup": "PASS"
+}

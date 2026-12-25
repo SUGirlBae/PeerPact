@@ -1,0 +1,16 @@
+{
+  "status": "FAIL",
+  "coverage": "INCOMPLETE",
+  "per_case": {
+    "p2p-clock_rollback": "PASS",
+    "p2p-expired": "FAIL",
+    "p2p-left": "FAIL",
+    "p2p-signed_revocation": "FAIL"
+  },
+  "completed_guards": 3,
+  "setup_failure": "p2p-signed_revocation",
+  "control_status": "NOT_RECORDED",
+  "relay": "NOT_RUN",
+  "follow_up": "recheck",
+  "missing_reports": 4
+}

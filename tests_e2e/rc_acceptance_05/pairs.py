@@ -42,7 +42,9 @@ def phase_results(report):
 
 def first_probe(report):
     attempts = phase_results(report)
-    want = {"matrix": 4, "default-guards": 1, PROBE: 2 if report.get("change_to") else 1}.get(report["case"], 2)
+    want = {"matrix": 4, "default-guards": 1, PROBE: 2 if report.get("change_to") else 1}.get(
+        report["case"], 2
+    )
     if report["probe_anomalies"] or any(
         rows.get(k) and rows[k] != [200] for rows in attempts for k in "AB"
     ):
@@ -93,7 +95,17 @@ def distribution(reports):
     }
 
 
-async def execute(case, inventory, inventory_sha, pin, *, fixture=None, change_to=None):
+async def execute(
+    case,
+    inventory,
+    inventory_sha,
+    pin,
+    *,
+    fixture=None,
+    change_to=None,
+    trace_graph=False,
+    storage_first=False,
+):
     validate(pin, full=True)
     require(case in (*CASES, PROBE, GRAPH, MEMBER), "unknown QA05 case")
     report = {
@@ -112,8 +124,13 @@ async def execute(case, inventory, inventory_sha, pin, *, fixture=None, change_t
         "status": "FAIL",
         "children_remaining": None,
     }
+    if trace_graph:
+        require(case == GRAPH, "only graph diagnostics can use observer gates")
+        report["trace_graph"] = True
+        if storage_first:
+            report["graph_read"] = "after_both_phases"
     if change_to:
-        require(case == PROBE and change_to in ("p2p-only","server-only"),"invalid transition")
+        require(case == PROBE and change_to in ("p2p-only", "server-only"), "invalid transition")
         report["change_to"] = change_to
     scenario = root = None
     try:

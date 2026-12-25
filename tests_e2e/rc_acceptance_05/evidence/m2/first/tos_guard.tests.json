@@ -1,0 +1,21 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "933629b9541e62731341f9d038059ccb2dcd63c9dd2ec49df062a043c9b5a6f2",
+  "tests": {
+    "an_empty_tree_is_not_a_pass": "ok",
+    "detects_a_later_api_key_after_an_invalid_prefix_on_the_same_line": "ok",
+    "detects_every_pattern_shape": "ok",
+    "detects_known_violation": "ok",
+    "docs_and_the_guard_itself_are_exempt": "ok",
+    "only_the_exact_root_relative_guard_is_exempt": "ok",
+    "repo_is_clean": "ok",
+    "scans_expanded_extensions_special_files_and_nested_docs": "ok",
+    "the_scanner_actually_reads_the_repository": "ok",
+    "unscanned_binary_extensions_are_ignored": "ok",
+    "walk_and_utf8_errors_are_path_qualified_failures": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 0,
+  "cleanup": "PASS"
+}

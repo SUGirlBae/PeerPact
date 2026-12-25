@@ -10,7 +10,7 @@ from pathlib import Path
 
 from rust_checks import require
 
-BASE = "d944bf7a50322945142883cf966354399464c3d6"
+BASE = "1f04238f5ede9db1a80aef4c53521b18032222d7"
 
 REPO = Path(__file__).resolve().parents[2]
 QA = "tests_e2e/rc_acceptance_05/"
@@ -99,15 +99,19 @@ def scan():
                 ),
                 "unexpected artifact",
             )
-            mode=git("ls-tree",sha,"--",path)
+            mode = git("ls-tree", sha, "--", path)
             if not mode:
                 # Only a byte-preserving move of the original M1 reports is allowed.
-                prefix=QA+"evidence/"
-                require(path.startswith(prefix) and not path.startswith(prefix+"m1/"),
-                        "unexpected removal")
-                moved=prefix+"m1/"+path[len(prefix):]
-                require(git("show",parent+":"+path)==git("show",sha+":"+moved),
-                        "historical report changed across move")
+                prefix = QA + "evidence/"
+                require(
+                    path.startswith(prefix) and not path.startswith(prefix + "m1/"),
+                    "unexpected removal",
+                )
+                moved = prefix + "m1/" + path[len(prefix) :]
+                require(
+                    git("show", parent + ":" + path) == git("show", sha + ":" + moved),
+                    "historical report changed across move",
+                )
                 continue
             require(mode.startswith(b"100644 blob "), "unsafe mode")
             raw = git("show", sha + ":" + path)

@@ -1,0 +1,17 @@
+{
+  "status": "FAIL",
+  "release_approved": false,
+  "not_run": {
+    "windows_acl": "NOT_RUN",
+    "windows_dpapi": "NOT_RUN",
+    "macos": "NOT_RUN",
+    "wan_cross_host": "NOT_RUN",
+    "two_machines": "NOT_RUN",
+    "real_model_wake": "NOT_RUN",
+    "wake_wait_live": "NOT_RUN",
+    "old_binary_downgrade": "NOT_RUN",
+    "rc_approval": "NOT_RUN"
+  },
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "model_invoked": false
+}

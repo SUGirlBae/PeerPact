@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "aef308ad8a2e12df2c8d75ef957fdc9c97e50601f46a1b50a8a43171e59e08a4",
+  "tests": {
+    "cli_one_writer_per_replica_even_on_different_ports": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 1,
+  "cleanup": "PASS"
+}

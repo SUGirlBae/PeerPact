@@ -1,0 +1,198 @@
+{
+  "schema": 1,
+  "case": "timed-membership-guards",
+  "scope": "linux-loopback-disposable-processes",
+  "relay_storage": "durable",
+  "started_utc": "2026-12-25T05:16:28+00:00",
+  "checks": [
+    {
+      "check": "loopback daemons and authenticated relay",
+      "status": "PASS"
+    },
+    {
+      "check": "one code pairing, two pinned collaborators",
+      "status": "PASS",
+      "pairing": "short_code",
+      "bound_v2": false
+    },
+    {
+      "check": "initial bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "server-only bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "active member control",
+      "status": "PASS",
+      "message_id_sha256": "df6baaf3e05588521849972d6fcc818ebb4ba7dcc6207bad4a720170d24fcada",
+      "route": "server",
+      "direction": "A->B",
+      "board_exact_count": 1,
+      "transport": "relay_accepted",
+      "frame_sha256": "00fd6a704f370e1cfba0074f037ff3d9a6d252eb6c57f849a41735b001359f72",
+      "recipient_receipt": "NOT_VERIFIED",
+      "sender_acked_at_present": true
+    },
+    {
+      "check": "membership refusal and persistence after synchronization",
+      "status": "PASS",
+      "route": "relay",
+      "guard": "clock_rollback"
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "cleanup": "PASS",
+  "status": "PASS",
+  "children_remaining": 0,
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": true,
+      "/v1/wake/wait": true,
+      "wake_wait.v1.": true,
+      "adapter_name": true,
+      "adapter_wait_route": true
+    },
+    "kind": "source-candidate",
+    "source": {
+      "commit": "d944bf7a50322945142883cf966354399464c3d6",
+      "tree": "272020b9f94633d10143ff7a9abb29579fde5b15",
+      "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+      "archive": "a6bd9db88b5348b0e8e097c3298a0fd480b13fdeb33015e33aa65f8e06ca3f67",
+      "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+      "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "manifest_sha256": "a2263d95b294b2b827f3564da8585a317570ef7873d602cd2700d4c5f7df11df",
+    "os": "linux",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "57d77062201c365124a062d87b85fbf8dd416cb68cfef514ac5268b6f75acbe7",
+      "relay": "5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8",
+      "wake_wait": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "bytes": {
+      "node": 73758152,
+      "relay": 15432144,
+      "wake_wait": 5748
+    }
+  },
+  "route": "relay",
+  "guard": "clock_rollback",
+  "helper_sha256": "c37a753acf7a3c97379dac9260860072c51f8607e5795a7c8d5b3108a53935fb",
+  "active_control": true,
+  "steps": [
+    {
+      "phase": "grants",
+      "both_replicas": [
+        "15d",
+        "30d",
+        "365d",
+        "no_expiry"
+      ]
+    },
+    {
+      "phase": "policy",
+      "side": "B",
+      "observed": "clock_rollback",
+      "can_communicate": false
+    },
+    {
+      "phase": "inbound",
+      "id_sha256": "715f9784ac3eac89e19994df12ef0cde3be8a196bec8623a907356f5c0a7227c",
+      "direct_attempts": 0,
+      "peer_replies": [],
+      "peer_ack": false,
+      "relay_accepted": true,
+      "sender_transport_acked": true,
+      "recipient_rows": 0,
+      "commit_rows": 0,
+      "events": 0,
+      "mentions": 0,
+      "rejection_delta": {
+        "permanent_rejected": 1,
+        "transient_deferred": 0,
+        "recipient_board_persisted": 0
+      }
+    },
+    {
+      "phase": "policy",
+      "side": "A",
+      "observed": "clock_rollback",
+      "can_communicate": false
+    },
+    {
+      "phase": "synced",
+      "side": "A",
+      "result": "peer_revoked",
+      "denied": true,
+      "local_rows": 0,
+      "recipient_rows": 0,
+      "new_outbox_rows": 0,
+      "new_transport_acks": 0,
+      "new_frame_on_link": false,
+      "clean_denial": true
+    },
+    {
+      "phase": "synced",
+      "side": "B",
+      "result": "peer_revoked",
+      "denied": true,
+      "local_rows": 0,
+      "recipient_rows": 0,
+      "new_outbox_rows": 0,
+      "new_transport_acks": 0,
+      "new_frame_on_link": false,
+      "clean_denial": true
+    }
+  ],
+  "inbound_denied": true,
+  "restart_denied": true,
+  "sender_denied": true,
+  "observation": {
+    "route": "relay",
+    "guard": "clock_rollback",
+    "fresh_fixture": true,
+    "authorized_control": true,
+    "route_exercised": true,
+    "denial_observed": true,
+    "pin_unchanged": true,
+    "sender_delivery_ack": false,
+    "recipient_commit": false,
+    "board_inserts": 0,
+    "wakes": 0,
+    "relay_transport_ack": true,
+    "revocation_verified": false,
+    "rollback_guard_triggered": true,
+    "restart_still_blocked": true
+  },
+  "direct_wake": {
+    "enabled": false,
+    "grants": 0,
+    "projections": 0
+  },
+  "fixture_exit": 0,
+  "children_stopped": true,
+  "first_probe_reliability": "PASS",
+  "ended_utc": "2026-12-25T05:16:50+00:00"
+}

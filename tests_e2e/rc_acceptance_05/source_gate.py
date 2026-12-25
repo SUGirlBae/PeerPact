@@ -94,6 +94,32 @@ def select(repository, expected, tree, full):
     return {"commit": commit, "tree": live_tree, "m2_merge": merge}
 
 
+RECORDINGS = {
+    "d944bf7a50322945142883cf966354399464c3d6": (
+        "272020b9f94633d10143ff7a9abb29579fde5b15",
+        "a6bd9db88b5348b0e8e097c3298a0fd480b13fdeb33015e33aa65f8e06ca3f67",
+    ),
+    "1f04238f5ede9db1a80aef4c53521b18032222d7": (
+        "c0aadcd0dada1adc30a50d249796e44150fdf14b",
+        "af2b74d251c4a7ed28622012c708ef63a93fa43c517f5479bf33231c039105e6",
+    ),
+}
+
+
+def recorded_selection(repository, commit, tree):
+    """Reproduce a published snapshot without changing the remote-tracking ref."""
+    require(commit in RECORDINGS and RECORDINGS[commit][0] == tree, "unknown historical target")
+    require(git(repository, "rev-parse", commit + "^{tree}") == tree, "historical tree changed")
+    git(repository, "merge-base", "--is-ancestor", commit, REF)
+    git(repository, "merge-base", "--is-ancestor", M1, commit)
+    log = git(repository, "log", "--first-parent", "--format=%H%x09%s", M1 + ".." + commit)
+    merge = classify(commit, tree, [line.split("\t", 1) for line in log.splitlines()])
+    require(
+        merge == "003e10ff73be3f5ce3124e946ba4528007a93464", "wrong historical integration lineage"
+    )
+    return {"commit": commit, "tree": tree, "m2_merge": merge}
+
+
 def create_archive(repository, ref, path):
     require(not path.exists() and not path.is_symlink() and OID.fullmatch(ref), "unsafe archive")
     git(repository, "archive", "--format=tar", "--output=" + str(path.resolve()), ref)

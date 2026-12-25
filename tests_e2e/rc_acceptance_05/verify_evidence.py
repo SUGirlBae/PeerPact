@@ -10,15 +10,27 @@ import re
 import sys
 from pathlib import Path
 
-from full import allowlists, rollup
+from diagnostics import GRAPH_REPEATS, CLOCK_COHORT, clock_stats
+from full import RESTORE_TARGETS, RUST_TARGETS, allowlists, reviewed_rust, rollup, NOT_RUN
+from evidence_checks import (
+    ARTIFACTS,
+    check_process,
+    check_case,
+    check_graph,
+    check_guards,
+    check_guard,
+)
+from membership import REQUIRED, summarize
+from transitions import MODES, N, LABEL, summary as transition_summary
 from lab import no_duplicate_fields
-from pairs import CASES, GRAPH, PROBE, distribution, first_probe
+from pairs import CASES, GRAPH, MEMBER, PROBE, distribution
 from rust_checks import M1, require
 from source_gate import M1_PIN, SHA, WAIT, validate
 from writer import COMMANDS
+from observer_evidence import inspect_trace, compare, verify_comparison
 
 HERE = Path(__file__).resolve().parent
-EVIDENCE = HERE / "evidence"
+EVIDENCE = HERE / "evidence" / "m1"
 PENDING = (
     *CASES,
     GRAPH,
@@ -155,7 +167,7 @@ def check_plans(plans):
 
 
 def check_store(report, extended):
-    # This frozen M1 snapshot contains real FAILs. Removing one invalidates the report.
+    # The historical M1 and M2 probes both have real failures. Preserve them.
     require(
         report["status"] == "FAIL"
         and report["exit"] == 1
@@ -280,8 +292,7 @@ def check_contracts(root, attempts):
             )
 
 
-def snapshot():
-    count = checksum_files(HERE)
+def check_m1():
     info = load(EVIDENCE / "target.json")
     validate(info["source"])
     require(
@@ -357,83 +368,439 @@ def snapshot():
             and all(row["tools_called"] == 0 for row in diag["measurements"]),
             "startup diagnostic scope",
         )
-    print(f"Integrity PASS ({count} SHA-256 entries) | M1 FAIL | {WAIT} | {M1_PIN['commit']}")
-    return info["status"]
 
 
-def full_results(root):
-    """Optional review of a new run. A missing membership adapter cannot turn green."""
-    verdicts = []
+PUBLISHED = {
+    "m2": (
+        "d944bf7a50322945142883cf966354399464c3d6",
+        "272020b9f94633d10143ff7a9abb29579fde5b15",
+        "a2263d95b294b2b827f3564da8585a317570ef7873d602cd2700d4c5f7df11df",
+    ),
+    "integration": (
+        "1f04238f5ede9db1a80aef4c53521b18032222d7",
+        "c0aadcd0dada1adc30a50d249796e44150fdf14b",
+        "f2e895a944ec340dd2ae280598312f49574f4a2cc419863c52a76c57d87d6e76",
+    ),
+}
+
+
+def recorded_store(report):
+    """Recompute scope and monotonicity independently on the eight-case consumer."""
+    checks = report["checks"]
+    scoped = ("separate_projects", "wildcard_sibling", "dotted_sibling", "dotted_lower")
+    require(
+        set(checks)
+        == {*scoped, "stale_snapshot", "reverse_dotted", "schema_and_plan", "v7_into_v6"}
+        and report["cleanup"] == "PASS"
+        and SHA.fullmatch(report["sha256"]),
+        "incomplete Store report",
+    )
+    check_plans(checks["schema_and_plan"])
+    for name in scoped:
+        row = checks[name]
+        before = 1 if name == "dotted_lower" else 7
+        require(row["unrelated_high_seq_before"] == before, "wrong neighbor setup")
+        isolated = (
+            row["foreign_counters"] == 0
+            and row["exported_counters"] == 1
+            and row["scope_only"] is True
+            and row["target_high_seq"] == 2
+            and row["unrelated_high_seq_after"] == before
+            and all(
+                row[k] is True
+                for k in (
+                    "backup_verified",
+                    "private_destination_intact",
+                    "local_canaries_absent",
+                    "restore_accepted",
+                )
+            )
+        )
+        require(row["status"] == ("PASS" if isolated else "FAIL"), "wrong project scope status")
+    require(
+        checks["reverse_dotted"]
+        == dict(
+            status="PASS",
+            restore_accepted=True,
+            exported_counters=1,
+            target_high_seq=2,
+            unrelated_high_seq_after=7,
+        ),
+        "reverse restore drift",
+    )
+    r = checks["stale_snapshot"]
+    require(
+        r["snapshot_high_seq"] == 2
+        and r["high_seq_before"] == 7
+        and r["status"] == ("PASS" if r["high_seq_after"] == 7 else "FAIL"),
+        "stale restore status",
+    )
+    r = checks["v7_into_v6"]
+    require(
+        r["source_version"] == 7
+        and r["target_version"] == 6
+        and r["unsupported_schema"] is True
+        and r["target_rows"] == 0
+        and r["existing_state_intact"] is True
+        and r["status"] == "PASS",
+        "unsafe downgrade",
+    )
+    expected = rollup([c["status"] for c in checks.values()])
+    require(
+        expected == report["status"] and report["exit"] == int(expected == "FAIL"),
+        "Store aggregate drift",
+    )
+
+
+def built(folder, name, command):
+    entry = load(folder / (name + ".build.json"))
+    require(
+        entry["status"] == "PASS"
+        and entry["exit"] == 0
+        and entry["rust_error_codes"] == []
+        and entry["command"] == "cargo " + command + " --message-format=json",
+        "unexpected Rust build",
+    )
+
+
+def check_focus(folder, inv, history):
+    result = load(folder / "preflight.json")
+    require(
+        result["node"] == {"sha256": inv["node"]["sha256"], "bytes": inv["node"]["size"]}
+        and result["source"] == inv["source"]
+        and result["model_invoked"] is False
+        and result["signed_recipient_receipt"] == "NOT_VERIFIED",
+        "focused build mismatch",
+    )
+    for name, (package, names) in M1.items():
+        built(folder, name, f"test --offline --locked -j4 -p {package} --test {name} --no-run")
+        check_rust(load(folder / (name + ".json")), names)
+    check_writer(load(folder / "writer-fence.json"), inv["node"]["sha256"])
+    report = load(folder / "store-probe.json")
+    if history:
+        check_store(report, True)
+    else:
+        recorded_store(report)
+    require(
+        result["groups"]
+        == {**dict.fromkeys(M1, "PASS"), "writer-fence": "PASS", "store-probe": report["status"]}
+        and result["status"] == report["status"],
+        "wrong focused verdict",
+    )
+    return result["status"]
+
+
+def check_selected(folder, updates):
+    names = reviewed_rust(updates)
+    targets = {**RUST_TARGETS, **(RESTORE_TARGETS if updates else {})}
+    for name, (package, _, args) in targets.items():
+        built(folder, name, f"test --offline --locked -j4 -p {package} {' '.join(args)} --no-run")
+    observed = {}
+    binaries = {"bound_auth_cli": load(folder / "bound_auth_cli.json")["sha256"]}
+    for g, tests in names.items():
+        report = load(folder / (g + ".tests.json"))
+        if report["status"] == "PASS":
+            check_rust(report, tests)
+        else:
+            require(
+                report["status"] == "FAIL"
+                and report["cleanup"] == "PASS"
+                and report["exit"] != 0
+                and set(report["tests"]) == set(tests)
+                and "FAILED" in report["tests"].values(),
+                "ambiguous Rust failure",
+            )
+        parent = {
+            "v2_receipt": "node",
+            "v2_journal": "node",
+            "m2_delivery": "node",
+            "m2_roster": "node",
+            "m2_crypto": "crypto",
+            "v2_cli": "bound_auth_cli",
+            "roster_live": "node",
+            "graph_recovery": "node",
+            "concurrent_watermark": "timed_membership",
+        }.get(g, g)
+        require(
+            binaries.setdefault(parent, report["sha256"]) == report["sha256"],
+            "Rust group binary mismatch",
+        )
+        observed[g] = report["status"]
+    return observed
+
+
+def history_checks(folder, get):
+    first = folder / "confirmation"
+    info = load(first / "summary.json")
+    require(
+        info["status"] == "FAIL"
+        and info["coverage"] == "INCOMPLETE"
+        and info["completed_guards"] == 3
+        and info["relay"] == "NOT_RUN"
+        and info["missing_reports"] == 4
+        and info["setup_failure"] == "p2p-signed_revocation"
+        and info["control_status"] == "NOT_RECORDED",
+        "partial confirmation silently upgraded",
+    )
+    for route, guard in sorted(REQUIRED):
+        if route != "p2p":
+            continue
+        tag = route + "-" + guard
+        row = get(MEMBER, first / "membership" / (tag + ".json"))
+        require(
+            row["status"] == info["per_case"][tag]
+            and (row["route"], row["guard"]) == (route, guard),
+            "confirmation case changed",
+        )
+        if tag == info["setup_failure"]:
+            require(
+                row["status"] == "FAIL"
+                and row["steps"] == []
+                and "lab.py#440" in row["locations"]
+                and row["active_control"] is False,
+                "failed setup removed",
+            )
+        else:
+            check_guard(row, frozen=True)
+    check_matrix_guards(folder / "recheck", get, legacy=False, historical=True)
+    attempts = {
+        (r["phase"], r["status"], r["side"])
+        for f in (folder / "membership").glob("*.json")
+        for r in load(f)["probe_anomalies"]
+    }
+    require(
+        attempts == {("p2p-only", 429, "B"), ("server-only", 408, "B")}, "probe failures removed"
+    )
+
+
+def check_matrix_guards(folder, get, *, legacy, historical):
+    reports = []
+    for route, guard in sorted(REQUIRED):
+        row = get(MEMBER, folder / "membership" / f"{route}-{guard}.json")
+        require((row["route"], row["guard"]) == (route, guard), "renamed membership evidence")
+        reports.append(row)
+    result = load(folder / (MEMBER + ".json"))
+    if not historical and any(not r["active_control"] or len(r["steps"]) != 12 for r in reports):
+        require(
+            result == summarize(reports) and result["status"] == "FAIL", "incomplete guard upgraded"
+        )
+        total = 0
+        for row in reports:
+            if row["active_control"] and len(row["steps"]) == 12:
+                total += check_guard(row)
+            else:
+                require(
+                    row["status"] == "FAIL" and row.get("exception") and not row.get("observation"),
+                    "partial guard upgraded",
+                )
+    else:
+        total = check_guards(reports, result, legacy=legacy, frozen=historical)
+    return result["status"], total
+
+
+def check_extensions(folder, get, history):
+    samples = [get(PROBE, folder / f"probe-{i:02}.json") for i in range(1, 11)]
+    require(all(not s.get("change_to") for s in samples), "wrong probe cohort")
+    probe = distribution(samples)
+    require(probe == load(folder / (PROBE + ".json")), "probe totals drift")
+    graph = get(GRAPH)
+    if graph["status"] == "PASS":
+        check_graph(graph)
+    guards, total = check_matrix_guards(folder, get, legacy=history, historical=history)
+    if history:
+        history_checks(folder, get)
+    results = {GRAPH: graph["status"], PROBE: probe["status"], MEMBER: guards}
+    if not history and (folder / "recheck").exists():
+        dest = folder / "recheck"
+        graphs = []
+        for i in range(1, GRAPH_REPEATS + 1):
+            row = get(GRAPH, dest / f"graph-{i:02}.json")
+            if row["status"] == "PASS":
+                check_graph(row)
+            graphs.append(row["status"])
+        guards, total = check_matrix_guards(dest, get, legacy=False, historical=False)
+        overall = rollup([*graphs, guards])
+        require(
+            load(dest / "summary.json")
+            == {"graph": graphs, "membership": guards, "status": overall},
+            "follow-up results drift",
+        )
+        results["recheck"] = overall
+    if not history and (folder / "clock-probes").exists():
+        tests = []
+        for index in range(1, CLOCK_COHORT + 1):
+            sample = get(MEMBER, folder / "clock-probes" / f"sample-{index:02}.json")
+            require(
+                (sample["route"], sample["guard"]) == ("p2p", "clock_rollback"),
+                "wrong clock condition",
+            )
+            if len(sample["steps"]) == 12:
+                check_guard(sample)
+            else:
+                require(
+                    sample["status"] == "FAIL" and sample.get("exception"),
+                    "partial clock probe upgraded",
+                )
+            tests.append(sample)
+        counters = clock_stats(tests)
+        require(
+            counters == load(folder / "clock-probes" / "summary.json"), "wrong P2P clock totals"
+        )
+        results["clock-probes"] = counters["status"]
+    if not history and (folder / "graph-transport.json").exists():
+        g = get(GRAPH, folder / "graph-transport.json")
+        require(g["trace_graph"] is True, "missing forwarding diagnostics")
+        inspect_trace(g)
+        results["graph-transport"] = g["status"]
+    if (folder / "observer-comparison").is_dir():
+        results["observer-comparison"] = compare(folder / "observer-comparison", get)
+    if history or (folder / (LABEL + ".json")).exists():
+        groups = {}
+        for mode in MODES:
+            data = [get(PROBE, folder / LABEL / f"{mode}-{i:02}.json") for i in range(1, N + 1)]
+            require(all(r["change_to"] == mode for r in data), "transition cohort mismatch")
+            groups[mode] = data
+        stats = transition_summary(groups)
+        require(stats == load(folder / (LABEL + ".json")), "transition stats mismatch")
+        results[LABEL] = stats["status"]
+    return results, total
+
+
+def check_mock(folder):
+    result = load(folder / "contracts-01.json")
+    previous = load(EVIDENCE / "offline" / "contracts-04.json")
+    require(
+        result["groups"] == previous["groups"]
+        and set(result["tests"]) == set(previous["tests"])
+        and result["cleanup"] == "PASS"
+        and result["model_invoked"] is False
+        and result["wake_wait_live"] == "NOT_RUN"
+        and result["status"] == "PASS"
+        and all(t["status"] == "PASS" for t in result["tests"].values()),
+        "mock coverage changed",
+    )
+
+
+def full_results(root, published=None):
+    """Recompute every verdict, including failures retained in the historical recording."""
+    history = published == "m2"
+    selection = load(root / "selection.json")
     inventories = []
+    verdicts = []
+    seen_ids = set()
+    count = passed = 0
     for label in ("first", "repeat"):
         folder = root / label
-        summary = load(folder / "summary.json")
-        inv = load(folder / "QA05-BUILD.json")
-        inventories.append(inv)
-        validate(inv["source"], full=True)
+        info = load(folder / "summary.json")
+        path = folder / "QA05-BUILD.json"
+        inv = load(path)
+        key = hashlib.sha256(path.read_bytes()).hexdigest()
+        pin = inv["source"]
+        validate(pin, full=True)
+        if published:
+            require(
+                (pin["commit"], pin["tree"], key) == PUBLISHED[published], "published build drift"
+            )
         require(
-            summary["source"] == inv["source"]
-            and summary["pass"] == label
-            and set(summary["started_cases"]) == set(CASES)
-            and summary["cleanup"] == "PASS"
-            and not summary["model_invoked"],
-            "incomplete pass or provenance",
+            selection == {k: pin[k] for k in ("commit", "tree", "m2_merge")}
+            and pin == load(folder / "selection.json") == info["source"]
+            and info["pass"] == label
+            and info["inventory_sha256"] == key
+            and info["model_invoked"] is False
+            and info["signed_recipient_receipt"] == "NOT_VERIFIED"
+            and info["cleanup"] == "PASS"
+            and info["started_utc"] <= info["ended_utc"],
+            "summary source, time or boundary drift",
         )
-        expected = {k: inv[k]["sha256"] for k in ("node", "relay", "wake_wait")}
         require(
-            all(SHA.fullmatch(v) for v in expected.values())
-            and expected["wake_wait"] == inv["source"]["adapter"],
-            "artifact checksum",
+            inv["os"] == "linux"
+            and inv["kind"] == "source-candidate"
+            and inv["schema"] == 1
+            and all(SHA.fullmatch(inv[k]["sha256"]) and inv[k]["size"] > 0 for k in ARTIFACTS)
+            and inv["wake_wait"]["sha256"] == pin["adapter"],
+            "invalid artifacts",
         )
+        built(
+            folder,
+            "binaries",
+            "build --offline --locked -j4 -p peerpact-node --bin peerpact-node -p peerpact-relay --bin peerpact-relay",
+        )
+        inventories.append((inv, key))
+
+        def get(case, file=None, folder=folder, inv=inv, key=key):
+            row = load(file or folder / (case + ".json"))
+            check_process(row, case, inv, key)
+            return row
+
+        outcomes = {}
         for case in CASES:
-            row = load(folder / (case + ".json"))
-            require(
-                row["case"] == case
-                and row["status"] == summary["started_cases"][case]
-                and row["cleanup"] == "PASS"
-                and row["children_remaining"] == 0
-                and row["children_stopped"] is True
-                and row["model_invoked"] is False
-                and row["signed_recipient_receipt"] == "NOT_VERIFIED"
-                and row["package"]["source"] == inv["source"]
-                and row["package"]["artifact_sha256"] == expected,
-                "cross-run evidence drift",
-            )
+            row = get(case)
+            outcomes[case] = row["status"]
             if row["status"] == "PASS":
+                passed += 1
+                check_case(row, history)
+                ids = [s["message_id_sha256"] for s in row["checks"] if "message_id_sha256" in s]
                 require(
-                    first_probe(row) == row["first_probe_reliability"] == "PASS"
-                    and row["direct_wake"] == {"enabled": False, "grants": 0, "projections": 0}
-                    and all(c["status"] == "PASS" for c in row["checks"]),
-                    "false case pass",
+                    len(set(ids)) == (12 if case == "matrix" else 1)
+                    and not seen_ids.intersection(ids),
+                    "reused case or cross-build message",
                 )
-            verdicts.append(row["status"])
+                seen_ids.update(ids)
+        require(info["started_cases"] == outcomes, "false case rollup")
+        statuses = list(outcomes.values())
         if label == "first":
-            samples = [load(folder / f"probe-{i:02}.json") for i in range(1, 11)]
-            require(distribution(samples) == load(folder / (PROBE + ".json")), "first probe drift")
-            graph = load(folder / (GRAPH + ".json"))
-            guards = load(folder / "timed-membership-guards.json")
+            extensions, total = check_extensions(folder, get, history)
+            updated = published == "integration" or (
+                not published and (folder / "restore_store.build.json").is_file()
+            )
+            rust = check_selected(folder, updated)
+            count = sum(map(len, reviewed_rust(updated).values())) + sum(
+                len(v) for _, v in M1.values()
+            )
+            focus = check_focus(folder, inv, history)
             require(
-                graph["cleanup"] == "PASS"
-                and graph["children_remaining"] == 0
-                and guards["status"] == "NOT_RUN",
-                "review published M2 membership adapter",
+                info["extensions"] == extensions
+                and info["rust"] == rust
+                and info["focus"] == focus,
+                "false extension verdict",
             )
-            verdicts.extend(
-                [
-                    distribution(samples)["status"],
-                    graph["status"],
-                    guards["status"],
-                    summary["focus"],
-                ]
-            )
-            for group, names in allowlists().items():
-                if summary["rust"][group] == "PASS":
-                    check_rust(load(folder / (group + ".tests.json")), names)
-                verdicts.append(summary["rust"][group])
-    require(inventories[0] == inventories[1], "archive or binary drift between passes")
-    verdict = rollup(verdicts)
-    require(load(root / "result.json")["status"] == verdict, "false full verdict")
-    print("Independent build comparison PASS | acceptance", verdict)
+            if published:
+                check_mock(folder)
+            statuses.extend([*extensions.values(), focus, *rust.values()])
+        require(rollup(statuses) == info["status"], "false pass verdict")
+        verdicts.append(info["status"])
+    require(inventories[0] == inventories[1], "independent builds diverged")
+    status = rollup(verdicts)
+    require(
+        load(root / "result.json")
+        == {
+            "status": status,
+            "release_approved": False,
+            "not_run": NOT_RUN,
+            "signed_recipient_receipt": "NOT_VERIFIED",
+            "model_invoked": False,
+        },
+        "wrong final disposition",
+    )
+    if published:
+        require(
+            passed == 18 and all(v == "PASS" for v in rust.values()),
+            "unexpected published test result",
+        )
+    print(
+        f"{selection['commit'][:8]} | builds match | QA04 {passed}/18 | Rust selected {count} | "
+        f"membership local rows {total} | acceptance {status}"
+    )
+    return status
+
+
+def snapshot():
+    count = checksum_files(HERE)
+    check_m1()
+    require(full_results(EVIDENCE.parent / "m2", "m2") == "FAIL", "M2 failure suppressed")
+    verdict = full_results(EVIDENCE.parent / "integration", "integration")
+    verify_comparison(EVIDENCE.parent, load)
+    print(f"Integrity PASS ({count} SHA-256 entries) | historical M1 & M2 FAIL | current {verdict}")
     return verdict
 
 

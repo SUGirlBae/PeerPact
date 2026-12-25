@@ -1,0 +1,14 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "817fd2230abd78dce1ef3dd4bf8b9e03b3fb71b297bfda5c3c6e0c9f46559f4c",
+  "tests": {
+    "roster::timed_membership_tests::clock_rollback_defeated_across_store_reopen": "ok",
+    "roster::timed_membership_tests::stale_conflicting_non_owner_kick_and_leave_mismatch_fail_closed": "ok",
+    "roster::timed_membership_tests::synthetic_50_member_identities_isolated_in_single_project": "ok",
+    "roster::timed_membership_tests::timed_15d_30d_365d_custom_and_no_expiry_enforce_at_exact_boundaries": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 426,
+  "cleanup": "PASS"
+}

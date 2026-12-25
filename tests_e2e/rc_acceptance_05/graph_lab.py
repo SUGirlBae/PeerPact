@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 import asyncio
 import json
 import secrets
@@ -148,7 +150,7 @@ async def bind(a, b):
             "--role",
             "collaborator",
             "--endpoint",
-            f"{LOCAL}:{b.peer}",
+            f"{LOCAL}:{b.incoming.port if hasattr(b, 'incoming') else b.peer}",
             "--in",
             f.name,
         )
@@ -234,11 +236,81 @@ class GraphScenario(Scenario):
         require(response.get("ok") and response["data"]["self_fp"] == node.fp, "observer identity")
         return observed(response["data"], project, directions, self.private)
 
+    def sample(self, observer, rows, ids, expected, start):
+        # Integer metadata only. Outbox counters cover all frames to C, not only graph traffic.
+        peers = {}
+        for peer in self.nodes[:2]:
+            pending = peer.rows(
+                "SELECT count(*) FROM telemetry_events WHERE kind=? AND project_id=?",
+                ("graph.board.pending.v1", self.project),
+            )[0][0]
+            total, waiting, tries = peer.rows(
+                "SELECT count(*),count(*) FILTER (WHERE acked_at IS NULL),coalesce(sum(attempts),0) "
+                "FROM outbox WHERE project_id=? AND peer_fp=?",
+                (self.project, observer.fp),
+            )[0]
+            peers[peer.name] = {
+                "staged_observations": pending,
+                "all_outbox_to_c": total,
+                "waiting_to_c": waiting,
+                "attempts_to_c": tries,
+            }
+        if self.report.get("trace_graph"):
+            for peer in self.nodes[:2]:
+                # Correlate only by the digest of the test frame in this peer's own
+                # outbox for C. Only count replies, never serialize the digests or payload.
+                frames = {
+                    digest(blob)
+                    for (blob,) in peer.rows(
+                        "SELECT frame_blob FROM outbox WHERE project_id=? AND peer_fp=?",
+                        (self.project, observer.fp),
+                    )
+                }
+                direct = Counter(
+                    "ok" if t.status == 200 else t.reason or "no_code"
+                    for t in observer.incoming.transfers
+                    if t.digest in frames
+                )
+                relay = Counter(str(t.status) for t in peer.server.transfers if t.digest in frames)
+                peers[peer.name].update(
+                    to_c_direct=dict(direct),
+                    to_c_submit=dict(relay),
+                    direct_gate_errors=observer.incoming.errors,
+                    relay_gate_errors=peer.server.errors,
+                )
+        return {
+            "elapsed_ms": int((asyncio.get_running_loop().time() - start) * 1000),
+            "expected_edges": expected,
+            "sender_phases": sum(p == "local_persisted" for _, p in rows),
+            "recipient_phases": sum(p == "recipient_persisted" for _, p in rows),
+            "distinct_edge_ids": len({i for i, _ in rows}),
+            "api_complete": bool(ids),
+            "observer_board_rows": 0,
+            "observer_wakes": 0,
+            "reporters": peers,
+        }
+
     async def visible(self, observer, directions):
+        start = asyncio.get_running_loop().time()
+        samples = []
+        self.report.setdefault("graph_progress", []).append(samples)
+
         async def ready():
             rows = self.evidence_count(observer)
             require(len(rows) <= 2 * len(directions), "excess graph rows")
-            ids = await self.snapshot(observer, self.project, directions)
+            # A paired diagnostic changes only when we query the UI. It retains
+            # the same 75 s deadline and every final policy/metadata assertion.
+            defer = self.report.get("graph_read") == "after_both_phases" and len(rows) < 2 * len(
+                directions
+            )
+            ids = None if defer else await self.snapshot(observer, self.project, directions)
+            if len(samples) < 20 and (
+                not samples
+                or (ids and len(rows) == 2 * len(directions))
+                or (asyncio.get_running_loop().time() - start) * 1000
+                >= samples[-1]["elapsed_ms"] + 5000
+            ):
+                samples.append(self.sample(observer, rows, ids, len(directions), start))
             if not ids:
                 return False
             expected = {
@@ -316,6 +388,11 @@ class GraphScenario(Scenario):
         self.leases[8].close()
         await self.relay.start()
         for name, i in zip("ABCD", (0, 4, 9, 13), strict=True):
+            bridge = (
+                await self.gate(self.relay.port, False)
+                if self.report.get("trace_graph")
+                else self.relay
+            )
             node = Agent(
                 self.files["node"],
                 self.root,
@@ -323,13 +400,17 @@ class GraphScenario(Scenario):
                 self.relay.env["PEERPACT_RELAY_TOKEN"],
                 self.project,
                 self.ports[i : i + 4],
-                self.relay,
+                bridge,
             )
             require(
                 node.expected_hash == self.report["package"]["artifact_sha256"]["node"],
                 "wrong graph binary",
             )
             self.nodes.append(node)
+            if self.report.get("trace_graph"):
+                node.server = bridge
+                if name == "C":
+                    node.incoming = await self.gate(node.peer, True)
             for sock in self.leases[i : i + 4]:
                 sock.close()
             await node.start()

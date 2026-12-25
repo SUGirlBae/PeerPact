@@ -1,0 +1,39 @@
+{
+  "case": "probe-transitions",
+  "measurement": "initial and post-switch first status per direction, retries kept separately",
+  "groups": {
+    "p2p-only": {
+      "pairs": 10,
+      "initial": {
+        "first": {
+          "200": 20
+        },
+        "subsequent": {}
+      },
+      "after_switch": {
+        "first": {
+          "200": 20
+        },
+        "subsequent": {}
+      },
+      "status": "PASS"
+    },
+    "server-only": {
+      "pairs": 10,
+      "initial": {
+        "first": {
+          "200": 20
+        },
+        "subsequent": {}
+      },
+      "after_switch": {
+        "first": {
+          "200": 20
+        },
+        "subsequent": {}
+      },
+      "status": "PASS"
+    }
+  },
+  "status": "PASS"
+}

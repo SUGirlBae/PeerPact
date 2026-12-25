@@ -146,14 +146,14 @@ async fn seed(db: &Store, project: &str, count: i64) -> Result<()> {
     Ok(())
 }
 
-async fn scoped(sibling: &str) -> Result<Value> {
+async fn scoped(sibling: &str, destination_high: i64) -> Result<Value> {
     // Two genuine Store projects, independent channels and unrelated destination state.
     // Only typed Store operations produce the backup. Never modify the bundle.
     let from = Store::open_in_memory_with_additive_migrations().await?;
     let into = Store::open_in_memory_with_additive_migrations().await?;
     seed(&from, "qa", 2).await?;
     seed(&from, sibling, 3).await?;
-    seed(&into, sibling, 7).await?;
+    seed(&into, sibling, destination_high).await?;
     let other = format!("{sibling}:general");
     let previous = into.high_seq(sibling, &other).await?;
     from.set_local("identity.key", "qa-local-device-canary")
@@ -190,7 +190,7 @@ async fn scoped(sibling: &str) -> Result<Value> {
     let ok = verified
         && accepted
         && foreign == 0
-        && previous == 7
+        && previous == destination_high
         && previous == current
         && own == 2
         && local_unchanged
@@ -278,9 +278,12 @@ async fn main() {
     let mut cases = serde_json::Map::new();
     for (name, result) in [
         ("schema_and_plan", upgrade().await),
-        ("separate_projects", scoped("other").await),
-        ("dotted_sibling", scoped("qa.other").await),
-        ("wildcard_sibling", scoped("qa_1%").await),
+        ("separate_projects", scoped("other", 7).await),
+        ("dotted_sibling", scoped("qa.other", 7).await),
+        // A merge that preserves a higher sequence can obscure a scope error.
+        // The neighboring project's sequence must also stay put if it is lower.
+        ("dotted_lower", scoped("qa.other", 1).await),
+        ("wildcard_sibling", scoped("qa_1%", 7).await),
         ("reverse_dotted", reverse_scope().await),
         ("stale_snapshot", stale_snapshot().await),
         ("v7_into_v6", older_destination().await),

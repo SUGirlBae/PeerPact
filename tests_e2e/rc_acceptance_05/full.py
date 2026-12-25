@@ -25,8 +25,20 @@ from rust_checks import (
 )
 from source_gate import ADAPTER, WAIT, create_archive, select, unchanged, unpack, validate
 
-NOT_RUN=dict.fromkeys(("windows_acl","windows_dpapi","macos","wan_cross_host","two_machines",
-                "real_model_wake","wake_wait_live","old_binary_downgrade","rc_approval"),"NOT_RUN")
+NOT_RUN = dict.fromkeys(
+    (
+        "windows_acl",
+        "windows_dpapi",
+        "macos",
+        "wan_cross_host",
+        "two_machines",
+        "real_model_wake",
+        "wake_wait_live",
+        "old_binary_downgrade",
+        "rc_approval",
+    ),
+    "NOT_RUN",
+)
 
 RUST_TARGETS = {
     "tos_guard": ("peerpact-node", "tos_guard", ["--test", "tos_guard"]),
@@ -35,6 +47,20 @@ RUST_TARGETS = {
     "crypto": ("peerpact-crypto", "peerpact_crypto", ["--lib"]),
     "store": ("peerpact-store", "peerpact_store", ["--lib"]),
     "graph": ("peerpact-node", "member_tags_and_graph", ["--test", "member_tags_and_graph"]),
+}
+
+
+RESTORE_TARGETS = {
+    "restore_store": (
+        "peerpact-store",
+        "m10_restore_isolation_and_rollback",
+        ["--test", "m10_restore_isolation_and_rollback"],
+    ),
+    "restore_cli": (
+        "peerpact-node",
+        "project_backup_restore_security",
+        ["--test", "project_backup_restore_security"],
+    ),
 }
 
 
@@ -50,7 +76,7 @@ def allowlists():
     return groups
 
 
-def reviewed_rust():
+def reviewed_rust(with_updates=False):
     groups = json.loads((HERE / "m2_rust_tests.json").read_text())
     require(
         {k: len(v) for k, v in groups.items()}
@@ -65,19 +91,41 @@ def reviewed_rust():
         "M2 Rust selection changed",
     )
     names = {**allowlists(), **groups}
+    if with_updates:
+        additions = json.loads((HERE / "integration_rust_tests.json").read_text())
+        require(
+            {k: len(v) for k, v in additions.items()}
+            == {
+                "restore_store": 4,
+                "restore_cli": 5,
+                "roster_live": 3,
+                "concurrent_watermark": 1,
+                "graph_recovery": 1,
+            },
+            "integration test selection drift",
+        )
+        names.update(additions)
     tests = [n for group in names.values() for n in group]
     require(len(set(tests)) == len(tests), "overlapping Rust tests")
     return names
 
 
 def additional_rust(work, output):
-    names = reviewed_rust()
+    with_updates = (
+        work / "source" / "crates/peerpact-store/tests/m10_restore_isolation_and_rollback.rs"
+    ).is_file()
+    names = reviewed_rust(with_updates)
+    targets = {**RUST_TARGETS, **(RESTORE_TARGETS if with_updates else {})}
     results = {}
-    for suite, (package, target, flags) in RUST_TARGETS.items():
+    for suite, (package, target, flags) in targets.items():
         groups = {
             "node": [suite, "v2_journal", "v2_receipt", "m2_roster", "m2_delivery"],
             "crypto": [suite, "m2_crypto"],
         }.get(suite, [suite])
+        if with_updates and suite in ("node", "timed_membership"):
+            groups.append("roster_live" if suite == "node" else "concurrent_watermark")
+        if with_updates and suite == "node":
+            groups.append("graph_recovery")
         build_path = output / (suite + ".build.json")
         if build_path.exists():
             summary = json.loads(build_path.read_text())
@@ -219,8 +267,24 @@ async def suite(pass_name, output, package, pin):
     return summary
 
 
-def run_full(repository, commit, tree, output, *, measure_transitions=False):
-    choice = select(repository, commit, tree, full=True)
+def run_full(
+    repository,
+    commit,
+    tree,
+    output,
+    *,
+    measure_transitions=False,
+    confirm_extensions=False,
+    reproduce_locked=False,
+    compare_observer=False,
+):
+    from source_gate import RECORDINGS, recorded_selection
+
+    choice = (
+        recorded_selection(repository, commit, tree)
+        if reproduce_locked
+        else select(repository, commit, tree, full=True)
+    )
     require(sys.platform == "linux", "Linux/WSL only")
     output.mkdir(mode=0o700)
     save(output / "selection.json", choice)
@@ -237,6 +301,9 @@ def run_full(repository, commit, tree, output, *, measure_transitions=False):
                 create_archive(repository, commit, work / "source.tar")
                 pin = unpack(work / "source.tar", work / "source", choice)
                 validate(pin, full=True)
+                if reproduce_locked:
+                    require(pin["archive"] == RECORDINGS[commit][1], "historical archive mismatch")
+                    summary["source_mode"] = "historical-reproduction"
                 save(passdir / "selection.json", pin)
                 pkg = inventory(work, pin, passdir)
                 if baseline is None:
@@ -246,11 +313,32 @@ def run_full(repository, commit, tree, output, *, measure_transitions=False):
                 results = list(summary["started_cases"].values())
                 if label == "first":
                     results.extend(summary["extensions"].values())
+                    if confirm_extensions:
+                        from diagnostics import confirm, extra_clock_probes, trace_graph
+
+                        extra = asyncio.run(confirm(passdir, pkg, pin))
+                        summary["extensions"]["recheck"] = extra["status"]
+                        results.append(extra["status"])
+                        for name, diagnostic in (
+                            ("clock-probes", extra_clock_probes),
+                            ("graph-transport", trace_graph),
+                        ):
+                            observed = asyncio.run(diagnostic(passdir, pkg, pin))
+                            summary["extensions"][name] = observed["status"]
+                            results.append(observed["status"])
+                    if compare_observer:
+                        from diagnostics import compare_graph
+
+                        modes = asyncio.run(
+                            compare_graph(passdir / "observer-comparison", pkg, pin)
+                        )
+                        summary["extensions"]["observer-comparison"] = rollup(list(modes.values()))
+                        results.extend(modes.values())
                     if measure_transitions:
                         from transitions import LABEL, run_transitions
 
-                        extra=asyncio.run(run_transitions(passdir,pkg,pin))
-                        summary["extensions"][LABEL]=extra["status"]
+                        extra = asyncio.run(run_transitions(passdir, pkg, pin))
+                        summary["extensions"][LABEL] = extra["status"]
                         results.append(extra["status"])
                     compile_focus(work, passdir, remap=True)
                     summary["focus"] = checks(work, pin, passdir)["status"]
@@ -293,11 +381,37 @@ def main():
     parser.add_argument("--commit", required=True)
     parser.add_argument("--tree", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--measure-transitions",action="store_true",help="also sample 10 fresh pairs per switch")
+    parser.add_argument(
+        "--measure-transitions", action="store_true", help="also sample 10 fresh pairs per switch"
+    )
+    parser.add_argument(
+        "--confirm-extensions",
+        action="store_true",
+        help="repeat graph three times and membership once without replacing failures",
+    )
+    parser.add_argument(
+        "--reproduce-locked",
+        action="store_true",
+        help="historical reproduction at a recorded ancestor with exact tree and tar checksum",
+    )
+    parser.add_argument(
+        "--compare-observer",
+        action="store_true",
+        help="compare immediate graph polling with reading the API after storage",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        return run_full(HERE.parents[1], args.commit, args.tree, args.output.resolve(), measure_transitions=args.measure_transitions)
+        return run_full(
+            HERE.parents[1],
+            args.commit,
+            args.tree,
+            args.output.resolve(),
+            measure_transitions=args.measure_transitions,
+            confirm_extensions=args.confirm_extensions,
+            reproduce_locked=args.reproduce_locked,
+            compare_observer=args.compare_observer,
+        )
     except RuntimeError as error:
         print(
             WAIT if str(error) == WAIT else "Selection failed or output unavailable",

@@ -81,10 +81,20 @@ class MembershipScenario(Scenario):
         await self.change_mode("p2p-only" if self.route == "p2p" else "server-only")
         self.original_pins = {n.name: n.pin for n in self.nodes}
         for node in self.nodes:
-            response = await node.api(
+            status, raw = await asyncio.to_thread(
+                loopback,
+                node.control,
                 "/v1/members/authority",
                 {"project_id": self.project, "authority": self.public["authority"]},
+                node.token,
+                28,
             )
+            if status != 200:
+                self.report["control_http_status"] = status
+                self.report["authority_step"] = node.name
+                self.report["authority_result"] = safe_code(json.loads(raw))
+                require(False, "lab authority was not installed")
+            response = json.loads(raw)
             require(
                 response["ok"] and response["data"]["authority_fp"] == b.fp, "authority mismatch"
             )
