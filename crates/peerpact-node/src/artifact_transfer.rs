@@ -651,13 +651,10 @@ async fn record_completion(node: &Node, project: &str, packet: &Packet) -> Resul
         return Ok(());
     };
     let root = dir(node)?;
-    let r = {
-        let _guard = node
-            .artifact_lock
-            .try_lock()
-            .map_err(|_| ErrorCode::RateLimited)?;
-        read(&root, id)?
-    };
+    let r = node
+        .artifact_lock
+        .with_admission_window(ADMISSION_LOCK_WAIT, || read(&root, id))
+        .await?;
     if r.project != project || !r.incoming || r.state != State::Complete {
         return Err(ErrorCode::ConsentRequired);
     }
@@ -1594,5 +1591,73 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn record_completion_waits_for_brief_artifact_lock_hold() {
+        use std::{future::Future, task::Poll};
+        let dir_tmp = tempfile::tempdir().unwrap();
+        let store = peerpact_store::Store::open_with_additive_migrations(
+            &dir_tmp.path().join("replica.db"),
+        )
+        .await
+        .unwrap();
+        let node = Node::new(
+            store,
+            crate::Ports::default(),
+            "local",
+            None,
+            dir_tmp.path().join("blobs"),
+        )
+        .unwrap();
+        let root = dir(&node).unwrap();
+        let id = "ab".repeat(16);
+        let hash = "cd".repeat(32);
+        let peer = peerpact_crypto::Identity::generate().public();
+        save(
+            &root,
+            &Record {
+                offer: Offer {
+                    id: id.clone(),
+                    hash: hash.clone(),
+                    size: 123,
+                    name: "done.bin".into(),
+                },
+                project: "proj".into(),
+                peer,
+                incoming: true,
+                auto: true,
+                state: State::Complete,
+                next: 1,
+                requested: None,
+                request_at: 0,
+                retries: 0,
+                recovery_epoch: None,
+                receipt_queued: false,
+                expires: now() + LIFE_MS,
+            },
+        )
+        .unwrap();
+        let guard = node.artifact_lock.lock().unwrap();
+        let packet = Packet::Complete { id };
+        let waiter = record_completion(&node, "proj", &packet);
+        tokio::pin!(waiter);
+        let pending = std::future::poll_fn(|cx| {
+            Poll::Ready(matches!(waiter.as_mut().poll(cx), Poll::Pending))
+        })
+        .await;
+        assert!(
+            pending,
+            "record_completion must wait for brief artifact_lock hold instead of returning RateLimited"
+        );
+        drop(guard);
+        assert_eq!(waiter.await, Ok(()));
+        let complete: i64 =
+            sqlx::query_scalar("SELECT complete FROM artifact_blobs WHERE hash = ?")
+                .bind(&hash)
+                .fetch_one(node.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(complete, 1);
     }
 }
