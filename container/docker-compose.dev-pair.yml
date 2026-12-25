@@ -53,7 +53,6 @@ services:
       PEERPACT_PORT_PEER: "8788"
       PEERPACT_PORT_METRICS: "8790"
       PEERPACT_RELAY_URL: "http://relay:8788"
-      PEERPACT_COLDSTART: "off"
     expose:
       - "8787"
       - "8788"
@@ -88,7 +87,6 @@ services:
       PEERPACT_PORT_PEER: "8788"
       PEERPACT_PORT_METRICS: "8790"
       PEERPACT_RELAY_URL: "http://relay:8788"
-      PEERPACT_COLDSTART: "off"
     expose:
       - "8787"
       - "8788"

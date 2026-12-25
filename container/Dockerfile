@@ -35,6 +35,13 @@ WORKDIR /src
 COPY Cargo.toml rust-toolchain.toml ./
 COPY Cargo.lock* ./
 COPY crates ./crates
+# `crates/peerpact-node/src/server.rs` embeds these four assets at compile time
+# via `include_str!("../../../plugin/sidecars/peer_ui/...")`.
+COPY plugin/sidecars/peer_ui/index.html \
+     plugin/sidecars/peer_ui/styles.css \
+     plugin/sidecars/peer_ui/hive.js \
+     plugin/sidecars/peer_ui/app.js \
+     ./plugin/sidecars/peer_ui/
 
 RUN cargo build --release --locked --bin peerpact-node --bin peerpact-relay \
     && strip target/release/peerpact-node target/release/peerpact-relay
@@ -69,14 +76,13 @@ USER 10001
 WORKDIR /home/peerpact
 
 ENV PEERPACT_DATA_DIR=/data \
-    PEERPACT_LOG_LEVEL=info \
-    PEERPACT_COLDSTART=on
+    PEERPACT_LOG_LEVEL=info
 
-# 8787 is the loopback control API. 8788 carries peer traffic on both UDP (QUIC)
-# and TCP (the WebSocket fallback) — QUIC needs UDP, the fallback needs TCP, and
-# a container that publishes only one of them silently loses its fallback path.
-# 8790 is health and metrics.
-EXPOSE 8787 8788/udp 8788/tcp 8790
+# 8787 is the loopback control API. 8788/tcp carries direct length-prefixed
+# peer TCP on `peerpact-node` and plain HTTP/WebSocket on `peerpact-relay`
+# (QUIC is deliberately absent under `#![forbid(unsafe_code)]`; terminate TLS
+# externally for public relay traffic). 8790 is health and metrics.
+EXPOSE 8787 8788/tcp 8790
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
     CMD ["/usr/local/bin/healthcheck.sh"]

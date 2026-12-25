@@ -10,7 +10,7 @@ PeerPact separates workspace sync policy, environment tooling declarations, and 
 
 | File / Store Key | Crate / Owner | Purpose | Schema |
 |---|---|---|---|
-| `peerpact.toml` (`PeerPactConfig`) | `peerpact-sync::config` | Versioned node runtime, transport mode defaults, storage retention, and relay settings | `schema = 1` (strict: `deny_unknown_fields`) |
+| `peerpact.toml` (`PeerPactConfig`) | `peerpact-sync::config` (`crates/peerpact-sync/src/config.rs`) | Versioned node runtime, transport mode defaults, storage retention, and relay settings | `schema = 1` (strict: `deny_unknown_fields`) |
 | `.peerpact-sync.toml` (`SyncConfig`) | `peerpact-sync::config` | Per-workspace file exclusions, symlink consent, debounce, and secrets policy | `schema = 1` (backward-compatible `#[serde(default)]`) |
 | `peerpact-env.toml` (`EnvManifest`) | `peerpact-sync::env` | Declarative toolchain, OS package, optional container, and verify commands | `schema = 1` |
 | `local_device["project.transport-policy.v1.<hex>"]` | `peerpact-node::project_transport_policy` | Per-project explicit deployment fence (`p2p_only`, `server_only`, `hybrid`) | `v1` JSON (`deny_unknown_fields`) |
@@ -50,7 +50,7 @@ acked_pull_retain_rows = 128
 
 [relay]
 listen_port = 8788                     # PEERPACT_PORT_PEER
-# state_dir = "/path/to/relay-state"   # PEERPACT_RELAY_STATE_DIR
+# state_dir = "/path/to/relay-state"   # PEERPACT_RELAY_STATE_DIR (legacy `serve`, Unix-only)
 require_peer_auth = true
 public_url = "https://relay.example.com"
 ```
@@ -69,30 +69,40 @@ public_url = "https://relay.example.com"
 
 ## 3. Deterministic Precedence
 
-Effective runtime configuration is resolved deterministically in four layers (highest priority first):
+`PeerPactConfig::resolve_with_env` resolves configuration deterministically in four layers (highest priority first):
 
-1. **Explicit Runtime / CLI Overrides (`RuntimeConfig`)** — flags such as `--data-dir`, `--mcp-port`, `--peer-port`, `--metrics-port`.
-2. **`PEERPACT_*` Environment Variables** — trimmed; empty values are ignored; invalid integers/ports/booleans fail closed with `ErrorCode::VersionUnsupported`.
-3. **`PeerPactConfig` File (`peerpact.toml`)** — validated `schema = 1` file on disk.
+1. **Explicit Runtime / CLI Overrides (`RuntimeConfig`)** — flags such as `--data-dir`, `--mcp-port`, `--peer-port`, `--metrics-port`, `--tunnel-ingress-port`.
+2. **`PEERPACT_*` Environment Variables** — trimmed; empty values are ignored by `resolve_with_env`; invalid integers/ports/booleans fail closed with `ErrorCode::VersionUnsupported`.
+3. **`PeerPactConfig` File (`peerpact.toml`, or explicit `PEERPACT_CONFIG` path)** — validated `schema = 1` file on disk.
 4. **Built-in Safe Defaults** — `log_level = "info"`, `mcp_port = 8787`, `peer_port = 8788`, `metrics_port = 8790`, `maintenance_interval_s = 30`, `kill_switch = false`, `mode = "hybrid"`, `outbox_retention_days = 7`, `acked_pull_retain_rows = 128`, `require_peer_auth = true`.
+
+> **Current Runtime Wiring Scope:**
+> - `peerpact-node` currently applies **5** resolved `peerpact.toml` fields: `mcp_port`, `peer_port`, `metrics_port` (note: an empty `PEERPACT_PORT_*=""` env var currently bypasses the file value in `main.rs`), `workspace`, and `kill_switch`.
+> - Remaining validated `peerpact.toml` fields are **backlog (not yet wired in `peerpact-node`)**: `runtime.data_dir`/`home_dir` (`resolve_data_dir` runs before loading `peerpact.toml`), `runtime.log_level` (`init_tracing` reads `PEERPACT_LOG_LEVEL` directly), `runtime.tunnel_ingress_port`, `runtime.maintenance_interval_s`, `runtime.ai_model`/`ai_provider`/`agent_adapter` (`node_profile` reads env directly), `[transport]`, `[storage]`, and `[relay]`.
+> - `peerpact-relay` does **not** read `peerpact.toml` (CLI flags and environment variables only). Durable relay state (`server`, `archive-export`, `PEERPACT_RELAY_STATE_DIR`) is Unix-only (`#[cfg(unix)]`; returns `Unsupported` on non-Unix platforms).
 
 ### Primary `PEERPACT_*` Environment Variables
 
-| Variable | Overrides | Default |
+| Variable | Overrides / Role | Default |
 |---|---|---|
-| `PEERPACT_DATA_DIR`, `PEERPACT_HOME` | `runtime.data_dir` | `~/.peerpact` (or `%USERPROFILE%\.peerpact`) |
+| `PEERPACT_CONFIG` | Explicit path to `peerpact.toml` (`peerpact-node`) | `<data_dir>/peerpact.toml` |
+| `PEERPACT_DATA_DIR`, `PEERPACT_HOME` | `data_dir` (CLI `--data-dir` wins; `peerpact.toml` `data_dir` not yet wired) | `~/.peerpact` (or `%USERPROFILE%\.peerpact`) |
 | `PEERPACT_WORKSPACE` | `runtime.workspace` | current directory |
-| `PEERPACT_LOG_LEVEL` | `runtime.log_level` | `info` |
+| `PEERPACT_LOG_LEVEL` | Tracing filter (`runtime.log_level` not yet wired in `peerpact-node`) | `info` |
 | `PEERPACT_PORT_MCP` | `runtime.mcp_port` | `8787` (`127.0.0.1` only) |
-| `PEERPACT_PORT_PEER` | `runtime.peer_port` / `relay.listen_port` | `8788` |
+| `PEERPACT_PORT_PEER` | `runtime.peer_port` / `peerpact-relay` listen port | `8788` |
+| `PEERPACT_PEER_BIND` | Numeric bind IP for `peerpact-node` direct peer listener | `0.0.0.0` |
 | `PEERPACT_PORT_METRICS` | `runtime.metrics_port` | `8790` (`127.0.0.1` only) |
-| `PEERPACT_PORT_TUNNEL_INGRESS` | `runtime.tunnel_ingress_port` | `8789` (falls back to `:0` if busy) |
-| `PEERPACT_MAINTENANCE_INTERVAL_S` | `runtime.maintenance_interval_s` | `30` |
+| `PEERPACT_PORT_TUNNEL_INGRESS` | Embedded loopback Peer-Ingress port (`runtime.tunnel_ingress_port` not yet wired) | `8789` (falls back to `:0` if busy) |
+| `PEERPACT_MAINTENANCE_INTERVAL_S` | Background maintenance interval (`runtime.maintenance_interval_s` not yet wired) | `30` |
 | `PEERPACT_KILL_SWITCH` | `runtime.kill_switch` | `false` |
-| `PEERPACT_AI_MODEL`, `PEERPACT_AI_PROVIDER`, `PEERPACT_AGENT_ADAPTER` | `runtime.ai_*` / `agent_adapter` | unset |
-| `PEERPACT_TUNNEL_SKIP_PUBLIC_PROBE` | `transport.skip_public_probe` | `false` |
-| `PEERPACT_RELAY_STATE_DIR` | `relay.state_dir` | unset (in-memory) |
-| `PEERPACT_CONTROL_TOKEN`, `PEERPACT_RELAY_TOKEN`, `PEERPACT_CLOUDFLARED_TOKEN` | Sensitive bearer/tunnel secrets | Generated `0600` / env-only |
+| `PEERPACT_AI_MODEL`, `PEERPACT_AI_PROVIDER`, `PEERPACT_AGENT_ADAPTER` | Node profile env defaults (`runtime.ai_*` / `agent_adapter` not yet wired) | unset |
+| `PEERPACT_RELAY_URL` | Relay base URL (`http(s)://`, or `ws(s)://` normalized to HTTP) | unset |
+| `PEERPACT_TUNNEL_SKIP_PUBLIC_PROBE` | Skip external tunnel public health probe | `false` |
+| `PEERPACT_PROBE_INTERVAL_S` | Periodic peer reachability probe interval in seconds (`0` disables) | built-in default |
+| `PEERPACT_DIRECT_WAKE_ENABLED` | Enable direct-wake integration in `peerpact-node` | unset / disabled |
+| `PEERPACT_RELAY_STATE_DIR` | Durable state dir for legacy `peerpact-relay serve` only (Unix-only; `server` requires `--state-dir`) | unset (in-memory) |
+| `PEERPACT_CONTROL_TOKEN`, `PEERPACT_RELAY_TOKEN`, `PEERPACT_TUNNEL_INGRESS_TOKEN`, `PEERPACT_CLOUDFLARED_TOKEN` | Sensitive bearer/ingress/tunnel secrets (`server` requires 32–256 visible ASCII bytes in `PEERPACT_RELAY_TOKEN`) | Generated `0600` / env-only |
 
 ---
 

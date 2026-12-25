@@ -9,7 +9,7 @@ PeerPact requires **no proprietary cloud SDKs, no third-party VPNs, and no exter
 | Port | Bind Scope | Purpose | Public Exposure |
 |---|---|---|---|
 | `8787` | `127.0.0.1` only | MCP & local REST control API (`control.token` protected) | **Never** expose publicly |
-| `8788` | `0.0.0.0` (node or relay) | Direct length-prefixed TCP peer transport (`peerpact-node`) or relay HTTP/WSS (`peerpact-relay`) | Optional (firewall / TLS reverse proxy) |
+| `8788` | `0.0.0.0` (override via `PEERPACT_PEER_BIND`) for `peerpact-node`; `0.0.0.0` (`serve`) or `127.0.0.1` (`server`) for `peerpact-relay` | Direct length-prefixed TCP peer transport (`peerpact-node`) or plain HTTP/WebSocket relay (`peerpact-relay`) | Optional (firewall / external TLS reverse proxy) |
 | `8789` | `127.0.0.1` only | Embedded node Peer-Ingress Relay (`require_peer_auth = true`) | Only if fronted by your own TLS/tunnel |
 | `8790` | `127.0.0.1` only | Local `/health` and `/metrics` | **Never** expose publicly |
 
@@ -29,7 +29,7 @@ Use P2P-only when peers can reach each other directly on a LAN or via port-forwa
    ```sh
    PEERPACT_DATA_DIR="$HOME/.peerpact" peerpact-node serve
    ```
-3. Exchange V2 pairing invitations or manual auth cards (`peerpact auth export` / `peerpact auth import`) with each peer's reachable `HOST:8788` endpoint.
+3. Exchange V2 pairing invitations or manual auth cards (`peerpact-node auth export` / `peerpact-node auth import`) with each peer's reachable `HOST:8788` endpoint.
 4. Set explicit project transport policy to `p2p_only` (prevents any accidental relay fallback).
 
 ---
@@ -39,16 +39,18 @@ Use P2P-only when peers can reach each other directly on a LAN or via port-forwa
 Use Server-only when peers sit behind NAT/firewalls or strict corporate networks where only outbound HTTPS/WSS (`443`) is permitted.
 
 ### 1. Run `peerpact-relay` Behind TLS Termination
-Run `peerpact-relay` on your server (with durable state directory for offline queuing and opaque ciphertext backup):
+Run `peerpact-relay server` on a **Unix** host for private loopback-only durable state (offline queuing and optional opaque ciphertext backup). Durable relay persistence and opaque archive export are Unix-only (`#[cfg(unix)]`); on Windows and other non-Unix platforms they return `Unsupported`.
 
 ```sh
 export PEERPACT_PORT_PEER=8788
-export PEERPACT_RELAY_STATE_DIR=/var/lib/peerpact-relay
-export PEERPACT_RELAY_TOKEN="replace-with-random-secret"
-peerpact-relay server
+export PEERPACT_RELAY_TOKEN="replace-with-32-to-256-visible-ascii-bytes"
+peerpact-relay server --state-dir /var/lib/peerpact-relay
 ```
 
-Terminate TLS (`https://relay.example.com`) in front of `127.0.0.1:8788` using Caddy, Nginx, or Docker Compose (`container/docker-compose.yml`), ensuring WebSocket upgrade headers (`Upgrade`, `Connection`) are forwarded for `/v1/relay/ws`.
+- `--state-dir` must be an explicit, dedicated **absolute** directory path (`PEERPACT_RELAY_STATE_DIR` is read only by legacy `peerpact-relay serve`, not `server`).
+- `server` binds numeric loopback only (`127.0.0.1` by default; non-loopback `--bind` is rejected) and requires `PEERPACT_RELAY_TOKEN` (32–256 visible ASCII bytes).
+
+Terminate TLS (`https://relay.example.com`) in front of `127.0.0.1:8788` using Caddy or Nginx, ensuring WebSocket upgrade headers (`Upgrade`, `Connection`) are forwarded for `/v1/relay/ws`. (`peerpact-relay` itself serves plain HTTP/WS; `container/docker-compose.yml` runs a single `peerpact-node` container without a relay or TLS proxy.)
 
 > **Security Note:** Remote `server_base` endpoints must use `https://`. Plain `http://` is permitted only for numeric loopback addresses (`127.0.0.1` / `[::1]`), such as an SSH local port forward (`ssh -N -L 18788:127.0.0.1:8788 user@relay-host`).
 
@@ -56,10 +58,10 @@ Terminate TLS (`https://relay.example.com`) in front of `127.0.0.1:8788` using C
 Start from `deploy/samples/server-only.toml`, set `transport.server_base = "https://relay.example.com"`, restrict permissions (`chmod 0600`), and configure each project's policy to `server_only`.
 
 ### 3. Opaque Server Archive & Node Project Export
-- **Relay opaque archive** (operator-confirmed, stopped relay, ciphertext-only):
-  `peerpact-relay server --archive-project <ID> --confirm-project-archive` and `peerpact-relay archive-export --state-dir <DIR> --project-id <ID> --grant-file <GRANT>`.
+- **Relay opaque archive** (Unix-only, operator-confirmed, ciphertext-only; `PEERPACT_RELAY_TOKEN` required for `server`, stopped relay required for `archive-export`):
+  `peerpact-relay server --state-dir <ABS_DIR> --archive-project <ID> --confirm-project-archive` and `peerpact-relay archive-export --state-dir <DIR> --project-id <ID> --grant-file <GRANT> --output <PATH>`.
 - **Local node project backup/restore** (preserves other projects and excludes private device keys):
-  Use `Store::export_project_scope` / `Store::restore_project_scope` (or `peerpact-node project-export` / `project-restore`).
+  Use `Store::export_project_scope` / `Store::restore_project_scope` (or `peerpact-node project-export --project-id <ID> --out <PATH>` / `peerpact-node project-restore --in <PATH>`, with optional `--state-dir <DIR>`).
 
 ---
 
@@ -76,5 +78,5 @@ Hybrid gives LAN/direct-TCP latency whenever peers can connect directly, while p
 ## Troubleshooting & Verification
 
 - **Check config & permissions**: Ensure `peerpact.toml` is `0600` (not a symlink or group/world-readable) and `.peerpact/` is `0700` on POSIX, or owned exclusively by the current user on Windows.
-- **Verify relay health**: `curl -fsS https://relay.example.com/health` should return `{"status":"ok","role":"relay"}`.
+- **Verify relay health**: `curl -fsS https://relay.example.com/health` should return `{"status":"ok","role":"relay","mailboxes":...,"log_lines":...}` (`relay_router` includes live `mailboxes` and `log_lines` counts; `health_router()` returns only `{"status":"ok","role":"relay"}`).
 - **Verify local node diagnostics**: `peerpact-node connect doctor --project-id <ID>`.

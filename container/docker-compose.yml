@@ -7,12 +7,11 @@
 #
 #   8787  control API (MCP + REST)   loopback only — nothing off-box may drive the node
 #   8790  health and metrics         loopback only
-#   8788  peer transport             published, both UDP (QUIC) and TCP (WS fallback)
+#   8788  peer transport             published TCP (length-prefixed direct peer stream)
 #
-# Publishing only UDP would silently lose the fallback path whenever a peer sits
-# behind something that blocks UDP; publishing only TCP would never use QUIC.
-# Both are published, on the same port number, in the two protocols the transport
-# layer expects.
+# QUIC/UDP is deliberately absent under `#![forbid(unsafe_code)]`; peer frames
+# travel over direct length-prefixed TCP (and HTTP/WebSocket when a relay is
+# configured).
 #
 # No `version:` key: Compose v2+ ignores it and v5 rejects it.
 
@@ -35,7 +34,6 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
       - "127.0.0.1:8790:8790"
-      - "8788:8788/udp"
       - "8788:8788/tcp"
     volumes:
       - peerpact-data:/data
