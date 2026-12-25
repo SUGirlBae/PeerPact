@@ -61,10 +61,26 @@ $MaxAssetBytes = 67108864
 $MaxUncompressedBytes = 134217728
 $MaxArchiveEntries = 2000
 $MaxCompressionRatio = 40
-$EndpointMode = & node -e '
-const allow = process.argv[3] === "1";
+function Invoke-NodeScript {
+    param(
+        [Parameter(Mandatory=$true)][string]$Script,
+        [string[]]$ScriptArgs = @()
+    )
+    # Write CommonJS to a temp .cjs file so Windows PowerShell 5.1 does not strip inner double quotes.
+    $ScriptFile = Join-Path ([IO.Path]::GetTempPath()) ("peerpact-node-" + [Guid]::NewGuid().ToString("N") + ".cjs")
+    try {
+        [IO.File]::WriteAllText($ScriptFile, $Script, (New-Object System.Text.UTF8Encoding($false)))
+        & node $ScriptFile @ScriptArgs
+    } finally {
+        if (Test-Path -LiteralPath $ScriptFile) {
+            Remove-Item -LiteralPath $ScriptFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+$EndpointMode = Invoke-NodeScript -Script @'
+const allow = process.argv[4] === "1";
 let allLoopbackHttp = true;
-for (const raw of process.argv.slice(1, 3)) {
+for (const raw of process.argv.slice(2, 4)) {
   const url = new URL(raw);
   if (url.username || url.password || url.search || url.hash) throw new Error("Invalid release base URL");
   if (url.protocol === "http:") {
@@ -76,7 +92,7 @@ for (const raw of process.argv.slice(1, 3)) {
   }
 }
 process.stdout.write(allLoopbackHttp && allow ? "loopback" : "strict");
-' $ApiBaseUrl $ReleaseBaseUrl $(if ($env:PEERPACT_ALLOW_LOOPBACK_TEST_HTTP -eq '1') { '1' } else { '0' })
+'@ -ScriptArgs @($ApiBaseUrl, $ReleaseBaseUrl, $(if ($env:PEERPACT_ALLOW_LOOPBACK_TEST_HTTP -eq '1') { '1' } else { '0' }))
 if ($LASTEXITCODE -ne 0) { throw 'Refusing a non-HTTPS or non-loopback release endpoint.' }
 if ($EndpointMode.Trim() -eq 'loopback') {
     $RequireAttestation = ($env:PEERPACT_REQUIRE_ATTESTATION -eq '1')
@@ -89,13 +105,13 @@ if ($EndpointMode.Trim() -eq 'loopback') {
 
 # Load a persisted validated channel only when no flag/environment selected one.
 if (-not $ChannelExplicit -and (Test-Path -LiteralPath $StateFile -PathType Leaf)) {
-    $Persisted = & node -e '
+    $Persisted = Invoke-NodeScript -Script @'
 const fs = require("node:fs");
 try {
-  const state = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const state = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
   if (state && (state.channel === "stable" || state.channel === "beta")) process.stdout.write(state.channel);
 } catch {}
-' $StateFile
+'@ -ScriptArgs @($StateFile)
     if ($LASTEXITCODE -eq 0 -and ($Persisted -eq 'stable' -or $Persisted -eq 'beta')) { $Channel = $Persisted }
 }
 if ($Channel -cnotin @('stable', 'beta')) { throw "Invalid release channel: $Channel" }
@@ -155,26 +171,26 @@ function Resolve-ReleaseVersion {
     $Metadata = Join-Path $WorkDir 'release.json'
     $Status = Save-PublicFile "$ApiBaseUrl/repos/$Repo/$ReleasePath" $Metadata $MaxMetadataBytes
     if ($Status -eq 404) { throw 'no_eligible_release' }
-    $Resolved = & node -e '
+    $Resolved = Invoke-NodeScript -Script @'
 const fs = require("node:fs");
-const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-const channel = process.argv[2];
+const data = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const channel = process.argv[3];
 const candidates = channel === "beta" ? data : [data];
 if (!Array.isArray(candidates)) process.exit(1);
 const release = candidates.find((item) => item && item.draft !== true && (channel === "beta" || item.prerelease !== true));
 const tag = release?.tag_name;
 if (typeof tag !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(tag)) process.exit(1);
 process.stdout.write(tag);
-' $Metadata $Channel
+'@ -ScriptArgs @($Metadata, $Channel)
     if ($LASTEXITCODE -ne 0 -or -not $Resolved) { throw 'no_eligible_release' }
     return $Resolved.Trim()
 }
 
 function Assert-ReleaseSignature([string]$SumsFile, [string]$SigFile, [string]$KeyFile, [string]$Tag) {
-    $Digest = & node -e '
+    $Digest = Invoke-NodeScript -Script @'
 const fs = require("node:fs");
 const crypto = require("node:crypto");
-const [repo, tag, sumsFile, sigFile, keyFile] = process.argv.slice(1);
+const [repo, tag, sumsFile, sigFile, keyFile] = process.argv.slice(2);
 const sumsText = fs.readFileSync(sumsFile, "utf8");
 const envelope = JSON.parse(fs.readFileSync(sigFile, "utf8"));
 const keys = envelope && typeof envelope === "object" && !Array.isArray(envelope) ? Object.keys(envelope).sort() : [];
@@ -192,7 +208,7 @@ if (key.asymmetricKeyType !== "ed25519") throw new Error("release key must be Ed
 const message = `peerpact-release-v1\nrepo=${repo}\ntag=${tag}\nsha256sums=${sumsDigest}\n${sumsText}`;
 if (!crypto.verify(null, Buffer.from(message, "utf8"), key, signature)) throw new Error("release signature invalid");
 process.stdout.write(sumsDigest);
-' $Repo $Tag $SumsFile $SigFile $KeyFile
+'@ -ScriptArgs @($Repo, $Tag, $SumsFile, $SigFile, $KeyFile)
     if ($LASTEXITCODE -ne 0 -or $Digest -cnotmatch '^[0-9a-f]{64}$') { throw 'Release signature verification failed; nothing was installed.' }
     Write-Host "Ed25519 release signature verified: $Tag"
     return $Digest
@@ -208,15 +224,24 @@ function Assert-Checksum([string]$File, [string]$SumsFile, [string]$Name) {
         }
     }
     if ($Expected -notmatch '^[0-9a-f]{64}$') { throw "Missing or invalid SHA-256 entry for $Name." }
-    $Actual = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
+    # Compute SHA-256 via .NET directly so PS 5.1 works even if invoked with a pwsh 7 PSModulePath.
+    $Sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $FileStream = $null
+    try {
+        $FileStream = [IO.File]::OpenRead($File)
+        $Actual = [BitConverter]::ToString($Sha256.ComputeHash($FileStream)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        if ($FileStream) { $FileStream.Dispose() }
+        $Sha256.Dispose()
+    }
     if ($Actual -ne $Expected) { throw "Checksum mismatch for $Name; nothing was installed." }
     Write-Host "SHA-256 verified: $Name"
 }
 
 function Assert-SumsAllowlist([string]$SumsFile, [string]$PlatformName) {
-    & node -e '
+    Invoke-NodeScript -Script @'
 const fs = require("node:fs");
-const [sumsFile, platform] = process.argv.slice(1);
+const [sumsFile, platform] = process.argv.slice(2);
 const allowed = new Set([
   "peerpact-windows-x86_64.zip",
   "peerpact-linux-x86_64.tar.gz",
@@ -243,7 +268,7 @@ for (const line of lines) {
 }
 if (!seen.size) throw new Error("empty_sha256sums");
 for (const name of required) if (!seen.has(name)) throw new Error(`missing_sha256sums_asset: ${name}`);
-' $SumsFile $PlatformName
+'@ -ScriptArgs @($SumsFile, $PlatformName)
     if ($LASTEXITCODE -ne 0) { throw 'Invalid or disallowed SHA256SUMS allowlist.' }
 }
 
@@ -291,16 +316,19 @@ function Expand-PeerPactArchive([string]$Archive, [string]$Destination) {
 function Expand-Plugin([string]$Archive, [string]$Destination) {
     & node $ArchiveScript $Archive 'plugin'
     if ($LASTEXITCODE -ne 0) { throw 'Unsafe or unreadable plugin archive.' }
-    & tar.exe -xzf $Archive -C $Destination
+    # Prefer System32 bsdtar so Git Bash's GNU tar on PATH does not interpret C:\ as a remote host.
+    $TarExe = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'System32\tar.exe' } else { '' }
+    if (-not $TarExe -or -not (Test-Path -LiteralPath $TarExe -PathType Leaf)) { $TarExe = 'tar' }
+    & $TarExe -xzf $Archive -C $Destination
     if ($LASTEXITCODE -ne 0) { throw 'Could not extract the plugin archive.' }
 }
 
 function Assert-VersionTransition {
     if ($Source) { return }
     $TagArg = if ($Version) { $Version } else { '-' }
-    & node -e '
+    Invoke-NodeScript -Script @'
 const fs = require("node:fs");
-const [file, rawCandidate, channel, allow] = process.argv.slice(1);
+const [file, rawCandidate, channel, allow] = process.argv.slice(2);
 const candidate = rawCandidate === "-" ? "" : rawCandidate;
 function parse(value) {
   const match = /^[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(value.trim());
@@ -338,7 +366,7 @@ if (typeof state.installedTag !== "string") throw new Error("invalid_release_sta
 const current = parse(state.installedTag);
 const comparison = compare(next, current);
 if (comparison < 0 && allow !== "1") throw new Error("downgrade_blocked");
-' $StateFile $TagArg $Channel $(if ($AllowDowngrade) { '1' } else { '0' })
+'@ -ScriptArgs @($StateFile, $TagArg, $Channel, $(if ($AllowDowngrade) { '1' } else { '0' }))
     if ($LASTEXITCODE -ne 0) { throw 'Release transition rejected (downgrade or channel policy).' }
 }
 
@@ -893,15 +921,15 @@ MCowBQYDK2VwAyEAgcPQJu0OJj0nW0cafsyTb2z7bUhBuwf52Uf4GmnXLbQ=
             $MetaFile = Join-Path $WorkDir 'release.json'
             $ResolvedCommit = ''
             if (Test-Path -LiteralPath $MetaFile -PathType Leaf) {
-                $ResolvedCommit = (& node -e '
-const fs = require("node:fs"); const [metaFile, tag] = process.argv.slice(1);
+                $ResolvedCommit = (Invoke-NodeScript -Script @'
+const fs = require("node:fs"); const [metaFile, tag] = process.argv.slice(2);
 const data = JSON.parse(fs.readFileSync(metaFile, "utf8")); const list = Array.isArray(data) ? data : [data];
 const found = list.find((item) => item && item.tag_name === tag);
 for (const candidate of [found?.commit, found?.target_commitish]) {
   if (typeof candidate === "string" && /^[a-f0-9]{40}$/i.test(candidate.trim())) { process.stdout.write(candidate.trim().toLowerCase()); process.exit(0); }
 }
 process.exit(1);
-' $MetaFile $Version 2>$null)
+'@ -ScriptArgs @($MetaFile, $Version) 2>$null)
             }
             if (-not $ResolvedCommit -and $env:PEERPACT_RELEASE_COMMIT -match '^[a-fA-F0-9]{40}$') { $ResolvedCommit = $env:PEERPACT_RELEASE_COMMIT.ToLowerInvariant() }
             if (-not $ResolvedCommit) {
@@ -909,26 +937,26 @@ process.exit(1);
                 $RefUrl = "$ApiBaseUrl/repos/$Repo/git/ref/tags/$Version"
                 $RefStatus = Save-PublicFile $RefUrl $RefFile $MaxMetadataBytes
                 if ($RefStatus -eq 200) {
-                    $RefResult = (& node -e '
-const fs = require("node:fs"); const [refFile, tag] = process.argv.slice(1);
+                    $RefResult = (Invoke-NodeScript -Script @'
+const fs = require("node:fs"); const [refFile, tag] = process.argv.slice(2);
 const record = JSON.parse(fs.readFileSync(refFile, "utf8"));
 if (!record || record.ref !== `refs/tags/${tag}` || !record.object || typeof record.object !== "object") process.exit(1);
 if (record.object.type === "commit" && typeof record.object.sha === "string" && /^[a-f0-9]{40}$/i.test(record.object.sha)) { process.stdout.write(record.object.sha.toLowerCase()); process.exit(0); }
 if (record.object.type === "tag" && typeof record.object.sha === "string" && /^[a-f0-9]{40}$/i.test(record.object.sha)) { process.stdout.write("tag:" + record.object.sha.toLowerCase()); process.exit(0); }
 process.exit(1);
-' $RefFile $Version 2>$null)
+'@ -ScriptArgs @($RefFile, $Version) 2>$null)
                     if ($RefResult -like 'tag:*') {
                         $TagSha = $RefResult.Substring(4)
                         $TagFile = Join-Path $WorkDir 'tag-object.json'
                         $TagUrl = "$ApiBaseUrl/repos/$Repo/git/tags/$TagSha"
                         $TagStatus = Save-PublicFile $TagUrl $TagFile $MaxMetadataBytes
                         if ($TagStatus -eq 200) {
-                            $ResolvedCommit = (& node -e '
+                            $ResolvedCommit = (Invoke-NodeScript -Script @'
 const fs = require("node:fs");
-const record = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const record = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 if (record && record.object && record.object.type === "commit" && typeof record.object.sha === "string" && /^[a-f0-9]{40}$/i.test(record.object.sha)) { process.stdout.write(record.object.sha.toLowerCase()); process.exit(0); }
 process.exit(1);
-' $TagFile 2>$null)
+'@ -ScriptArgs @($TagFile) 2>$null)
                         }
                     } elseif ($RefResult -match '^[a-f0-9]{40}$') {
                         $ResolvedCommit = $RefResult
@@ -998,13 +1026,13 @@ process.exit(1);
     if (-not $Source -and $RequireAttestation) {
         $HostRefFile = Join-Path $WorkDir "attestation-ref-$Asset.json"
         $PluginRefFile = Join-Path $WorkDir "attestation-ref-$PluginAsset.json"
-        & node -e '
+        Invoke-NodeScript -Script @'
 const fs = require("node:fs");
-const [hostRef, pluginRef, outFile] = process.argv.slice(1);
+const [hostRef, pluginRef, outFile] = process.argv.slice(2);
 const artifacts = [JSON.parse(fs.readFileSync(hostRef, "utf8")), JSON.parse(fs.readFileSync(pluginRef, "utf8"))];
 const payload = { schemaVersion: 1, repo: artifacts[0].repo, tag: artifacts[0].tag, commit: artifacts[0].commit, workflow: artifacts[0].workflow, artifacts };
 fs.writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`, { flag: "wx" });
-' $HostRefFile $PluginRefFile $AttestRefFileArg
+'@ -ScriptArgs @($HostRefFile, $PluginRefFile, $AttestRefFileArg)
         if ($LASTEXITCODE -ne 0) { throw 'Could not assemble verified attestation reference.' }
     }
     & node $TxHelper commit --state $TxState --statefile $StateFile --plugin $PluginTarget --bin $NodeBin --bin $RelayBin --tx $TxId --tag $TagArg --channel $Channel --digest $DigestArg --commit $CommitArg --platform $Platform --arch 'x86_64' --attestation-ref-file $AttestRefFileArg | Out-Null
