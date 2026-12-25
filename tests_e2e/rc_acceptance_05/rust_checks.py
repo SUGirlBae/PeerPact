@@ -132,7 +132,10 @@ def selected(exe, names, scratch, *, timeout=240):
 
 
 def compile_consumer(source, target, rows, exe, filename, names):
-    require(filename in ("store_probe.rs", "membership_fixture.rs") and not exe.exists(), "unexpected consumer")
+    require(
+        filename in ("store_probe.rs", "membership_fixture.rs") and not exe.exists(),
+        "unexpected consumer",
+    )
     # Resolve dependencies from the exact locked Cargo invocation even with
     # Cargo layouts using an isolated output directory for each crate.
     libs = {}
@@ -169,19 +172,32 @@ def compile_consumer(source, target, rows, exe, filename, names):
         timeout=180,
     )
 
+
 def build_membership_fixture(work):
-    exe=work/"membership-fixture"
-    rows=artifacts(work/"binaries.jsonl")
-    compile_consumer(work/"source",work/"target",rows,exe,"membership_fixture.rs",
-        ("peerpact_node","peerpact_crypto","peerpact_store","tokio","serde_json"))
-    return exe,digest(exe)
+    exe = work / "membership-fixture"
+    rows = artifacts(work / "binaries.jsonl")
+    compile_consumer(
+        work / "source",
+        work / "target",
+        rows,
+        exe,
+        "membership_fixture.rs",
+        ("peerpact_node", "peerpact_crypto", "peerpact_store", "tokio", "serde_json"),
+    )
+    return exe, digest(exe)
 
 
 def store_probe(source, target, rows, scratch):
     with tempfile.TemporaryDirectory(dir=scratch, prefix="store-") as d:
         exe = Path(d) / "store-probe"
-        compile_consumer(source,target,rows,exe,"store_probe.rs",
-                         ("peerpact_store","tokio","sqlx","serde_json"))
+        compile_consumer(
+            source,
+            target,
+            rows,
+            exe,
+            "store_probe.rs",
+            ("peerpact_store", "tokio", "sqlx", "serde_json"),
+        )
         pin = digest(exe)
         proc = subprocess.run([exe], env=safe_env(d), cwd=d, capture_output=True, timeout=90)
         require(proc.returncode in (0, 1), "Store consumer failed to run")

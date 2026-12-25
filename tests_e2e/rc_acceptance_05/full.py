@@ -15,12 +15,19 @@ from lab import runtime_target
 from membership import run_guards
 from pairs import CASES, GRAPH, PROBE, distribution, execute, record_exception
 from preflight import HERE, checks, compile_focus, compile_target, now, save
-from rust_checks import artifacts, digest, require, selected, test_executable,build_membership_fixture
+from rust_checks import (
+    artifacts,
+    digest,
+    require,
+    selected,
+    test_executable,
+    build_membership_fixture,
+)
 from source_gate import ADAPTER, WAIT, create_archive, select, unchanged, unpack, validate
 
 RUST_TARGETS = {
-    "tos_guard":("peerpact-node","tos_guard",["--test","tos_guard"]),
-    "timed_membership":("peerpact-node","timed_membership",["--test","timed_membership"]),
+    "tos_guard": ("peerpact-node", "tos_guard", ["--test", "tos_guard"]),
+    "timed_membership": ("peerpact-node", "timed_membership", ["--test", "timed_membership"]),
     "node": ("peerpact-node", "peerpact_node", ["--lib"]),
     "crypto": ("peerpact-crypto", "peerpact_crypto", ["--lib"]),
     "store": ("peerpact-store", "peerpact_store", ["--lib"]),
@@ -41,13 +48,22 @@ def allowlists():
 
 
 def reviewed_rust():
-    groups = json.loads((HERE/"m2_rust_tests.json").read_text())
-    require({k:len(v) for k,v in groups.items()}=={
-        "m2_roster":4,"m2_delivery":5,"m2_crypto":3,"timed_membership":2,
-        "tos_guard":11,"v2_cli":1},"M2 Rust selection changed")
-    names={**allowlists(),**groups}
-    tests=[n for group in names.values() for n in group]
-    require(len(set(tests))==len(tests),"overlapping Rust tests")
+    groups = json.loads((HERE / "m2_rust_tests.json").read_text())
+    require(
+        {k: len(v) for k, v in groups.items()}
+        == {
+            "m2_roster": 4,
+            "m2_delivery": 5,
+            "m2_crypto": 3,
+            "timed_membership": 2,
+            "tos_guard": 11,
+            "v2_cli": 1,
+        },
+        "M2 Rust selection changed",
+    )
+    names = {**allowlists(), **groups}
+    tests = [n for group in names.values() for n in group]
+    require(len(set(tests)) == len(tests), "overlapping Rust tests")
     return names
 
 
@@ -55,37 +71,51 @@ def additional_rust(work, output):
     names = reviewed_rust()
     results = {}
     for suite, (package, target, flags) in RUST_TARGETS.items():
-        groups = {"node":[suite, "v2_journal", "v2_receipt","m2_roster","m2_delivery"],
-                  "crypto":[suite,"m2_crypto"]}.get(suite,[suite])
-        build_path=output/(suite+".build.json")
+        groups = {
+            "node": [suite, "v2_journal", "v2_receipt", "m2_roster", "m2_delivery"],
+            "crypto": [suite, "m2_crypto"],
+        }.get(suite, [suite])
+        build_path = output / (suite + ".build.json")
         if build_path.exists():
-            summary=json.loads(build_path.read_text())
+            summary = json.loads(build_path.read_text())
         else:
-            summary=compile_target(work,suite,["test","-p",package,*flags,"--no-run"],remap=True)
-            save(build_path,summary)
+            summary = compile_target(
+                work, suite, ["test", "-p", package, *flags, "--no-run"], remap=True
+            )
+            save(build_path, summary)
         if summary["status"] != "PASS":
             results.update(dict.fromkeys(groups, "NOT_RUN"))
             continue
         rows = artifacts(work / (suite + ".jsonl"))
         exe = test_executable(rows, target, work / "target")
         for group in groups:
-            results[group]=rust_group(exe,group,names,work,output)
-    cli=test_executable(artifacts(work/"bound_auth_cli.jsonl"),"bound_auth_cli",work/"target")
-    results["v2_cli"]=rust_group(cli,"v2_cli",names,work,output)
+            results[group] = rust_group(exe, group, names, work, output)
+    cli = test_executable(
+        artifacts(work / "bound_auth_cli.jsonl"), "bound_auth_cli", work / "target"
+    )
+    results["v2_cli"] = rust_group(cli, "v2_cli", names, work, output)
     return results
 
 
 def rust_group(exe, group, names, work, output):
-    report=output/(group+".tests.json")
+    report = output / (group + ".tests.json")
     if report.exists():
-        previous=json.loads(report.read_text())
-        require(previous["sha256"]==digest(exe) and set(previous["tests"])==set(names[group]),"selector mismatch")
+        previous = json.loads(report.read_text())
+        require(
+            previous["sha256"] == digest(exe) and set(previous["tests"]) == set(names[group]),
+            "selector mismatch",
+        )
         return previous["status"]
     try:
-        result=selected(exe,names[group],work,timeout=600)
+        result = selected(exe, names[group], work, timeout=600)
     except Exception as error:
-        result={"status":"FAIL","sha256":digest(exe),"exception":type(error).__name__,"tests":{}}
-    save(report,result)
+        result = {
+            "status": "FAIL",
+            "sha256": digest(exe),
+            "exception": type(error).__name__,
+            "tests": {},
+        }
+    save(report, result)
     return result["status"]
 
 
@@ -174,8 +204,8 @@ async def suite(pass_name, output, package, pin):
         graph = await execute(GRAPH, path, checksum, pin)
         save(output / (GRAPH + ".json"), graph)
         require(graph["cleanup"] == "PASS", "graph cleanup incomplete")
-        helper=build_membership_fixture(path.parent.parent)
-        membership=await run_guards(output,path,checksum,pin,helper)
+        helper = build_membership_fixture(path.parent.parent)
+        membership = await run_guards(output, path, checksum, pin, helper)
         save(output / "timed-membership-guards.json", membership)
         summary["extensions"] = {
             PROBE: probe["status"],
@@ -186,7 +216,7 @@ async def suite(pass_name, output, package, pin):
     return summary
 
 
-def run_full(repository, commit, tree, output):
+def run_full(repository, commit, tree, output, *, measure_transitions=False):
     choice = select(repository, commit, tree, full=True)
     require(sys.platform == "linux", "Linux/WSL only")
     output.mkdir(mode=0o700)
@@ -204,7 +234,7 @@ def run_full(repository, commit, tree, output):
                 create_archive(repository, commit, work / "source.tar")
                 pin = unpack(work / "source.tar", work / "source", choice)
                 validate(pin, full=True)
-                save(passdir/"selection.json",pin)
+                save(passdir / "selection.json", pin)
                 pkg = inventory(work, pin, passdir)
                 if baseline is None:
                     baseline = pkg[2]
@@ -213,6 +243,12 @@ def run_full(repository, commit, tree, output):
                 results = list(summary["started_cases"].values())
                 if label == "first":
                     results.extend(summary["extensions"].values())
+                    if measure_transitions:
+                        from transitions import LABEL, run_transitions
+
+                        extra=asyncio.run(run_transitions(passdir,pkg,pin))
+                        summary["extensions"][LABEL]=extra["status"]
+                        results.append(extra["status"])
                     compile_focus(work, passdir, remap=True)
                     summary["focus"] = checks(work, pin, passdir)["status"]
                     results.append(summary["focus"])
@@ -253,10 +289,11 @@ def main():
     parser.add_argument("--commit", required=True)
     parser.add_argument("--tree", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--measure-transitions",action="store_true",help="also sample 10 fresh pairs per switch")
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        return run_full(HERE.parents[1], args.commit, args.tree, args.output.resolve())
+        return run_full(HERE.parents[1], args.commit, args.tree, args.output.resolve(), measure_transitions=args.measure_transitions)
     except RuntimeError as error:
         print(
             WAIT if str(error) == WAIT else "Selection failed or output unavailable",

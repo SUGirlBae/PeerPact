@@ -79,37 +79,46 @@ def pending():
         "routes": list(ROUTES),
         "guards": list(GUARDS),
         "duration_surface": list(DURATIONS),
-        "reason":"No observations supplied",
+        "reason": "No observations supplied",
         "observed_rows": 0,
     }
 
 
 def summarize(reports):
-    require(len(reports)==8 and {(r["route"],r["guard"]) for r in reports}==REQUIRED,
-            "incomplete observed route matrix")
-    rows=[r["observation"] for r in reports if "observation" in r]
-    complete=len(rows)==8 and assess(rows)
-    outcomes={r["route"]+"-"+r["guard"]:r["status"] for r in reports}
-    return {"case":"timed-membership-guards","observed_rows":len(reports),
-            "active_controls":sum(r.get("active_control") is True for r in reports),
-            "inbound_denied":sum(r.get("inbound_denied") is True for r in reports),
-            "restart_denied":sum(r.get("restart_denied") is True for r in reports),
-            "sender_denied":sum(r.get("sender_denied") is True for r in reports),
-            "routes":list(ROUTES),"guards":list(GUARDS),"duration_surface":list(DURATIONS),
-            "cases":outcomes,"status":"PASS" if complete and set(outcomes.values())=={"PASS"} else "FAIL"}
+    require(
+        len(reports) == 8 and {(r["route"], r["guard"]) for r in reports} == REQUIRED,
+        "incomplete observed route matrix",
+    )
+    rows = [r["observation"] for r in reports if "observation" in r]
+    complete = len(rows) == 8 and assess(rows)
+    outcomes = {r["route"] + "-" + r["guard"]: r["status"] for r in reports}
+    return {
+        "case": "timed-membership-guards",
+        "observed_rows": len(reports),
+        "active_controls": sum(r.get("active_control") is True for r in reports),
+        "inbound_denied": sum(r.get("inbound_denied") is True for r in reports),
+        "restart_denied": sum(r.get("restart_denied") is True for r in reports),
+        "sender_denied": sum(r.get("sender_denied") is True for r in reports),
+        "routes": list(ROUTES),
+        "guards": list(GUARDS),
+        "duration_surface": list(DURATIONS),
+        "cases": outcomes,
+        "status": "PASS" if complete and set(outcomes.values()) == {"PASS"} else "FAIL",
+    }
 
 
-async def run_guards(output,path,checksum,pin,helper):
-    from pairs import MEMBER,execute
+async def run_guards(output, path, checksum, pin, helper):
+    from pairs import MEMBER, execute
     from preflight import save
     from source_gate import validate
-    validate(pin,full=True)
-    reports=[]
-    dest=output/"membership"
+
+    validate(pin, full=True)
+    reports = []
+    dest = output / "membership"
     dest.mkdir()
-    for route,guard in sorted(REQUIRED):
-        data=await execute(MEMBER,path,checksum,pin,fixture=(route,guard,*helper))
-        save(dest/(route+"-"+guard+".json"),data)
+    for route, guard in sorted(REQUIRED):
+        data = await execute(MEMBER, path, checksum, pin, fixture=(route, guard, *helper))
+        save(dest / (route + "-" + guard + ".json"), data)
         reports.append(data)
-        require(data["cleanup"]=="PASS","membership cleanup incomplete")
+        require(data["cleanup"] == "PASS", "membership cleanup incomplete")
     return summarize(reports)

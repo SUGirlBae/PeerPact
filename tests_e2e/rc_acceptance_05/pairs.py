@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import tempfile
 import traceback
 from pathlib import Path
@@ -19,6 +20,9 @@ MEMBER = "timed-membership-guards"
 
 
 def record_exception(report, error):
+    # Preserve only a validated control HTTP status. Never store exception text.
+    if match := re.fullmatch(r"[A-D] control status ([1-5][0-9]{2})", str(error)):
+        report["control_http_status"] = int(match[1])
     report.update(
         status="FAIL",
         exception=type(error).__name__,
@@ -38,7 +42,7 @@ def phase_results(report):
 
 def first_probe(report):
     attempts = phase_results(report)
-    want = {"matrix": 4, "default-guards": 1, PROBE: 1}.get(report["case"], 2)
+    want = {"matrix": 4, "default-guards": 1, PROBE: 2 if report.get("change_to") else 1}.get(report["case"], 2)
     if report["probe_anomalies"] or any(
         rows.get(k) and rows[k] != [200] for rows in attempts for k in "AB"
     ):
@@ -89,9 +93,9 @@ def distribution(reports):
     }
 
 
-async def execute(case, inventory, inventory_sha, pin, *, fixture=None):
+async def execute(case, inventory, inventory_sha, pin, *, fixture=None, change_to=None):
     validate(pin, full=True)
-    require(case in (*CASES, PROBE, GRAPH,MEMBER), "unknown QA05 case")
+    require(case in (*CASES, PROBE, GRAPH, MEMBER), "unknown QA05 case")
     report = {
         "schema": 1,
         "case": case,
@@ -108,6 +112,9 @@ async def execute(case, inventory, inventory_sha, pin, *, fixture=None):
         "status": "FAIL",
         "children_remaining": None,
     }
+    if change_to:
+        require(case == PROBE and change_to in ("p2p-only","server-only"),"invalid transition")
+        report["change_to"] = change_to
     scenario = root = None
     try:
         with tempfile.TemporaryDirectory(prefix="pp-qa05-pair-") as path:
@@ -120,14 +127,20 @@ async def execute(case, inventory, inventory_sha, pin, *, fixture=None):
                     scenario = GraphScenario(files, root, report, leases)
                 elif case == MEMBER:
                     from membership_lab import MembershipScenario
-                    require(fixture is not None and fixture[2].parent==inventory.parent.parent,"unbound membership helper")
-                    scenario=MembershipScenario(files,root,report,leases,fixture)
+
+                    require(
+                        fixture is not None and fixture[2].parent == inventory.parent.parent,
+                        "unbound membership helper",
+                    )
+                    scenario = MembershipScenario(files, root, report, leases, fixture)
                 else:
                     scenario = Scenario(files, root, report, leases)
                 try:
                     async with asyncio.timeout(600):
                         if case == PROBE:
                             await scenario.setup()
+                            if change_to:
+                                await scenario.change_mode(change_to)
                         else:
                             await scenario.run()
                         for node in scenario.nodes:

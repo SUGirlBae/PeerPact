@@ -99,7 +99,17 @@ def scan():
                 ),
                 "unexpected artifact",
             )
-            require(git("ls-tree", sha, "--", path).startswith(b"100644 blob "), "unsafe mode")
+            mode=git("ls-tree",sha,"--",path)
+            if not mode:
+                # Only a byte-preserving move of the original M1 reports is allowed.
+                prefix=QA+"evidence/"
+                require(path.startswith(prefix) and not path.startswith(prefix+"m1/"),
+                        "unexpected removal")
+                moved=prefix+"m1/"+path[len(prefix):]
+                require(git("show",parent+":"+path)==git("show",sha+":"+moved),
+                        "historical report changed across move")
+                continue
+            require(mode.startswith(b"100644 blob "), "unsafe mode")
             raw = git("show", sha + ":" + path)
             if path == "HANDOFF.md":
                 require(raw.endswith(baseline), "historical handoff changed")

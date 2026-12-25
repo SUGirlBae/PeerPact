@@ -567,5 +567,7 @@ class Agent(Program):
             if p["project_id"] == self.project and p["to"] == self.other.fp
         ]
         status = int(rows[0]["status"]) if len(rows) == 1 else 0
+        detail = rows[0].get("detail") if len(rows) == 1 else None
+        self.last_probe_class = detail if detail in ("timeout", "rate_limited") else "other"
         self.probe_statuses.append(status)
         return status == 200

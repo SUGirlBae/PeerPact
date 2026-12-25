@@ -151,6 +151,7 @@ class Scenario:
                             "phase": label,
                             "side": node.name,
                             "status": node.probe_statuses[-1],
+                            "reason_class": node.last_probe_class,
                             "pending": {
                                 p.name: sum(x[2] is None for x in p.outbox().values())
                                 for p in self.nodes
