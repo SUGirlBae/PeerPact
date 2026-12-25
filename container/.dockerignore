@@ -15,14 +15,24 @@
 #   * `.scratch` keeps local probe output out, so an image built on one machine
 #     matches one built on another.
 #
-# Nothing here is a build input: `crates/`, `Cargo.toml`, `Cargo.lock*`,
-# `rust-toolchain.toml`, and `container/` must stay in the context.
+# Nothing listed here is a build input: `crates/`, `Cargo.toml`, `Cargo.lock*`,
+# `rust-toolchain.toml`, `container/`, and the four embedded UI assets under
+# `plugin/sidecars/peer_ui/` (`include_str!` in
+# `crates/peerpact-node/src/server.rs`) must stay in the context.
 
 .git
 .github
 target
 docs
-plugin
+plugin/*
+!plugin/sidecars
+plugin/sidecars/*
+!plugin/sidecars/peer_ui
+plugin/sidecars/peer_ui/*
+!plugin/sidecars/peer_ui/index.html
+!plugin/sidecars/peer_ui/styles.css
+!plugin/sidecars/peer_ui/hive.js
+!plugin/sidecars/peer_ui/app.js
 .scratch
 node_modules
 

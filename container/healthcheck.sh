@@ -2,9 +2,10 @@
 #
 # Docker healthcheck for both roles.
 #
-# The node serves health and metrics on 8790, bound to loopback (§4.5). The relay
-# serves health on its peer port, 8788 by default, and that port is configurable,
-# so the URL is built from the same variable the relay reads.
+# The node serves health and metrics on loopback (8790 by default, configurable
+# via `PEERPACT_PORT_METRICS`). The relay serves health on its peer port (8788 by
+# default, configurable via `PEERPACT_PORT_PEER`). Each URL is built from the
+# same variable the corresponding binary reads.
 #
 # Every path out of this script is a decision: exit 0 only when curl succeeded and
 # the body was not an error. `set -eu` plus an explicit status check means a DNS
@@ -24,7 +25,7 @@ fetch() {
 
 case "$role" in
     node)
-        url="http://127.0.0.1:8790/health"
+        url="http://127.0.0.1:${PEERPACT_PORT_METRICS:-8790}/health"
         ;;
     relay)
         url="http://127.0.0.1:${PEERPACT_PORT_PEER:-8788}/health"
