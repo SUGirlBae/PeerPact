@@ -1406,24 +1406,18 @@ async fn import_card_locked(
     }
 
     let peer_fp_hex = peer_pub.fingerprint.to_hex();
-    crate::roster::enforce_re_admission_allowed_at(
-        &node.store,
-        &card.project_id,
-        &peer_pub,
-        now_ms,
-    )
-    .await
-    .map_err(|code| {
-        AuthError::InvalidFormat(format!(
-            "project membership refused or expired ({})",
-            code.as_str()
-        ))
-    })?;
-    crate::roster::enforce_re_admission_allowed_at(
+    crate::roster::enforce_re_admission_allowed(&node.store, &card.project_id, &peer_pub)
+        .await
+        .map_err(|code| {
+            AuthError::InvalidFormat(format!(
+                "project membership refused or expired ({})",
+                code.as_str()
+            ))
+        })?;
+    crate::roster::enforce_re_admission_allowed(
         &node.store,
         &card.project_id,
         &node.public_identity(),
-        now_ms,
     )
     .await
     .map_err(|code| {
@@ -1896,14 +1890,11 @@ pub(crate) async fn persisted_roster_membership(
         return Err(ErrorCode::NotPaired);
     }
     let identity = stored.identity.ok_or(ErrorCode::NotPaired)?;
-    let now = peerpact_store::now_ms();
-    crate::roster::enforce_identity_membership_at(&node.store, &stored.project_id, &identity, now)
-        .await?;
-    crate::roster::enforce_identity_membership_at(
+    crate::roster::enforce_identity_membership(&node.store, &stored.project_id, &identity).await?;
+    crate::roster::enforce_identity_membership(
         &node.store,
         &stored.project_id,
         &node.public_identity(),
-        now,
     )
     .await?;
     Ok(Some((identity, stored.role, stored.project_id)))

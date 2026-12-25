@@ -430,40 +430,41 @@ pub(crate) async fn insert_board(
     } else {
         true
     };
+    let membership_ok = if enabled(node) && managed_allowed {
+        crate::roster::enforce_node_boundary(node, message.project_id, &auth.identity)
+            .await
+            .is_ok()
+    } else {
+        false
+    };
     let mut tx = node.store.pool().begin().await?;
     // First write acquires the SQLite writer lock before any grant/pin recheck.
     let inserted = crate::graph_observation::insert_row(&mut tx, message).await?;
     let staged = inserted
         && crate::graph_observation::stage_inbound(&mut tx, node, message, authenticated).await?;
     let mut projected = false;
-    if inserted && enabled(node) && managed_allowed {
-        let membership_ok =
-            crate::roster::enforce_node_boundary_at(node, message.project_id, &auth.identity, now)
-                .await
-                .is_ok();
-        if membership_ok {
-            if let Some(grant) =
-                active_grant(&mut tx, node, message.project_id, conversation, now).await?
+    if inserted && enabled(node) && managed_allowed && membership_ok {
+        if let Some(grant) =
+            active_grant(&mut tx, node, message.project_id, conversation, now).await?
+        {
+            if grant.allows(&auth.identity)
+                && bound_pin(
+                    &mut tx,
+                    node,
+                    message.project_id,
+                    &auth.identity,
+                    &auth.role,
+                )
+                .await?
             {
-                if grant.allows(&auth.identity)
-                    && bound_pin(
-                        &mut tx,
-                        node,
-                        message.project_id,
-                        &auth.identity,
-                        &auth.role,
-                    )
-                    .await?
-                {
-                    // Retain every accepted unique projection until an explicit local
-                    // operator resolves it. The consumer queue provides backpressure.
-                    if enabled(node) {
-                        projected=sqlx::query("INSERT INTO direct_wake_projections(grant_id,project_id,msg_id,author_fp,author_signing_key,author_static_key,recipient_signing_key,recipient_static_key,role,nonce,frame_digest,received_at,conversation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
+                // Retain every accepted unique projection until an explicit local
+                // operator resolves it. The consumer queue provides backpressure.
+                if enabled(node) {
+                    projected=sqlx::query("INSERT INTO direct_wake_projections(grant_id,project_id,msg_id,author_fp,author_signing_key,author_static_key,recipient_signing_key,recipient_static_key,role,nonce,frame_digest,received_at,conversation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
                             .bind(&grant.grant_id).bind(message.project_id).bind(message.msg_id).bind(message.author_fp)
                             .bind(&auth.identity.signing_key).bind(&auth.identity.static_key).bind(&target.signing_key)
                             .bind(&target.static_key).bind(&auth.role).bind(&target.nonce).bind(&auth.frame_digest).bind(now).bind(conversation)
                             .execute(&mut *tx).await?.rows_affected()==1;
-                    }
                 }
             }
         }
@@ -503,15 +504,10 @@ async fn read_projections(node: &Node, query: &ProjectionQuery) -> WakeResult<Ve
     for row in &rows {
         let project: String = row.try_get("project_id").map_err(db_error)?;
         let author_fp: String = row.try_get("author_fp").map_err(db_error)?;
-        crate::roster::enforce_identity_membership_at(
-            &node.store,
-            &project,
-            &node.public_identity(),
-            now,
-        )
-        .await
-        .map_err(|_| blocked())?;
-        crate::roster::enforce_peer_fp_membership_at(&node.store, &project, &author_fp, now)
+        crate::roster::enforce_identity_membership(&node.store, &project, &node.public_identity())
+            .await
+            .map_err(|_| blocked())?;
+        crate::roster::enforce_peer_fp_membership(&node.store, &project, &author_fp)
             .await
             .map_err(|_| blocked())?;
         let conversation: Option<String> = row.try_get("conversation_id").map_err(db_error)?;
@@ -680,7 +676,7 @@ async fn validate_reserved(
         || !bound_pin(tx, node, &project, &live.identity, &role)
             .await
             .map_err(db_error)?
-        || crate::roster::enforce_node_boundary_at(node, &project, &live.identity, now)
+        || crate::roster::enforce_node_boundary_in_tx(tx, node, &project, &live.identity)
             .await
             .is_err()
         || !enabled(node)
@@ -710,9 +706,9 @@ pub(crate) async fn check_reserved(node: &Node, request: ReservedCheck) -> WakeR
     )
     .await?;
     let mut tx = node.store.pool().begin().await.map_err(db_error)?;
-    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM direct_wake_projections WHERE projection_seq=? AND grant_id=? AND status='reserved' AND claim_nonce=?")
-        .bind(request.projection_seq).bind(&request.grant_id).bind(&request.claim_nonce).fetch_one(&mut *tx).await.map_err(db_error)?;
-    if count != 1 {
+    let updated=sqlx::query("UPDATE direct_wake_projections SET status=status WHERE projection_seq=? AND grant_id=? AND status='reserved' AND claim_nonce=?")
+        .bind(request.projection_seq).bind(&request.grant_id).bind(&request.claim_nonce).execute(&mut *tx).await.map_err(db_error)?.rows_affected();
+    if updated != 1 {
         return Err(blocked());
     }
     validate_reserved(
@@ -1639,5 +1635,219 @@ mod tests {
         assert!(pending.await.unwrap().is_err());
         assert!(b.direct_wake_wait_sessions.lock().unwrap().is_empty());
         assert!(wait_once(&b, req(0)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn timed_membership_role_upgrade_updates_bound_pin_and_insert_board_avoids_sqlite_busy() {
+        use crate::roster::{
+            apply_node_membership_record, pin_project_authority, MembershipRole, MembershipTerm,
+            SignedMembershipRecord,
+        };
+        let relay = Relay::new();
+        let ad = tempfile::tempdir().unwrap();
+        let bd = tempfile::tempdir().unwrap();
+        let cd = tempfile::tempdir().unwrap();
+        let auth_id = Identity::generate();
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let c_id = Identity::generate();
+
+        let make_with = |dir: &std::path::Path, id: &Identity, enable: bool| {
+            let own =
+                Identity::from_secret_bytes(&id.signing_secret_bytes(), &id.static_secret_bytes())
+                    .unwrap();
+            let dir_owned = dir.to_path_buf();
+            let relay_cloned = relay.clone();
+            async move {
+                let mut node = Node::with_identity(
+                    Store::open_with_additive_migrations(&dir_owned.join("replica.db"))
+                        .await
+                        .unwrap(),
+                    Ports::default(),
+                    own,
+                    None,
+                    dir_owned.join("blobs"),
+                )
+                .unwrap();
+                node.direct_wake_enabled = enable;
+                relay_cloned.register_in(PROJECT, &node.device_fp).unwrap();
+                node.set_sink(Arc::new(InProcessRelaySink::new(
+                    relay_cloned,
+                    node.device_fp.clone(),
+                )));
+                node
+            }
+        };
+
+        let a = make_with(ad.path(), &a_id, false).await;
+        let b = make_with(bd.path(), &b_id, true).await;
+        let c = make_with(cd.path(), &c_id, false).await;
+
+        let t0 = peerpact_store::now_ms();
+        for node in [&a, &b, &c] {
+            pin_project_authority(&node.store, PROJECT, &auth_id.public(), t0)
+                .await
+                .unwrap();
+            for (id_pub, role) in [
+                (a.public_identity(), MembershipRole::Collaborator),
+                (b.public_identity(), MembershipRole::Collaborator),
+                (c.public_identity(), MembershipRole::Collaborator),
+            ] {
+                let grant = SignedMembershipRecord::create_grant(
+                    &auth_id,
+                    PROJECT,
+                    id_pub,
+                    1,
+                    t0,
+                    MembershipTerm::Days30,
+                    role,
+                )
+                .unwrap();
+                apply_node_membership_record(node, &grant).await.unwrap();
+            }
+        }
+
+        // Pair V2 bound_auth initially as "collaborator" for both a<->b and c<->b.
+        let opening = open_bound_auth(&a, opts()).await.unwrap();
+        let reply = reply_bound_auth(&b, &opening, opts(), "collaborator")
+            .await
+            .unwrap();
+        import_bound_reply(&a, &reply, PROJECT, "collaborator")
+            .await
+            .unwrap();
+        let opening_c = open_bound_auth(&c, opts()).await.unwrap();
+        let reply_c = reply_bound_auth(&b, &opening_c, opts(), "collaborator")
+            .await
+            .unwrap();
+        import_bound_reply(&c, &reply_c, PROJECT, "collaborator")
+            .await
+            .unwrap();
+
+        let policy: crate::graph_observation::Policy = serde_json::from_value(json!({
+            "project_id": PROJECT,
+            "share_board_edges": true,
+            "share_with": [c.public_identity()],
+            "accept_from": []
+        }))
+        .unwrap();
+        crate::graph_observation::install_policy(&b, policy)
+            .await
+            .unwrap();
+
+        // Upgrade both peers from "collaborator" -> "owner" via authority-signed gen-2 grants.
+        let t1 = peerpact_store::now_ms().max(t0 + 1);
+        let upgrade_a = SignedMembershipRecord::create_grant(
+            &auth_id,
+            PROJECT,
+            a.public_identity(),
+            2,
+            t1,
+            MembershipTerm::Days30,
+            MembershipRole::Owner,
+        )
+        .unwrap();
+        let upgrade_b = SignedMembershipRecord::create_grant(
+            &auth_id,
+            PROJECT,
+            b.public_identity(),
+            2,
+            t1,
+            MembershipTerm::Days30,
+            MembershipRole::Owner,
+        )
+        .unwrap();
+        apply_node_membership_record(&b, &upgrade_a).await.unwrap();
+        apply_node_membership_record(&a, &upgrade_b).await.unwrap();
+
+        // bound_pin and graph_observation::stage_inbound must both recognize the upgraded "owner" role.
+        b.ensure_project_and_channel(PROJECT, "general")
+            .await
+            .unwrap();
+        {
+            let mut tx = b.store.pool().begin().await.unwrap();
+            assert!(
+                bound_pin(&mut tx, &b, PROJECT, &a.public_identity(), "owner")
+                    .await
+                    .unwrap()
+            );
+            let channel = format!("{PROJECT}:general");
+            let msg_id = "upgrade-stage-msg-1";
+            let body_json = json!({
+                "text": "observe",
+                "markers": [{"kind": crate::graph_observation::MARKER}]
+            })
+            .to_string();
+            let digest = hex::encode(blake3::hash(body_json.as_bytes()).as_bytes());
+            let new_msg = peerpact_store::NewMessage {
+                msg_id,
+                project_id: PROJECT,
+                channel_id: &channel,
+                author_fp: &a.device_fp,
+                seq: Some(1),
+                kind: "board",
+                ref_seq: None,
+                created_at: t1,
+                body_json: &body_json,
+            };
+            assert!(crate::graph_observation::insert_row(&mut tx, &new_msg)
+                .await
+                .unwrap());
+            let auth_board = AuthenticatedBoard {
+                identity: a.public_identity(),
+                role: "owner".to_owned(),
+                project_id: PROJECT.to_owned(),
+                frame_digest: digest,
+            };
+            assert!(crate::graph_observation::stage_inbound(
+                &mut tx,
+                &b,
+                &new_msg,
+                Some(&auth_board)
+            )
+            .await
+            .unwrap());
+            tx.commit().await.unwrap();
+        }
+
+        // Install a direct_wake grant on b and deliver a real wake-targeted Board frame under
+        // active timed membership (Defect 3: insert_board + validate_reserved must not SQLITE_BUSY).
+        let grant = Grant {
+            schema: 1,
+            enabled: true,
+            grant_id: "g1".into(),
+            project_id: PROJECT.into(),
+            session_id: "owned-session".into(),
+            local: FullKey::from(&b.public_identity()),
+            senders: vec![FullKey::from(&a.public_identity())],
+            scope: SCOPE.into(),
+            expires_at_ms: peerpact_store::now_ms() + 60_000,
+            conversation: None,
+        };
+        install_grant(&b, grant).await.unwrap();
+
+        deliver(
+            &relay,
+            &a,
+            &b,
+            true,
+            "role upgraded wake under pinned timed membership",
+        )
+        .await;
+
+        let projections = next(&b, query()).await.unwrap();
+        assert_eq!(projections.len(), 1);
+        let seq = projections[0]["projectionSeq"].as_i64().unwrap();
+        let reservation = claim(&b, claim_req(seq)).await.unwrap();
+        check_reserved(
+            &b,
+            ReservedCheck {
+                grant_id: "g1".into(),
+                session_id: "owned-session".into(),
+                projection_seq: seq,
+                claim_nonce: reservation,
+            },
+        )
+        .await
+        .unwrap();
     }
 }

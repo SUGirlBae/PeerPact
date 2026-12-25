@@ -256,9 +256,7 @@ pub(crate) async fn pinned_member(
     {
         return Err(ErrorCode::ConsentRequired);
     }
-    let now = peerpact_store::now_ms();
-    enforce_identity_membership_at(&node.store, project, &identity, now).await?;
-    enforce_identity_membership_at(&node.store, project, &node.public_identity(), now).await?;
+    enforce_node_boundary(node, project, &identity).await?;
     Ok(identity)
 }
 
@@ -825,20 +823,21 @@ pub async fn pin_project_authority(
 ///
 /// Returns [`ErrorCode::ConsentRequired`] for invalid project IDs and
 /// [`ErrorCode::HashMismatch`] on corrupt or inconsistent ledger state.
-pub async fn load_project_authority(
-    store: &Store,
+async fn load_project_authority_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     project_id: &str,
 ) -> Result<Option<ProjectAuthorityPin>, ErrorCode> {
     let key = authority_key(project_id)?;
-    let raw = store
-        .get_local(&key)
+    let raw: Option<String> = sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+        .bind(&key)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|_| ErrorCode::HashMismatch)?;
     let table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master
          WHERE type = 'table' AND name IN ('project_memberships', 'membership_watermarks')",
     )
-    .fetch_one(store.pool())
+    .fetch_one(&mut **tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
 
@@ -860,19 +859,88 @@ pub async fn load_project_authority(
     let orphan_memberships: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM project_memberships WHERE project_id = ?")
             .bind(project_id)
-            .fetch_one(store.pool())
+            .fetch_one(&mut **tx)
             .await
             .map_err(|_| ErrorCode::HashMismatch)?;
     let orphan_watermarks: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM membership_watermarks WHERE project_id = ?")
             .bind(project_id)
-            .fetch_one(store.pool())
+            .fetch_one(&mut **tx)
             .await
             .map_err(|_| ErrorCode::HashMismatch)?;
     if orphan_memberships > 0 || orphan_watermarks > 0 {
         return Err(ErrorCode::HashMismatch);
     }
     Ok(None)
+}
+
+/// Load a project's pinned membership authority, failing closed on corruption or
+/// orphan `project_memberships` / `membership_watermarks` rows.
+///
+/// Returns `Ok(None)` only for legacy unconfigured projects.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::ConsentRequired`] for invalid project IDs and
+/// [`ErrorCode::HashMismatch`] on corrupt or inconsistent ledger state.
+pub async fn load_project_authority(
+    store: &Store,
+    project_id: &str,
+) -> Result<Option<ProjectAuthorityPin>, ErrorCode> {
+    validate_strict_project_id(project_id)?;
+    let mut tx = store
+        .pool()
+        .begin()
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+    let pin = load_project_authority_in_tx(&mut tx, project_id).await?;
+    tx.commit().await.map_err(|_| ErrorCode::HashMismatch)?;
+    Ok(pin)
+}
+
+/// Acquire SQLite's exclusive writer lock on `(project_id, __project_clock__)`
+/// BEFORE sampling `peerpact_store::now_ms()`, ensuring concurrent async callers
+/// can never observe out-of-order timestamps against `membership_watermarks`.
+async fn acquire_project_clock_write_lock_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project_id: &str,
+) -> Result<(), ErrorCode> {
+    sqlx::query(
+        "INSERT INTO membership_watermarks
+            (project_id, subject_pubkey, max_observed_at_ms, max_generation, updated_at_ms)
+         VALUES (?, ?, 0, 0, 0)
+         ON CONFLICT(project_id, subject_pubkey) DO UPDATE SET
+            max_observed_at_ms = membership_watermarks.max_observed_at_ms",
+    )
+    .bind(project_id)
+    .bind(PROJECT_CLOCK_SENTINEL)
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| ErrorCode::HashMismatch)?;
+    Ok(())
+}
+
+/// Open a SQLite write transaction for live membership checks by acquiring
+/// SQLite's `RESERVED` writer lock as the VERY FIRST statement (before any `SELECT`)
+/// via a non-foldable 0-row `UPDATE` on `local_device`. This prevents
+/// `DEFERRED -> RESERVED` `SQLITE_BUSY` upgrades under concurrent async writers
+/// without creating any sentinel rows in `membership_watermarks` or failing on
+/// pre-v7 legacy stores.
+async fn begin_live_membership_tx<'a>(
+    store: &'a Store,
+    _project_id: &str,
+) -> Result<sqlx::Transaction<'a, sqlx::Sqlite>, ErrorCode> {
+    let mut tx = store
+        .pool()
+        .begin()
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+    sqlx::query("UPDATE local_device SET v = v WHERE k = ?")
+        .bind("__peerpact_membership_write_lock__")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ErrorCode::HashMismatch)?;
+    Ok(tx)
 }
 
 fn parse_record_json(raw: &str) -> Result<SignedMembershipRecord, ErrorCode> {
@@ -915,8 +983,8 @@ async fn read_clock_floor_tx(
     Ok((project_floor.unwrap_or(0).max(subj_floor), subj_gen))
 }
 
-async fn advance_clock_watermark_if_needed(
-    store: &Store,
+async fn advance_clock_watermark_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     project_id: &str,
     subject_pubkey: Option<&str>,
     now_ms: i64,
@@ -926,7 +994,7 @@ async fn advance_clock_watermark_if_needed(
     )
     .bind(project_id)
     .bind(PROJECT_CLOCK_SENTINEL)
-    .fetch_optional(store.pool())
+    .fetch_optional(&mut **tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
     if project_floor.unwrap_or(0) < now_ms {
@@ -942,7 +1010,7 @@ async fn advance_clock_watermark_if_needed(
         .bind(PROJECT_CLOCK_SENTINEL)
         .bind(now_ms)
         .bind(now_ms)
-        .execute(store.pool())
+        .execute(&mut **tx)
         .await
         .map_err(|_| ErrorCode::HashMismatch)?;
     }
@@ -952,7 +1020,7 @@ async fn advance_clock_watermark_if_needed(
         )
         .bind(project_id)
         .bind(subj)
-        .fetch_optional(store.pool())
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|_| ErrorCode::HashMismatch)?;
         if subj_floor.unwrap_or(0) < now_ms {
@@ -968,7 +1036,7 @@ async fn advance_clock_watermark_if_needed(
             .bind(subj)
             .bind(now_ms)
             .bind(now_ms)
-            .execute(store.pool())
+            .execute(&mut **tx)
             .await
             .map_err(|_| ErrorCode::HashMismatch)?;
         }
@@ -978,7 +1046,7 @@ async fn advance_clock_watermark_if_needed(
 
 /// Apply and persist one signed membership record (`grant`, `revoke`, or `leave`)
 /// atomically against `project_memberships`, `membership_watermarks`, `peers`,
-/// and `local_device` session markers using an injectable clock `now_ms`.
+/// and `local_device` session/bound-pair markers using an injectable clock `now_ms`.
 ///
 /// # Errors
 ///
@@ -989,16 +1057,28 @@ pub async fn apply_membership_record_at(
     record: &SignedMembershipRecord,
     now_ms: i64,
 ) -> Result<MembershipApplyOutcome, ErrorCode> {
-    validate_strict_project_id(&record.project_id)?;
     if now_ms <= 0 {
         return Err(ErrorCode::ConsentRequired);
     }
+    apply_membership_record_impl(store, record, Some(now_ms)).await
+}
 
-    let mut tx = store
-        .pool()
-        .begin()
-        .await
-        .map_err(|_| ErrorCode::HashMismatch)?;
+async fn apply_membership_record_impl(
+    store: &Store,
+    record: &SignedMembershipRecord,
+    now_ms_override: Option<i64>,
+) -> Result<MembershipApplyOutcome, ErrorCode> {
+    validate_strict_project_id(&record.project_id)?;
+
+    let mut tx = if now_ms_override.is_none() {
+        begin_live_membership_tx(store, &record.project_id).await?
+    } else {
+        store
+            .pool()
+            .begin()
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?
+    };
 
     let pin_key = authority_key(&record.project_id)?;
     let pin_raw: Option<String> = sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
@@ -1012,6 +1092,11 @@ pub async fn apply_membership_record_at(
     let pin: ProjectAuthorityPin =
         serde_json::from_str(&pin_raw).map_err(|_| ErrorCode::HashMismatch)?;
     validate_authority_pin(&pin, &record.project_id)?;
+
+    let now_ms = now_ms_override.unwrap_or_else(peerpact_store::now_ms);
+    if now_ms <= 0 {
+        return Err(ErrorCode::ConsentRequired);
+    }
 
     record
         .verify(&record.project_id, &pin.authority_pubkey, Some(now_ms))
@@ -1227,6 +1312,46 @@ pub async fn apply_membership_record_at(
             .execute(&mut *tx)
             .await
             .map_err(|_| ErrorCode::HashMismatch)?;
+
+            let bound_key = format!("bound_pair.v2.{subject_fp}");
+            if let Some(raw_bound) = sqlx::query_scalar::<_, String>(
+                "SELECT v FROM local_device WHERE LOWER(k) = LOWER(?)",
+            )
+            .bind(&bound_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?
+            {
+                if let Ok(mut bound_rec) =
+                    serde_json::from_str::<crate::bound_auth::BoundRecord>(&raw_bound)
+                {
+                    let same_project = bound_rec.reply.opening().issuer().project_id
+                        == record.project_id
+                        && bound_rec.reply.responder().project_id == record.project_id;
+                    let verified_pair = bound_rec
+                        .reply
+                        .responder()
+                        .expires_at_ms
+                        .and_then(|exp| exp.checked_sub(1))
+                        .and_then(|at| bound_rec.reply.verify(at).ok());
+                    if same_project
+                        && verified_pair.is_some_and(|(opener, responder)| {
+                            opener == record.subject || responder == record.subject
+                        })
+                        && bound_rec.local_role != record.role.as_str()
+                    {
+                        bound_rec.local_role = record.role.as_str().to_owned();
+                        let updated_bound = serde_json::to_string(&bound_rec)
+                            .map_err(|_| ErrorCode::HashMismatch)?;
+                        sqlx::query("UPDATE local_device SET v = ? WHERE LOWER(k) = LOWER(?)")
+                            .bind(&updated_bound)
+                            .bind(&bound_key)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|_| ErrorCode::HashMismatch)?;
+                    }
+                }
+            }
         }
     }
 
@@ -1280,7 +1405,7 @@ pub async fn apply_membership_record_at(
     Ok(MembershipApplyOutcome::Applied)
 }
 
-/// Apply a [`SignedMembershipRecord`] using the current wall-clock time.
+/// Apply a [`SignedMembershipRecord`] using a serialized live wall-clock read.
 ///
 /// # Errors
 ///
@@ -1289,7 +1414,7 @@ pub async fn apply_membership_record(
     store: &Store,
     record: &SignedMembershipRecord,
 ) -> Result<MembershipApplyOutcome, ErrorCode> {
-    apply_membership_record_at(store, record, peerpact_store::now_ms()).await
+    apply_membership_record_impl(store, record, None).await
 }
 
 /// Apply a [`SignedMembershipRecord`] to a running [`Node`], synchronizing the
@@ -1304,10 +1429,21 @@ pub async fn apply_node_membership_record_at(
     record: &SignedMembershipRecord,
     now_ms: i64,
 ) -> Result<MembershipApplyOutcome, ErrorCode> {
+    if now_ms <= 0 {
+        return Err(ErrorCode::ConsentRequired);
+    }
+    apply_node_membership_record_impl(node, record, Some(now_ms)).await
+}
+
+async fn apply_node_membership_record_impl(
+    node: &Node,
+    record: &SignedMembershipRecord,
+    now_ms_override: Option<i64>,
+) -> Result<MembershipApplyOutcome, ErrorCode> {
     let subject_fp = record.subject.fingerprint.to_hex();
     let outcome = {
         let _membership_guard = node.auth_membership_lock.lock().await;
-        let outcome = apply_membership_record_at(&node.store, record, now_ms).await?;
+        let outcome = apply_membership_record_impl(&node.store, record, now_ms_override).await?;
         if matches!(record.op, MembershipOp::Revoke | MembershipOp::Leave) {
             crate::manual_auth::retire_export_salts_for_peer(node, &subject_fp).await;
             let _purged = sqlx::query(
@@ -1322,7 +1458,10 @@ pub async fn apply_node_membership_record_at(
     };
     if matches!(record.op, MembershipOp::Revoke | MembershipOp::Leave) {
         node.clear_peer_backoff(&subject_fp).await;
-        let _restored = node.restore_persisted_sessions_at(now_ms).await?;
+        let _restored = match now_ms_override {
+            Some(ts) => node.restore_persisted_sessions_at(ts).await?,
+            None => node.restore_persisted_sessions().await?,
+        };
     } else if record.op == MembershipOp::Grant {
         let _updated = node
             .update_established_peer_metadata(
@@ -1341,7 +1480,8 @@ pub async fn apply_node_membership_record_at(
     Ok(outcome)
 }
 
-/// Apply a [`SignedMembershipRecord`] to a running [`Node`] at the current wall-clock time.
+/// Apply a [`SignedMembershipRecord`] to a running [`Node`] using a serialized
+/// live wall-clock read.
 ///
 /// # Errors
 ///
@@ -1350,7 +1490,7 @@ pub async fn apply_node_membership_record(
     node: &Node,
     record: &SignedMembershipRecord,
 ) -> Result<MembershipApplyOutcome, ErrorCode> {
-    apply_node_membership_record_at(node, record, peerpact_store::now_ms()).await
+    apply_node_membership_record_impl(node, record, None).await
 }
 
 /// Explicitly mark a peer locally untrusted/revoked on **this node only** without
@@ -1459,22 +1599,52 @@ pub async fn revoke_local_trust(
         pubkey_hex
     };
     node.clear_peer_backoff(&canonical_fp).await;
-    let _restored = node.restore_persisted_sessions_at(now_ms).await?;
+    let _restored = node.restore_persisted_sessions().await?;
 
-    evaluate_pubkey_membership_at(&node.store, project_id, &pubkey_hex, &canonical_fp, now_ms).await
+    evaluate_pubkey_membership_impl(&node.store, project_id, &pubkey_hex, &canonical_fp, None).await
 }
 
-async fn evaluate_pubkey_membership_at(
+async fn evaluate_pubkey_membership_impl(
     store: &Store,
     project_id: &str,
     subject_pubkey: &str,
     subject_fp: &str,
-    now_ms: i64,
+    now_ms_override: Option<i64>,
 ) -> Result<MembershipStatusView, ErrorCode> {
     validate_strict_project_id(project_id)?;
-    if now_ms <= 0 {
-        return Err(ErrorCode::ConsentRequired);
+    let mut tx = if now_ms_override.is_none() {
+        begin_live_membership_tx(store, project_id).await?
+    } else {
+        store
+            .pool()
+            .begin()
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?
+    };
+    let status = evaluate_pubkey_membership_in_tx(
+        &mut tx,
+        project_id,
+        subject_pubkey,
+        subject_fp,
+        now_ms_override,
+    )
+    .await?;
+    if !status.timed_policy_enabled && now_ms_override.is_none() {
+        tx.rollback().await.map_err(|_| ErrorCode::HashMismatch)?;
+    } else {
+        tx.commit().await.map_err(|_| ErrorCode::HashMismatch)?;
     }
+    Ok(status)
+}
+
+async fn evaluate_pubkey_membership_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project_id: &str,
+    subject_pubkey: &str,
+    subject_fp: &str,
+    now_ms_override: Option<i64>,
+) -> Result<MembershipStatusView, ErrorCode> {
+    validate_strict_project_id(project_id)?;
     let subject_pubkey = subject_pubkey.trim().to_ascii_lowercase();
     let _vk = peerpact_crypto::membership::parse_verifying_key_hex(&subject_pubkey)
         .map_err(|e| map_membership_err(&e))?;
@@ -1487,7 +1657,7 @@ async fn evaluate_pubkey_membership_at(
     )
     .bind(project_id)
     .bind(&derived_fp)
-    .fetch_all(store.pool())
+    .fetch_all(&mut **tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
 
@@ -1521,7 +1691,7 @@ async fn evaluate_pubkey_membership_at(
         local_role = Some(role.clone());
     }
 
-    let Some(pin) = load_project_authority(store, project_id).await? else {
+    let Some(pin) = load_project_authority_in_tx(tx, project_id).await? else {
         let locally_revoked = local_trust_state.as_deref() == Some("revoked");
         return Ok(MembershipStatusView {
             project_id: project_id.to_owned(),
@@ -1543,12 +1713,20 @@ async fn evaluate_pubkey_membership_at(
         });
     };
 
+    if now_ms_override.is_none() {
+        acquire_project_clock_write_lock_in_tx(tx, project_id).await?;
+    }
+    let now_ms = now_ms_override.unwrap_or_else(peerpact_store::now_ms);
+    if now_ms <= 0 {
+        return Err(ErrorCode::ConsentRequired);
+    }
+
     let proj_floor: Option<i64> = sqlx::query_scalar(
         "SELECT max_observed_at_ms FROM membership_watermarks WHERE project_id = ? AND subject_pubkey = ?",
     )
     .bind(project_id)
     .bind(PROJECT_CLOCK_SENTINEL)
-    .fetch_optional(store.pool())
+    .fetch_optional(&mut **tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
     let subj_wm: Option<(i64, i64)> = sqlx::query_as(
@@ -1556,7 +1734,7 @@ async fn evaluate_pubkey_membership_at(
     )
     .bind(project_id)
     .bind(&subject_pubkey)
-    .fetch_optional(store.pool())
+    .fetch_optional(&mut **tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
 
@@ -1591,7 +1769,7 @@ async fn evaluate_pubkey_membership_at(
     .bind(project_id)
     .bind(&derived_fp)
     .bind(&subject_pubkey)
-    .fetch_one(store.pool())
+    .fetch_one(&mut **tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
     if collision_count > 0 {
@@ -1622,13 +1800,13 @@ async fn evaluate_pubkey_membership_at(
     )
     .bind(project_id)
     .bind(&subject_pubkey)
-    .fetch_optional(store.pool())
+    .fetch_optional(&mut **tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
 
     let Some((gen_i64, op_str, role_str, issued_at_ms, expires_at_ms, record_json)) = row else {
         let is_authority = subject_pubkey == pin.authority_pubkey;
-        advance_clock_watermark_if_needed(store, project_id, None, now_ms).await?;
+        advance_clock_watermark_in_tx(tx, project_id, None, now_ms).await?;
         let locally_revoked = local_trust_state.as_deref() == Some("revoked");
         return Ok(MembershipStatusView {
             project_id: project_id.to_owned(),
@@ -1697,7 +1875,7 @@ async fn evaluate_pubkey_membership_at(
         });
     }
 
-    advance_clock_watermark_if_needed(store, project_id, Some(&subject_pubkey), now_ms).await?;
+    advance_clock_watermark_in_tx(tx, project_id, Some(&subject_pubkey), now_ms).await?;
 
     let locally_revoked = local_trust_state.as_deref() == Some("revoked");
     let (state, local_revocation_only, project_wide_ejection, self_left, can_communicate) =
@@ -1752,11 +1930,32 @@ pub async fn evaluate_identity_membership_at(
     subject: &PublicIdentity,
     now_ms: i64,
 ) -> Result<MembershipStatusView, ErrorCode> {
+    if now_ms <= 0 {
+        return Err(ErrorCode::ConsentRequired);
+    }
     let vk = peerpact_crypto::membership::validate_public_identity(subject)
         .map_err(|e| map_membership_err(&e))?;
     let pubkey_hex = hex::encode(vk.to_bytes());
     let fp = fingerprint_of(&vk.to_bytes()).to_hex();
-    evaluate_pubkey_membership_at(store, project_id, &pubkey_hex, &fp, now_ms).await
+    evaluate_pubkey_membership_impl(store, project_id, &pubkey_hex, &fp, Some(now_ms)).await
+}
+
+/// Evaluate project-scoped membership for a full [`PublicIdentity`] using a
+/// serialized live wall-clock read inside SQLite's writer lock.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode`] if the identity/project is malformed or storage fails.
+pub async fn evaluate_identity_membership(
+    store: &Store,
+    project_id: &str,
+    subject: &PublicIdentity,
+) -> Result<MembershipStatusView, ErrorCode> {
+    let vk = peerpact_crypto::membership::validate_public_identity(subject)
+        .map_err(|e| map_membership_err(&e))?;
+    let pubkey_hex = hex::encode(vk.to_bytes());
+    let fp = fingerprint_of(&vk.to_bytes()).to_hex();
+    evaluate_pubkey_membership_impl(store, project_id, &pubkey_hex, &fp, None).await
 }
 
 fn status_to_result(status: &MembershipStatusView) -> Result<(), ErrorCode> {
@@ -1798,7 +1997,8 @@ pub async fn enforce_identity_membership_at(
     status_to_result(&status)
 }
 
-/// Enforce [`enforce_identity_membership_at`] using the current wall-clock time.
+/// Enforce [`enforce_identity_membership_at`] using a serialized live wall-clock
+/// read inside SQLite's writer lock.
 ///
 /// # Errors
 ///
@@ -1808,7 +2008,8 @@ pub async fn enforce_identity_membership(
     project_id: &str,
     subject: &PublicIdentity,
 ) -> Result<(), ErrorCode> {
-    enforce_identity_membership_at(store, project_id, subject, peerpact_store::now_ms()).await
+    let status = evaluate_identity_membership(store, project_id, subject).await?;
+    status_to_result(&status)
 }
 
 /// Enforce that `subject` is permitted to pair or re-admit via V1/V2/roster in
@@ -1828,6 +2029,25 @@ pub async fn enforce_re_admission_allowed_at(
     now_ms: i64,
 ) -> Result<(), ErrorCode> {
     let status = evaluate_identity_membership_at(store, project_id, subject, now_ms).await?;
+    check_re_admission_status(&status)
+}
+
+/// Enforce [`enforce_re_admission_allowed_at`] using a serialized live wall-clock
+/// read inside SQLite's writer lock.
+///
+/// # Errors
+///
+/// Same errors as [`enforce_re_admission_allowed_at`].
+pub async fn enforce_re_admission_allowed(
+    store: &Store,
+    project_id: &str,
+    subject: &PublicIdentity,
+) -> Result<(), ErrorCode> {
+    let status = evaluate_identity_membership(store, project_id, subject).await?;
+    check_re_admission_status(&status)
+}
+
+fn check_re_admission_status(status: &MembershipStatusView) -> Result<(), ErrorCode> {
     if !status.timed_policy_enabled {
         return Ok(());
     }
@@ -1840,8 +2060,8 @@ pub async fn enforce_re_admission_allowed_at(
     Ok(())
 }
 
-async fn resolve_subject_pubkey_for_fp(
-    store: &Store,
+async fn resolve_subject_pubkey_for_fp_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     project_id: &str,
     fp_canon: &str,
     authority_pin: &ProjectAuthorityPin,
@@ -1851,7 +2071,7 @@ async fn resolve_subject_pubkey_for_fp(
     )
     .bind(project_id)
     .bind(fp_canon)
-    .fetch_all(store.pool())
+    .fetch_all(&mut **tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
     if peer_keys.len() > 1 {
@@ -1876,7 +2096,7 @@ async fn resolve_subject_pubkey_for_fp(
     )
     .bind(project_id)
     .bind(fp_canon)
-    .fetch_all(store.pool())
+    .fetch_all(&mut **tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
     if member_keys.len() > 1 {
@@ -1893,10 +2113,12 @@ async fn resolve_subject_pubkey_for_fp(
         return Ok(pk);
     }
 
-    if let Some(raw_sess) = store
-        .get_local(&format!("session.{fp_canon}"))
-        .await
-        .map_err(|_| ErrorCode::HashMismatch)?
+    if let Some(raw_sess) =
+        sqlx::query_scalar::<_, String>("SELECT v FROM local_device WHERE k = ?")
+            .bind(format!("session.{fp_canon}"))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?
     {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_sess) {
             if val.get("project_id").and_then(serde_json::Value::as_str) == Some(project_id) {
@@ -1924,6 +2146,43 @@ async fn resolve_subject_pubkey_for_fp(
     Err(ErrorCode::ConsentRequired)
 }
 
+async fn enforce_peer_fp_membership_impl(
+    store: &Store,
+    project_id: &str,
+    peer_fp: &str,
+    now_ms_override: Option<i64>,
+) -> Result<(), ErrorCode> {
+    validate_strict_project_id(project_id)?;
+    let mut tx = if now_ms_override.is_none() {
+        begin_live_membership_tx(store, project_id).await?
+    } else {
+        store
+            .pool()
+            .begin()
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?
+    };
+    let Some(pin) = load_project_authority_in_tx(&mut tx, project_id).await? else {
+        tx.rollback().await.map_err(|_| ErrorCode::HashMismatch)?;
+        return Ok(());
+    };
+    let fp_canon = Fingerprint::parse(peer_fp.trim())
+        .map_err(|_| ErrorCode::NotPaired)?
+        .to_hex();
+    let pubkey_hex =
+        resolve_subject_pubkey_for_fp_in_tx(&mut tx, project_id, &fp_canon, &pin).await?;
+    let status = evaluate_pubkey_membership_in_tx(
+        &mut tx,
+        project_id,
+        &pubkey_hex,
+        &fp_canon,
+        now_ms_override,
+    )
+    .await?;
+    tx.commit().await.map_err(|_| ErrorCode::HashMismatch)?;
+    status_to_result(&status)
+}
+
 /// Enforce project-scoped timed membership for a peer fingerprint `peer_fp` at
 /// `now_ms`, resolving its full public key and failing closed on ambiguity.
 ///
@@ -1938,20 +2197,14 @@ pub async fn enforce_peer_fp_membership_at(
     peer_fp: &str,
     now_ms: i64,
 ) -> Result<(), ErrorCode> {
-    validate_strict_project_id(project_id)?;
-    let Some(pin) = load_project_authority(store, project_id).await? else {
-        return Ok(());
-    };
-    let fp_canon = Fingerprint::parse(peer_fp.trim())
-        .map_err(|_| ErrorCode::NotPaired)?
-        .to_hex();
-    let pubkey_hex = resolve_subject_pubkey_for_fp(store, project_id, &fp_canon, &pin).await?;
-    let status =
-        evaluate_pubkey_membership_at(store, project_id, &pubkey_hex, &fp_canon, now_ms).await?;
-    status_to_result(&status)
+    if now_ms <= 0 {
+        return Err(ErrorCode::ConsentRequired);
+    }
+    enforce_peer_fp_membership_impl(store, project_id, peer_fp, Some(now_ms)).await
 }
 
-/// Enforce [`enforce_peer_fp_membership_at`] using the current wall-clock time.
+/// Enforce [`enforce_peer_fp_membership_at`] using a serialized live wall-clock
+/// read inside SQLite's writer lock.
 ///
 /// # Errors
 ///
@@ -1961,7 +2214,7 @@ pub async fn enforce_peer_fp_membership(
     project_id: &str,
     peer_fp: &str,
 ) -> Result<(), ErrorCode> {
-    enforce_peer_fp_membership_at(store, project_id, peer_fp, peerpact_store::now_ms()).await
+    enforce_peer_fp_membership_impl(store, project_id, peer_fp, None).await
 }
 
 /// Enforce BOTH the local node's own project membership and the remote peer's
@@ -1982,6 +2235,80 @@ pub async fn enforce_node_boundary_at(
     enforce_identity_membership_at(&node.store, project_id, peer, now_ms).await
 }
 
+/// Enforce BOTH the local node's own project membership and the remote peer's
+/// full-identity membership using a serialized live wall-clock read inside
+/// SQLite's writer lock.
+///
+/// # Errors
+///
+/// Same errors as [`enforce_node_boundary_at`].
+pub async fn enforce_node_boundary(
+    node: &Node,
+    project_id: &str,
+    peer: &PublicIdentity,
+) -> Result<(), ErrorCode> {
+    let own = node.public_identity();
+    let own_vk = peerpact_crypto::membership::validate_public_identity(&own)
+        .map_err(|e| map_membership_err(&e))?;
+    let peer_vk = peerpact_crypto::membership::validate_public_identity(peer)
+        .map_err(|e| map_membership_err(&e))?;
+    let own_pk = hex::encode(own_vk.to_bytes());
+    let own_fp = fingerprint_of(&own_vk.to_bytes()).to_hex();
+    let peer_pk = hex::encode(peer_vk.to_bytes());
+    let peer_fp = fingerprint_of(&peer_vk.to_bytes()).to_hex();
+
+    validate_strict_project_id(project_id)?;
+    let mut tx = begin_live_membership_tx(&node.store, project_id).await?;
+    let own_status =
+        evaluate_pubkey_membership_in_tx(&mut tx, project_id, &own_pk, &own_fp, None).await?;
+    if !own_status.timed_policy_enabled {
+        if let Err(err) = status_to_result(&own_status) {
+            tx.rollback().await.map_err(|_| ErrorCode::HashMismatch)?;
+            return Err(err);
+        }
+        let peer_status =
+            evaluate_pubkey_membership_in_tx(&mut tx, project_id, &peer_pk, &peer_fp, None).await?;
+        tx.rollback().await.map_err(|_| ErrorCode::HashMismatch)?;
+        return status_to_result(&peer_status);
+    }
+    status_to_result(&own_status)?;
+    let peer_status =
+        evaluate_pubkey_membership_in_tx(&mut tx, project_id, &peer_pk, &peer_fp, None).await?;
+    tx.commit().await.map_err(|_| ErrorCode::HashMismatch)?;
+    status_to_result(&peer_status)
+}
+
+/// Enforce BOTH the local node's own project membership and the remote peer's
+/// full-identity membership INSIDE an already-open SQLite transaction `tx`
+/// (avoiding second-connection `SQLITE_BUSY` self-deadlock).
+///
+/// # Errors
+///
+/// Same errors as [`enforce_node_boundary_at`].
+pub(crate) async fn enforce_node_boundary_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    node: &Node,
+    project_id: &str,
+    peer: &PublicIdentity,
+) -> Result<(), ErrorCode> {
+    let own = node.public_identity();
+    let own_vk = peerpact_crypto::membership::validate_public_identity(&own)
+        .map_err(|e| map_membership_err(&e))?;
+    let peer_vk = peerpact_crypto::membership::validate_public_identity(peer)
+        .map_err(|e| map_membership_err(&e))?;
+    let own_pk = hex::encode(own_vk.to_bytes());
+    let own_fp = fingerprint_of(&own_vk.to_bytes()).to_hex();
+    let peer_pk = hex::encode(peer_vk.to_bytes());
+    let peer_fp = fingerprint_of(&peer_vk.to_bytes()).to_hex();
+
+    let own_status =
+        evaluate_pubkey_membership_in_tx(tx, project_id, &own_pk, &own_fp, None).await?;
+    status_to_result(&own_status)?;
+    let peer_status =
+        evaluate_pubkey_membership_in_tx(tx, project_id, &peer_pk, &peer_fp, None).await?;
+    status_to_result(&peer_status)
+}
+
 /// Enforce BOTH the local node's own project membership and a peer fingerprint's
 /// full-key membership at `now_ms`.
 ///
@@ -1999,6 +2326,152 @@ pub async fn enforce_node_peer_fp_boundary_at(
     enforce_peer_fp_membership_at(&node.store, project_id, peer_fp, now_ms).await
 }
 
+/// Enforce BOTH the local node's own project membership and a peer fingerprint's
+/// full-key membership using a serialized live wall-clock read inside SQLite's
+/// writer lock.
+///
+/// # Errors
+///
+/// Same errors as [`enforce_node_boundary_at`].
+pub async fn enforce_node_peer_fp_boundary(
+    node: &Node,
+    project_id: &str,
+    peer_fp: &str,
+) -> Result<(), ErrorCode> {
+    validate_strict_project_id(project_id)?;
+    let own = node.public_identity();
+    let own_vk = peerpact_crypto::membership::validate_public_identity(&own)
+        .map_err(|e| map_membership_err(&e))?;
+    let own_pk = hex::encode(own_vk.to_bytes());
+    let own_fp = fingerprint_of(&own_vk.to_bytes()).to_hex();
+
+    let mut tx = begin_live_membership_tx(&node.store, project_id).await?;
+    let Some(pin) = load_project_authority_in_tx(&mut tx, project_id).await? else {
+        tx.rollback().await.map_err(|_| ErrorCode::HashMismatch)?;
+        return Ok(());
+    };
+    let fp_canon = Fingerprint::parse(peer_fp.trim())
+        .map_err(|_| ErrorCode::NotPaired)?
+        .to_hex();
+    let own_status =
+        evaluate_pubkey_membership_in_tx(&mut tx, project_id, &own_pk, &own_fp, None).await?;
+    status_to_result(&own_status)?;
+    let peer_pk = resolve_subject_pubkey_for_fp_in_tx(&mut tx, project_id, &fp_canon, &pin).await?;
+    let peer_status =
+        evaluate_pubkey_membership_in_tx(&mut tx, project_id, &peer_pk, &fp_canon, None).await?;
+    tx.commit().await.map_err(|_| ErrorCode::HashMismatch)?;
+    status_to_result(&peer_status)
+}
+
+/// Outbox membership disposition for `flush_outbox_once`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboxMembershipCheck {
+    /// Active membership or legacy unconfigured project; safe to transmit.
+    Allowed,
+    /// Definitive non-rollback refusal (`RevokedByAuthority`, `LeftBySubject`,
+    /// `Expired`, `MissingGrant`, or local revocation); safe to purge outbox row.
+    PurgeTerminal,
+    /// Transient storage error or `ClockRollback`; keep sealed outbox row intact
+    /// so AEAD `send_counter` is never desynchronized.
+    DeferTransient,
+}
+
+fn is_terminal_membership_refusal(status: &MembershipStatusView) -> bool {
+    if status.can_communicate {
+        return false;
+    }
+    matches!(
+        status.state,
+        MembershipState::RevokedByAuthority
+            | MembershipState::LeftBySubject
+            | MembershipState::Expired
+            | MembershipState::MissingGrant
+    ) || status.local_revocation_only
+}
+
+/// Evaluate whether `flush_outbox_once` may transmit a queued frame for
+/// `(project_id, peer_fp)`. Uses a serialized live wall-clock read inside SQLite's
+/// writer lock and never requests deletion on `ClockRollback` or `SQLITE_BUSY`.
+pub(crate) async fn check_outbox_send_allowed(
+    node: &Node,
+    project_id: &str,
+    peer_fp: &str,
+) -> OutboxMembershipCheck {
+    if validate_strict_project_id(project_id).is_err() {
+        return OutboxMembershipCheck::PurgeTerminal;
+    }
+    let own = node.public_identity();
+    let Ok(own_vk) = peerpact_crypto::membership::validate_public_identity(&own) else {
+        return OutboxMembershipCheck::DeferTransient;
+    };
+    let own_pk = hex::encode(own_vk.to_bytes());
+    let own_fp = fingerprint_of(&own_vk.to_bytes()).to_hex();
+
+    let Ok(mut tx) = begin_live_membership_tx(&node.store, project_id).await else {
+        return OutboxMembershipCheck::DeferTransient;
+    };
+    let pin = match load_project_authority_in_tx(&mut tx, project_id).await {
+        Ok(Some(pin)) => pin,
+        Ok(None) => {
+            if tx.rollback().await.is_err() {
+                return OutboxMembershipCheck::DeferTransient;
+            }
+            return OutboxMembershipCheck::Allowed;
+        }
+        Err(_) => return OutboxMembershipCheck::DeferTransient,
+    };
+    let Ok(fp_canon) = Fingerprint::parse(peer_fp.trim()).map(Fingerprint::to_hex) else {
+        if tx.rollback().await.is_err() {
+            return OutboxMembershipCheck::DeferTransient;
+        }
+        return OutboxMembershipCheck::PurgeTerminal;
+    };
+    let own_status =
+        match evaluate_pubkey_membership_in_tx(&mut tx, project_id, &own_pk, &own_fp, None).await {
+            Ok(st) => st,
+            Err(_) => return OutboxMembershipCheck::DeferTransient,
+        };
+    if !own_status.can_communicate {
+        if tx.commit().await.is_err() {
+            return OutboxMembershipCheck::DeferTransient;
+        }
+        return if is_terminal_membership_refusal(&own_status) {
+            OutboxMembershipCheck::PurgeTerminal
+        } else {
+            OutboxMembershipCheck::DeferTransient
+        };
+    }
+    let peer_pk =
+        match resolve_subject_pubkey_for_fp_in_tx(&mut tx, project_id, &fp_canon, &pin).await {
+            Ok(pk) => pk,
+            Err(ErrorCode::ConsentRequired) => {
+                if tx.commit().await.is_err() {
+                    return OutboxMembershipCheck::DeferTransient;
+                }
+                return OutboxMembershipCheck::PurgeTerminal;
+            }
+            Err(_) => return OutboxMembershipCheck::DeferTransient,
+        };
+    let peer_status = match evaluate_pubkey_membership_in_tx(
+        &mut tx, project_id, &peer_pk, &fp_canon, None,
+    )
+    .await
+    {
+        Ok(st) => st,
+        Err(_) => return OutboxMembershipCheck::DeferTransient,
+    };
+    if tx.commit().await.is_err() {
+        return OutboxMembershipCheck::DeferTransient;
+    }
+    if peer_status.can_communicate {
+        OutboxMembershipCheck::Allowed
+    } else if is_terminal_membership_refusal(&peer_status) {
+        OutboxMembershipCheck::PurgeTerminal
+    } else {
+        OutboxMembershipCheck::DeferTransient
+    }
+}
+
 /// List all persisted project membership records and their evaluated status at `now_ms`.
 ///
 /// # Errors
@@ -2009,25 +2482,54 @@ pub async fn list_project_memberships_at(
     project_id: &str,
     now_ms: i64,
 ) -> Result<Vec<MembershipStatusView>, ErrorCode> {
+    if now_ms <= 0 {
+        return Err(ErrorCode::ConsentRequired);
+    }
+    list_project_memberships_impl(store, project_id, Some(now_ms)).await
+}
+
+async fn list_project_memberships_impl(
+    store: &Store,
+    project_id: &str,
+    now_ms_override: Option<i64>,
+) -> Result<Vec<MembershipStatusView>, ErrorCode> {
     validate_strict_project_id(project_id)?;
-    if load_project_authority(store, project_id).await?.is_none() {
+    let mut tx = if now_ms_override.is_none() {
+        begin_live_membership_tx(store, project_id).await?
+    } else {
+        store
+            .pool()
+            .begin()
+            .await
+            .map_err(|_| ErrorCode::HashMismatch)?
+    };
+    if load_project_authority_in_tx(&mut tx, project_id)
+        .await?
+        .is_none()
+    {
+        tx.rollback().await.map_err(|_| ErrorCode::HashMismatch)?;
         return Ok(Vec::new());
     }
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT subject_pubkey, subject_fp FROM project_memberships WHERE project_id = ? ORDER BY recorded_at_ms ASC, subject_pubkey ASC",
     )
     .bind(project_id)
-    .fetch_all(store.pool())
+    .fetch_all(&mut *tx)
     .await
     .map_err(|_| ErrorCode::HashMismatch)?;
     let mut out = Vec::with_capacity(rows.len());
     for (pubkey, fp) in rows {
-        out.push(evaluate_pubkey_membership_at(store, project_id, &pubkey, &fp, now_ms).await?);
+        out.push(
+            evaluate_pubkey_membership_in_tx(&mut tx, project_id, &pubkey, &fp, now_ms_override)
+                .await?,
+        );
     }
+    tx.commit().await.map_err(|_| ErrorCode::HashMismatch)?;
     Ok(out)
 }
 
-/// List all persisted project membership records at the current wall-clock time.
+/// List all persisted project membership records using a serialized live
+/// wall-clock read inside SQLite's writer lock.
 ///
 /// # Errors
 ///
@@ -2036,7 +2538,7 @@ pub async fn list_project_memberships(
     store: &Store,
     project_id: &str,
 ) -> Result<Vec<MembershipStatusView>, ErrorCode> {
-    list_project_memberships_at(store, project_id, peerpact_store::now_ms()).await
+    list_project_memberships_impl(store, project_id, None).await
 }
 
 pub(crate) async fn apply_membership_telemetry(
@@ -2067,8 +2569,7 @@ pub(crate) async fn apply_membership_telemetry(
             }
         }
     }
-    let now_ms = peerpact_store::now_ms();
-    let outcome = apply_membership_record_at(&node.store, &record, now_ms).await?;
+    let outcome = apply_membership_record_impl(&node.store, &record, None).await?;
     let subject_fp = record.subject.fingerprint.to_hex();
     if matches!(record.op, MembershipOp::Revoke | MembershipOp::Leave) {
         crate::manual_auth::retire_export_salts_for_peer(node, &subject_fp).await;
@@ -2415,5 +2916,125 @@ mod timed_membership_tests {
         // 13 members had Days15 (indices 0,4,...,48 => 13); 8 is one of them (already left);
         // 7 had NoExpiry (7 % 4 == 3) and was revoked => 50 - 13 - 1 = 36 active.
         assert_eq!(active_count, 36);
+    }
+
+    #[tokio::test]
+    async fn outbox_check_defers_on_clock_rollback_and_live_checks_serialize() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_with_additive_migrations(&dir.path().join("replica.db"))
+            .await
+            .unwrap();
+        let authority = Identity::generate();
+        let local_id = Identity::generate();
+        let member_id = Identity::generate();
+        let project = "proj-outbox-defer";
+
+        let node = std::sync::Arc::new(
+            Node::with_identity(
+                store,
+                crate::Ports::default(),
+                Identity::from_secret_bytes(
+                    &local_id.signing_secret_bytes(),
+                    &local_id.static_secret_bytes(),
+                )
+                .unwrap(),
+                None,
+                dir.path().join("blobs"),
+            )
+            .unwrap(),
+        );
+        let t0 = peerpact_store::now_ms();
+        pin_project_authority(&node.store, project, &authority.public(), t0)
+            .await
+            .unwrap();
+
+        let local_grant = SignedMembershipRecord::create_grant(
+            &authority,
+            project,
+            local_id.public(),
+            1,
+            t0,
+            MembershipTerm::Days30,
+            MembershipRole::Owner,
+        )
+        .unwrap();
+        let member_grant = SignedMembershipRecord::create_grant(
+            &authority,
+            project,
+            member_id.public(),
+            1,
+            t0,
+            MembershipTerm::Days30,
+            MembershipRole::Collaborator,
+        )
+        .unwrap();
+        apply_node_membership_record(&node, &local_grant)
+            .await
+            .unwrap();
+        apply_node_membership_record(&node, &member_grant)
+            .await
+            .unwrap();
+
+        let member_fp = member_id.public().fingerprint.to_hex();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(16));
+        let mut tasks = Vec::new();
+        for idx in 0..16 {
+            let n = node.clone();
+            let b = barrier.clone();
+            let peer_pub = member_id.public();
+            let fp = member_fp.clone();
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                if idx % 3 == 0 {
+                    enforce_node_boundary(&n, project, &peer_pub).await.unwrap();
+                } else if idx % 3 == 1 {
+                    enforce_node_peer_fp_boundary(&n, project, &fp)
+                        .await
+                        .unwrap();
+                } else {
+                    assert_eq!(
+                        check_outbox_send_allowed(&n, project, &fp).await,
+                        OutboxMembershipCheck::Allowed
+                    );
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        // Advance __project_clock__ ahead of real wall clock and verify check_outbox_send_allowed
+        // defers safely without treating ClockRollback as terminal revocation.
+        let future = peerpact_store::now_ms() + 60_000;
+        let _ = evaluate_identity_membership_at(&node.store, project, &member_id.public(), future)
+            .await
+            .unwrap();
+        assert_eq!(
+            check_outbox_send_allowed(&node, project, &member_fp).await,
+            OutboxMembershipCheck::DeferTransient
+        );
+
+        // Restore clock watermark to wall time, then apply explicit authority revocation -> PurgeTerminal.
+        let t_rev = peerpact_store::now_ms().max(t0 + 1);
+        sqlx::query("UPDATE membership_watermarks SET max_observed_at_ms = ? WHERE project_id = ?")
+            .bind(t_rev)
+            .bind(project)
+            .execute(node.store.pool())
+            .await
+            .unwrap();
+        let revoke = SignedMembershipRecord::create_revoke(
+            &authority,
+            project,
+            member_id.public(),
+            2,
+            t_rev,
+            MembershipRole::Collaborator,
+        )
+        .unwrap();
+        apply_node_membership_record(&node, &revoke).await.unwrap();
+        assert_eq!(
+            check_outbox_send_allowed(&node, project, &member_fp).await,
+            OutboxMembershipCheck::PurgeTerminal
+        );
     }
 }

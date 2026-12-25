@@ -313,8 +313,7 @@ pub(crate) async fn verify_committed_receipt(
         return Err(ErrorCode::HashMismatch);
     }
     // (9) Current role and project-scoped timed membership still authorize this frame kind.
-    crate::roster::enforce_identity_membership_at(store, session_project, peer_identity, now_ms)
-        .await?;
+    crate::roster::enforce_identity_membership(store, session_project, peer_identity).await?;
     let role = PeerRole::parse(role_str)?;
     role_authorizes_frame_kind(role, frame.header.kind)?;
     // (10) Durable SQLite storage proof for Board and Task rows.
