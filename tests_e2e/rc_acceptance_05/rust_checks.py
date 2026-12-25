@@ -131,8 +131,9 @@ def selected(exe, names, scratch, *, timeout=240):
     }
 
 
-def store_probe(source, target, rows, scratch):
-    # Resolve dependencies from the exact cargo --no-run invocation even with
+def compile_consumer(source, target, rows, exe, filename, names):
+    require(filename in ("store_probe.rs", "membership_fixture.rs") and not exe.exists(), "unexpected consumer")
+    # Resolve dependencies from the exact locked Cargo invocation even with
     # Cargo layouts using an isolated output directory for each crate.
     libs = {}
     deps = set()
@@ -145,30 +146,42 @@ def store_probe(source, target, rows, scratch):
             deps.add(path.parent)
             if path.suffix == ".rlib":
                 libs.setdefault(r["target"]["name"], set()).add(path)
+    cmd = [
+        "rustc",
+        "--edition=2021",
+        "-C",
+        "debuginfo=0",
+        "-o",
+        str(exe),
+        str(HERE / filename),
+    ]
+    for dep in sorted(deps):
+        cmd.extend(["-L", f"dependency={dep}"])
+    for name in names:
+        require(len(libs.get(name, ())) == 1, "ambiguous locked dependency")
+        cmd.extend(["--extern", f"{name}={next(iter(libs[name]))}"])
+    subprocess.run(
+        cmd,
+        cwd=source,
+        env=dict(os.environ, QA05_SOURCE=str(source)),
+        check=True,
+        stdin=subprocess.DEVNULL,
+        timeout=180,
+    )
+
+def build_membership_fixture(work):
+    exe=work/"membership-fixture"
+    rows=artifacts(work/"binaries.jsonl")
+    compile_consumer(work/"source",work/"target",rows,exe,"membership_fixture.rs",
+        ("peerpact_node","peerpact_crypto","peerpact_store","tokio","serde_json"))
+    return exe,digest(exe)
+
+
+def store_probe(source, target, rows, scratch):
     with tempfile.TemporaryDirectory(dir=scratch, prefix="store-") as d:
         exe = Path(d) / "store-probe"
-        cmd = [
-            "rustc",
-            "--edition=2021",
-            "-C",
-            "debuginfo=0",
-            "-o",
-            str(exe),
-            str(HERE / "store_probe.rs"),
-        ]
-        for dep in sorted(deps):
-            cmd.extend(["-L", f"dependency={dep}"])
-        for name in ("peerpact_store", "tokio", "sqlx", "serde_json"):
-            require(len(libs.get(name, ())) == 1, "ambiguous locked dependency")
-            cmd.extend(["--extern", f"{name}={next(iter(libs[name]))}"])
-        subprocess.run(
-            cmd,
-            cwd=source,
-            env=dict(os.environ, QA05_SOURCE=str(source)),
-            check=True,
-            stdin=subprocess.DEVNULL,
-            timeout=180,
-        )
+        compile_consumer(source,target,rows,exe,"store_probe.rs",
+                         ("peerpact_store","tokio","sqlx","serde_json"))
         pin = digest(exe)
         proc = subprocess.run([exe], env=safe_env(d), cwd=d, capture_output=True, timeout=90)
         require(proc.returncode in (0, 1), "Store consumer failed to run")

@@ -1,0 +1,40 @@
+{
+  "m2_roster": [
+    "roster::timed_membership_tests::timed_15d_30d_365d_custom_and_no_expiry_enforce_at_exact_boundaries",
+    "roster::timed_membership_tests::clock_rollback_defeated_across_store_reopen",
+    "roster::timed_membership_tests::stale_conflicting_non_owner_kick_and_leave_mismatch_fail_closed",
+    "roster::timed_membership_tests::synthetic_50_member_identities_isolated_in_single_project"
+  ],
+  "m2_delivery": [
+    "tools::tests::board_delivery_notifies_ui_and_pull_packet_compacts_outbox",
+    "tools::tests::board_delivery_evidence_distinguishes_relay_acceptance_from_recipient_persistence",
+    "peer::server::tests::submit_receipt_delivery_evidence_is_transport_only",
+    "peer::server::tests::relay_inbound_errors_distinguish_transient_retry_from_permanent_reject",
+    "graph_observation::tests::actual_three_nodes_see_metadata_only_with_offline_catchup"
+  ],
+  "m2_crypto": [
+    "membership::tests::grant_terms_and_signatures_verify_and_expire_at_exact_boundary",
+    "membership::tests::revoke_requires_authority_and_leave_requires_exact_subject",
+    "membership::tests::term_parser_covers_presets_custom_and_no_expiry"
+  ],
+  "timed_membership": [
+    "timed_membership_gates_pairing_inbound_telemetry_sync_and_persists_eject",
+    "local_trust_revocation_is_distinguished_from_project_wide_ejection"
+  ],
+  "tos_guard": [
+    "repo_is_clean",
+    "detects_known_violation",
+    "detects_a_later_api_key_after_an_invalid_prefix_on_the_same_line",
+    "detects_every_pattern_shape",
+    "docs_and_the_guard_itself_are_exempt",
+    "only_the_exact_root_relative_guard_is_exempt",
+    "walk_and_utf8_errors_are_path_qualified_failures",
+    "unscanned_binary_extensions_are_ignored",
+    "scans_expanded_extensions_special_files_and_nested_docs",
+    "an_empty_tree_is_not_a_pass",
+    "the_scanner_actually_reads_the_repository"
+  ],
+  "v2_cli": [
+    "cli_bound_open_reply_import_then_actual_two_way_board"
+  ]
+}

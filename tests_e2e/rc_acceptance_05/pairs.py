@@ -15,6 +15,7 @@ from source_gate import validate
 CASES = ("lost-peer-ack-warm", "lost-peer-ack", "lost-server-ack", "matrix", *CONTROLS)
 PROBE = "first-probe-stability"
 GRAPH = "three-node-graph-isolation"
+MEMBER = "timed-membership-guards"
 
 
 def record_exception(report, error):
@@ -88,9 +89,9 @@ def distribution(reports):
     }
 
 
-async def execute(case, inventory, inventory_sha, pin):
+async def execute(case, inventory, inventory_sha, pin, *, fixture=None):
     validate(pin, full=True)
-    require(case in (*CASES, PROBE, GRAPH), "unknown QA05 case")
+    require(case in (*CASES, PROBE, GRAPH,MEMBER), "unknown QA05 case")
     report = {
         "schema": 1,
         "case": case,
@@ -117,6 +118,10 @@ async def execute(case, inventory, inventory_sha, pin):
                     from graph_lab import GraphScenario
 
                     scenario = GraphScenario(files, root, report, leases)
+                elif case == MEMBER:
+                    from membership_lab import MembershipScenario
+                    require(fixture is not None and fixture[2].parent==inventory.parent.parent,"unbound membership helper")
+                    scenario=MembershipScenario(files,root,report,leases,fixture)
                 else:
                     scenario = Scenario(files, root, report, leases)
                 try:

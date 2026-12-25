@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 from rust_checks import require
-from source_gate import M1
+
+BASE = "d944bf7a50322945142883cf966354399464c3d6"
 
 REPO = Path(__file__).resolve().parents[2]
 QA = "tests_e2e/rc_acceptance_05/"
@@ -78,10 +79,10 @@ def safe_keys(data):
 
 def scan():
     require(git("branch", "--show-current").decode().strip() == BRANCH, "wrong QA branch")
-    commits = git("rev-list", "--reverse", M1 + "..HEAD").decode().splitlines()
-    require(commits and git("rev-parse", commits[0] + "^").decode().strip() == M1, "wrong source")
-    baseline = git("show", M1 + ":HANDOFF.md")
-    parent = M1
+    commits = git("rev-list", "--reverse", BASE + "..HEAD").decode().splitlines()
+    require(commits and git("rev-parse", commits[0] + "^").decode().strip() == BASE, "wrong source")
+    baseline = git("show", BASE + ":HANDOFF.md")
+    parent = BASE
     checked = 0
     for sha in commits:
         require(
