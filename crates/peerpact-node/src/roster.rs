@@ -2789,6 +2789,125 @@ mod timed_membership_tests {
     }
 
     #[tokio::test]
+    async fn authority_pin_wal_stale_snapshot_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority-snapshot.db");
+        let store = Store::open_with_additive_migrations(&path).await.unwrap();
+        assert_eq!(store.journal_mode().await.unwrap(), "wal");
+        let authority = Identity::generate().public();
+        let now = 1_700_000_000_000_i64;
+        let key = authority_key("qa-stale").unwrap();
+
+        // Deterministic mechanism control, not a rerun of the old public API:
+        // take a deferred read snapshot before an independent writer commits.
+        let mut stale = store.pool().begin().await.unwrap();
+        let existing: Option<String> = sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+            .bind(&key)
+            .fetch_optional(&mut *stale)
+            .await
+            .unwrap();
+        assert_eq!(existing, None);
+        let fresh = pin_project_authority(&store, "qa-fresh", &authority, now)
+            .await
+            .unwrap();
+        let error = sqlx::query("INSERT INTO local_device (k, v) VALUES (?, ?)")
+            .bind(&key)
+            .bind("test-only stale value")
+            .execute(&mut *stale)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|err| err.code())
+                .as_deref(),
+            Some("517")
+        );
+        stale.rollback().await.unwrap();
+        assert_eq!(store.get_local(&key).await.unwrap(), None);
+        let corrected = pin_project_authority(&store, "qa-stale", &authority, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_project_authority(&store, "qa-fresh").await.unwrap(),
+            Some(fresh)
+        );
+        assert_eq!(
+            load_project_authority(&store, "qa-stale").await.unwrap(),
+            Some(corrected)
+        );
+        store.pool().close().await;
+    }
+
+    #[tokio::test]
+    async fn authority_pin_rolls_back_if_watermark_insert_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority-rollback.db");
+        let store = Store::open_with_additive_migrations(&path).await.unwrap();
+        let authority = Identity::generate().public();
+        let now = 1_700_000_000_000_i64;
+        let unaffected = pin_project_authority(&store, "qa-unaffected", &authority, now)
+            .await
+            .unwrap();
+
+        // Fail the second write, not the authority INSERT, so this actually
+        // exercises rollback of a partially executed pin transaction.
+        sqlx::query(
+            "CREATE TRIGGER qa_reject_watermark BEFORE INSERT ON membership_watermarks
+             WHEN NEW.project_id = 'qa-pin-rollback'
+             BEGIN SELECT RAISE(ABORT, 'synthetic watermark failure'); END;",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            pin_project_authority(&store, "qa-pin-rollback", &authority, now).await,
+            Err(ErrorCode::HashMismatch)
+        );
+
+        store.pool().close().await;
+        let reopened = Store::open(&path).await.unwrap();
+        assert_eq!(
+            load_project_authority(&reopened, "qa-pin-rollback")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            load_project_authority(&reopened, "qa-unaffected")
+                .await
+                .unwrap(),
+            Some(unaffected)
+        );
+        let key = authority_key("qa-pin-rollback").unwrap();
+        assert_eq!(reopened.get_local(&key).await.unwrap(), None);
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM membership_watermarks WHERE project_id = ?")
+                .bind("qa-pin-rollback")
+                .fetch_one(reopened.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+
+        // Remove only the injected test failure and explicitly retry. The
+        // original failed operation remains a failure, and left no orphan.
+        sqlx::query("DROP TRIGGER qa_reject_watermark")
+            .execute(reopened.pool())
+            .await
+            .unwrap();
+        let pin = pin_project_authority(&reopened, "qa-pin-rollback", &authority, now + 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_project_authority(&reopened, "qa-pin-rollback")
+                .await
+                .unwrap(),
+            Some(pin)
+        );
+        reopened.pool().close().await;
+    }
+
+    #[tokio::test]
     async fn timed_15d_30d_365d_custom_and_no_expiry_enforce_at_exact_boundaries() {
         let store = Store::open_in_memory().await.unwrap();
         let authority = Identity::generate();
