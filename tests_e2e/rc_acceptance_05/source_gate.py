@@ -95,6 +95,10 @@ def select(repository, expected, tree, full):
 
 
 RECORDINGS = {
+    "b17bf97cafa2faa5a573685b666bba81cd366241": (
+        "6311f862f24d9b8b7683e83d3a68b6e7ce463c1b",
+        "6753f648cc72e6d4dd395d4d649f8f53cb5f499e46185944e23ff888c11e9c69",
+    ),
     "d944bf7a50322945142883cf966354399464c3d6": (
         "272020b9f94633d10143ff7a9abb29579fde5b15",
         "a6bd9db88b5348b0e8e097c3298a0fd480b13fdeb33015e33aa65f8e06ca3f67",

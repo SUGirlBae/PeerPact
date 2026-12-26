@@ -667,6 +667,59 @@ def check_extensions(folder, get, history):
     return results, total
 
 
+def check_authority(report):
+    require(SHA.fullmatch(report["sha256"]) and report["cleanup"] == "PASS", "invalid probe")
+    require(len(report["samples"]) == 2, "expected two independent cohorts")
+    states = []
+    for sample in report["samples"]:
+        require(set(sample) == {"sequential", "concurrent", "sequential_after"}, "control missing")
+        for row in sample.values():
+            counts = [row[k] for k in ("accepted", "hash_mismatch", "other_errors")]
+            mismatch = row["inconsistent_after_reopen"]
+            require(
+                row["pairs"] == 16
+                and row["attempts"] == 32
+                and all(type(v) is int and 0 <= v <= 32 for v in (*counts, mismatch))
+                and sum(counts) == 32,
+                "pinning counts",
+            )
+            expected = "PASS" if row["accepted"] == 32 and mismatch == 0 else "FAIL"
+            require(row["status"] == expected, "incorrect authority status")
+            states.append(expected)
+    require(report["status"] == rollup(states), "authority aggregate")
+    return report["status"]
+
+
+def check_m53(folder):
+    from m53_local import GROUPS
+
+    states = []
+    for key, (_, names) in GROUPS.items():
+        result = load(folder / f"m53-{key}.json")
+        base = load(folder / f"{key}.tests.json")
+        require(
+            result["sha256"] == base["sha256"]
+            and result["cleanup"] == "PASS"
+            and set(result["tests"]) == set(names)
+            and not set(names).intersection(base["tests"]),
+            "M5.3 selector or binary mismatch",
+        )
+        if result["status"] == "PASS":
+            check_rust(result, names)
+        else:
+            require(
+                result["status"] == "FAIL"
+                and result["exit"] != 0
+                and "FAILED" in result["tests"].values(),
+                "invalid M5.3 failure",
+            )
+        states.append(result["status"])
+    return {
+        "authority": check_authority(load(folder / "authority-probe.json")),
+        "regressions": rollup(states),
+    }
+
+
 def check_mock(folder):
     result = load(folder / "contracts-01.json")
     previous = load(EVIDENCE / "offline" / "contracts-04.json")
@@ -770,6 +823,15 @@ def full_results(root, published=None):
             if published == "integration":
                 check_recorded_integration(folder, load)
             statuses.extend([*extensions.values(), focus, *rust.values()])
+            if (
+                "m53_local" in info
+                or published == "m53_b17bf97"
+                or (folder / "authority-probe.json").exists()
+                or any(folder.glob("m53-*.json"))
+            ):
+                local = check_m53(folder)
+                require(info["m53_local"] == local, "M5.3 result mismatch")
+                statuses.extend(local.values())
         require(rollup(statuses) == info["status"], "false pass verdict")
         verdicts.append(info["status"])
     require(inventories[0] == inventories[1], "independent builds diverged")

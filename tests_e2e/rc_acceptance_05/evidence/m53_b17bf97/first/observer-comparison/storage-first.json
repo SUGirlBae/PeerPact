@@ -1,0 +1,330 @@
+{
+  "schema": 1,
+  "case": "three-node-graph-isolation",
+  "scope": "linux-loopback-disposable-processes",
+  "relay_storage": "durable",
+  "started_utc": "2026-12-26T08:13:41+00:00",
+  "checks": [
+    {
+      "check": "three V2-bound collaborators, unpaired D and wrong project denied",
+      "status": "PASS"
+    },
+    {
+      "check": "directed Board persisted once with transport ACK",
+      "status": "PASS",
+      "direction": "A-B",
+      "id_sha256": "dfd87c6fafc64f835fe21356ae003171508df28850610bf143b0dae1cf7779cd",
+      "reply_to_sha256": null,
+      "recipient_rows": 1,
+      "sender_rows": 1
+    },
+    {
+      "check": "directed Board persisted once with transport ACK",
+      "status": "PASS",
+      "direction": "B-A",
+      "id_sha256": "b6dbbc1ad42483f9c919721adffcd2ea971d55dce8d8484d6cad40dd27c6d387",
+      "reply_to_sha256": "dfd87c6fafc64f835fe21356ae003171508df28850610bf143b0dae1cf7779cd",
+      "recipient_rows": 1,
+      "sender_rows": 1
+    },
+    {
+      "check": "metadata only, one edge per directed ID across two C restarts",
+      "status": "PASS",
+      "durable_phase_rows": 4,
+      "observed_edges": 2,
+      "observed_flows": 2,
+      "observer_board_rows": 0,
+      "observer_wakes": 0,
+      "unpaired_rows": 0,
+      "pins_preserved": true,
+      "withdrawal_hides_history": true,
+      "wrong_scope_edges": 0
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "cleanup": "PASS",
+  "status": "PASS",
+  "children_remaining": 0,
+  "trace_graph": true,
+  "graph_read": "after_both_phases",
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": true,
+      "/v1/wake/wait": true,
+      "wake_wait.v1.": true,
+      "adapter_name": true,
+      "adapter_wait_route": true
+    },
+    "kind": "source-candidate",
+    "source": {
+      "commit": "b17bf97cafa2faa5a573685b666bba81cd366241",
+      "tree": "6311f862f24d9b8b7683e83d3a68b6e7ce463c1b",
+      "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+      "archive": "6753f648cc72e6d4dd395d4d649f8f53cb5f499e46185944e23ff888c11e9c69",
+      "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+      "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "manifest_sha256": "f919b9326c826b954db695367e6a2c5942953a1f3e84ecedae8adb80e9b94b7b",
+    "os": "linux",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "06237dbd7bc6d1fe248e96dfc3e0006f388f7842dabc90d8fae88038f7353eb6",
+      "relay": "5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8",
+      "wake_wait": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "bytes": {
+      "node": 74394464,
+      "relay": 15432144,
+      "wake_wait": 5748
+    }
+  },
+  "graph_progress": [
+    [
+      {
+        "elapsed_ms": 3,
+        "expected_edges": 1,
+        "sender_phases": 1,
+        "recipient_phases": 0,
+        "distinct_edge_ids": 1,
+        "api_complete": false,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 1,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {},
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 1,
+            "waiting_to_c": 1,
+            "attempts_to_c": 0,
+            "to_c_direct": {},
+            "to_c_submit": {},
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          }
+        }
+      },
+      {
+        "elapsed_ms": 226,
+        "expected_edges": 1,
+        "sender_phases": 1,
+        "recipient_phases": 1,
+        "distinct_edge_ids": 1,
+        "api_complete": true,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 1,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {},
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 1,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {},
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          }
+        }
+      }
+    ],
+    [
+      {
+        "elapsed_ms": 3,
+        "expected_edges": 2,
+        "sender_phases": 1,
+        "recipient_phases": 1,
+        "distinct_edge_ids": 1,
+        "api_complete": false,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 1,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {},
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {
+              "200": 1
+            },
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          }
+        }
+      },
+      {
+        "elapsed_ms": 530,
+        "expected_edges": 2,
+        "sender_phases": 2,
+        "recipient_phases": 2,
+        "distinct_edge_ids": 2,
+        "api_complete": true,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {
+              "200": 1
+            },
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {
+              "200": 1
+            },
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          }
+        }
+      }
+    ],
+    [
+      {
+        "elapsed_ms": 69,
+        "expected_edges": 2,
+        "sender_phases": 2,
+        "recipient_phases": 2,
+        "distinct_edge_ids": 2,
+        "api_complete": true,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {
+              "200": 1
+            },
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {
+              "200": 1
+            },
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          }
+        }
+      }
+    ],
+    [
+      {
+        "elapsed_ms": 68,
+        "expected_edges": 2,
+        "sender_phases": 2,
+        "recipient_phases": 2,
+        "distinct_edge_ids": 2,
+        "api_complete": true,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {
+              "200": 1
+            },
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0,
+            "to_c_direct": {
+              "ok": 1
+            },
+            "to_c_submit": {
+              "200": 1
+            },
+            "direct_gate_errors": 0,
+            "relay_gate_errors": 0
+          }
+        }
+      }
+    ]
+  ],
+  "direct_wake": {
+    "enabled": false,
+    "grants": 0,
+    "projections": 0
+  },
+  "children_stopped": true,
+  "ended_utc": "2026-12-26T08:13:53+00:00"
+}

@@ -277,6 +277,7 @@ def run_full(
     confirm_extensions=False,
     reproduce_locked=False,
     compare_observer=False,
+    m53_local=False,
 ):
     from source_gate import RECORDINGS, recorded_selection
 
@@ -345,6 +346,14 @@ def run_full(
                     results.append(summary["focus"])
                     summary["rust"] = additional_rust(work, passdir)
                     results.extend(summary["rust"].values())
+                    if m53_local:
+                        from m53_local import authority, regressions
+
+                        summary["m53_local"] = {
+                            "authority": authority(work, passdir, pin)["status"],
+                            "regressions": regressions(work, passdir, pin),
+                        }
+                        results.extend(summary["m53_local"].values())
                 unchanged(work / "source", pin)
                 summary["status"] = rollup(results)
         except Exception as exc:
@@ -399,6 +408,11 @@ def main():
         action="store_true",
         help="compare immediate graph polling with reading the API after storage",
     )
+    parser.add_argument(
+        "--m53-local",
+        action="store_true",
+        help="include five M5.3 Rust regressions and isolated file-backed authority checks",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -411,6 +425,7 @@ def main():
             confirm_extensions=args.confirm_extensions,
             reproduce_locked=args.reproduce_locked,
             compare_observer=args.compare_observer,
+            m53_local=args.m53_local,
         )
     except RuntimeError as error:
         print(

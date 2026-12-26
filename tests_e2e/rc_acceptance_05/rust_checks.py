@@ -133,7 +133,8 @@ def selected(exe, names, scratch, *, timeout=240):
 
 def compile_consumer(source, target, rows, exe, filename, names):
     require(
-        filename in ("store_probe.rs", "membership_fixture.rs") and not exe.exists(),
+        filename in ("store_probe.rs", "membership_fixture.rs", "authority_probe.rs")
+        and not exe.exists(),
         "unexpected consumer",
     )
     # Resolve dependencies from the exact locked Cargo invocation even with
