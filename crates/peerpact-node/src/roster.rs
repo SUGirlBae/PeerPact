@@ -2779,13 +2779,12 @@ mod timed_membership_tests {
             store.get_local(&key).await.unwrap().as_deref(),
             Some("invalid pin JSON")
         );
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM membership_watermarks WHERE project_id = ?",
-        )
-        .bind(corrupt)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM membership_watermarks WHERE project_id = ?")
+                .bind(corrupt)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
         assert_eq!(count, 0);
     }
 
