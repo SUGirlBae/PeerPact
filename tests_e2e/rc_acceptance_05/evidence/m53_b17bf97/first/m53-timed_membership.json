@@ -1,0 +1,12 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "c9fac6ae807a4822ce085300a53dff1ef0f0a6d29e3d77930a927e2b56cf6e11",
+  "tests": {
+    "board_post_refuses_before_local_write_for_all_non_active_states": "ok",
+    "inbound_post_open_hash_mismatch_rolls_back_recv_counter_for_retry": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 3,
+  "cleanup": "PASS"
+}

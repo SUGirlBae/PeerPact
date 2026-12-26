@@ -104,12 +104,17 @@ class Gate:
         ):
             self.errors += 1
         finally:
-            for stream in (writer, back):
-                if stream:
+            # disconnect() can cancel us while either writer is draining. Start
+            # closing both sockets before yielding and always retire the task.
+            streams = (writer,) if back is None else (writer, back)
+            try:
+                for stream in streams:
                     stream.close()
+                for stream in streams:
                     with contextlib.suppress(OSError):
                         await stream.wait_closed()
-            self.clients.discard(task)
+            finally:
+                self.clients.discard(task)
 
     def drop_board_ack(self, key, kind, accepted):
         if self.drop_next_board_ack and accepted and kind == "board":

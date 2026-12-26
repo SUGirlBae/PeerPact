@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "59d3d89d26fe83fd37a9b354e3c488e12d5f76ab023dba40cf53c14aa00083fe",
+  "tests": {
+    "direct_tcp_four_node_graph_observer_concurrent_catchup_and_revoke": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 16,
+  "cleanup": "PASS"
+}

@@ -1,0 +1,11 @@
+{
+  "source_sha256": "dc1b7503b93f2d6dfc0744546a5f33fe4cf73d5b60a57fbd6032dd2a4b0c58df",
+  "test_sha256": "ebbd013d6ba33ac601d42945714271dd816f70ac9165e18fd496b6b43a9446a9",
+  "ran": 3,
+  "failures": [
+    "test_gate_shutdown.ShutdownTests.test_disconnect_during_backend_wait",
+    "test_gate_shutdown.ShutdownTests.test_disconnect_during_client_wait"
+  ],
+  "errors": [],
+  "passed": false
+}

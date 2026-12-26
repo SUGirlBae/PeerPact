@@ -1,0 +1,28 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "d9a6f39ddce9db2f4fe33414f6661b00f5d33325046d784c9c6091cb4978cb25",
+  "tests": {
+    "repair::commit::tests::protected_commit_receipts_bind_exact_confirmation_transcript_and_issuer": "ok",
+    "repair::protected::tests::blob_malformed_role_cross_attempt_and_scalar_mismatch_rejected": "ok",
+    "repair::protected::tests::both_protected_stages_restart_before_confirmation": "ok",
+    "repair::protected::tests::initiator_must_accept_exact_bound_reply_and_rejects_bad_key_confirmation": "ok",
+    "repair::protected::tests::initiator_restore_requires_exact_signed_full_scope_generation_digest_and_time": "ok",
+    "repair::protected::tests::protected_agreement_rejects_signed_low_order_public_keys_and_replay_floor": "ok",
+    "repair::protected::tests::protected_and_volatile_agreement_interoperate": "ok",
+    "repair::protected::tests::responder_rederived_confirmation_rejects_authentic_signature_over_bad_tag": "ok",
+    "repair::protected::tests::responder_stage_cannot_be_swapped_across_signed_replies_or_wrong_generation": "ok",
+    "repair::tests::independent_of_mismatched_old_traffic": "ok",
+    "repair::tests::public_wire_roundtrip_and_signature_tampering": "ok",
+    "repair::tests::rejects_confirmation_outside_proposal_window": "ok",
+    "repair::tests::rejects_initiator_confirmation_even_if_bad_tag_is_signed": "ok",
+    "repair::tests::rejects_replayed_reply_and_invalid_responder_confirmation": "ok",
+    "repair::tests::rejects_signed_low_order_responder_ephemeral": "ok",
+    "repair::tests::rejects_tampered_proposal_nonce_and_low_order_even_when_signed": "ok",
+    "repair::tests::rejects_weak_signing_identity_in_scope": "ok",
+    "repair::tests::rejects_wrong_scope_pins_generation_and_time": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 54,
+  "cleanup": "PASS"
+}

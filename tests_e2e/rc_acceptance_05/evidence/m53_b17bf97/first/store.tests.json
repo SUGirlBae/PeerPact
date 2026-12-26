@@ -1,0 +1,16 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "8f14b7349a1c97ece2a3fab60d06cec1251675f0c219e9d846bf8123657c84c6",
+  "tests": {
+    "repair_journal_fixture::preconfirm_abort_retains_generation_and_no_automatic_reissue": "ok",
+    "repair_journal_fixture::refuses_pending_inflight_unknown_receipts_wrong_scope_and_revocation": "ok",
+    "repair_journal_fixture::responder_commit_before_expiry_duplicate_receipt_after_restart_and_no_rollback": "ok",
+    "repair_journal_fixture::restart_atomic_commit_and_exact_duplicate_after_expiry": "ok",
+    "repair_journal_fixture::same_generation_competing_writers_and_responder_timeout_stays_fenced": "ok",
+    "repair_journal_fixture::stale_session_cas_and_corrupted_journal_fail_closed": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 0,
+  "cleanup": "PASS"
+}

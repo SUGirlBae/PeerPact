@@ -1,0 +1,8 @@
+{
+  "source_sha256": "40f2bb2f652bdee3269ee5ff5f20ee82ed355bda85537063b066d0039c3c61fd",
+  "test_sha256": "ebbd013d6ba33ac601d42945714271dd816f70ac9165e18fd496b6b43a9446a9",
+  "ran": 3,
+  "failures": [],
+  "errors": [],
+  "passed": true
+}

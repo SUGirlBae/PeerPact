@@ -1,0 +1,20 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "22567971df2d46af275cb21b3a5acb9509194e8caf77957d9cd37b82360b269b",
+  "tests": {
+    "bound_auth::repair_journal::tests::actual_pins_role_marker_revoke_and_unknown_receipts_fail_closed": "ok",
+    "bound_auth::repair_journal::tests::actual_signed_pair_preexport_reservation_reopen_replay_and_abort": "ok",
+    "bound_auth::repair_journal::tests::atomic_candidate_replacement_rolls_back_on_journal_write_failure": "ok",
+    "bound_auth::repair_journal::tests::authentic_repair_reopens_original_bound_identities_and_delivers_real_board_both_ways": "ok",
+    "bound_auth::repair_journal::tests::bilateral_commit_and_cached_receipt_restart_then_exact_peer_receipt_only_unfences": "ok",
+    "bound_auth::repair_journal::tests::competing_exact_cas_reservations_only_one_succeeds": "ok",
+    "bound_auth::repair_journal::tests::normal_start_gate_rejects_corrupt_or_ambiguous_journal_namespace": "ok",
+    "bound_auth::repair_journal::tests::normal_start_gate_survives_reopen_and_aborted_session_advances": "ok",
+    "bound_auth::repair_journal::tests::protected_vault_rejects_missing_unsafe_wrong_identity_and_wrong_replica_key": "ok",
+    "bound_auth::repair_journal::tests::refuses_missing_initialized_journal_duplicate_case_and_session_changes": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 426,
+  "cleanup": "PASS"
+}

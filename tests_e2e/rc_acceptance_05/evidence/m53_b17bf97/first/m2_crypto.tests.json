@@ -1,0 +1,13 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "d9a6f39ddce9db2f4fe33414f6661b00f5d33325046d784c9c6091cb4978cb25",
+  "tests": {
+    "membership::tests::grant_terms_and_signatures_verify_and_expire_at_exact_boundary": "ok",
+    "membership::tests::revoke_requires_authority_and_leave_requires_exact_subject": "ok",
+    "membership::tests::term_parser_covers_presets_custom_and_no_expiry": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 69,
+  "cleanup": "PASS"
+}
