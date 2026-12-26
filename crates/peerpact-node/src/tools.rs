@@ -4746,6 +4746,14 @@ impl Node {
             .ok()
             .and_then(|errors| errors.get(msg_id).copied())
             .unwrap_or(ErrorCode::NotPaired);
+        if code == ErrorCode::RateLimited {
+            tracing::debug!(
+                probe_stage = "recipient_or_transport_deferred",
+                attempt_before = initial_attempts,
+                attempt_after = attempts.unwrap_or(initial_attempts),
+                "probe rate limited after durable send attempt"
+            );
+        }
         Ok(Some(code))
     }
 
@@ -12361,9 +12369,15 @@ impl Node {
         to: &str,
         body: &PeerFrame,
     ) -> Result<Option<SealedFrame>, ErrorCode> {
-        let _access = self
-            .peer_mutation_access(to)
-            .map_err(|_| ErrorCode::RateLimited)?;
+        let _access = self.peer_mutation_access(to).map_err(|_| {
+            if matches!(body, PeerFrame::Probe { .. }) {
+                tracing::debug!(
+                    probe_stage = "local_peer_busy_pre_seal",
+                    "probe rate limited"
+                );
+            }
+            ErrorCode::RateLimited
+        })?;
         let Ok(mut state) = self.peer.state.lock() else {
             return Err(ErrorCode::NotPaired);
         };
@@ -12545,7 +12559,12 @@ impl Node {
         peer_fp: &str,
         body: &PeerFrame,
     ) -> Result<Option<String>, ErrorCode> {
-        let _workload_guard = self.try_begin_workload().ok_or(ErrorCode::RateLimited)?;
+        let _workload_guard = self.try_begin_workload().ok_or_else(|| {
+            if matches!(body, PeerFrame::Probe { .. }) {
+                tracing::debug!(probe_stage = "workload_admission", "probe rate limited");
+            }
+            ErrorCode::RateLimited
+        })?;
         let is_membership_record = matches!(
             body,
             PeerFrame::Telemetry { kind, .. } if kind == crate::roster::MEMBERSHIP_RECORD_KIND
@@ -14474,7 +14493,15 @@ impl Node {
             if !is_hello_body && !file_bulk {
                 self.rate_limiter
                     .admit(&sender, &session_project, peerpact_store::now_ms())
-                    .map_err(|_| ErrorCode::RateLimited)?;
+                    .map_err(|_| {
+                        if matches!(
+                            &opened.body,
+                            PeerFrame::Probe { .. } | PeerFrame::ProbeAck { .. }
+                        ) {
+                            tracing::debug!(probe_stage = "receiver_quota", "probe rate limited");
+                        }
+                        ErrorCode::RateLimited
+                    })?;
             }
             let outcome = match sync::apply_with_prev_hello_locked(
                 self,
@@ -19499,6 +19526,102 @@ mod tests {
         let sealed: SealedFrame = serde_json::from_slice(&board_frames[0].ciphertext).unwrap();
         let outcome = node_b.handle_inbound_frame(&sealed).await.unwrap();
         assert_eq!(outcome.event.unwrap().body, "probe-recovery-ok");
+    }
+
+    #[tokio::test]
+    async fn fresh_probe_peer_lock_contention_is_transient_without_sealing() {
+        let (node_a, node_b, _dir_a, _dir_b) = paired_probe_nodes().await;
+        let peer = node_a.device_fp.clone();
+        let lock = node_b.inbound_peer_lock(&peer);
+        // Hold the exact peer mutation guard as a deterministic barrier. The
+        // probe runs in another task, with no reentrant inbound scope.
+        let guard = lock.lock().await;
+        let before = node_b
+            .live_peer_session_status(&peer)
+            .unwrap()
+            .send_counter;
+        let frame_seq = node_b.peer.frame_seq.load(Ordering::SeqCst);
+        let args = json!({"project_id": "p", "to": peer, "timeout_ms": 1_000});
+        let blocked = node_b.call("peerpact_probe", &args).await;
+        assert_eq!(blocked["data"]["probes"][0]["status"], 429, "{blocked}");
+        assert_eq!(
+            blocked["data"]["probes"][0]["detail"],
+            ErrorCode::RateLimited.as_str()
+        );
+        let row_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+            .fetch_one(node_b.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(row_count, 0);
+        assert_eq!(
+            node_b.live_peer_session_status(&peer).unwrap().send_counter,
+            before
+        );
+        assert_eq!(node_b.peer.frame_seq.load(Ordering::SeqCst), frame_seq);
+        assert!(node_b.peer.state.lock().unwrap().probe_waiters.is_empty());
+        drop(guard);
+
+        // Separately report one explicit retry after release. Deliver the
+        // actual sealed probe and matching sealed ProbeAck through the same
+        // in-process relay fixture used by the existing probe recovery test.
+        let relay = peerpact_relay::Relay::new();
+        relay.register_in("p", &node_a.device_fp).unwrap();
+        relay.register_in("p", &node_b.device_fp).unwrap();
+        node_a.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
+            relay.clone(),
+            node_a.device_fp.clone(),
+        )));
+        node_b.set_sink(Arc::new(crate::peer::InProcessRelaySink::new(
+            relay.clone(),
+            node_b.device_fp.clone(),
+        )));
+        let (recovered, ()) = tokio::join!(node_b.call("peerpact_probe", &args), async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let frames = loop {
+                    let frames = relay.drain_in("p", &node_a.device_fp).unwrap();
+                    if !frames.is_empty() {
+                        break frames;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                };
+                assert_eq!(frames.len(), 1);
+                let sealed: SealedFrame = serde_json::from_slice(&frames[0].ciphertext).unwrap();
+                node_a.handle_inbound_frame(&sealed).await.unwrap();
+                relay
+                    .ack_in("p", &node_a.device_fp, frames[0].delivery_seq)
+                    .unwrap();
+                node_a.flush_outbox().await;
+                let acks = loop {
+                    let frames = relay.drain_in("p", &node_b.device_fp).unwrap();
+                    if !frames.is_empty() {
+                        break frames;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                };
+                assert_eq!(acks.len(), 1);
+                let sealed: SealedFrame = serde_json::from_slice(&acks[0].ciphertext).unwrap();
+                node_b.handle_inbound_frame(&sealed).await.unwrap();
+                relay
+                    .ack_in("p", &node_b.device_fp, acks[0].delivery_seq)
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        assert_eq!(recovered["data"]["probes"][0]["status"], 200, "{recovered}");
+        assert_eq!(recovered["data"]["probes"][0]["detail"], "received");
+        // The matching semantic ACK may precede the detached sender flush
+        // settling its outbox row. Observe completion, not an extra flush.
+        let _finished = node_b.peer.outbox_flush_lock.lock().await;
+        let (rows, acked): (i64, i64) =
+            sqlx::query_as("SELECT COUNT(*), COUNT(acked_at) FROM outbox")
+                .fetch_one(node_b.store.pool())
+                .await
+                .unwrap();
+        assert_eq!((rows, acked), (1, 1));
+        assert_eq!(node_b.store.pending_count().await.unwrap(), 0);
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 0);
+        assert!(node_b.peer.state.lock().unwrap().probe_waiters.is_empty());
     }
 
     #[tokio::test]
