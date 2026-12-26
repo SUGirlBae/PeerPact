@@ -604,9 +604,12 @@ def check_matrix_guards(folder, get, *, legacy, historical):
     return result["status"], total
 
 
-def check_extensions(folder, get, history):
+def check_extensions(folder, get, history, *, trace_probes=False):
     samples = [get(PROBE, folder / f"probe-{i:02}.json") for i in range(1, 11)]
     require(all(not s.get("change_to") for s in samples), "wrong probe cohort")
+    from probe_trace import check_cohort
+
+    check_cohort(samples, trace_probes)
     probe = distribution(samples)
     require(probe == load(folder / (PROBE + ".json")), "probe totals drift")
     graph = get(GRAPH)
@@ -740,7 +743,7 @@ def check_mock(folder):
     )
 
 
-def full_results(root, published=None):
+def full_results(root, published=None, *, require_trace=False):
     """Recompute every verdict, including failures retained in the historical recording."""
     history = published == "m2"
     selection = load(root / "selection.json")
@@ -808,7 +811,14 @@ def full_results(root, published=None):
         require(info["started_cases"] == outcomes, "false case rollup")
         statuses = list(outcomes.values())
         if label == "first":
-            extensions, total = check_extensions(folder, get, history)
+            traced = info.get("trace_probes", False)
+            require(not require_trace or traced is True, "requested probe diagnostics missing")
+            if traced:
+                require(
+                    all(pin["commit"] != old[0] for old in PUBLISHED.values()),
+                    "cannot add probe diagnostics to an uninstrumented recording",
+                )
+            extensions, total = check_extensions(folder, get, history, trace_probes=traced)
             updated = published in ("integration", "m53_b17bf97") or (
                 not published and (folder / "restore_store.build.json").is_file()
             )
@@ -1051,12 +1061,19 @@ def main():
         action="store_true",
         help="also require candidate acceptance, including complete coverage",
     )
+    cli.add_argument(
+        "--require-probe-trace",
+        action="store_true",
+        help="require a new --full-output recording with all ten traced pairs",
+    )
     opts = cli.parse_args()
+    if opts.require_probe_trace and not opts.full_output:
+        cli.error("--require-probe-trace requires --full-output")
     try:
         if opts.full_output:
             folder = opts.full_output.resolve()
             known = {EVIDENCE.parent / tag: tag for tag in PUBLISHED}
-            status = full_results(folder, known.get(folder))
+            status = full_results(folder, known.get(folder), require_trace=opts.require_probe_trace)
         else:
             status = snapshot()
         return int(opts.require_pass and status != "PASS")

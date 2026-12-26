@@ -105,9 +105,11 @@ async def execute(
     change_to=None,
     trace_graph=False,
     storage_first=False,
+    trace_probes=False,
 ):
     validate(pin, full=True)
     require(case in (*CASES, PROBE, GRAPH, MEMBER), "unknown QA05 case")
+    require(not trace_probes or (case == PROBE and not change_to), "only fresh probe pairs")
     report = {
         "schema": 1,
         "case": case,
@@ -150,6 +152,10 @@ async def execute(
                         "unbound membership helper",
                     )
                     scenario = MembershipScenario(files, root, report, leases, fixture)
+                elif trace_probes:
+                    from probe_trace import TracedScenario
+
+                    scenario = TracedScenario(files, root, report, leases)
                 else:
                     scenario = Scenario(files, root, report, leases)
                 try:
@@ -177,6 +183,8 @@ async def execute(
                         n.process is not None for n in [*scenario.nodes, scenario.relay]
                     )
         require(report["children_stopped"] and not report["children_remaining"], "child residue")
+        if trace_probes:
+            require(report["probe_trace"]["collection"] == "COMPLETE", "incomplete probe trace")
         if case != GRAPH:
             report["first_probe_reliability"] = first_probe(report)
             require(report["first_probe_reliability"] == "PASS", "first probe not clean")

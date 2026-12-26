@@ -299,7 +299,7 @@ class Program:
         self.env["PEERPACT_RELAY_TOKEN"] = token
         self.process = None
 
-    async def spawn(self, *args):
+    async def spawn(self, *args, stderr=subprocess.DEVNULL):
         require(self.process is None, "double start")
         require(file_hash(self.binary) == self.expected_hash, "staged program changed before start")
         self.process = await asyncio.create_subprocess_exec(
@@ -310,7 +310,7 @@ class Program:
             creationflags=CREATE_FLAGS,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=stderr,
         )
 
     def alive(self):

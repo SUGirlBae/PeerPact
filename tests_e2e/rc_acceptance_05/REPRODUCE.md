@@ -6,11 +6,11 @@ The tests use isolated Linux processes on one machine. No user identity, service
 
 ## Verify the recording without starting a daemon
 
-In a clean QA checkout with LF line endings, open `tests_e2e/rc_acceptance_05`. These commands read files in this checkout. The negative tests create only short-lived copies or in-memory objects.
+In a clean QA checkout with LF line endings, open `tests_e2e/rc_acceptance_05`. These commands read files in this checkout. The offline checks include an isolated Python child that writes synthetic output to a local pipe. They never start a node or relay.
 
 ```sh
 sha256sum -c SHA256SUMS
-python3 -B -m unittest -q test_contract test_gate_shutdown test_verifier test_m53_evidence
+python3 -B -m unittest -q test_contract test_gate_shutdown test_verifier test_m53_evidence test_probe_trace
 python3 -B verify_evidence.py
 python3 -B verify_evidence.py --require-pass
 ```
@@ -31,6 +31,35 @@ The retest uses the integration HEAD fetched on December 26. Its only changes fr
 * `--m53-local` adds five explicitly selected Rust tests on the same executables as the standard QA05 groups, plus an independent [authority probe](authority_probe.rs) linked to the locked first build. Use this switch on M5.3 sources containing those tests. Omit it when reproducing earlier complete snapshots. The [probe report](evidence/m53_b17bf97/first/authority-probe.json) is separate from the 150 Rust tests. It runs two cohorts, each with serial, concurrent and serial controls on three fresh file-backed WAL stores. Each pair pins one authority for two distinct projects. It closes and reopens each store and compares the pin to the API outcome. The reported error counts are observations, not pass thresholds. New runs require all operations to succeed and all reopened results to match. An API error alone cannot tell us which SQL statement failed.
 * The ordinary first-probe measurement uses the first status in the result payload. A later 200 cannot replace an earlier 429. A setup error at the authority endpoint does not exercise an expiry, revocation, leave or rollback check. Read `steps` and `active_control` before crediting any coverage. The five authority setup errors include four in two matrices and one in a separate three-pair clock diagnostic. The grouped results and the strict verification keep the failures.
 * `verify_evidence.py --full-output` checks a fresh completed recording without requiring the historical failure counts. The default snapshot check also verifies the earlier recordings and retained failures. The interrupted sample is expected to stay outside the fresh measurement. The strict verdict is based on the latest complete pinned recording. Never label the dev artifacts as a release manifest.
+
+## Probe 429 cho mốc tích hợp kế tiếp
+
+Chỉ chạy phần này khi Antigravity đã xác nhận commit và tree tích hợp có chẩn đoán của [PR #14](https://github.com/SUGirlBae/PeerPact/pull/14). Đặt `approved_commit` và `approved_tree` theo thông báo của lead. Dùng thư mục kết quả mới trong Linux/WSL. Với `b17bf97`, cờ này dừng sau khi kiểm tra archive, trước khi build hoặc khởi chạy node. Trạng thái chẩn đoán của mốc cũ là `NOT_RUN`.
+
+```sh
+set -eu
+umask 077
+git fetch origin --prune
+ref=origin/integration/peerpact-win06-writer-renewal-20261224
+test "$(git rev-parse "$ref")" = "${approved_commit:?}"
+test "$(git rev-parse "$ref^{tree}")" = "${approved_tree:?}"
+q=tests_e2e/rc_acceptance_05
+scratch=$(mktemp -d)
+export PEERPACT_UPDATE_OFFLINE=1
+rc=0
+python3 -B "$q/full.py" --commit "$approved_commit" --tree "$approved_tree" \
+  --confirm-extensions --compare-observer --m53-local --trace-probes \
+  --output "$scratch/run" || rc=$?
+printf 'runner exit %s\n' "$rc"
+python3 -B "$q/verify_evidence.py" --full-output "$scratch/run" --require-probe-trace
+python3 -B "$q/verify_evidence.py" --full-output "$scratch/run" --require-probe-trace --require-pass
+```
+
+- Mặc định tắt. Chỉ 10 cặp mới của lượt `first` bật `PEERPACT_LOG_LEVEL=off,peerpact_node::tools=debug` cho hai tiến trình node thử. Không đổi chính sách chờ hay số lần gọi lại. Kết quả phải ghi rõ đã bật thu log để đánh giá ảnh hưởng của việc đo lên thời gian.
+- Trong `first/probe-NN.json`, `probe_trace.attempts` ghi bên gọi, thứ tự, mã trong kết quả probe và thời gian bắt đầu, kết thúc. `signals` ghi riêng phía phát log và thời điểm bộ đọc nhận dòng. Đơn vị là micro giây tính từ lúc lập cặp thử bằng đồng hồ đơn điệu. Hai danh sách không có mã tương quan. Một nhãn đến trễ hoặc ở phía đối diện không chứng minh tác nhân gây lỗi cho lần gọi cụ thể.
+- Chỉ giữ `workload_admission`, `local_peer_busy_pre_seal`, `receiver_quota` và `recipient_or_transport_deferred`. Nhãn cuối có thêm `attempt_before` và `attempt_after`. `receiver_quota` có thể ứng với Probe hoặc ProbeAck. Không lưu dòng gốc. Không thấy nhãn thì ghi `NOT_OBSERVED`. Vẫn giữ 429 đầu dù sau đó nhận 200.
+- Thiếu đầu ra của một phía, dòng bị cắt, vượt 2.048 byte, trường nhãn ngoài mẫu hoặc quá 64 tín hiệu mỗi cặp dẫn tới `INCOMPLETE` và ca đó không đạt. `--require-probe-trace` kiểm tra đủ 10 bản ghi và đối chiếu từng lần gọi. `--require-pass` kiểm tra thêm kết quả nghiệm thu. Bản ghi gốc của [cặp 09](evidence/m53_b17bf97/first/probe-09.json) không có nhãn. Không bổ sung hồi tố.
+- [Kiểm tra bộ lọc bằng chương trình Rust giả lập](https://github.com/SUGirlBae/PeerPact/issues/11#issuecomment-8094710710) và [kiểm thử Python](test_probe_trace.py) chỉ kiểm tra harness. Chưa kiểm thử node tích hợp mới hoặc hai máy thật.
 
 ## Inputs
 

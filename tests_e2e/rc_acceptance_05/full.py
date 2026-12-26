@@ -227,7 +227,7 @@ def inventory(work, pin, output):
     return path, digest(path), inv
 
 
-async def suite(pass_name, output, package, pin):
+async def suite(pass_name, output, package, pin, *, trace_probes=False):
     path, checksum, inv = package
     runs = {}
     for case in CASES:
@@ -244,9 +244,11 @@ async def suite(pass_name, output, package, pin):
         "model_invoked": False,
     }
     if pass_name == "first":
+        if trace_probes:
+            summary["trace_probes"] = True
         samples = []
         for i in range(1, 11):
-            response = await execute(PROBE, path, checksum, pin)
+            response = await execute(PROBE, path, checksum, pin, trace_probes=trace_probes)
             save(output / f"probe-{i:02}.json", response)
             samples.append(response)
             require(response["cleanup"] == "PASS", "probe cleanup incomplete")
@@ -278,6 +280,7 @@ def run_full(
     reproduce_locked=False,
     compare_observer=False,
     m53_local=False,
+    trace_probes=False,
 ):
     from source_gate import RECORDINGS, recorded_selection
 
@@ -306,11 +309,19 @@ def run_full(
                     require(pin["archive"] == RECORDINGS[commit][1], "historical archive mismatch")
                     summary["source_mode"] = "historical-reproduction"
                 save(passdir / "selection.json", pin)
+                if trace_probes:
+                    from probe_trace import supports_trace
+
+                    if not supports_trace(work / "source"):
+                        summary["probe_diagnostics"] = "NOT_RUN"
+                        raise RuntimeError("missing probe diagnostics")
                 pkg = inventory(work, pin, passdir)
                 if baseline is None:
                     baseline = pkg[2]
                 require(baseline == pkg[2], "independent build mismatch")
-                summary.update(asyncio.run(suite(label, passdir, pkg, pin)))
+                summary.update(
+                    asyncio.run(suite(label, passdir, pkg, pin, trace_probes=trace_probes))
+                )
                 results = list(summary["started_cases"].values())
                 if label == "first":
                     results.extend(summary["extensions"].values())
@@ -413,6 +424,11 @@ def main():
         action="store_true",
         help="include five M5.3 Rust regressions and isolated file-backed authority checks",
     )
+    parser.add_argument(
+        "--trace-probes",
+        action="store_true",
+        help="collect reviewed stage labels on the ten fresh pairs, requires instrumented source",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -426,6 +442,7 @@ def main():
             reproduce_locked=args.reproduce_locked,
             compare_observer=args.compare_observer,
             m53_local=args.m53_local,
+            trace_probes=args.trace_probes,
         )
     except RuntimeError as error:
         print(

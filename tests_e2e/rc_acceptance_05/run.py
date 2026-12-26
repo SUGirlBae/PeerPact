@@ -23,6 +23,8 @@ CONTROLS = ("durable-guards", "default-guards", "uncommitted", "observer-new", "
 
 
 class Scenario:
+    agent_factory = Agent
+
     def __init__(self, files, root, report, leases):
         self.report = report
         self.project = "pp05-" + secrets.token_hex(6)
@@ -54,7 +56,7 @@ class Scenario:
         token = self.relay.env["PEERPACT_RELAY_TOKEN"]
         for i, name in enumerate("AB"):
             server = await self.gate(self.relay.port, False)
-            node = Agent(
+            node = self.agent_factory(
                 self.files["node"],
                 self.root,
                 name,

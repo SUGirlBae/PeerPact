@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from membership import DURATIONS, REQUIRED, summarize
 from membership_lab import STATES
-from pairs import GRAPH, MEMBER, first_probe
+from pairs import GRAPH, MEMBER, PROBE, first_probe
 from rust_checks import require
 from source_gate import SHA
 
@@ -26,6 +26,8 @@ def check_process(row, case, inv, inventory_sha):
         and row["signed_recipient_receipt"] == "NOT_VERIFIED",
         "lab boundary or cleanup",
     )
+    if "probe_trace" in row:
+        require(case == PROBE and not row.get("change_to"), "unexpected probe diagnostics")
     package = row["package"]
     require(
         package["manifest_sha256"] == inventory_sha

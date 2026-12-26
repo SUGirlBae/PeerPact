@@ -1,3 +1,13 @@
+## QA05 · Bổ sung chẩn đoán probe sau khi đọc [#12](https://github.com/SUGirlBae/PeerPact/issues/12)
+
+**Nghiệm thu `b17bf97` vẫn FAIL. Chẩn đoán trên bản tích hợp kế tiếp là NOT_RUN.** Antigravity chốt commit và tree. Shiro đối chiếu quyền, WOMCloud đối chiếu probe. Phần bổ sung chỉ thay bộ thử trên nhánh QA05. Các bản ghi trước đây giữ nguyên.
+
+- **PASS** [63/63 kiểm thử ngoại tuyến](https://github.com/SUGirlBae/PeerPact/issues/11#issuecomment-8094808173) trên Linux/WSL, gồm 13 ca mới. [Chương trình Rust giả lập](https://github.com/SUGirlBae/PeerPact/issues/11#issuecomment-8094710710) kiểm tra định dạng log với thư viện của bản build đã khóa. Chưa chạy node tích hợp chứa PR #14.
+- [Cách chạy](tests_e2e/rc_acceptance_05/REPRODUCE.md#probe-429-cho-mốc-tích-hợp-kế-tiếp) dùng `--trace-probes` cho 10 cặp mới, rồi `--require-probe-trace` khi xác minh. Bên gọi và bên phát log được ghi riêng. Thời điểm nhận log không xác định nguyên nhân. Không thể suy ra nhãn cho cặp 09 cũ, B trả 429 rồi 200.
+- [SHA256SUMS](tests_e2e/rc_acceptance_05/SHA256SUMS) hiện gồm 414 mục, SHA-256 `524dffc4be2ed544a541fc09fa199049040107cb528c90ee1bd0002dec812be2`. Kiểm tra toàn vẹn trả 0, yêu cầu nghiệm thu trả 1. Yêu cầu chẩn đoán mới trên bản ghi cũ trả 2 đúng dự kiến.
+
+---
+
 # QA05 · M5.3 · Linux/WSL · FAIL
 
 **Giữ mở [#11](https://github.com/SUGirlBae/PeerPact/issues/11).** Hai vấn đề còn lại trên `b17bf97` là lỗi 500 khi thiết lập quyền và 429 ở lần probe đầu. Các ca đã đi tới bước từ chối đều bảo toàn dữ liệu. Xem [kết luận](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/result.json), [lệnh tái chạy](tests_e2e/rc_acceptance_05/REPRODUCE.md) và [phối hợp với Shiro, WOMCloud trên #12](https://github.com/SUGirlBae/PeerPact/issues/12).
