@@ -19536,10 +19536,7 @@ mod tests {
         // Hold the exact peer mutation guard as a deterministic barrier. The
         // probe runs in another task, with no reentrant inbound scope.
         let guard = lock.lock().await;
-        let before = node_b
-            .live_peer_session_status(&peer)
-            .unwrap()
-            .send_counter;
+        let before = node_b.live_peer_session_status(&peer).unwrap().send_counter;
         let frame_seq = node_b.peer.frame_seq.load(Ordering::SeqCst);
         let args = json!({"project_id": "p", "to": peer, "timeout_ms": 1_000});
         let blocked = node_b.call("peerpact_probe", &args).await;
