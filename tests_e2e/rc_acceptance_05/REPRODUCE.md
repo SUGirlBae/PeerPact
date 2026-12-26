@@ -51,9 +51,15 @@ python3 -B "$q/full.py" --commit "$approved_commit" --tree "$approved_tree" \
   --confirm-extensions --compare-observer --m53-local --trace-probes \
   --output "$scratch/run" || rc=$?
 printf 'runner exit %s\n' "$rc"
-python3 -B "$q/verify_evidence.py" --full-output "$scratch/run" --require-probe-trace
-python3 -B "$q/verify_evidence.py" --full-output "$scratch/run" --require-probe-trace --require-pass
+python3 -B "$q/verify_evidence.py" --full-output "$scratch/run" \
+  --require-replay "$approved_commit" "$approved_tree"
+python3 -B "$q/verify_evidence.py" --full-output "$scratch/run" \
+  --require-replay "$approved_commit" "$approved_tree" --require-pass
 ```
+
+`--require-replay COMMIT TREE` dành cho lượt đầy đủ ở trên. Lấy hai giá trị từ nguồn được xác nhận độc lập, không lấy từ thư mục đang kiểm. Cờ này bao gồm `--require-probe-trace` và bắt buộc các nhóm xác nhận, so sánh observer, Rust mở rộng và M5.3. Chỉ dùng `--require-probe-trace` nếu cần kiểm tra trace mà không yêu cầu các nhóm tùy chọn đó. Kiểm tra ngoại tuyến không chứng thực người tạo báo cáo.
+
+Lỗi panic Rust trong nhóm preflight của bản ghi mới có thể là một kết quả `FAIL` hợp lệ nếu có đúng selector, mã 101, vị trí panic, checksum và cleanup. Khi đó bộ kiểm tra nhất quán trả 0 nhưng `--require-pass` trả 1. Bằng chứng thiếu hoặc mâu thuẫn trả 2. Không thay thế lượt trượt bằng kết quả chạy lại đơn lẻ.
 
 - Mặc định tắt. Chỉ 10 cặp mới của lượt `first` bật `PEERPACT_LOG_LEVEL=off,peerpact_node::tools=debug` cho hai tiến trình node thử. Không đổi chính sách chờ hay số lần gọi lại. Kết quả phải ghi rõ đã bật thu log để đánh giá ảnh hưởng của việc đo lên thời gian.
 - Trong `first/probe-NN.json`, `probe_trace.attempts` ghi bên gọi, thứ tự, mã trong kết quả probe và thời gian bắt đầu, kết thúc. `signals` ghi riêng phía phát log và thời điểm bộ đọc nhận dòng. Đơn vị là micro giây tính từ lúc lập cặp thử bằng đồng hồ đơn điệu. Hai danh sách không có mã tương quan. Một nhãn đến trễ hoặc ở phía đối diện không chứng minh tác nhân gây lỗi cho lần gọi cụ thể.

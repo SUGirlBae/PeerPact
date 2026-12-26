@@ -469,7 +469,32 @@ def built(folder, name, command):
     )
 
 
-def check_focus(folder, inv, history):
+def check_focused_failure(report, names):
+    """Distinguish a recorded libtest panic from incomplete evidence. Never grant PASS."""
+    tests = report["tests"]
+    locations = report["failure_locations"]
+    require(
+        set(report)
+        == {"status", "cleanup", "exit", "sha256", "tests", "failure_locations", "filtered"}
+        and report["status"] == "FAIL"
+        and report["cleanup"] == "PASS"
+        and type(report["filtered"]) is int
+        and report["filtered"] >= 0
+        and type(report["exit"]) is int
+        and report["exit"] == 101
+        and SHA.fullmatch(report["sha256"])
+        and int(report["sha256"], 16)
+        and set(tests) == set(names)
+        and set(tests.values()) <= {"ok", "FAILED"}
+        and "FAILED" in tests.values()
+        and isinstance(locations, list)
+        and locations
+        and all(re.fullmatch(r"crates/[A-Za-z0-9_/-]+\.rs:\d+:\d+", loc) for loc in locations),
+        "ambiguous focused Rust failure",
+    )
+
+
+def check_focus(folder, inv, history, *, published=False):
     result = load(folder / "preflight.json")
     require(
         result["node"] == {"sha256": inv["node"]["sha256"], "bytes": inv["node"]["size"]}
@@ -478,19 +503,24 @@ def check_focus(folder, inv, history):
         and result["signed_recipient_receipt"] == "NOT_VERIFIED",
         "focused build mismatch",
     )
+    groups = {}
     for name, (package, names) in M1.items():
         built(folder, name, f"test --offline --locked -j4 -p {package} --test {name} --no-run")
-        check_rust(load(folder / (name + ".json")), names)
+        run = load(folder / (name + ".json"))
+        if not (published or history) and run["status"] == "FAIL":
+            check_focused_failure(run, names)
+        else:
+            check_rust(run, names)
+        groups[name] = run["status"]
     check_writer(load(folder / "writer-fence.json"), inv["node"]["sha256"])
     report = load(folder / "store-probe.json")
     if history:
         check_store(report, True)
     else:
         recorded_store(report)
+    groups.update({"writer-fence": "PASS", "store-probe": report["status"]})
     require(
-        result["groups"]
-        == {**dict.fromkeys(M1, "PASS"), "writer-fence": "PASS", "store-probe": report["status"]}
-        and result["status"] == report["status"],
+        result["groups"] == groups and result["status"] == rollup(list(groups.values())),
         "wrong focused verdict",
     )
     return result["status"]
@@ -502,7 +532,8 @@ def check_selected(folder, updates):
     for name, (package, _, args) in targets.items():
         built(folder, name, f"test --offline --locked -j4 -p {package} {' '.join(args)} --no-run")
     observed = {}
-    binaries = {"bound_auth_cli": load(folder / "bound_auth_cli.json")["sha256"]}
+    writer = load(folder / "bound_auth_cli.json")
+    binaries = {"bound_auth_cli": writer["sha256"]}
     for g, tests in names.items():
         report = load(folder / (g + ".tests.json"))
         if report["status"] == "PASS":
@@ -531,6 +562,15 @@ def check_selected(folder, updates):
             binaries.setdefault(parent, report["sha256"]) == report["sha256"],
             "Rust group binary mismatch",
         )
+        if g == "v2_cli":
+            # Two disjoint selections from the same libtest --list inventory.
+            require(
+                type(writer["filtered"]) is type(report["filtered"]) is int
+                and writer["filtered"] + len(writer["tests"])
+                == report["filtered"] + len(report["tests"])
+                >= len(writer["tests"]) + len(report["tests"]),
+                "inconsistent CLI test inventory",
+            )
         observed[g] = report["status"]
     return observed
 
@@ -743,7 +783,25 @@ def check_mock(folder):
     )
 
 
-def full_results(root, published=None, *, require_trace=False):
+def check_replay_scope(info, expected):
+    """Pin the extended replay contract independently of which files survived."""
+    pin = info["source"]
+    require((pin["commit"], pin["tree"]) == tuple(expected), "unexpected replay source")
+    required = {
+        GRAPH,
+        PROBE,
+        MEMBER,
+        "recheck",
+        "clock-probes",
+        "graph-transport",
+        "observer-comparison",
+    }
+    require(required <= info["extensions"].keys(), "missing replay extension")
+    require(set(info["rust"]) == set(reviewed_rust(True)), "missing expanded Rust selection")
+    require(set(info.get("m53_local", {})) == {"authority", "regressions"}, "missing M5.3 groups")
+
+
+def full_results(root, published=None, *, require_trace=False, replay=None):
     """Recompute every verdict, including failures retained in the historical recording."""
     history = published == "m2"
     selection = load(root / "selection.json")
@@ -811,6 +869,9 @@ def full_results(root, published=None, *, require_trace=False):
         require(info["started_cases"] == outcomes, "false case rollup")
         statuses = list(outcomes.values())
         if label == "first":
+            if replay is not None:
+                check_replay_scope(info, replay)
+                require_trace = True
             traced = info.get("trace_probes", False)
             require(not require_trace or traced is True, "requested probe diagnostics missing")
             if traced:
@@ -819,14 +880,16 @@ def full_results(root, published=None, *, require_trace=False):
                     "cannot add probe diagnostics to an uninstrumented recording",
                 )
             extensions, total = check_extensions(folder, get, history, trace_probes=traced)
-            updated = published in ("integration", "m53_b17bf97") or (
-                not published and (folder / "restore_store.build.json").is_file()
+            updated = (
+                replay is not None
+                or published in ("integration", "m53_b17bf97")
+                or (not published and (folder / "restore_store.build.json").is_file())
             )
             rust = check_selected(folder, updated)
             count = sum(map(len, reviewed_rust(updated).values())) + sum(
                 len(v) for _, v in M1.values()
             )
-            focus = check_focus(folder, inv, history)
+            focus = check_focus(folder, inv, history, published=published is not None)
             require(
                 info["extensions"] == extensions
                 and info["rust"] == rust
@@ -1066,14 +1129,27 @@ def main():
         action="store_true",
         help="require a new --full-output recording with all ten traced pairs",
     )
+    cli.add_argument(
+        "--require-replay",
+        nargs=2,
+        metavar=("COMMIT", "TREE"),
+        help="pin a traced replay with confirmation, observer, expanded Rust and M5.3 checks",
+    )
     opts = cli.parse_args()
+    if opts.require_replay and not opts.full_output:
+        cli.error("--require-replay requires --full-output")
     if opts.require_probe_trace and not opts.full_output:
         cli.error("--require-probe-trace requires --full-output")
     try:
         if opts.full_output:
             folder = opts.full_output.resolve()
             known = {EVIDENCE.parent / tag: tag for tag in PUBLISHED}
-            status = full_results(folder, known.get(folder), require_trace=opts.require_probe_trace)
+            status = full_results(
+                folder,
+                known.get(folder),
+                require_trace=opts.require_probe_trace,
+                replay=opts.require_replay,
+            )
         else:
             status = snapshot()
         return int(opts.require_pass and status != "PASS")
