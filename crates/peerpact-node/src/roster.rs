@@ -741,11 +741,10 @@ pub async fn pin_project_authority(
         .await
         .map_err(|_| ErrorCode::HashMismatch)?;
 
-    let mut tx = store
-        .pool()
-        .begin()
-        .await
-        .map_err(|_| ErrorCode::HashMismatch)?;
+    // Serialize before reading pin/orphan state. A deferred read followed by
+    // an INSERT can otherwise fail with SQLITE_BUSY_SNAPSHOT when another
+    // project commits between those statements, even for distinct keys.
+    let mut tx = begin_live_membership_tx(store, project_id).await?;
 
     let existing_raw: Option<String> = sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
         .bind(&key)
@@ -2632,6 +2631,163 @@ mod timed_membership_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use peerpact_crypto::membership::DAY_MS;
+
+    #[tokio::test]
+    async fn concurrent_authority_pins_serialize_and_preserve_persisted_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.db");
+        let store = Store::open_with_additive_migrations(&path).await.unwrap();
+        assert_eq!(store.journal_mode().await.unwrap(), "wal");
+        let authority = Identity::generate().public();
+        let other = Identity::generate().public();
+        let now = 1_700_000_000_000_i64;
+        let mut expected = Vec::new();
+
+        // Distinct projects do not conflict logically. They still share
+        // SQLite's single writer and must never fail a read-to-write upgrade.
+        for idx in 0..24 {
+            let a = format!("qa-pin-{idx}-a");
+            let b = format!("qa-pin-{idx}-b");
+            let (first, second) = tokio::join!(
+                pin_project_authority(&store, &a, &authority, now),
+                pin_project_authority(&store, &b, &authority, now),
+            );
+            let first = first.unwrap();
+            let second = second.unwrap();
+            assert_eq!(first.project_id, a);
+            assert_eq!(second.project_id, b);
+            assert_eq!(first.authority_pubkey, authority.signing_key);
+            assert_eq!(second.authority_pubkey, authority.signing_key);
+            expected.extend([first, second]);
+        }
+
+        // An exact-authority race is idempotent, including the original
+        // pin timestamp; a competing authority must be rejected, not replace it.
+        let (first, second) = tokio::join!(
+            pin_project_authority(&store, "qa-pin-idempotent", &authority, now),
+            pin_project_authority(&store, "qa-pin-idempotent", &authority, now + 1),
+        );
+        let idempotent = first.unwrap();
+        assert_eq!(second.unwrap(), idempotent);
+        assert!(idempotent.pinned_at_ms == now || idempotent.pinned_at_ms == now + 1);
+        expected.push(idempotent);
+
+        let (first, second) = tokio::join!(
+            pin_project_authority(&store, "qa-pin-conflict", &authority, now),
+            pin_project_authority(&store, "qa-pin-conflict", &other, now + 1),
+        );
+        let winner = match first {
+            Ok(pin) => {
+                assert_eq!(second, Err(ErrorCode::ConsentRequired));
+                assert_eq!(pin.authority_pubkey, authority.signing_key);
+                pin
+            }
+            Err(err) => {
+                assert_eq!(err, ErrorCode::ConsentRequired);
+                let pin = second.unwrap();
+                assert_eq!(pin.authority_pubkey, other.signing_key);
+                pin
+            }
+        };
+        expected.push(winner);
+
+        store.pool().close().await;
+        let reopened = Store::open(&path).await.unwrap();
+        for pin in &expected {
+            assert_eq!(
+                load_project_authority(&reopened, &pin.project_id)
+                    .await
+                    .unwrap(),
+                Some(pin.clone())
+            );
+            let watermark: (i64, i64, i64) = sqlx::query_as(
+                "SELECT max_observed_at_ms, max_generation, updated_at_ms
+                 FROM membership_watermarks WHERE project_id = ? AND subject_pubkey = ?",
+            )
+            .bind(&pin.project_id)
+            .bind(PROJECT_CLOCK_SENTINEL)
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+            assert_eq!(watermark, (pin.pinned_at_ms, 0, pin.pinned_at_ms));
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM membership_watermarks")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, i64::try_from(expected.len()).unwrap());
+        assert_eq!(
+            reopened
+                .get_local("__peerpact_membership_write_lock__")
+                .await
+                .unwrap(),
+            None
+        );
+        reopened.pool().close().await;
+    }
+
+    #[tokio::test]
+    async fn authority_pin_writer_first_preserves_orphan_and_corrupt_rejection() {
+        let store = Store::open_in_memory_with_additive_migrations()
+            .await
+            .unwrap();
+        let authority = Identity::generate().public();
+        let now = 1_700_000_000_000_i64;
+        let orphan = "qa-orphan";
+        sqlx::query(
+            "INSERT INTO membership_watermarks
+                (project_id, subject_pubkey, max_observed_at_ms, max_generation, updated_at_ms)
+             VALUES (?, ?, ?, 0, ?)",
+        )
+        .bind(orphan)
+        .bind(PROJECT_CLOCK_SENTINEL)
+        .bind(now)
+        .bind(now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            pin_project_authority(&store, orphan, &authority, now + 1).await,
+            Err(ErrorCode::HashMismatch)
+        );
+        assert_eq!(
+            store
+                .get_local(&authority_key(orphan).unwrap())
+                .await
+                .unwrap(),
+            None
+        );
+        let watermark: (i64, i64, i64) = sqlx::query_as(
+            "SELECT max_observed_at_ms, max_generation, updated_at_ms
+             FROM membership_watermarks WHERE project_id = ? AND subject_pubkey = ?",
+        )
+        .bind(orphan)
+        .bind(PROJECT_CLOCK_SENTINEL)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(watermark, (now, 0, now));
+
+        let corrupt = "qa-corrupt";
+        let key = authority_key(corrupt).unwrap();
+        store.set_local(&key, "invalid pin JSON").await.unwrap();
+        assert_eq!(
+            pin_project_authority(&store, corrupt, &authority, now).await,
+            Err(ErrorCode::HashMismatch)
+        );
+        assert_eq!(
+            store.get_local(&key).await.unwrap().as_deref(),
+            Some("invalid pin JSON")
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM membership_watermarks WHERE project_id = ?",
+        )
+        .bind(corrupt)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+    }
 
     #[tokio::test]
     async fn timed_15d_30d_365d_custom_and_no_expiry_enforce_at_exact_boundaries() {
