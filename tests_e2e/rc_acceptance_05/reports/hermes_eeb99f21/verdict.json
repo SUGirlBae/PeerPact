@@ -1,0 +1,51 @@
+{
+  "source": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "tree": "ad44ec872d4c95d4e77125928632dd081dc88412",
+  "harness": "474fc73529b1a2847f4b369e13b6d04791548472",
+  "recording_files": 107,
+  "rust": {
+    "FAILED": 1,
+    "ok": 149
+  },
+  "writer": {
+    "status": "FAIL",
+    "exit": 101,
+    "cleanup": "PASS"
+  },
+  "writer_fence": {
+    "status": "PASS",
+    "cleanup": "PASS",
+    "children_remaining": 0,
+    "reopened_after_sigkill": true,
+    "independent_healthy": true,
+    "identity_preserved": true
+  },
+  "same_test_binary": true,
+  "v2_cli": {
+    "status": "PASS",
+    "exit": 0,
+    "cleanup": "PASS"
+  },
+  "preflight": "FAIL",
+  "cleanup": {
+    "PASS": 82
+  },
+  "children_remaining": 0,
+  "result": {
+    "status": "FAIL",
+    "release_approved": false,
+    "not_run": {
+      "windows_acl": "NOT_RUN",
+      "windows_dpapi": "NOT_RUN",
+      "macos": "NOT_RUN",
+      "wan_cross_host": "NOT_RUN",
+      "two_machines": "NOT_RUN",
+      "real_model_wake": "NOT_RUN",
+      "wake_wait_live": "NOT_RUN",
+      "old_binary_downgrade": "NOT_RUN",
+      "rc_approval": "NOT_RUN"
+    },
+    "signed_recipient_receipt": "NOT_VERIFIED",
+    "model_invoked": false
+  }
+}

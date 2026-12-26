@@ -1,0 +1,65 @@
+{
+  "samples": [
+    {
+      "concurrent": {
+        "accepted": 32,
+        "attempts": 32,
+        "hash_mismatch": 0,
+        "inconsistent_after_reopen": 0,
+        "other_errors": 0,
+        "pairs": 16,
+        "status": "PASS"
+      },
+      "sequential": {
+        "accepted": 32,
+        "attempts": 32,
+        "hash_mismatch": 0,
+        "inconsistent_after_reopen": 0,
+        "other_errors": 0,
+        "pairs": 16,
+        "status": "PASS"
+      },
+      "sequential_after": {
+        "accepted": 32,
+        "attempts": 32,
+        "hash_mismatch": 0,
+        "inconsistent_after_reopen": 0,
+        "other_errors": 0,
+        "pairs": 16,
+        "status": "PASS"
+      }
+    },
+    {
+      "concurrent": {
+        "accepted": 32,
+        "attempts": 32,
+        "hash_mismatch": 0,
+        "inconsistent_after_reopen": 0,
+        "other_errors": 0,
+        "pairs": 16,
+        "status": "PASS"
+      },
+      "sequential": {
+        "accepted": 32,
+        "attempts": 32,
+        "hash_mismatch": 0,
+        "inconsistent_after_reopen": 0,
+        "other_errors": 0,
+        "pairs": 16,
+        "status": "PASS"
+      },
+      "sequential_after": {
+        "accepted": 32,
+        "attempts": 32,
+        "hash_mismatch": 0,
+        "inconsistent_after_reopen": 0,
+        "other_errors": 0,
+        "pairs": 16,
+        "status": "PASS"
+      }
+    }
+  ],
+  "sha256": "7ad6644f57f6311f1ca867ab88a0aebf4d70d50d82cd101116b5a15d726d758b",
+  "cleanup": "PASS",
+  "status": "PASS"
+}
