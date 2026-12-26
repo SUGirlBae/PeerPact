@@ -1,0 +1,29 @@
+{
+  "source": {
+    "commit": "b17bf97cafa2faa5a573685b666bba81cd366241",
+    "tree": "6311f862f24d9b8b7683e83d3a68b6e7ce463c1b",
+    "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+    "archive": "6753f648cc72e6d4dd395d4d649f8f53cb5f499e46185944e23ff888c11e9c69",
+    "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+    "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+  },
+  "started_utc": "2026-12-26T08:21:35+00:00",
+  "ended_utc": "2026-12-26T08:28:42+00:00",
+  "started_cases": {
+    "lost-peer-ack-warm": "PASS",
+    "lost-peer-ack": "PASS",
+    "lost-server-ack": "PASS",
+    "matrix": "PASS",
+    "durable-guards": "PASS",
+    "default-guards": "PASS",
+    "uncommitted": "PASS",
+    "observer-new": "PASS",
+    "revoked-new": "PASS"
+  },
+  "inventory_sha256": "f919b9326c826b954db695367e6a2c5942953a1f3e84ecedae8adb80e9b94b7b",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "model_invoked": false,
+  "cleanup": "PASS",
+  "pass": "repeat",
+  "status": "PASS"
+}

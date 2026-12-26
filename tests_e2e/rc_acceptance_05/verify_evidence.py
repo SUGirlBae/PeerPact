@@ -372,6 +372,11 @@ def check_m1():
 
 
 PUBLISHED = {
+    "m53_b17bf97": (
+        "b17bf97cafa2faa5a573685b666bba81cd366241",
+        "6311f862f24d9b8b7683e83d3a68b6e7ce463c1b",
+        "f919b9326c826b954db695367e6a2c5942953a1f3e84ecedae8adb80e9b94b7b",
+    ),
     "m2": (
         "d944bf7a50322945142883cf966354399464c3d6",
         "272020b9f94633d10143ff7a9abb29579fde5b15",
@@ -804,7 +809,7 @@ def full_results(root, published=None):
         statuses = list(outcomes.values())
         if label == "first":
             extensions, total = check_extensions(folder, get, history)
-            updated = published == "integration" or (
+            updated = published in ("integration", "m53_b17bf97") or (
                 not published and (folder / "restore_store.build.json").is_file()
             )
             rust = check_selected(folder, updated)
@@ -822,6 +827,8 @@ def full_results(root, published=None):
                 check_mock(folder)
             if published == "integration":
                 check_recorded_integration(folder, load)
+            if published == "m53_b17bf97":
+                check_m53_recording(folder)
             statuses.extend([*extensions.values(), focus, *rust.values()])
             if (
                 "m53_local" in info
@@ -829,7 +836,10 @@ def full_results(root, published=None):
                 or (folder / "authority-probe.json").exists()
                 or any(folder.glob("m53-*.json"))
             ):
+                from m53_local import GROUPS
+
                 local = check_m53(folder)
+                count += sum(len(names) for _, names in GROUPS.values())
                 require(info["m53_local"] == local, "M5.3 result mismatch")
                 statuses.extend(local.values())
         require(rollup(statuses) == info["status"], "false pass verdict")
@@ -859,13 +869,177 @@ def full_results(root, published=None):
     return status
 
 
+def check_pre_fix(root):
+    """The pre-M5.3 run stopped after the first nine, graph and membership."""
+    folder = root / "first"
+    manifest = folder / "QA05-BUILD.json"
+    inv = load(manifest)
+    checksum = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    require(
+        checksum == "429352defc54c049168619a279dc0b9a2e97c3e93fd578dd46b87852cdf45f23"
+        and inv["source"] == load(folder / "selection.json")
+        and load(root / "selection.json")
+        == {k: inv["source"][k] for k in ("commit", "tree", "m2_merge")}
+        and not (root / "repeat").exists(),
+        "pre-fix provenance",
+    )
+
+    def get(case, path):
+        r = load(path)
+        check_process(r, case, inv, checksum)
+        return r
+
+    for case in CASES:
+        row = get(case, folder / (case + ".json"))
+        require(row["status"] == "PASS", "pre-fix QA04 changed")
+        check_case(row, False)
+    graph = get(GRAPH, folder / (GRAPH + ".json"))
+    final = graph["graph_progress"][0][-1]
+    require(
+        graph["status"] == "FAIL"
+        and not final["api_complete"]
+        and final["sender_phases"] == final["recipient_phases"] == 0,
+        "pre-fix graph failure lost",
+    )
+    require(
+        check_matrix_guards(folder, get, legacy=False, historical=False) == ("FAIL", 14),
+        "pre-fix denied writes changed",
+    )
+    for index in (1, 2, 3):
+        report = load(root / "offline" / f"contracts-{index:02}.json")
+        bad = [k for k, v in report["tests"].items() if v["status"] != "PASS"]
+        expected = (
+            ["test_wake_wait_mock.WaitMock.test_call_cannot_change_recipient_or_bounds"]
+            if index == 1
+            else []
+        )
+        require(
+            bad == expected
+            and len(report["tests"]) == 31
+            and report["cleanup"] == "PASS"
+            and report["status"] == ("FAIL" if index == 1 else "PASS")
+            and report["model_invoked"] is False
+            and report["wake_wait_live"] == "NOT_RUN",
+            "pre-fix mock history changed",
+        )
+
+
+def check_shutdown(folder):
+    """Keep the aborted run outside the ten fresh pairs."""
+    root = folder / "interrupted-probes"
+    aborted = root / "attempt-01.json"
+    require(
+        hashlib.sha256(aborted.read_bytes()).hexdigest()
+        == "0e8afb23fc919e2bd57d9656ee3bdecebb70cb4a3abdff37acd5c996abae15fb",
+        "aborted sample lost",
+    )
+    case = load(aborted)
+    require(
+        case["case"] == PROBE
+        and case["first_probe_reliability"] == "PASS"
+        and case["cleanup"] == case["status"] == "FAIL"
+        and case["children_remaining"] is None
+        and case["package"]["source"] == load(folder / "selection.json"),
+        "aborted sample credited",
+    )
+    before = load(root / "shutdown-before.json")
+    after = load(root / "shutdown-after.json")
+    require(
+        before["ran"] == after["ran"] == 3
+        and len(before["failures"]) == 2
+        and before["passed"] is False
+        and after["passed"] is True
+        and after["failures"] == after["errors"] == before["errors"] == []
+        and before["test_sha256"]
+        == after["test_sha256"]
+        == hashlib.sha256((HERE / "test_gate_shutdown.py").read_bytes()).hexdigest()
+        and before["source_sha256"]
+        != after["source_sha256"]
+        == hashlib.sha256((HERE / "gates.py").read_bytes()).hexdigest(),
+        "shutdown regression evidence mismatch",
+    )
+
+
+def check_m53_recording(folder):
+    check_shutdown(folder)
+    measured = load(folder / (PROBE + ".json"))
+    ninth = load(folder / "probe-09.json")
+    require(
+        measured["total"] == {"200": 19, "429": 1, "other": 0, "missing": 0}
+        and [c["attempts"] for c in ninth["checks"] if "attempts" in c]
+        == [{"A": [200], "B": [429, 200]}]
+        and ninth["status"] == "FAIL"
+        and ninth["cleanup"] == "PASS",
+        "initial probe status replaced by later success",
+    )
+    # These expectations describe the archived results only. Never require a
+    # failure in a fresh reproduction, or replace an aborted run by a retry.
+    for sub, errors in (
+        ("", {"clock_rollback"}),
+        ("recheck", {"expired", "left", "signed_revocation"}),
+    ):
+        for route, guard in REQUIRED:
+            r = load(folder / sub / "membership" / f"{route}-{guard}.json")
+            if route == "p2p" and guard in errors:
+                require(
+                    r["status"] == "FAIL"
+                    and r["steps"] == []
+                    and r["authority_step"] == "A"
+                    and r["control_http_status"] == 500
+                    and r["authority_result"] == "hash_mismatch",
+                    "authority setup failure lost",
+                )
+            else:
+                require(r["status"] == "PASS" and check_guard(r) == 0, "denied mutation")
+    require(
+        load(folder / "clock-probes/summary.json")["verdicts"] == ["FAIL", "PASS", "PASS"],
+        "clock history changed",
+    )
+    graphs = [
+        folder / (GRAPH + ".json"),
+        folder / "graph-transport.json",
+        *(folder / "recheck").glob("graph-*.json"),
+        *(folder / "observer-comparison").glob("*.json"),
+    ]
+    require(len(graphs) == 7, "expected seven observer trials")
+    for path in graphs:
+        r = load(path)
+        require(r["status"] == "PASS", "graph history drift")
+        check_graph(r)
+        if r.get("trace_graph"):
+            require(
+                all(
+                    "hash_mismatch" not in peer["to_c_direct"]
+                    for stage in r["graph_progress"]
+                    for sample in stage
+                    for peer in sample["reporters"].values()
+                ),
+                "trace changed",
+            )
+    samples = load(folder / "authority-probe.json")["samples"]
+    require(
+        [s["concurrent"]["hash_mismatch"] for s in samples] == [9, 15]
+        and all(
+            s["sequential"]["accepted"] == s["sequential_after"]["accepted"] == 32
+            and all(x["inconsistent_after_reopen"] == x["other_errors"] == 0 for x in s.values())
+            for s in samples
+        ),
+        "isolated pinning history drift",
+    )
+
+
 def snapshot():
     count = checksum_files(HERE)
     check_m1()
     require(full_results(EVIDENCE.parent / "m2", "m2") == "FAIL", "M2 failure suppressed")
-    verdict = full_results(EVIDENCE.parent / "integration", "integration")
+    require(
+        full_results(EVIDENCE.parent / "integration", "integration") == "FAIL",
+        "earlier result drift",
+    )
     verify_comparison(EVIDENCE.parent, load)
-    print(f"Integrity PASS ({count} SHA-256 entries) | historical M1 & M2 FAIL | current {verdict}")
+    check_pre_fix(EVIDENCE.parent / "retest_3640c01")
+    verdict = full_results(EVIDENCE.parent / "m53_b17bf97", "m53_b17bf97")
+    print(f"Integrity PASS ({count} SHA-256 entries) | M5.3 acceptance {verdict}")
     return verdict
 
 

@@ -1,6 +1,6 @@
 # QA05 reproduction and evidence guide
 
-[Verdict and remediation](../../HANDOFF.md) · [Integration evidence](evidence/integration) · [M2 history](evidence/m2) · [M1 history](evidence/m1)
+[Verdict and remediation](../../HANDOFF.md) · [M5.3 evidence](evidence/m53_b17bf97) · [Earlier integration](evidence/integration) · [M2 history](evidence/m2) · [M1 history](evidence/m1)
 
 The tests use isolated Linux processes on one machine. No user identity, service credentials, external node, historical trial, model call, live wake registration or WAN connection is needed. Treat these binaries as local dev builds. QA05 does not grant release approval.
 
@@ -10,7 +10,7 @@ In a clean QA checkout with LF line endings, open `tests_e2e/rc_acceptance_05`. 
 
 ```sh
 sha256sum -c SHA256SUMS
-python3 -B -m unittest -q test_verifier
+python3 -B -m unittest -q test_contract test_gate_shutdown test_verifier test_m53_evidence
 python3 -B verify_evidence.py
 python3 -B verify_evidence.py --require-pass
 ```
@@ -19,15 +19,30 @@ The default invocation returns 0 when the evidence is internally consistent, inc
 
 The verifier checks both build inventories, source selections, per-case binaries, individual Rust selectors, lack of child residue, guard verdicts and the disposition of skipped work. It compares the three copies of the same server-side ID across custody, Board delivery and restart. It correlates reply digests, rejects spurious ACKs and checks the recorded scope, index plans and timing observations. The verifier reads sanitized assertions and digests. Re-executing the suite is required to independently observe the runtime.
 
+## M5.3 independent check
+
+[Rolling reports on #11](https://github.com/SUGirlBae/PeerPact/issues/11#issuecomment-8088255383) · [Pre-fix control](evidence/retest_3640c01) · [M5.3 reports](evidence/m53_b17bf97) · [First build](evidence/m53_b17bf97/first) · [Second build](evidence/m53_b17bf97/repeat)
+
+The retest uses the integration HEAD fetched on December 26. Its only changes from `dfa941c844509f5140aab24a1f87bccb8990db6b` are the two handoff documents. We tested Git archives of `b17bf97` only for M5.3. We did not download, run or certify CI release binaries.
+
+* At `3640c01` we preserved the first build, nine communication checks, the incomplete graph path, the entire permission matrix and three offline mock attempts. The first mock timed out at initialize. The next two passed. The later M5.3 source superseded further passes at that pre-fix revision. Its partial files do not qualify as a full run.
+* At `b17bf97` we staged the same modules in smaller groups to post results to GitHub immediately. The first build covered graph, Store, writer exclusion and signed membership, followed by the isolated clock checks, a second membership matrix, graph diagnostics, QA04, Rust and fresh probes. The second build used a new archive and target. The first QA04 pass preceded the harness shutdown correction. The second used it. All daemon and relay bytes, case assertions and test timeouts stayed the same. Both builds had new test state. The published summaries cover the completed cohorts. The QA directories containing the builds are separate from case cleanup.
+* One [interrupted sample](evidence/m53_b17bf97/first/interrupted-probes/attempt-01.json) on the original harness returned 200 in both directions but failed during gate shutdown. It has no completed child count. The post-run lab check found no children or pair directories. This file remains separate from all ten subsequent fresh pairs. The [shutdown tests](test_gate_shutdown.py) deterministically cancel each writer wait. The harness starts closing both ends before the first await and removes the task in a finally block. The malformed-data control still records an error.
+* `--m53-local` adds five explicitly selected Rust tests on the same executables as the standard QA05 groups, plus an independent [authority probe](authority_probe.rs) linked to the locked first build. Use this switch on M5.3 sources containing those tests. Omit it when reproducing earlier complete snapshots. The [probe report](evidence/m53_b17bf97/first/authority-probe.json) is separate from the 150 Rust tests. It runs two cohorts, each with serial, concurrent and serial controls on three fresh file-backed WAL stores. Each pair pins one authority for two distinct projects. It closes and reopens each store and compares the pin to the API outcome. The reported error counts are observations, not pass thresholds. New runs require all operations to succeed and all reopened results to match. An API error alone cannot tell us which SQL statement failed.
+* The ordinary first-probe measurement uses the first status in the result payload. A later 200 cannot replace an earlier 429. A setup error at the authority endpoint does not exercise an expiry, revocation, leave or rollback check. Read `steps` and `active_control` before crediting any coverage. The five authority setup errors include four in two matrices and one in a separate three-pair clock diagnostic. The grouped results and the strict verification keep the failures.
+* `verify_evidence.py --full-output` checks a fresh completed recording without requiring the historical failure counts. The default snapshot check also verifies the earlier recordings and retained failures. The interrupted sample is expected to stay outside the fresh measurement. The strict verdict is based on the latest complete pinned recording. Never label the dev artifacts as a release manifest.
+
 ## Inputs
 
 | Recording | Integration commit | Tree |
 | --- | --- | --- |
-| Current QA05 | `1f04238f5ede9db1a80aef4c53521b18032222d7` | `c0aadcd0dada1adc30a50d249796e44150fdf14b` |
+| Current M5.3 | `b17bf97cafa2faa5a573685b666bba81cd366241` | `6311f862f24d9b8b7683e83d3a68b6e7ce463c1b` |
+| Partial pre-fix | `3640c01630fd465ae75d4ce9defb25b87d61b782` | `d1d870b184b5d06746d0fc7f0bc94cab085a385a` |
+| Earlier QA05 | `1f04238f5ede9db1a80aef4c53521b18032222d7` | `c0aadcd0dada1adc30a50d249796e44150fdf14b` |
 | Earlier M2 | `d944bf7a50322945142883cf966354399464c3d6` | `272020b9f94633d10143ff7a9abb29579fde5b15` |
 | Historical M1 | `7e5b59fce5c9586dfa8b35296108edc0f30baf98` | `e84eec5b4c5079b8e7381ffdd8c655e3859ac8b6` |
 
-The integration history includes `merge(m2)` at `003e10ff73be3f5ce3124e946ba4528007a93464`. The fresh-run gate checks the current remote-tracking branch, Git history, exact commit and tree before building. Later changes on that branch invalidate the pinned fresh-run command. If the branch has advanced, `--reproduce-locked` accepts only one of the two recorded post-M2 ancestors. It checks the recorded tree, Git ancestry, merge and tar hash before compiling and marks the result historical. It never rewrites a ref. Use a separate run and fresh approval criteria for a new head.
+The integration history includes `merge(m2)` at `003e10ff73be3f5ce3124e946ba4528007a93464`. The fresh-run gate checks the current remote-tracking branch, Git history, exact commit and tree before building. Later changes on that branch invalidate the pinned fresh-run command. If the branch has advanced, `--reproduce-locked` accepts only a complete recorded post-M2 ancestor. It checks the recorded tree, Git ancestry, merge and tar hash before compiling and marks the result historical. It never rewrites a ref. Use a separate run and fresh approval criteria for a new head.
 
 The recorded host was Linux x86_64 in WSL with Python 3.14.8, Node.js v26.12.1, rustc 1.100.1, Cargo 1.100.1 and Git 2.56.0. Use a prepared local Cargo cache matching `Cargo.lock`. Python uses only the standard library. Node.js is needed for the mock adapter checks. The runner requires Git, rustc, Cargo and Linux build dependencies. Keep scratch space on the Linux filesystem and disable public ingress. Different compilers and linkers can produce different bytes. The published digests apply to the recorded builds.
 
@@ -41,8 +56,8 @@ umask 077
 git fetch origin --prune
 ref=origin/integration/peerpact-win06-writer-renewal-20261224
 git log -15 --first-parent --oneline "$ref"
-source_commit=1f04238f5ede9db1a80aef4c53521b18032222d7
-source_tree=c0aadcd0dada1adc30a50d249796e44150fdf14b
+source_commit=b17bf97cafa2faa5a573685b666bba81cd366241
+source_tree=6311f862f24d9b8b7683e83d3a68b6e7ce463c1b
 mode=
 if [ "$(git rev-parse "$ref")" != "$source_commit" ]; then mode=--reproduce-locked; fi
 test "$(git rev-parse "$source_commit^{tree}")" = "$source_tree"
@@ -52,7 +67,7 @@ export PEERPACT_UPDATE_OFFLINE=1
 python3 -B "$q/contracts.py" --output "$scratch/contracts-01.json"
 rc=0
 python3 -B "$q/full.py" --commit "$source_commit" --tree "$source_tree" \
-  $mode --confirm-extensions --compare-observer --output "$scratch/qa05" || rc=$?
+  $mode --confirm-extensions --compare-observer --m53-local --output "$scratch/qa05" || rc=$?
 printf 'runner exit %s\n' "$rc"
 python3 -B "$q/verify_evidence.py" --full-output "$scratch/qa05"
 python3 -B "$q/verify_evidence.py" --full-output "$scratch/qa05" --require-pass
@@ -60,7 +75,7 @@ python3 -B "$q/verify_evidence.py" --full-output "$scratch/qa05" --require-pass
 
 A fresh result directory must not already exist. The runner creates a new disposable build directory for each pass and fresh private state per process group. It never accepts an arbitrary daemon path, data directory, peer address or real token. Keep the result directory for review. Copy only reviewed summaries. Do not publish build trees, databases, raw process output, mock registrations, temporary credentials or binary packages. After review, remove only the scratch directory created for that run.
 
-`full.py` and its supporting modules also support staged execution. QA05 was recorded in stages to retain each completed check and investigate failures. Both paths use `source_gate`, `inventory`, `pairs.execute`, `compile_focus`, `checks` and `additional_rust`. The staged time bounds aggregate timestamped build and lab records. Rust test binaries have exit data and individual results without per-function times. The two invocations of Git archive and both Cargo targets are separate. The two inventories have to match byte for byte. Build two ran while first-pass extension testing was still underway. The recorded P2P helper timeout overlapped compilation. Timing alone does not establish its cause. The later guard and paired graph diagnostics ran without an overlapping QA build. Git supplies the pinned integration commit as the build source. Each case stages copies after checking their sizes, SHA-256, platform and architecture. No release manifest is created.
+`full.py` and its supporting modules also support staged execution. QA05 was recorded in stages to retain each completed check and investigate failures. Both paths use `source_gate`, `inventory`, `pairs.execute`, `compile_focus`, `checks` and `additional_rust`. The staged time bounds aggregate timestamped build and lab records. Rust test binaries have exit data and individual results without per-function times. The two invocations of Git archive and both Cargo targets are separate. The two inventories have to match byte for byte. In the earlier 1f04238 recording, build two overlapped first-pass extension testing and a P2P helper timeout. Timing alone does not establish its cause. The later guard and paired graph diagnostics ran without an overlapping QA build. Git supplies the pinned integration commit as the build source. Each case stages copies after checking their sizes, SHA-256, platform and architecture. No release manifest is created.
 
 ```sh
 git archive --format=tar --output="$scratch/locked.tar" "$source_commit"

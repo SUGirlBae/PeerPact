@@ -1,0 +1,68 @@
+{
+  "case": "first-probe-stability",
+  "status": "FAIL",
+  "pairs": 10,
+  "first_reported_status": [
+    {
+      "A": 200,
+      "B": 200
+    },
+    {
+      "A": 200,
+      "B": 200
+    },
+    {
+      "A": 200,
+      "B": 200
+    },
+    {
+      "A": 200,
+      "B": 200
+    },
+    {
+      "A": 200,
+      "B": 200
+    },
+    {
+      "A": 200,
+      "B": 200
+    },
+    {
+      "A": 200,
+      "B": 200
+    },
+    {
+      "A": 200,
+      "B": 200
+    },
+    {
+      "A": 200,
+      "B": 429
+    },
+    {
+      "A": 200,
+      "B": 200
+    }
+  ],
+  "per_direction": {
+    "A": {
+      "200": 10,
+      "429": 0,
+      "other": 0,
+      "missing": 0
+    },
+    "B": {
+      "200": 9,
+      "429": 1,
+      "other": 0,
+      "missing": 0
+    }
+  },
+  "total": {
+    "200": 19,
+    "429": 1,
+    "other": 0,
+    "missing": 0
+  },
+  "measurement": "peerpact_probe.probes[].status on first attempt, not MCP HTTP envelope"
+}
