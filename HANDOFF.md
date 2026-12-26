@@ -1,3 +1,49 @@
+# QA05 · M5.3 · Linux/WSL · FAIL
+
+**Giữ mở [#11](https://github.com/SUGirlBae/PeerPact/issues/11).** Hai vấn đề còn lại trên `b17bf97` là lỗi 500 khi thiết lập quyền và 429 ở lần probe đầu. Các ca đã đi tới bước từ chối đều bảo toàn dữ liệu. Xem [kết luận](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/result.json), [lệnh tái chạy](tests_e2e/rc_acceptance_05/REPRODUCE.md) và [phối hợp với Shiro, WOMCloud trên #12](https://github.com/SUGirlBae/PeerPact/issues/12).
+
+## Nguồn và bằng chứng
+
+| Mục | Giá trị |
+| --- | --- |
+| Nhánh QA | `test/peerpact-rc-acceptance-05` · [commit bằng chứng 645396c](https://github.com/SUGirlBae/PeerPact/commit/645396c2b17bdd29d79357b18fe3b076f303d2be) |
+| Nhánh tích hợp | `integration/peerpact-win06-writer-renewal-20261224` |
+| Commit / tree | `b17bf97cafa2faa5a573685b666bba81cd366241` / `6311f862f24d9b8b7683e83d3a68b6e7ce463c1b` |
+| So với `dfa941c844509f5140aab24a1f87bccb8990db6b` | Chỉ đổi `HANDOFF.md` và `docs/PEERPACT_LIVE_HANDOFF.md` |
+| Git archive, SHA-256 | `6753f648cc72e6d4dd395d4d649f8f53cb5f499e46185944e23ff888c11e9c69` |
+| Cargo.lock, SHA-256 | `eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7` |
+| Node 74.394.464 byte, SHA-256 | `06237dbd7bc6d1fe248e96dfc3e0006f388f7842dabc90d8fae88038f7353eb6` |
+| Relay 15.432.144 byte, SHA-256 | `5bf8dc3a6ca147f9f0bdfa5dcb8e26c98dd8536463fec3a82c13f322e7fcb9f8` |
+| Adapter nguồn 5.748 byte, SHA-256 | `446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d` |
+| Danh mục [first](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/QA05-BUILD.json) và [repeat](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/repeat/QA05-BUILD.json) | `f919b9326c826b954db695367e6a2c5942953a1f3e84ecedae8adb80e9b94b7b` |
+| SHA-256 của [412 mục tại 645396c](https://github.com/SUGirlBae/PeerPact/blob/645396c2b17bdd29d79357b18fe3b076f303d2be/tests_e2e/rc_acceptance_05/SHA256SUMS) | `7ef59750418f176e2e36731e1e4f91b651a1428d04be8a15c0d6e72eb1911057` |
+
+Hai bản dev x86_64 được biên dịch từ hai Git archive, hai thư mục target riêng bằng `cargo build --offline --locked`. Cả hai có cùng SHA-256 từng file. Mỗi nhóm tiến trình dùng dữ liệu thử mới trên loopback. Các hash trên chỉ dùng đối chiếu lab. Chưa phê duyệt RC.
+
+## Kết quả trên b17bf97
+
+| Phép đo | Kết quả và phạm vi |
+| --- | --- |
+| [QA04 lần 1](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/summary.json) và [lần 2](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/repeat/summary.json) | **PASS 9/9 + 9/9**. 40 ID riêng, probe đầu và cleanup 18/18, còn 0 tiến trình con. Hai matrix đều có 12 ID, 3 reply đúng cha và 12 ACK. Xác nhận relay nhận 200 khi B chưa lưu, sau khi relay khởi động lại B lưu đúng một lần. |
+| [Graph](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/three-node-graph-isolation.json) | **PASS 7/7**. Mỗi lượt có 4 dòng pha bền ứng với 2 hướng, C bắt kịp đúng một lần sau offline, không có Board hoặc wake tại C. D chưa ghép có 0 dòng. Rút quyền ẩn lịch sử. Ba lượt có đo đường truyền không thấy `hash_mismatch` trực tiếp tới C. |
+| [Store](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/store-probe.json) và [writer fence](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/writer-fence.json) | **PASS 8/8 Store**. Khôi phục `qa` giữ nguyên mức 1 và 7 của `qa.other`. Không hạ mức 7 khi khôi phục snapshot mức 2. Cả 3 truy vấn dùng chỉ mục v7 với 65.536 dòng. Chặn 3 va chạm, mở lại giữ identity. |
+| Rust chọn lọc | **PASS 150/150**, gồm 145 tên trong QA05 và 5 kiểm thử mới về Store, quyền, bộ đếm nhận, graph TCP. 18 ca V2 journal/receipt chỉ chạy fixture. |
+| [Quyền lượt 1](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/timed-membership-guards.json) và [đối chứng](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/recheck/timed-membership-guards.json) | **FAIL**. Lượt đầu đạt 7/8, lượt sau đạt 5/8. Bốn ca P2P dừng trước grant đầu do A trả HTTP 500 `hash_mismatch` tại `/v1/members/authority`. 12 ca hoàn tất có tổng cộng 48 lệnh bị từ chối sau đồng bộ, không ghi sai khi chạy hoặc khi mở lại. Sáu ca hết hạn, thu hồi, tự rời của lượt đầu giảm từ 14 bản ghi sai trước sửa xuống 0. |
+| [Lùi đồng hồ riêng](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/clock-probes/summary.json) | **2/3 PASS**, 1/3 lỗi thiết lập tương tự trước bước lùi đồng hồ. Tách mẫu này khỏi 16 ca nêu trên. |
+| [API cài đặt quyền](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/authority-probe.json) | **FAIL**. Cùng API trên các DB WAL mới, hai dự án khác nhau mỗi cặp. 128/128 tuần tự thành công. Đồng thời đạt 40/64, còn 24 `HashMismatch` qua hai lượt 9 và 15 lỗi. Mở lại 6 DB không phát hiện trạng thái lệch. Phép đo chưa xác định câu SQL gây từng lỗi 500. |
+| [10 cặp mới](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/first-probe-stability.json) | **FAIL 19/20 mã đầu là 200**. [Cặp 09](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/probe-09.json) có A [200], B [429, 200]. Dọn 10/10, không còn tiến trình con. Lần sau không thay kết quả đầu tiên. Nguyên nhân cụ thể của cặp 09 là **NOT_VERIFIED**. |
+| [Mẫu probe dừng trước đó](tests_e2e/rc_acceptance_05/evidence/m53_b17bf97/first/interrupted-probes/attempt-01.json) | **FAIL dọn kết nối**. Không có bộ đếm kết thúc trong mẫu này. Kiểm tra sau đó thấy 0 tiến trình và 0 thư mục cặp còn lại. Đã tái hiện lỗi hủy tác vụ bằng hai test, sửa riêng phần đóng stream của harness giữa hai lượt rồi chạy lại đủ 10 cặp mới. Không đổi bộ đếm, deadline hoặc điều kiện ACK. |
+| Ngoại tuyến | **PASS** 50 kiểm thử về contract, đóng stream và đọc bằng chứng. 4/4 mock adapter. Kiểm tra toàn vẹn trả 0, chế độ `--require-pass` trả 1 theo kết quả thực tế. |
+| Biên nhận và nền tảng | **NOT_VERIFIED** với đường biên nhận có chữ ký về sender. **NOT_RUN** trong QA05 với Windows ACL/DPAPI, macOS, WAN, hai máy thật, 5 node khác máy, model, wake live và duyệt RC. |
+
+## Giao việc tiếp theo
+
+- Antigravity quyết định tích hợp. Khi kiểm tra GitHub ngày 26-12-2026, [PR #13 của Shiro](https://github.com/SUGirlBae/PeerPact/pull/13) ở `5d0ba164d66c1736ebe05abd49dcdc0eab8cfcd0` và [PR #14 của WOMCloud](https://github.com/SUGirlBae/PeerPact/pull/14) ở `5ffd1c9e7c87beb59f66ca45c434abfa740bdf01` cùng dựa trên `b17bf97`. Kết quả cuối của [CI #13](https://github.com/SUGirlBae/PeerPact/actions/runs/51944571814) và [CI #14](https://github.com/SUGirlBae/PeerPact/actions/runs/51947896291) đều là 23/23. Hai PR còn ở dạng draft. Mốc QA trên chưa chứa hai PR này.
+- Sau khi lead chọn SHA, kiểm tra lại quyền trên dữ liệu mới, lưu kết quả gọi đầu tiên của probe và đối chiếu nhãn chẩn đoán theo từng phía. Giữ tách biệt kết quả trên từng PR, bản tích hợp và hai máy thật. Không suy diễn ngược nguyên nhân của cặp 09 từ ca tạo tranh chấp có chủ đích.
+- [Đối chứng trước sửa 3640c01](tests_e2e/rc_acceptance_05/evidence/retest_3640c01) chỉ chạy một lượt giao tiếp, graph và quyền, cùng ba lần mock. Lần mock đầu timeout, hai lần sau đạt. Đã chuyển sang mốc tích hợp M5.3 khi có bản sửa. Phần dưới là lịch sử cũ trên `1f04238` và các mốc trước đó.
+
+---
+
 # QA05 · Nghiệm thu độc lập trên Linux/WSL · FAIL
 
 **Chưa đủ điều kiện duyệt bản tích hợp.** Hai lượt giao tiếp đều qua 9/9. Ba vấn đề còn mở là ghi Board cục bộ sau khi từ chối, bản sao lưu chứa bộ đếm của dự án khác và thiếu pha graph ở observer. Antigravity Teamwork phụ trách tích hợp. Shiro đối chiếu độc lập. Theo dõi từ [QA04 #9](https://github.com/SUGirlBae/PeerPact/issues/9) và [Store #10](https://github.com/SUGirlBae/PeerPact/issues/10).
