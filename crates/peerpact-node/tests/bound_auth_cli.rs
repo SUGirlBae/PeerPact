@@ -123,14 +123,46 @@ impl Daemon {
             .unwrap();
         assert_eq!(response["ok"], true, "{response}");
     }
-    async fn wait_ready(&self) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while tokio::net::TcpStream::connect(("127.0.0.1", self.mcp))
-            .await
-            .is_err()
-        {
-            assert!(Instant::now() < deadline, "daemon not listening");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    fn ensure_running(&mut self, started: Instant) -> std::io::Result<()> {
+        if let Some(status) = self.child.try_wait()? {
+            let code = status
+                .code()
+                .map_or_else(|| "none".to_owned(), |n| n.to_string());
+            return Err(std::io::Error::other(format!(
+                "daemon exited before readiness: exit_code={code} elapsed_ms={}",
+                started.elapsed().as_millis()
+            )));
+        }
+        Ok(())
+    }
+    async fn wait_ready(&mut self) -> std::io::Result<()> {
+        // Return the error to the caller: QA records the panic location, not stderr.
+        let started = Instant::now();
+        let ready = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                self.ensure_running(started)?;
+                if tokio::net::TcpStream::connect(("127.0.0.1", self.mcp))
+                    .await
+                    .is_ok()
+                {
+                    return self.ensure_running(started);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        match ready {
+            Ok(result) => result,
+            Err(_) => {
+                self.ensure_running(started)?;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "daemon not listening: elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    ),
+                ))
+            }
         }
     }
     async fn wait_board(&self, text: &str) {
@@ -183,6 +215,30 @@ async fn assert_writer_refused(mut command: Command) {
     );
 }
 
+#[tokio::test]
+async fn readiness_rejects_an_exited_child_even_with_an_unrelated_listener() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon {
+        child: Command::new(env!("CARGO_BIN_EXE_peerpact-node"))
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+        dir: temp.path().to_owned(),
+        mcp: listener.local_addr().unwrap().port(),
+        peer: 0,
+    };
+    assert!(daemon.child.wait().unwrap().success());
+    let err = daemon.wait_ready().await.unwrap_err();
+    let diagnostic = err.to_string();
+    assert!(diagnostic.contains("daemon exited before readiness"));
+    assert!(diagnostic.contains("elapsed_ms="));
+    assert!(diagnostic.contains("exit_code=0"));
+}
+
 #[cfg(any(unix, windows))]
 #[tokio::test]
 async fn cli_one_writer_per_replica_even_on_different_ports() {
@@ -197,8 +253,8 @@ async fn cli_one_writer_per_replica_even_on_different_ports() {
     let temp = tempfile::tempdir().unwrap();
     let primary = temp.path().join("primary");
     let separate = temp.path().join("separate");
-    let first = Daemon::new(&primary, &ports[..4]);
-    first.wait_ready().await;
+    let mut first = Daemon::new(&primary, &ports[..4]);
+    first.wait_ready().await.expect("primary daemon not ready");
 
     for subcommand in ["serve", "init", "mcp-stdio"] {
         let mut conflicting = Daemon::command(&primary, &ports[4..8]);
@@ -207,15 +263,21 @@ async fn cli_one_writer_per_replica_even_on_different_ports() {
     }
     // Live status still reaches the original daemon instead of opening a Node.
     first.call(&["status"]);
-    let independent = Daemon::new(&separate, &ports[4..8]);
-    independent.wait_ready().await;
+    let mut independent = Daemon::new(&separate, &ports[4..8]);
+    independent
+        .wait_ready()
+        .await
+        .expect("independent daemon not ready");
     independent.call(&["status"]);
     drop(first);
 
     // Killing/reaping the original synthetic process releases the OS lock.
     // The same data directory can be used again without deleting lock files.
-    let restarted = Daemon::new(&primary, &ports[8..]);
-    restarted.wait_ready().await;
+    let mut restarted = Daemon::new(&primary, &ports[8..]);
+    restarted
+        .wait_ready()
+        .await
+        .expect("restarted daemon not ready");
     restarted.call(&["status"]);
 }
 
@@ -232,10 +294,10 @@ async fn cli_bound_open_reply_import_then_actual_two_way_board() {
         .collect();
     drop(listeners);
     let temp = tempfile::tempdir().unwrap();
-    let opener = Daemon::new(&temp.path().join("opener"), &ports[..4]);
-    let issuer = Daemon::new(&temp.path().join("issuer"), &ports[4..]);
-    opener.wait_ready().await;
-    issuer.wait_ready().await;
+    let mut opener = Daemon::new(&temp.path().join("opener"), &ports[..4]);
+    let mut issuer = Daemon::new(&temp.path().join("issuer"), &ports[4..]);
+    opener.wait_ready().await.expect("opener daemon not ready");
+    issuer.wait_ready().await.expect("issuer daemon not ready");
     let opener_endpoint = format!("127.0.0.1:{}", opener.peer);
     let issuer_endpoint = format!("127.0.0.1:{}", issuer.peer);
     let opening = opener.call(&[
