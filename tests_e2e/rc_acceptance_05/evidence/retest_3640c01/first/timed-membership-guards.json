@@ -1,0 +1,35 @@
+{
+  "case": "timed-membership-guards",
+  "observed_rows": 8,
+  "active_controls": 8,
+  "inbound_denied": 8,
+  "restart_denied": 8,
+  "sender_denied": 2,
+  "routes": [
+    "p2p",
+    "relay"
+  ],
+  "guards": [
+    "expired",
+    "signed_revocation",
+    "left",
+    "clock_rollback"
+  ],
+  "duration_surface": [
+    "15d",
+    "30d",
+    "365d",
+    "no_expiry"
+  ],
+  "cases": {
+    "p2p-clock_rollback": "PASS",
+    "p2p-expired": "FAIL",
+    "p2p-left": "FAIL",
+    "p2p-signed_revocation": "FAIL",
+    "relay-clock_rollback": "PASS",
+    "relay-expired": "FAIL",
+    "relay-left": "FAIL",
+    "relay-signed_revocation": "FAIL"
+  },
+  "status": "FAIL"
+}

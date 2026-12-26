@@ -1,0 +1,14 @@
+{
+  "case": "clock-probes",
+  "samples": 3,
+  "observed_clock_guards": 2,
+  "control_errors": [
+    500
+  ],
+  "verdicts": [
+    "FAIL",
+    "PASS",
+    "PASS"
+  ],
+  "status": "FAIL"
+}

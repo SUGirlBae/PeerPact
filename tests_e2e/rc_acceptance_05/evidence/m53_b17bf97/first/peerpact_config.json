@@ -1,0 +1,15 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "d8f9321be6166cdcdaccbfa00b6e6d1807950d912c2e1f400f8bf3f30ac73e3a",
+  "tests": {
+    "deterministic_env_and_runtime_override_precedence": "ok",
+    "over_permissive_permissions_and_acl_hook_fail_closed": "ok",
+    "sample_configs_parse_cleanly_with_no_developer_hosts": "ok",
+    "unknown_schema_unknown_fields_and_unsafe_urls_fail_closed": "ok",
+    "valid_peerpact_config_loads_and_defaults_have_no_hardcoded_infra": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 0,
+  "cleanup": "PASS"
+}

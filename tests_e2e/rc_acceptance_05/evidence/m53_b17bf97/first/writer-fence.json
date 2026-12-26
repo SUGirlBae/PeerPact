@@ -1,0 +1,32 @@
+{
+  "case": "writer-fence",
+  "status": "PASS",
+  "sha256": "06237dbd7bc6d1fe248e96dfc3e0006f388f7842dabc90d8fae88038f7353eb6",
+  "collisions": {
+    "serve": {
+      "exit": 1,
+      "writer_diagnostic": true,
+      "owner_healthy": true
+    },
+    "init": {
+      "exit": 1,
+      "writer_diagnostic": true,
+      "owner_healthy": true
+    },
+    "mcp-stdio": {
+      "exit": 1,
+      "writer_diagnostic": true,
+      "owner_healthy": true
+    }
+  },
+  "cleanup": "PASS",
+  "model_invoked": false,
+  "scope": "disposable-loopback",
+  "distinct_port_sets": 6,
+  "independent_healthy": true,
+  "reopened_after_sigkill": true,
+  "identity_preserved": true,
+  "independent_survived": true,
+  "children_started": 6,
+  "children_remaining": 0
+}
