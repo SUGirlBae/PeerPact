@@ -19539,7 +19539,12 @@ mod tests {
         let before = node_b.live_peer_session_status(&peer).unwrap().send_counter;
         let frame_seq = node_b.peer.frame_seq.load(Ordering::SeqCst);
         let args = json!({"project_id": "p", "to": peer, "timeout_ms": 1_000});
-        let blocked = node_b.call("peerpact_probe", &args).await;
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            node_b.call("peerpact_probe", &args),
+        )
+        .await
+        .expect("probe must not wait on the held peer lock");
         assert_eq!(blocked["data"]["probes"][0]["status"], 429, "{blocked}");
         assert_eq!(
             blocked["data"]["probes"][0]["detail"],
@@ -19609,7 +19614,12 @@ mod tests {
         assert_eq!(recovered["data"]["probes"][0]["detail"], "received");
         // The matching semantic ACK may precede the detached sender flush
         // settling its outbox row. Observe completion, not an extra flush.
-        let _finished = node_b.peer.outbox_flush_lock.lock().await;
+        let _finished = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            node_b.peer.outbox_flush_lock.lock(),
+        )
+        .await
+        .expect("detached probe flush should settle");
         let (rows, acked): (i64, i64) =
             sqlx::query_as("SELECT COUNT(*), COUNT(acked_at) FROM outbox")
                 .fetch_one(node_b.store.pool())
