@@ -1,0 +1,1778 @@
+{
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "tree": "ad44ec872d4c95d4e77125928632dd081dc88412",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "scope": "same-host release artifact diagnostic; not Rust QA05 replay",
+  "cases": [
+    {
+      "cycle": 1,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 52,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 6
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 8
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 2,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 3,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 4,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 52,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 7
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 7
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 7
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 5,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 6
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 6,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 8
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 6
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 7,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 6
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 8,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 6
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 9,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 6
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 10,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 11,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 12,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 13,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 14,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 53,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 7
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 15,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 16,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 17,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 7
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 6
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 18,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 52,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 7
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 10
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 19,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 20,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 7
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 21,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 22,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 23,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 24,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 7
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 25,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 26,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 27,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 53,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 28,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 29,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 4
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "cycle": 30,
+      "phases": {
+        "primary": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        },
+        "independent": {
+          "ready": true,
+          "elapsed_ms": 51,
+          "exit_code": null
+        },
+        "restarted": {
+          "ready": true,
+          "elapsed_ms": 50,
+          "exit_code": null
+        }
+      },
+      "refusals": {
+        "serve": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 5
+        },
+        "init": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        },
+        "mcp-stdio": {
+          "ok": true,
+          "exit_code": 1,
+          "expected_diagnostic": true,
+          "elapsed_ms": 3
+        }
+      },
+      "status_checks": {
+        "primary": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "independent": {
+          "ok": true,
+          "exit_code": 0
+        },
+        "restarted": {
+          "ok": true,
+          "exit_code": 0
+        }
+      },
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    }
+  ]
+}
