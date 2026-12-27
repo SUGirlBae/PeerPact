@@ -1,0 +1,25 @@
+{
+  "pairing": true,
+  "parent_mapping": {
+    "different_local_parent_seq": true,
+    "sender_parent_match": true,
+    "recipient_parent_match": true
+  },
+  "project_scope": {
+    "A_other_project_absent": true,
+    "B_other_project_absent": true,
+    "send_project_match": true
+  },
+  "restart": {
+    "A_parent_match": true,
+    "B_parent_match": true
+  },
+  "failure": null,
+  "remaining_children": 0,
+  "ports_released": true,
+  "lab_removed": true,
+  "pass": true,
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "scope": "two synthetic nodes, same Linux host; no model, cross-host or signed receipt verification"
+}
