@@ -1,0 +1,47 @@
+{
+  "pairing": true,
+  "directions": {},
+  "restart": {},
+  "post_restart": {},
+  "failure": "recipient_board_timeout",
+  "board_observation": {
+    "message_count": 1,
+    "exact_entry_count": 0,
+    "substring_entry_count": 1,
+    "message_keys": [
+      "author_fp",
+      "body",
+      "created_at",
+      "framed_body",
+      "kind",
+      "msg_id",
+      "ref_seq",
+      "seq"
+    ]
+  },
+  "send_observation": {
+    "data_keys": [
+      "channel",
+      "local_persisted",
+      "mentions",
+      "msg_id",
+      "project_id",
+      "recent_delivery_evidence",
+      "redacted",
+      "redacted_count",
+      "redacted_kinds",
+      "remote_delivery_status",
+      "remote_delivery_verified",
+      "seq",
+      "thread_id"
+    ],
+    "status_fields": {}
+  },
+  "remaining_children": 0,
+  "ports_released": true,
+  "lab_removed": true,
+  "pass": false,
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "scope": "two synthetic nodes, same Linux host; no model, cross-host or signed receipt verification"
+}

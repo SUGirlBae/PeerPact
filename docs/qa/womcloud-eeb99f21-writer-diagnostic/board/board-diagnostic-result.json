@@ -1,0 +1,47 @@
+{
+  "pairing": true,
+  "directions": {
+    "A_to_B": {
+      "recipient_entries": 1,
+      "sender_msg_id_match": true,
+      "sender_author_match": true,
+      "elapsed_ms": 13
+    },
+    "B_to_A": {
+      "recipient_entries": 1,
+      "sender_msg_id_match": true,
+      "sender_author_match": true,
+      "elapsed_ms": 10
+    }
+  },
+  "restart": {
+    "A_received_B": 1,
+    "B_received_A": 1
+  },
+  "post_restart": {
+    "A_to_B": {
+      "recipient_entries": 1,
+      "sender_msg_id_match": true,
+      "sender_author_match": true,
+      "elapsed_ms": 10
+    },
+    "B_to_A": {
+      "recipient_entries": 1,
+      "sender_msg_id_match": true,
+      "sender_author_match": true,
+      "elapsed_ms": 9
+    }
+  },
+  "failure": null,
+  "final_old_entries": {
+    "A_received_B": 1,
+    "B_received_A": 1
+  },
+  "remaining_children": 0,
+  "ports_released": true,
+  "lab_removed": true,
+  "pass": true,
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "scope": "two synthetic nodes, same Linux host; no model, cross-host or signed receipt verification"
+}

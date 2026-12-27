@@ -1,0 +1,14 @@
+{
+  "pairing": true,
+  "directions": {},
+  "restart": {},
+  "post_restart": {},
+  "failure": "recipient_board_timeout",
+  "remaining_children": 0,
+  "ports_released": true,
+  "lab_removed": true,
+  "pass": false,
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "scope": "two synthetic nodes, same Linux host; no model, cross-host or signed receipt verification"
+}

@@ -1,0 +1,7 @@
+# Local Board diagnostic (not cross-host)
+
+Same eeb99f21 node release artifact and isolated loopback environment as parent directory. Initial test and instrumentation run both exited 1 because the test required an exact recursively matched string while the actual Board contains a framed body: observation shows one recipient entry with the marker substring, zero exact entries. These are retained as harness assertion failures, not proof of a product delivery problem. The corrected test uses body/framed_body marker plus matching sender msg_id and author fingerprint in memory, counts recipient entries (not transport ACK), and verifies local_persisted first. No raw IDs, endpoint values, keys or tokens in result.
+
+Corrected fresh run: pairing PASS, A→B and B→A each exactly one matching recipient entry; kill/reap both and reopen their original directories, 2/2 old entries still exactly one; new messages both directions 2/2 matching entries, old ones still one each. All children reaped, ports released, synthetic directories removed. This is exactly one local two-node run, not the official Rust test/QA05, not a signed receipt verification, not cross-host. Original QA05 FAIL remains unchanged.
+
+Reproduce with the parent directory's verified node binary and writer_diagnostic.py available next to the board script (or via PYTHONPATH); run python3 board_diagnostic.py from a separate private working copy, never against real replica data. Initial/observation scripts intentionally reproduce incorrect assertion; they are preserved for audit, not a test gate.
