@@ -1,0 +1,298 @@
+{
+  "scope": "same-host short-code via private relay then direct route first-probe control, without QA05 gates/quiet or official harness",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "relay_sha256": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+  "cases": [
+    {
+      "pair": 1,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 32
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 14
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "pair": 2,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 16
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 25
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "pair": 3,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 15
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 12
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "pair": 4,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 18
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 15
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "pair": 5,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 14
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 14
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "pair": 6,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 42
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 28
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "pair": 7,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 17
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 19
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "pair": 8,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 20
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 15
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "pair": 9,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 21
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 15
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    },
+    {
+      "pair": 10,
+      "setup": true,
+      "attempts": {
+        "A": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 43
+        },
+        "B": {
+          "http_envelope": 200,
+          "payload_status": 200,
+          "matching_rows": 1,
+          "detail_class": "other",
+          "ordinal": 1,
+          "elapsed_ms": 26
+        }
+      },
+      "signals": [],
+      "trace_complete": true,
+      "failure": null,
+      "remaining_children": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    }
+  ]
+}
