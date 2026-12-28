@@ -1,0 +1,88 @@
+{
+  "scope": "offline independent candidate guard, fixture-only keys and test-local refs; no workflow change, signing or release",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "source_tree": "ad44ec872d4c95d4e77125928632dd081dc88412",
+  "release_trust_sha256": "28fd3b195a7aa81a66752361c7ed5b4d0fd18670dfd4069ec51958a08f237650",
+  "node": "v24.24.0",
+  "cases": [
+    {
+      "label": "all_8_final_assets_verify",
+      "pass": true
+    },
+    {
+      "label": "different_trust_root_refuses",
+      "pass": true
+    },
+    {
+      "label": "unsigned_or_corrupt_signature_refused",
+      "pass": true
+    },
+    {
+      "label": "valid_signature_wrong_repo_refused",
+      "pass": true
+    },
+    {
+      "label": "valid_signature_wrong_tag_refused",
+      "pass": true
+    },
+    {
+      "label": "manifest_changed_refused",
+      "pass": true
+    },
+    {
+      "label": "asset_bytes_changed_refused",
+      "pass": true
+    },
+    {
+      "label": "manifest_resigned_by_other_fixture_key_refused",
+      "pass": true
+    },
+    {
+      "label": "unexpected_file_refused",
+      "pass": true
+    },
+    {
+      "label": "missing_file_refused",
+      "pass": true
+    },
+    {
+      "label": "symlink_refused",
+      "pass": true
+    },
+    {
+      "label": "signed_duplicate_manifest_refused",
+      "pass": true
+    },
+    {
+      "label": "signed_disallowed_manifest_refused",
+      "pass": true
+    },
+    {
+      "label": "lightweight_ref_exact_candidate",
+      "pass": true
+    },
+    {
+      "label": "annotated_ref_peeled_commit",
+      "pass": true
+    },
+    {
+      "label": "moved_ref_rejected",
+      "pass": true
+    },
+    {
+      "label": "immutable_checkout_unchanged_after_ref_move",
+      "pass": true
+    },
+    {
+      "label": "short_candidate_rejected",
+      "pass": true
+    },
+    {
+      "label": "missing_ref_rejected",
+      "pass": true
+    }
+  ],
+  "cleanup": true,
+  "checkout_unchanged": true,
+  "pass": true
+}
