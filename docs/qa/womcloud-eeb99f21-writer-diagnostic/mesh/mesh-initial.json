@@ -1,0 +1,24 @@
+{
+  "scope": "three real same-host local processes, exact release; no G2 full or cross-host/signature gate, no model",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "cases": [
+    {
+      "cycle": 1,
+      "phase": "pair",
+      "checks": {
+        "distinct_identities": true,
+        "pair_AB": true,
+        "pair_AC": true,
+        "pair_BC": true
+      },
+      "messages": [],
+      "failure": "cli_auth_failed",
+      "children_remaining": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": false
+    }
+  ],
+  "artifact_integrity_after": true
+}

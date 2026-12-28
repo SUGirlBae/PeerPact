@@ -1,0 +1,20 @@
+# G2 focused local mesh and project isolation — 2026-12-28
+
+Exact Linux x86_64 node release artifact from eeb99f21b6096bf98f00ba4cb87204c045728168 / tree ad44ec872d4c95d4e77125928632dd081dc88412, SHA256 8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89 before/after. Four real daemon processes on one host, isolated synthetic state, 3 main mesh collaborators A/B/C, fourth D only in private neighboring project with A. Bound V2 CLI pair three main edges and A–D separately, check complete exact pinned collaborator membership per project, wait pairing outboxes; stop each node, set and confirm explicit p2p-only mode for every paired project (no public relay), restart.
+
+Each corrected topology cycle sends each of 6 directed main messages through actual Board tool, plus main broadcast A→B,C and private A→D broadcast. Wait sender and independent receiving Board exact message ID, author and body, one SQLite row; check every nonrecipient has no matching row, wrong project has no matching row on all 4 replicas; B's attempted directed send to A in a project where B is not paired returns refusal and no B message/outbox mutation. Wait all existing outbox rows acknowledged, validate all messages and negatives again, then kill/reopen all four and revalidate scope, exact rows, full pins, identities and zero direct wake. No real agent, model, credentials, host access or production state. No signed wire receipt verification; role used here is collaborator, not a full observer/revoked role matrix.
+
+**Preserved initial observations:** Initial 3-node fixture paired AB, AC, BC in main project then attempted second bound-V2 pairing of the already-paired A/C identities in private project. It returned CLI exit 1. Repeated with diagnostic error classification, same failure at bound-reply, error code hash_mismatch and message "malformed auth card: bound pairing already exists, changed or revoked". Source tools.rs around 9950–10025 shows existing per-peer durable transcript/session checks intentionally reject changed/revoked pairing and exact retry returns original. Do not call it a product defect or bypass/rekey. Both initial results and original/observation scripts preserved. Corrected topology uses fresh distinct D for private project, not weakening auth or changing product, waits or negative assertions. The initial intended same A/C cross-project re-pair is REFUSED, not PASS.
+
+Corrected initial 1/1 plus fresh 3/3 PASS: **4/4 cycles, 132/132 named checks, 24/24 direct receiver deliveries and 12/12 broadcast receiver deliveries**, including repeated post-restart exact row validation, cleanup 4/4, zero remaining children/listeners/lab dirs. Initial two failed topology attempts cleanup 2/2. SHA256 output contains only synthetic ID digests and numeric checks, no raw token/peer ID/endpoint. Source and runtime unmodified. G2 full or multi-host acceptance remains NOT_RUN; separate G1-XH blocked. QA05 NOT_RUN waiting lead-approved SHA/tree/harness; historical Hermes 149/150 FAIL, original 429 UNKNOWN.
+
+Reproduce only in private scratch beside writer_diagnostic.py and verified exact eeb99f21-bin/peerpact-node. Original/observation scripts run with argument 1 to reproduce refused pairing. Corrected script: python3 -B mesh_diagnostic.py 1, then python3 -B mesh_diagnostic.py 3. Digest/timing varies across fresh runs.
+
+SHA256:
+- mesh_diagnostic.py a8369b04ef54be9e0866006ea810c0574104f39c5b8c48deddfcf37b3bdfe409
+- mesh_diagnostic_initial.py ecf9f6ef1e44dd7abfe99e76787609c9bc5322898aba138adafde0318a3b1d71
+- mesh_diagnostic_observation.py 6641d95d68fabdff120bbe86111bf30425a1ff791103db750ad334314f5a6f34
+- mesh-initial.json 2d6c2ab551df764f28d8ec6f093112cf1abd5aa8cabb2570cf3fde18f0085a3b
+- mesh-observation.json 7a7062b15fc13e77eac514d48f31bb1f8376c2ffd0aaf8447f724152f6a02a4a
+- mesh-four-node-first.json b827f3d33839b1bff75ab7c76c994172a6f8000e4ca5f269ce152a2f4298e950
+- mesh-four-node-final.json 5f530bce82826a236dfbb8192130a63f23a369f044f4c375e9b928a6f936c0dd

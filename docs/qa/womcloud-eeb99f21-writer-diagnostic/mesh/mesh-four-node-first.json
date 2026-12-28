@@ -1,0 +1,110 @@
+{
+  "scope": "four real same-host local processes (three main mesh, one private member), exact release; no G2 full or cross-host/signature gate, no model",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "cases": [
+    {
+      "cycle": 1,
+      "phase": "complete",
+      "checks": {
+        "distinct_identities": true,
+        "pair_AB": true,
+        "pair_AC": true,
+        "pair_BC": true,
+        "private_pair_AD": true,
+        "main_pin_A": true,
+        "private_pin_A": true,
+        "main_pin_B": true,
+        "private_pin_B": true,
+        "main_pin_C": true,
+        "private_pin_C": true,
+        "main_pin_D": true,
+        "private_pin_D": true,
+        "p2p_mode_A_main": true,
+        "p2p_mode_A_private": true,
+        "p2p_mode_B_main": true,
+        "p2p_mode_C_main": true,
+        "p2p_mode_D_private": true,
+        "wrong_project_target_denied_no_mutation": true,
+        "exact_scope_and_nonrecipients_after_ack": true,
+        "exact_scope_and_nonrecipients_after_restart": true,
+        "restart_main_pin_A": true,
+        "restart_private_pin_A": true,
+        "no_direct_wake_A": true,
+        "restart_main_pin_B": true,
+        "restart_private_pin_B": true,
+        "no_direct_wake_B": true,
+        "restart_main_pin_C": true,
+        "restart_private_pin_C": true,
+        "no_direct_wake_C": true,
+        "restart_main_pin_D": true,
+        "restart_private_pin_D": true,
+        "no_direct_wake_D": true
+      },
+      "messages": [
+        {
+          "label": "A_B",
+          "id_sha256": "7c382e948d1ec53667f1c746bea0ab405fd527274d8d28b098647270ba1970be",
+          "expected_receivers": 1,
+          "receivers_verified": 1,
+          "elapsed_ms": 4
+        },
+        {
+          "label": "A_C",
+          "id_sha256": "4184287c1b811408f55adbfcd99aa7d78fdd837949dc27d00fc1dfa098a9d514",
+          "expected_receivers": 1,
+          "receivers_verified": 1,
+          "elapsed_ms": 4
+        },
+        {
+          "label": "B_A",
+          "id_sha256": "412502626010653a4394127032ac85bd18ed03c15bd1eec0d2de5da539853c3c",
+          "expected_receivers": 1,
+          "receivers_verified": 1,
+          "elapsed_ms": 3
+        },
+        {
+          "label": "B_C",
+          "id_sha256": "6e9f16119ac228e276c78be7aa20eb535cdec646e53f2b9858c19f8fd503230d",
+          "expected_receivers": 1,
+          "receivers_verified": 1,
+          "elapsed_ms": 4
+        },
+        {
+          "label": "C_A",
+          "id_sha256": "5e794acd08539067a5fe9f57f74ee237f1ef2c0810a53777d196d5748b4f70e7",
+          "expected_receivers": 1,
+          "receivers_verified": 1,
+          "elapsed_ms": 3
+        },
+        {
+          "label": "C_B",
+          "id_sha256": "4757eb4c1bb0b6043cb978e15293b295c474d8d8a4edf272d7391740bb5aaa00",
+          "expected_receivers": 1,
+          "receivers_verified": 1,
+          "elapsed_ms": 3
+        },
+        {
+          "label": "main_broadcast",
+          "id_sha256": "6c4903e7760f70dde7d19eee7ccf29cf0ef83b9656e3b163c02da1f1d1b76628",
+          "expected_receivers": 2,
+          "receivers_verified": 2,
+          "elapsed_ms": 6
+        },
+        {
+          "label": "private_broadcast",
+          "id_sha256": "4edf91e135009df5104624f55e2c0ed67e1cda9cd26cee8ec8f0ee8593e11e0e",
+          "expected_receivers": 1,
+          "receivers_verified": 1,
+          "elapsed_ms": 4
+        }
+      ],
+      "failure": null,
+      "children_remaining": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    }
+  ],
+  "artifact_integrity_after": true
+}
