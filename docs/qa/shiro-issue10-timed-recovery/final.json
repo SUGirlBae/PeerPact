@@ -1,0 +1,356 @@
+{
+  "scope": "synthetic signed timed recovery characterization, no production identities, no imported node sends, no acceptance claim",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "cases": [
+    {
+      "cycle": 1,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "pin_D": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "same_replica_restore": true,
+        "same_replica_unchanged": true,
+        "restored_rows_exact_C": true,
+        "restored_rows_exact_D": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "same_replica_restore": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "restore_C": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "db_C": {
+          "pin_count": 0,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "list_after_C": {
+          "http": 500,
+          "ok": false,
+          "error": "hash_mismatch",
+          "states": []
+        },
+        "pin_after_unpinned_restore": {
+          "http": 500,
+          "ok": false,
+          "error": "hash_mismatch"
+        },
+        "db_after_C": {
+          "pin_count": 0,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "restore_D": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "db_D": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "list_after_D": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        }
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    },
+    {
+      "cycle": 2,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "pin_D": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "same_replica_restore": true,
+        "same_replica_unchanged": true,
+        "restored_rows_exact_C": true,
+        "restored_rows_exact_D": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "same_replica_restore": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "restore_C": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "db_C": {
+          "pin_count": 0,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "list_after_C": {
+          "http": 500,
+          "ok": false,
+          "error": "hash_mismatch",
+          "states": []
+        },
+        "pin_after_unpinned_restore": {
+          "http": 500,
+          "ok": false,
+          "error": "hash_mismatch"
+        },
+        "db_after_C": {
+          "pin_count": 0,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "restore_D": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "db_D": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "list_after_D": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        }
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    },
+    {
+      "cycle": 3,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "pin_D": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "same_replica_restore": true,
+        "same_replica_unchanged": true,
+        "restored_rows_exact_C": true,
+        "restored_rows_exact_D": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "same_replica_restore": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "restore_C": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "db_C": {
+          "pin_count": 0,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "list_after_C": {
+          "http": 500,
+          "ok": false,
+          "error": "hash_mismatch",
+          "states": []
+        },
+        "pin_after_unpinned_restore": {
+          "http": 500,
+          "ok": false,
+          "error": "hash_mismatch"
+        },
+        "db_after_C": {
+          "pin_count": 0,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "restore_D": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "db_D": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "list_after_D": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        }
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    }
+  ],
+  "artifact_integrity_after": true
+}
