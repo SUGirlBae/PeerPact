@@ -1,0 +1,552 @@
+{
+  "scope": "synthetic signed timed recovery characterization, no production identities, no imported node sends, no acceptance claim",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "project_option": null,
+  "cases": [
+    {
+      "cycle": 1,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "pin_E": true,
+        "pin_F": true,
+        "independent_wrong_authority": true,
+        "pin_wrong_D": true,
+        "neighbor_C": true,
+        "neighbor_D": true,
+        "neighbor_E": true,
+        "neighbor_F": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "legitimate_renewal": true,
+        "new_generation_persisted": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "missing_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "semantic_changed_components": [
+            "table:channels",
+            "table:local_device",
+            "table:membership_watermarks",
+            "table:messages",
+            "table:peers",
+            "table:project_memberships",
+            "table:projects"
+          ],
+          "before": {
+            "pin_count": 0,
+            "membership_count": 0,
+            "watermark_count": 0,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 0,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          }
+        },
+        "wrong_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "semantic_changed_components": [
+            "table:channels",
+            "table:local_device",
+            "table:membership_watermarks",
+            "table:messages",
+            "table:peers",
+            "table:project_memberships",
+            "table:projects"
+          ],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          }
+        },
+        "wrong_expected_project": {
+          "reason": "base CLI has no independently selected expected-project option"
+        },
+        "correct_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "selected_rows_match": true,
+          "listing": {
+            "http": 200,
+            "ok": true,
+            "error": null,
+            "states": [
+              "active",
+              "active"
+            ]
+          }
+        },
+        "idempotent": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "selected_rows_unchanged": true,
+          "semantic_changed_components": []
+        },
+        "stale_generation": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error"
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          }
+        }
+      },
+      "verdicts": {
+        "missing_pin": "FAIL",
+        "wrong_pin": "FAIL",
+        "wrong_expected_project": "NOT_RUN",
+        "correct_pin": "PASS",
+        "idempotent": "PASS",
+        "stale_generation": "PASS"
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    },
+    {
+      "cycle": 2,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "pin_E": true,
+        "pin_F": true,
+        "independent_wrong_authority": true,
+        "pin_wrong_D": true,
+        "neighbor_C": true,
+        "neighbor_D": true,
+        "neighbor_E": true,
+        "neighbor_F": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "legitimate_renewal": true,
+        "new_generation_persisted": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "missing_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "semantic_changed_components": [
+            "table:channels",
+            "table:local_device",
+            "table:membership_watermarks",
+            "table:messages",
+            "table:peers",
+            "table:project_memberships",
+            "table:projects"
+          ],
+          "before": {
+            "pin_count": 0,
+            "membership_count": 0,
+            "watermark_count": 0,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 0,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          }
+        },
+        "wrong_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "semantic_changed_components": [
+            "table:channels",
+            "table:local_device",
+            "table:membership_watermarks",
+            "table:messages",
+            "table:peers",
+            "table:project_memberships",
+            "table:projects"
+          ],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          }
+        },
+        "wrong_expected_project": {
+          "reason": "base CLI has no independently selected expected-project option"
+        },
+        "correct_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "selected_rows_match": true,
+          "listing": {
+            "http": 200,
+            "ok": true,
+            "error": null,
+            "states": [
+              "active",
+              "active"
+            ]
+          }
+        },
+        "idempotent": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "selected_rows_unchanged": true,
+          "semantic_changed_components": []
+        },
+        "stale_generation": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error"
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          }
+        }
+      },
+      "verdicts": {
+        "missing_pin": "FAIL",
+        "wrong_pin": "FAIL",
+        "wrong_expected_project": "NOT_RUN",
+        "correct_pin": "PASS",
+        "idempotent": "PASS",
+        "stale_generation": "PASS"
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    },
+    {
+      "cycle": 3,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "pin_E": true,
+        "pin_F": true,
+        "independent_wrong_authority": true,
+        "pin_wrong_D": true,
+        "neighbor_C": true,
+        "neighbor_D": true,
+        "neighbor_E": true,
+        "neighbor_F": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "legitimate_renewal": true,
+        "new_generation_persisted": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "missing_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "semantic_changed_components": [
+            "table:channels",
+            "table:local_device",
+            "table:membership_watermarks",
+            "table:messages",
+            "table:peers",
+            "table:project_memberships",
+            "table:projects"
+          ],
+          "before": {
+            "pin_count": 0,
+            "membership_count": 0,
+            "watermark_count": 0,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 0,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          }
+        },
+        "wrong_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "semantic_changed_components": [
+            "table:channels",
+            "table:local_device",
+            "table:membership_watermarks",
+            "table:messages",
+            "table:peers",
+            "table:project_memberships",
+            "table:projects"
+          ],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          }
+        },
+        "wrong_expected_project": {
+          "reason": "base CLI has no independently selected expected-project option"
+        },
+        "correct_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "selected_rows_match": true,
+          "listing": {
+            "http": 200,
+            "ok": true,
+            "error": null,
+            "states": [
+              "active",
+              "active"
+            ]
+          }
+        },
+        "idempotent": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null
+          },
+          "selected_rows_unchanged": true,
+          "semantic_changed_components": []
+        },
+        "stale_generation": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error"
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          }
+        }
+      },
+      "verdicts": {
+        "missing_pin": "FAIL",
+        "wrong_pin": "FAIL",
+        "wrong_expected_project": "NOT_RUN",
+        "correct_pin": "PASS",
+        "idempotent": "PASS",
+        "stale_generation": "PASS"
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    }
+  ],
+  "artifact_integrity_after": true
+}

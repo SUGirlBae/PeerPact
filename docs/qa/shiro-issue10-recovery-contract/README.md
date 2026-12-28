@@ -1,0 +1,31 @@
+# #10 independent recovery contract test donor (lead decision 28 Dec)
+
+Based on exact integration `eeb99f21b6096bf98f00ba4cb87204c045728168` / tree `ad44ec872d4c95d4e77125928632dd081dc88412`, per [Antigravity #8156907264](https://github.com/SUGirlBae/PeerPact/issues/12#issuecomment-8156907264). Test/evidence only. Lead owns runtime Store/CLI fix. **BASE RED**, not release verdict. Historical [missing pin](https://github.com/SUGirlBae/PeerPact/commit/278de09f71ef1a83bb6776a14b00503af5720da6) and [wrong pin](https://github.com/SUGirlBae/PeerPact/commit/e087119252903e056ee73cd504f0b577271c6a08) reproduced; no promotion of failures.
+
+## Run and verdict
+
+Exact Linux x86_64 node artifact SHA256 8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89; manifest node and relay before/after PASS. Python 3.12.16, cryptography 50.0.0; verified [independent BLAKE3 helper](https://github.com/SUGirlBae/PeerPact/tree/e9954b0e8978e8855ef2041569e1471e482f97c5/docs/qa/shiro-g8-blake3-preflight) binary hash 8876469166c09ece558e2ff34e511e7e2373d2a1434db8eaa91cb35dd8f28e21. All lab identities freshly created, synthetic authority private key in memory only; ordinary product authenticated API/CLI; no real keys extracted or target send after restore. SQLite observations read-only.
+
+```sh
+python3 -B -W error -m unittest -v test_state_fingerprint.py snapshot_reference_test.py
+python3 -B recovery_contract.py --binary /path/to/verified-base-node --b3 /path/to/b3_stream --output unused-base.json --cycles 3
+python3 -B untimed_recovery.py --binary /path/to/verified-base-node --output unused-untimed.json
+```
+The timed runner intentionally exits 1 on base; do not turn the historical failures green by expecting acceptance. Candidate mode requires the independently selected expected-project flag. When lead confirms actual option, run on exact candidate with `--source-sha <full-sha> --node-sha256 <verified-sha256> --project-option=--project-id` (or `--expected-project-id` if that is the lead-chosen API). Same for untimed runner. CLI candidate must actually enforce independent project, not solely reject syntax; positive controls verify successful restore using the option. Candidate tests **NOT_RUN**, awaiting lead runtime fix and option contract. The runner's scope does not accept/release any candidate by itself.
+
+Base final 3 fresh cycles, 78/78 setup/renewal assertions PASS, artifact integrity and cleanup 3/3:
+- **missing/wrong pin FAIL 3/3 each** on populated unrelated-neighbor targets. Restore exit0; 7 semantic components changed (channels, local_device public metadata, membership_watermarks, messages, peers, project_memberships, projects). Negative acceptance requires refusal AND zero semantic changed components.
+- Correct independently pre-pinned target PASS 3/3: selected signed records/watermarks/Board exact, pin and unrelated row unchanged, list 2 active. No personal grant or send claim for target.
+- Same replica idempotent PASS 3/3: selected rows and semantic fingerprint unchanged.
+- Stale generation PASS 3/3: valid renewed generation 2 actually persisted, original generation 1 bundle refused, semantic fingerprint unchanged.
+- Wrong expected project **NOT_RUN 3/3** on base because `project-restore --help` has no independent project option. On candidate, dedicated pinned F receives a mismatched explicit project and must refuse without any relevant semantic change; correct pin control must succeed with correct project.
+- Untimed positive/live writer restore fence PASS 3/3, 57/57 steps, internal compares project/row/idempotent and fresh untimed restore; live export still permitted. Adapted historical test to explicit candidate option only when selected.
+- Semantic helper tests 8/8; deterministic SQLite reference controls 2/2. Actual full atomic product snapshot NOT_VERIFIED, see below.
+
+The semantic helper hashes canonical typed row multisets in one read-only transaction, all table schemas, user/app version and tables; for `local_device` it observes key set and only values for authority-pin/seq, never reads unrelated secret values. It does not export hashes or keys, only changed table names. It is scoped to the synthetic lab and not an exact whole-storage cryptographic attestation (excluded sensitive local_device values, filesystem/non-SQL state). Negative review should separately verify relevant side effects and auxiliary state; physical file hash alone is not logical equality. Both v1 and final observations retain red; final adds stricter pin/neighbor, idempotence and persisted-generation assertions. No simulator substituted for actual product checks.
+
+## Deterministic snapshot regression to run against Store fix
+
+Historical real-process concurrent workload [7a16a7df](https://github.com/SUGirlBae/PeerPact/commit/7a16a7dfd5305a716db7edf1875c499e6c8e93bc): 100 posts, 128 exports, 110 overlaps, no missing reference observed. It does NOT force internal SQL interleaving. The independent `snapshot_reference_test.py` shows why separate reads can mix valid states and a single SQLite WAL read transaction prevents that, using a synthetic SQLite schema, not product. On exact product checkout add a **test-only** synchronization seam after reading channels/before reading messages (or lead's equivalent), start legitimate writer transaction with a new channel and message; require writer commit before reader resumes, export bundle must equal one pre/post state, with no orphan refs, consistent membership/watermark/seq and cross-project scope. Base with independent pool reads should fail deterministic mixed-version assertion; candidate using shared read transaction must pass. Include negative same transaction across ledger/watermark updates and positive stopped writer export/restore. No sleeps as evidence. Lead-confirmed seam/actual test build still NOT_RUN; no runtime changes by Shiro. Wrong signature/malformed signed record verification before import mutation needs independent negative fixture tests against the lead's chosen verification API, without trusting archive or disabling guard. No code-path bypass. #10 remains OPEN.
+
+No change to Store/CLI, CI workflow, integration, main or release. Candidate SHA/QA05 and G1-XH verified separately.
