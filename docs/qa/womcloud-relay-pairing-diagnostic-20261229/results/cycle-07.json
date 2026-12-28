@@ -1,0 +1,229 @@
+{
+  "schema": 1,
+  "case": "timed-membership-guards",
+  "scope": "focused local pairing bootstrap, original expiry trial not executed; not QA05 acceptance",
+  "relay_storage": "durable",
+  "started_utc": "2026-12-28T17:14:33+00:00",
+  "checks": [
+    {
+      "check": "loopback daemons and authenticated relay",
+      "status": "PASS"
+    },
+    {
+      "check": "one code pairing, two pinned collaborators",
+      "status": "PASS",
+      "pairing": "short_code",
+      "bound_v2": false
+    },
+    {
+      "check": "initial bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "server-only bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "active member control",
+      "status": "PASS",
+      "message_id_sha256": "72b409d8bb03f9211f0809b78d3d0217ddc473804c81f51c77cd5c5eab9db4c2",
+      "route": "server",
+      "direction": "A->B",
+      "board_exact_count": 1,
+      "transport": "relay_accepted",
+      "frame_sha256": "3c9f1621b6219ea4a46f8e9de506efea4e97174711cb76ef80d3ec7aab6ffd86",
+      "recipient_receipt": "NOT_VERIFIED",
+      "sender_acked_at_present": true
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "cleanup": "PASS",
+  "status": "PASS",
+  "children_remaining": 0,
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": true,
+      "/v1/wake/wait": true,
+      "wake_wait.v1.": true,
+      "adapter_name": true,
+      "adapter_wait_route": true
+    },
+    "kind": "source-candidate",
+    "source": {
+      "commit": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+      "tree": "ad44ec872d4c95d4e77125928632dd081dc88412",
+      "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+      "archive": "0999b9b7ca5147a7be37ed282fff5ca9e7acf1e9bdc53840c764416d99cd1309",
+      "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+      "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "manifest_sha256": "83b9c262fe2316bd415afb10815bae0a46be939adad85505b424dfdd630b6c88",
+    "os": "linux",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "02bf26970cb3c0c6ab71a8ebc6829cd70e7872468dbb6a1850ea9e7a431f5bcb",
+      "relay": "bafbd5e0459bc46ffafc39e294585d12b331b89ebc518c0944aa31c282cac17d",
+      "wake_wait": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "bytes": {
+      "node": 74384224,
+      "relay": 15456944,
+      "wake_wait": 5748
+    }
+  },
+  "route": "relay",
+  "guard": "expired",
+  "helper_sha256": "7649b3fa306b4c961fc7af8a61626cdeb36ab7fe640b5b9ab8b331499a242d7e",
+  "active_control": true,
+  "steps": [
+    {
+      "phase": "grants",
+      "both_replicas": [
+        "15d",
+        "30d",
+        "365d",
+        "no_expiry"
+      ]
+    }
+  ],
+  "pairing_diagnostic": {
+    "phase_waits": [
+      {
+        "phase": "host_ready",
+        "budget_s": 30,
+        "elapsed_ms": 175,
+        "polls": 2,
+        "ok": true
+      },
+      {
+        "phase": "host_peer_row",
+        "budget_s": 35,
+        "elapsed_ms": 153,
+        "polls": 2,
+        "ok": true
+      }
+    ],
+    "setup_complete": true,
+    "nodes": {
+      "A": {
+        "alive": true,
+        "pending": 0,
+        "pinned": 1,
+        "peer_total": 1,
+        "outbox_count": 2,
+        "server": {
+          "attempts": 7,
+          "errors": 0,
+          "statuses": {
+            "200": 1
+          },
+          "active_clients": 2
+        },
+        "incoming": {
+          "attempts": 1,
+          "errors": 0,
+          "statuses": {
+            "200": 2
+          },
+          "active_clients": 1
+        },
+        "relay_reports": [
+          {
+            "drain_requests": 1,
+            "failures": 0,
+            "mode": "ws"
+          }
+        ],
+        "relay_inbound_counts": {
+          "recipient_board_persisted": 0,
+          "recipient_other_applied": 0,
+          "accepted_without_write": 0,
+          "permanent_rejected": 0,
+          "transient_deferred": 0,
+          "resolution_unknown": 2
+        }
+      },
+      "B": {
+        "alive": true,
+        "pending": 0,
+        "pinned": 1,
+        "peer_total": 1,
+        "outbox_count": 2,
+        "server": {
+          "attempts": 8,
+          "errors": 0,
+          "statuses": {
+            "200": 2
+          },
+          "active_clients": 2
+        },
+        "incoming": {
+          "attempts": 1,
+          "errors": 0,
+          "statuses": {
+            "200": 2
+          },
+          "active_clients": 1
+        },
+        "relay_reports": [
+          {
+            "drain_requests": 1,
+            "failures": 0,
+            "mode": "ws"
+          }
+        ],
+        "relay_inbound_counts": {
+          "recipient_board_persisted": 0,
+          "recipient_other_applied": 0,
+          "accepted_without_write": 0,
+          "permanent_rejected": 0,
+          "transient_deferred": 0,
+          "resolution_unknown": 1
+        }
+      }
+    },
+    "relay_mailbox_counts_observed_not_attested": {
+      "A": {
+        "watermarks": 1,
+        "delivered": 2,
+        "queued_frames": 0,
+        "next_delivery_seq": 2
+      },
+      "B": {
+        "watermarks": 2,
+        "delivered": 1,
+        "queued_frames": 0,
+        "next_delivery_seq": 1
+      }
+    }
+  },
+  "direct_wake": {
+    "enabled": false,
+    "grants": 0,
+    "projections": 0
+  },
+  "fixture_exit": 0,
+  "children_stopped": true,
+  "first_probe_reliability": "PASS",
+  "ended_utc": "2026-12-28T17:14:44+00:00"
+}
