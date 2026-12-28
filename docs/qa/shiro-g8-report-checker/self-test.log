@@ -1,0 +1,10 @@
+test_invalid_type (test_verify_full_g8.Check.test_invalid_type) ... ok
+test_missing_fields (test_verify_full_g8.Check.test_missing_fields) ... ok
+test_negative_matrix (test_verify_full_g8.Check.test_negative_matrix) ... ok
+test_valid_synthetic (test_verify_full_g8.Check.test_valid_synthetic) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.002s
+
+OK
+CLI 3/3 PASS (valid synthetic, overrun, malformed JSON)
