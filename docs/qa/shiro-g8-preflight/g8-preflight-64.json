@@ -1,0 +1,70 @@
+{
+  "scope": "64 MiB same-host real binaries direct-only rehearsal; G8 full 2 GiB NOT_RUN",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "byte_size": 67108864,
+  "cut_target_chunks": 614,
+  "wall_budget_s": 210,
+  "steps": {
+    "bound_v2": true,
+    "p2p_policy_a": true,
+    "p2p_policy_b": true,
+    "offer_exact_size": true,
+    "offer_before_accept": true,
+    "durable_cursor_restart": true,
+    "completed_both_sides": true,
+    "materialized_independent_sha256": true,
+    "product_blake3_agreement": true
+  },
+  "failure": null,
+  "samples": [
+    {
+      "chunks": 128,
+      "elapsed_s": 6.557
+    },
+    {
+      "chunks": 256,
+      "elapsed_s": 13.714
+    },
+    {
+      "chunks": 385,
+      "elapsed_s": 20.229
+    },
+    {
+      "chunks": 512,
+      "elapsed_s": 27.239
+    },
+    {
+      "chunks": 640,
+      "elapsed_s": 51.742
+    },
+    {
+      "chunks": 768,
+      "elapsed_s": 61.744
+    },
+    {
+      "chunks": 896,
+      "elapsed_s": 71.346
+    },
+    {
+      "chunks": 1024,
+      "elapsed_s": 78.899
+    }
+  ],
+  "peak_rss_kib": 41188,
+  "min_disk_free_bytes": 63786094592,
+  "cut_observed_chunks": 614,
+  "cut_elapsed_s": 32.761,
+  "restart_chunks": 614,
+  "transfer_elapsed_s": 79.005,
+  "materialized_sha256": "98dc891b284e4d84ac25b0c0a24fdbe39a7f0dbd643ad5e8aa06e02fc6258254",
+  "product_blake3": "6837ea41ffe5fe2612df38ae49ca6e52341714f1a117d98ae400e4ac7885701d",
+  "mib_per_s": 0.810075,
+  "linear_2g_minutes_not_prediction": 42.14,
+  "children_reaped": true,
+  "ports_released": true,
+  "cleanup": true,
+  "wall_elapsed_s": 82.509,
+  "binary_hash_unchanged": true,
+  "pass": true
+}
