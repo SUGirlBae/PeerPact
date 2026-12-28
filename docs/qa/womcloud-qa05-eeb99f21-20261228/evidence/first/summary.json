@@ -1,0 +1,63 @@
+{
+  "pass": "first",
+  "started_utc": "2026-12-28T16:46:10+00:00",
+  "status": "FAIL",
+  "cleanup": "PASS",
+  "source": {
+    "commit": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+    "tree": "ad44ec872d4c95d4e77125928632dd081dc88412",
+    "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+    "archive": "0999b9b7ca5147a7be37ed282fff5ca9e7acf1e9bdc53840c764416d99cd1309",
+    "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+    "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+  },
+  "started_cases": {
+    "lost-peer-ack-warm": "PASS",
+    "lost-peer-ack": "PASS",
+    "lost-server-ack": "PASS",
+    "matrix": "PASS",
+    "durable-guards": "PASS",
+    "default-guards": "PASS",
+    "uncommitted": "PASS",
+    "observer-new": "PASS",
+    "revoked-new": "PASS"
+  },
+  "inventory_sha256": "83b9c262fe2316bd415afb10815bae0a46be939adad85505b424dfdd630b6c88",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "model_invoked": false,
+  "trace_probes": true,
+  "extensions": {
+    "first-probe-stability": "PASS",
+    "three-node-graph-isolation": "PASS",
+    "timed-membership-guards": "FAIL",
+    "recheck": "PASS",
+    "clock-probes": "PASS",
+    "graph-transport": "PASS",
+    "observer-comparison": "PASS"
+  },
+  "focus": "PASS",
+  "rust": {
+    "tos_guard": "PASS",
+    "timed_membership": "PASS",
+    "concurrent_watermark": "PASS",
+    "node": "PASS",
+    "v2_journal": "PASS",
+    "v2_receipt": "PASS",
+    "m2_roster": "PASS",
+    "m2_delivery": "PASS",
+    "roster_live": "PASS",
+    "graph_recovery": "PASS",
+    "crypto": "PASS",
+    "m2_crypto": "PASS",
+    "store": "PASS",
+    "graph": "PASS",
+    "restore_store": "PASS",
+    "restore_cli": "PASS",
+    "v2_cli": "PASS"
+  },
+  "m53_local": {
+    "authority": "PASS",
+    "regressions": "PASS"
+  },
+  "ended_utc": "2026-12-28T16:59:57+00:00"
+}

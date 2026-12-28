@@ -1,0 +1,142 @@
+{
+  "schema": 1,
+  "case": "lost-peer-ack",
+  "scope": "linux-loopback-disposable-processes",
+  "relay_storage": "durable",
+  "started_utc": "2026-12-28T16:48:37+00:00",
+  "checks": [
+    {
+      "check": "loopback daemons and authenticated relay",
+      "status": "PASS"
+    },
+    {
+      "check": "one code pairing, two pinned collaborators",
+      "status": "PASS",
+      "pairing": "short_code",
+      "bound_v2": false
+    },
+    {
+      "check": "initial bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "p2p-only bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    },
+    {
+      "check": "ACK lost after genuine acceptance, Board committed, sender pending",
+      "status": "PASS",
+      "route": "direct",
+      "board_exact_count": 1,
+      "message_id_sha256": "17a20d1888ce3a5273a3ed18a1ddab266f926d88c6bd38257d6a3c6565ce025f",
+      "frame_sha256": "fbf2cc2d0cb6f90c60420160256dbe8af2453d2a56d27cc93ef11613d85c8f91",
+      "sender_acked_at_present": false,
+      "attempts": 1,
+      "mentions": 1,
+      "peer_reported_writes": 1
+    },
+    {
+      "check": "outage preserved pending frame and one receiver row",
+      "status": "PASS",
+      "both_restarted": true,
+      "attempts": 2,
+      "matching_events_before_reconnect": 0
+    },
+    {
+      "check": "same-frame automatic retry acknowledged, Board count still one",
+      "status": "PASS",
+      "recipient_receipt": "NOT_VERIFIED"
+    },
+    {
+      "check": "post-restart graph scopes and local evidence on both replicas",
+      "status": "PASS",
+      "persisted_flows_per_replica": 1,
+      "reply_edges_per_replica": 0
+    },
+    {
+      "check": "post-loss restart retained one ID, ACK and pins",
+      "status": "PASS",
+      "ids_per_replica": 1,
+      "duplicates": 0,
+      "pending_per_replica": 0,
+      "matching_ack_rows": 1,
+      "same_identities_and_pins": true
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "cleanup": "PASS",
+  "status": "PASS",
+  "children_remaining": 0,
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": true,
+      "/v1/wake/wait": true,
+      "wake_wait.v1.": true,
+      "adapter_name": true,
+      "adapter_wait_route": true
+    },
+    "kind": "source-candidate",
+    "source": {
+      "commit": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+      "tree": "ad44ec872d4c95d4e77125928632dd081dc88412",
+      "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+      "archive": "0999b9b7ca5147a7be37ed282fff5ca9e7acf1e9bdc53840c764416d99cd1309",
+      "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+      "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "manifest_sha256": "83b9c262fe2316bd415afb10815bae0a46be939adad85505b424dfdd630b6c88",
+    "os": "linux",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "02bf26970cb3c0c6ab71a8ebc6829cd70e7872468dbb6a1850ea9e7a431f5bcb",
+      "relay": "bafbd5e0459bc46ffafc39e294585d12b331b89ebc518c0944aa31c282cac17d",
+      "wake_wait": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "bytes": {
+      "node": 74384224,
+      "relay": 15456944,
+      "wake_wait": 5748
+    }
+  },
+  "reconnect": {
+    "relay_http_statuses": [],
+    "peer_replies": [
+      "ok"
+    ],
+    "retry_writes": 0,
+    "same_frame_observations": 1,
+    "attempts": 2,
+    "outbox_acked_at_present": true,
+    "board_exact_count": 1,
+    "matching_events_after_reconnect": 0,
+    "inbound_commit_records": 1
+  },
+  "direct_wake": {
+    "enabled": false,
+    "grants": 0,
+    "projections": 0
+  },
+  "children_stopped": true,
+  "first_probe_reliability": "PASS",
+  "ended_utc": "2026-12-28T16:48:50+00:00"
+}

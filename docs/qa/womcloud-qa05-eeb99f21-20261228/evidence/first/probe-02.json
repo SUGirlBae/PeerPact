@@ -1,0 +1,99 @@
+{
+  "schema": 1,
+  "case": "first-probe-stability",
+  "scope": "linux-loopback-disposable-processes",
+  "relay_storage": "durable",
+  "started_utc": "2026-12-28T16:50:11+00:00",
+  "checks": [
+    {
+      "check": "loopback daemons and authenticated relay",
+      "status": "PASS"
+    },
+    {
+      "check": "one code pairing, two pinned collaborators",
+      "status": "PASS",
+      "pairing": "short_code",
+      "bound_v2": false
+    },
+    {
+      "check": "initial bidirectional probe 200",
+      "status": "PASS",
+      "attempts": {
+        "A": [
+          200
+        ],
+        "B": [
+          200
+        ]
+      }
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "cleanup": "PASS",
+  "status": "PASS",
+  "children_remaining": 0,
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": true,
+      "/v1/wake/wait": true,
+      "wake_wait.v1.": true,
+      "adapter_name": true,
+      "adapter_wait_route": true
+    },
+    "kind": "source-candidate",
+    "source": {
+      "commit": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+      "tree": "ad44ec872d4c95d4e77125928632dd081dc88412",
+      "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+      "archive": "0999b9b7ca5147a7be37ed282fff5ca9e7acf1e9bdc53840c764416d99cd1309",
+      "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+      "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "manifest_sha256": "83b9c262fe2316bd415afb10815bae0a46be939adad85505b424dfdd630b6c88",
+    "os": "linux",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "02bf26970cb3c0c6ab71a8ebc6829cd70e7872468dbb6a1850ea9e7a431f5bcb",
+      "relay": "bafbd5e0459bc46ffafc39e294585d12b331b89ebc518c0944aa31c282cac17d",
+      "wake_wait": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "bytes": {
+      "node": 74384224,
+      "relay": 15456944,
+      "wake_wait": 5748
+    }
+  },
+  "direct_wake": {
+    "enabled": false,
+    "grants": 0,
+    "projections": 0
+  },
+  "children_stopped": true,
+  "probe_trace": {
+    "collection": "COMPLETE",
+    "observation": "NOT_OBSERVED",
+    "attempts": [
+      {
+        "side": "A",
+        "ordinal": 1,
+        "status": 200,
+        "start_us": 2555578,
+        "end_us": 2613161
+      },
+      {
+        "side": "B",
+        "ordinal": 1,
+        "status": 200,
+        "start_us": 2613867,
+        "end_us": 2669292
+      }
+    ],
+    "signals": []
+  },
+  "first_probe_reliability": "PASS",
+  "ended_utc": "2026-12-28T16:50:14+00:00"
+}

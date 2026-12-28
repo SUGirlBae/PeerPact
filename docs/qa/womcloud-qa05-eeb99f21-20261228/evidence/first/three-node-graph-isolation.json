@@ -1,0 +1,220 @@
+{
+  "schema": 1,
+  "case": "three-node-graph-isolation",
+  "scope": "linux-loopback-disposable-processes",
+  "relay_storage": "durable",
+  "started_utc": "2026-12-28T16:50:40+00:00",
+  "checks": [
+    {
+      "check": "three V2-bound collaborators, unpaired D and wrong project denied",
+      "status": "PASS"
+    },
+    {
+      "check": "directed Board persisted once with transport ACK",
+      "status": "PASS",
+      "direction": "A-B",
+      "id_sha256": "a4506939385cc153cb19c004ca614faf368b9327ceb0ae375b3a2ab95b056ce6",
+      "reply_to_sha256": null,
+      "recipient_rows": 1,
+      "sender_rows": 1
+    },
+    {
+      "check": "directed Board persisted once with transport ACK",
+      "status": "PASS",
+      "direction": "B-A",
+      "id_sha256": "d288abfec9e29d278a466b101c1e2678b7e0e501f94402a4f3816bf04136a486",
+      "reply_to_sha256": "a4506939385cc153cb19c004ca614faf368b9327ceb0ae375b3a2ab95b056ce6",
+      "recipient_rows": 1,
+      "sender_rows": 1
+    },
+    {
+      "check": "metadata only, one edge per directed ID across two C restarts",
+      "status": "PASS",
+      "durable_phase_rows": 4,
+      "observed_edges": 2,
+      "observed_flows": 2,
+      "observer_board_rows": 0,
+      "observer_wakes": 0,
+      "unpaired_rows": 0,
+      "pins_preserved": true,
+      "withdrawal_hides_history": true,
+      "wrong_scope_edges": 0
+    }
+  ],
+  "probe_anomalies": [],
+  "model_invoked": false,
+  "two_machine": "NOT_RUN",
+  "wake_wait_live": "NOT_RUN",
+  "signed_recipient_receipt": "NOT_VERIFIED",
+  "cleanup": "PASS",
+  "status": "PASS",
+  "children_remaining": 0,
+  "package": {
+    "wake_static_markers": {
+      "/v1/wake/register-wait": true,
+      "/v1/wake/wait": true,
+      "wake_wait.v1.": true,
+      "adapter_name": true,
+      "adapter_wait_route": true
+    },
+    "kind": "source-candidate",
+    "source": {
+      "commit": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+      "tree": "ad44ec872d4c95d4e77125928632dd081dc88412",
+      "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+      "archive": "0999b9b7ca5147a7be37ed282fff5ca9e7acf1e9bdc53840c764416d99cd1309",
+      "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+      "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "manifest_sha256": "83b9c262fe2316bd415afb10815bae0a46be939adad85505b424dfdd630b6c88",
+    "os": "linux",
+    "arch": "x86_64",
+    "artifact_sha256": {
+      "node": "02bf26970cb3c0c6ab71a8ebc6829cd70e7872468dbb6a1850ea9e7a431f5bcb",
+      "relay": "bafbd5e0459bc46ffafc39e294585d12b331b89ebc518c0944aa31c282cac17d",
+      "wake_wait": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+    },
+    "bytes": {
+      "node": 74384224,
+      "relay": 15456944,
+      "wake_wait": 5748
+    }
+  },
+  "graph_progress": [
+    [
+      {
+        "elapsed_ms": 113,
+        "expected_edges": 1,
+        "sender_phases": 1,
+        "recipient_phases": 1,
+        "distinct_edge_ids": 1,
+        "api_complete": true,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 1,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 1,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          }
+        }
+      }
+    ],
+    [
+      {
+        "elapsed_ms": 118,
+        "expected_edges": 2,
+        "sender_phases": 1,
+        "recipient_phases": 1,
+        "distinct_edge_ids": 1,
+        "api_complete": false,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          }
+        }
+      },
+      {
+        "elapsed_ms": 390,
+        "expected_edges": 2,
+        "sender_phases": 2,
+        "recipient_phases": 2,
+        "distinct_edge_ids": 2,
+        "api_complete": true,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          }
+        }
+      }
+    ],
+    [
+      {
+        "elapsed_ms": 148,
+        "expected_edges": 2,
+        "sender_phases": 2,
+        "recipient_phases": 2,
+        "distinct_edge_ids": 2,
+        "api_complete": true,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          }
+        }
+      }
+    ],
+    [
+      {
+        "elapsed_ms": 122,
+        "expected_edges": 2,
+        "sender_phases": 2,
+        "recipient_phases": 2,
+        "distinct_edge_ids": 2,
+        "api_complete": true,
+        "observer_board_rows": 0,
+        "observer_wakes": 0,
+        "reporters": {
+          "A": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          },
+          "B": {
+            "staged_observations": 0,
+            "all_outbox_to_c": 2,
+            "waiting_to_c": 0,
+            "attempts_to_c": 0
+          }
+        }
+      }
+    ]
+  ],
+  "direct_wake": {
+    "enabled": false,
+    "grants": 0,
+    "projections": 0
+  },
+  "children_stopped": true,
+  "ended_utc": "2026-12-28T16:50:46+00:00"
+}
