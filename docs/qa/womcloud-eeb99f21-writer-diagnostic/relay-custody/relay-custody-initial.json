@@ -1,0 +1,25 @@
+{
+  "scope": "G3 local release diagnostic; two nodes and relay on one Linux host, no QA05 acceptance, cross-host or signed recipient receipt",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "relay_sha256": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+  "cases": [
+    {
+      "cycle": 1,
+      "checks": {
+        "local_seed": true,
+        "distinct_pair": true,
+        "join": true,
+        "pin_A": true,
+        "pin_B": true
+      },
+      "failure": "cli_project-mode_failed",
+      "phase": "server_only",
+      "children_remaining": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": false
+    }
+  ],
+  "artifact_integrity_after": true
+}

@@ -1,0 +1,43 @@
+{
+  "scope": "G3 local release diagnostic; two nodes and relay on one Linux host, no QA05 acceptance, cross-host or signed recipient receipt",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "relay_sha256": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+  "cases": [
+    {
+      "cycle": 1,
+      "checks": {
+        "local_seed": true,
+        "distinct_pair": true,
+        "join": true,
+        "pin_A": true,
+        "pin_B": true,
+        "server_only_A": true,
+        "server_only_B": true,
+        "parent_received_distinct_seq": true,
+        "acked_same_frame": true,
+        "receiver_stopped_no_row": true,
+        "exact_relay_disk_frame_before_restart": true,
+        "both_nodes_stopped_during_relay_restart": true,
+        "same_frame_and_delivery_seq_after_relay_restart": true,
+        "receiver_exact_id_author_project_parent_sender_off": true,
+        "one_after_relay_drain": true,
+        "receiver_reopen_while_sender_off": true,
+        "sender_reopen_identity_and_pin": true,
+        "sender_ack_persisted": true,
+        "both_reopen_one_row": true,
+        "no_direct_wake": true
+      },
+      "failure": null,
+      "phase": "complete",
+      "message_id_sha256": "c2fcb1db6e928db17c651afa12982e4c842e67efcca2ce1d736d94f83a06ce9a",
+      "parent_id_sha256": "4b1661651580b6da0b9a34abe4f70322c0b3032bd058baf2b1e638f64eea2a70",
+      "frame_sha256": "4892a09d3d8a694345d1d6e6dd83ad61364eb9c83183781cec07af6d68410075",
+      "children_remaining": 0,
+      "ports_released": true,
+      "lab_removed": true,
+      "pass": true
+    }
+  ],
+  "artifact_integrity_after": true
+}
