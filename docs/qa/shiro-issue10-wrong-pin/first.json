@@ -1,0 +1,100 @@
+{
+  "scope": "valid synthetic signed bundle vs different independent target pin; no tampering, no target sends, no acceptance claim",
+  "source_sha": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "node_sha256": "8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89",
+  "cases": [
+    {
+      "cycle": 1,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "different_independent_authority": true,
+        "target_independent_pin": true,
+        "target_neighbor_local_board": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "target_baseline": true,
+        "independent_pin_and_neighbor_unchanged": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "target_before": {
+          "pin_count": 1,
+          "membership_count": 0,
+          "watermark_count": 1,
+          "board_count": 0
+        },
+        "restore_D": {
+          "exit": 0,
+          "ok": true,
+          "error": null
+        },
+        "stopped_db_wal_fingerprint_unchanged": false,
+        "target_after": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "target_pin_unchanged": true,
+        "neighbor_rows_unchanged": true,
+        "list_after_D": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "invalid",
+            "invalid"
+          ]
+        }
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    }
+  ],
+  "artifact_integrity_after": true
+}
