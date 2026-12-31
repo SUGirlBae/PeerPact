@@ -1,0 +1,44 @@
+{
+  "scope": "independent offline portable C BLAKE3 preflight; regenerated source only, no PeerPact transfer",
+  "upstream_commit": "df610ddc3b93841ffc59a87e3da659a15910eb46",
+  "binary_sha256": "f6da158fd50de1b3e1b4bb047b670b45f8cb78269b00985ae7228820ce60de79",
+  "implementation": "official portable C, unkeyed BLAKE3 32 bytes",
+  "cases": [
+    {
+      "label": "official_unkeyed_vectors_two_buffer_sizes",
+      "pass": true,
+      "vectors": 35,
+      "checks": 70
+    },
+    {
+      "label": "prior_G8_regenerated_16MiB_source",
+      "pass": true,
+      "checks": 2,
+      "blake3": "869b1292c8bed5bdb2e0075e0c50ccf8b24b33a0f81071c86206bd8fdb269579"
+    },
+    {
+      "label": "prior_G8_regenerated_64MiB_source",
+      "pass": true,
+      "checks": 2,
+      "blake3": "6837ea41ffe5fe2612df38ae49ca6e52341714f1a117d98ae400e4ac7885701d"
+    }
+  ],
+  "two_gib_zero_stream_hash_only": [
+    {
+      "buffer": "64k",
+      "bytes": 2147483648,
+      "blake3": "cbd71ef31685ea2c6ce0c146ef1d160b4d458f29cea2a61536a8a65f195fdb82",
+      "elapsed_s": 6.631,
+      "max_child_rss_kib": 159712
+    },
+    {
+      "buffer": "1m",
+      "bytes": 2147483648,
+      "blake3": "cbd71ef31685ea2c6ce0c146ef1d160b4d458f29cea2a61536a8a65f195fdb82",
+      "elapsed_s": 9.802,
+      "max_child_rss_kib": 159712
+    }
+  ],
+  "full_transfer_not_run": true,
+  "all_checks_pass": true
+}

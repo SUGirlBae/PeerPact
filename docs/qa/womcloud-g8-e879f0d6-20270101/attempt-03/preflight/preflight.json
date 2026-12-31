@@ -1,0 +1,20 @@
+{
+  "status": "NOT_RUN",
+  "source_sha": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "tree_sha": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+  "artifact_id": 18336375010,
+  "cargo_ci_run_id": 52978620740,
+  "checker_unittest_pass": 7,
+  "checker_cli_pass": 4,
+  "initial_available_bytes": 64018845696,
+  "hashes": {
+    "plan": "a5d7fb0093ea9bdeb13fdb12cf4245f4752c7259f1bb0db58e6acb9a9b0e7b62",
+    "runner": "dec5cb1a34d30b1bbf302523481455f5c67cf084430582b0fdb55d7bd883dcc5",
+    "hasher": "f6da158fd50de1b3e1b4bb047b670b45f8cb78269b00985ae7228820ce60de79",
+    "canonical_zip": "68aef522d972abc467135793ce508a5094d5008ce4d85ec6ceb13e78b719778c",
+    "node": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+    "relay": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+    "checker": "962b873708603c4232eed13e20bf630b5bae31f62da3ffee230aa7a9720eafca"
+  },
+  "release_approved": false
+}
