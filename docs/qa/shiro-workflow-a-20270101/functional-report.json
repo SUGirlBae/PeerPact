@@ -1,0 +1,112 @@
+{
+  "schema": "shiro.workflow-a.functional-report.v1",
+  "observed_at_utc": "2026-12-31T17:19Z",
+  "source_commit": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "source_tree": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+  "artifact": {
+    "id": 18336375010,
+    "workflow_run": 52978620740,
+    "zip_sha256": "68aef522d972abc467135793ce508a5094d5008ce4d85ec6ceb13e78b719778c",
+    "node_sha256": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+    "relay_sha256": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+    "hash_check": "PASS"
+  },
+  "scope": "Ordinary offline untimed functional roundtrip with isolated fresh synthetic local state; no security-specific replay or full acceptance.",
+  "result": "PASS",
+  "source_of_report": "Retrospective transcription of Shiro's observed aggregate command output, not retained raw exported archives or third-party independent evidence.",
+  "steps": [
+    {
+      "step": "init_a",
+      "exit_code": 0
+    },
+    {
+      "step": "init_b",
+      "exit_code": 0
+    },
+    {
+      "step": "local_project_setup",
+      "exit_code": 0
+    },
+    {
+      "step": "synthetic_goal",
+      "exit_code": 0
+    },
+    {
+      "step": "synthetic_board_post",
+      "exit_code": 0,
+      "result": "PASS"
+    },
+    {
+      "step": "project_mode",
+      "exit_code": 0
+    },
+    {
+      "step": "export",
+      "exit_code": 0
+    },
+    {
+      "step": "restore",
+      "exit_code": 0
+    },
+    {
+      "step": "reexport",
+      "exit_code": 0
+    }
+  ],
+  "groups": [
+    {
+      "name": "peers",
+      "before": 1,
+      "after": 1,
+      "equal": true
+    },
+    {
+      "name": "tasks",
+      "before": 0,
+      "after": 0,
+      "equal": true
+    },
+    {
+      "name": "channels",
+      "before": 1,
+      "after": 1,
+      "equal": true
+    },
+    {
+      "name": "messages",
+      "before": 1,
+      "after": 1,
+      "equal": true
+    },
+    {
+      "name": "project_memberships",
+      "before": 0,
+      "after": 0,
+      "equal": true
+    },
+    {
+      "name": "membership_watermarks",
+      "before": 0,
+      "after": 0,
+      "equal": true
+    }
+  ],
+  "matched_groups": 6,
+  "total_groups": 6,
+  "cleanup": "PASS",
+  "archive_unchanged": true,
+  "process_exit_code": 0,
+  "limitations": {
+    "raw_exports_retained": false,
+    "independent_replay": "NOT_RUN",
+    "full_s1_issue10_acceptance": "NOT_VERIFIED",
+    "g1_xh": "BLOCKED",
+    "g8_full": "NOT_RUN",
+    "release_approved": false
+  },
+  "coordination": {
+    "workflow_a_result": "https://github.com/SUGirlBae/PeerPact/issues/12#issuecomment-8260831633",
+    "lead_ack": "https://github.com/SUGirlBae/PeerPact/issues/12#issuecomment-8260912293",
+    "wom_ack": "https://github.com/SUGirlBae/PeerPact/issues/12#issuecomment-8260967336"
+  }
+}
