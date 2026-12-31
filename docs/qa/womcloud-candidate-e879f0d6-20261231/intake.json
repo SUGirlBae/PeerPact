@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "scope": "independent exact-source W1; no artifact execution, no QA05 replay",
+  "recorded_utc": "2026-12-31T14:16:30+00:00",
+  "commit": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "tree": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+  "first_parent_merge_m2": "003e10ff73be3f5ce3124e946ba4528007a93464",
+  "integration_ref_verified": true,
+  "source_archive_sha256": "6e0063bf19d9b755f85617b29002c50bc4ad9a57e1791ddf113f0d5727808716",
+  "cargo_lock_sha256": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+  "w1_test_file_sha256": "5e9f5d1a91a09ff628c919c968ce640723d8074bb555d64085a7105741141ccf",
+  "w1_baseline_donor": "2b5441509ef2d945a723430c1ba8567893266cb0",
+  "w1_baseline_sha256": "5cbdc976f1cd34e9f923e92f48d44d93b95ca3cd34476fd00082bbc2cac7f04c",
+  "toolchain": {
+    "rustc": "1.100.1",
+    "cargo": "1.100.1",
+    "locked_offline": true
+  },
+  "w1_result": {
+    "status": "PASS",
+    "exit": 0,
+    "expected_named_tests": 4,
+    "observed_named_tests": 4,
+    "passed_named_tests": 4,
+    "exact_selector": true,
+    "exact_pass_summary": true
+  },
+  "w1_tests": [
+    "peer::server::pairing_contract_tests::w1_bad_relay_proof_signature_never_counts_as_valid",
+    "peer::server::pairing_contract_tests::w1_pairing_positive_control_durable_row_audit_telemetry",
+    "peer::server::pairing_contract_tests::w1_record_peer_failure_must_not_report_pairing_complete",
+    "peer::server::pairing_contract_tests::w1_valid_relay_proof_must_not_be_resolution_unknown"
+  ],
+  "postrun_lock_and_w1_hashes_match": true,
+  "lead_manifest_sha256": "4ea303395beed8358c9616079d2f813004973f527085ab0bda287da133606b91",
+  "ci_artifact": {
+    "run_id": 52978620740,
+    "artifact_id": 18336375010,
+    "zip_bytes": 19465400,
+    "zip_sha256": "68aef522d972abc467135793ce508a5094d5008ce4d85ec6ceb13e78b719778c",
+    "internal_checksum_matches": 2,
+    "observations": {
+      "peerpact-node": {
+        "size": 48069600,
+        "sha256": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+        "lead_match": false
+      },
+      "peerpact-relay": {
+        "size": 5311360,
+        "sha256": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+        "lead_match": false
+      }
+    }
+  },
+  "w3_mismatch_control": {
+    "actual": "artifact_bytes_mismatch",
+    "status": "PASS_EXPECTED_REJECTION",
+    "exit": 1
+  },
+  "w3_full": "BLOCKED_ARTIFACT_BINDING",
+  "qa05_current_candidate": "NOT_RUN",
+  "qa05_prior": "FAIL_7_OF_8",
+  "g1_xh": "BLOCKED",
+  "g8_full": "NOT_RUN"
+}
