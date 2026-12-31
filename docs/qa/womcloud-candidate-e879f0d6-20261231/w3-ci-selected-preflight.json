@@ -1,0 +1,57 @@
+{
+  "artifact_hashes": {
+    "peerpact-node": {
+      "sha256": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+      "size": 48069600
+    },
+    "peerpact-relay": {
+      "sha256": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+      "size": 5311360
+    }
+  },
+  "cargo_lock_sha256": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+  "ci_fields": "NOT_VERIFIED",
+  "commit_sha": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "ended_utc": "2026-12-31T14:30:49+00:00",
+  "g1_xh": "BLOCKED",
+  "g8_full": "NOT_RUN",
+  "harness_commit": "474fc73529b1a2847f4b369e13b6d04791548472",
+  "harness_integration_ref_matches": true,
+  "manifest_sha256": "8dd7e42119e64059e7644fd3c29ab7ba91a95325ca7d334615a949ac6fec0eba",
+  "metadata": "PASS",
+  "official_historical_qa05": "FAIL_7_OF_8",
+  "postrun_recheck": "PASS",
+  "qa05": "NOT_RUN",
+  "qa05_command_template": [
+    "python3",
+    "tests_e2e/rc_acceptance_05/full.py",
+    "--commit",
+    "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+    "--tree",
+    "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+    "--confirm-extensions",
+    "--compare-observer",
+    "--m53-local",
+    "--trace-probes",
+    "--output",
+    "<FRESH_PRIVATE_OUTPUT>"
+  ],
+  "qa05_prerequisite_fields": "NOT_READY",
+  "release_approved": false,
+  "schema": 1,
+  "scope": "W3 local preflight only; no official QA05 or release",
+  "started_utc": "2026-12-31T14:29:23+00:00",
+  "status": "PASS",
+  "tree_sha": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+  "w1": {
+    "exact_pass_summary": true,
+    "exact_selector": true,
+    "exit": 0,
+    "expected_named_tests": 4,
+    "observed_named_tests": 4,
+    "passed_named_tests": 4,
+    "status": "PASS"
+  },
+  "w1_baseline_sha256": "5cbdc976f1cd34e9f923e92f48d44d93b95ca3cd34476fd00082bbc2cac7f04c",
+  "w1_donor": "2b5441509ef2d945a723430c1ba8567893266cb0"
+}

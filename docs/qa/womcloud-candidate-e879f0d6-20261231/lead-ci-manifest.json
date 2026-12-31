@@ -1,0 +1,20 @@
+{
+  "schema": "peerpact-w3-manifest-v1",
+  "commit_sha": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "tree_sha": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+  "cargo_lock_sha256": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+  "os": "linux",
+  "arch": "x86_64",
+  "artifacts": {
+    "peerpact-node": {
+      "path": "peerpact-node",
+      "size": 48069600,
+      "sha256": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01"
+    },
+    "peerpact-relay": {
+      "path": "peerpact-relay",
+      "size": 5311360,
+      "sha256": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36"
+    }
+  }
+}
