@@ -1,0 +1,14 @@
+test_ci_and_harness (test_candidate_preflight.Fixture.test_ci_and_harness) ... ok
+test_gate_only_with_exact_w1_and_live_ci_reminder (test_candidate_preflight.Fixture.test_gate_only_with_exact_w1_and_live_ci_reminder) ... ok
+test_manifest_and_artifact_negatives (test_candidate_preflight.Fixture.test_manifest_and_artifact_negatives) ... ok
+test_metadata_cli_and_no_execution (test_candidate_preflight.Fixture.test_metadata_cli_and_no_execution) ... ok
+test_native_qa05_manifest_shape (test_candidate_preflight.Fixture.test_native_qa05_manifest_shape) ... ok
+test_preserved_baseline_copy (test_candidate_preflight.Fixture.test_preserved_baseline_copy) ... ok
+test_source_pin_and_archive (test_candidate_preflight.Fixture.test_source_pin_and_archive) ... ok
+test_synthetic_subprocess_archive_path (test_candidate_preflight.Fixture.test_synthetic_subprocess_archive_path) ... ok
+test_w1_exact_parser (test_candidate_preflight.Fixture.test_w1_exact_parser) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.604s
+
+OK
