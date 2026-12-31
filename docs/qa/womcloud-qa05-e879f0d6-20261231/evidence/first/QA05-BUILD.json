@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "kind": "source-candidate",
+  "source": {
+    "commit": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+    "tree": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+    "m2_merge": "003e10ff73be3f5ce3124e946ba4528007a93464",
+    "archive": "6e0063bf19d9b755f85617b29002c50bc4ad9a57e1791ddf113f0d5727808716",
+    "cargo_lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+    "adapter": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+  },
+  "os": "linux",
+  "arch": "x86_64",
+  "node": {
+    "path": "peerpact-node",
+    "size": 74459664,
+    "sha256": "94a6d8b689072bc322ca0ae07d3c69a5eef02d067119db59f166c5cd87c0ea6a"
+  },
+  "relay": {
+    "path": "peerpact-relay",
+    "size": 15456944,
+    "sha256": "bafbd5e0459bc46ffafc39e294585d12b331b89ebc518c0944aa31c282cac17d"
+  },
+  "wake_wait": {
+    "path": "wake-wait-mcp.mjs",
+    "size": 5748,
+    "sha256": "446ac99da4639bc4d52ca7802c51dfe94bb461707335df23eef8d82ad82ee15d"
+  }
+}

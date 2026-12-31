@@ -1,0 +1,13 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "cb7ed995d62bde20eff79cf53e06d42a6879792585c7db502221678c4b390e17",
+  "tests": {
+    "roster::timed_membership_tests::future_skewed_issued_at_does_not_advance_clock_watermark_or_block_revoke": "ok",
+    "roster::timed_membership_tests::inbound_membership_telemetry_evicts_live_session_without_deadlock": "ok",
+    "roster::timed_membership_tests::outbox_check_defers_on_clock_rollback_and_live_checks_serialize": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 442,
+  "cleanup": "PASS"
+}

@@ -1,0 +1,12 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "df49590d151fd848d9faacef93c626d55da666b37ad2146306237b112f9562dd",
+  "tests": {
+    "local_trust_revocation_is_distinguished_from_project_wide_ejection": "ok",
+    "timed_membership_gates_pairing_inbound_telemetry_sync_and_persists_eject": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 3,
+  "cleanup": "PASS"
+}
