@@ -1,0 +1,12 @@
+test_cursor_and_sampling (test_verify_full_g8.Check.test_cursor_and_sampling) ... ok
+test_event_anchors (test_verify_full_g8.Check.test_event_anchors) ... ok
+test_invalid_type (test_verify_full_g8.Check.test_invalid_type) ... ok
+test_missing_fields (test_verify_full_g8.Check.test_missing_fields) ... ok
+test_negative_matrix (test_verify_full_g8.Check.test_negative_matrix) ... ok
+test_plan_binding (test_verify_full_g8.Check.test_plan_binding) ... ok
+test_valid_synthetic (test_verify_full_g8.Check.test_valid_synthetic) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.027s
+
+OK
