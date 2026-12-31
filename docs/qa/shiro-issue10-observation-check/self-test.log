@@ -1,0 +1,19 @@
+test_connection_closed (test_state_fingerprint.Test.test_connection_closed) ... ok
+test_duplicate (test_state_fingerprint.Test.test_duplicate) ... ok
+test_mode_ro_is_independent (test_state_fingerprint.Test.test_mode_ro_is_independent) ... ok
+test_readonly_settings (test_state_fingerprint.Test.test_readonly_settings) ... ok
+test_repeat (test_state_fingerprint.Test.test_repeat) ... ok
+test_rollback (test_state_fingerprint.Test.test_rollback) ... ok
+test_row_order (test_state_fingerprint.Test.test_row_order) ... ok
+test_schema (test_state_fingerprint.Test.test_schema) ... ok
+test_seq (test_state_fingerprint.Test.test_seq) ... ok
+test_unread_secret_value (test_state_fingerprint.Test.test_unread_secret_value) ... ok
+test_value_types (test_state_fingerprint.Test.test_value_types) ... ok
+test_all_required_fields (test_rejection_report.Test.test_all_required_fields) ... ok
+test_incomplete_or_invalid (test_rejection_report.Test.test_incomplete_or_invalid) ... ok
+test_missing_and_invalid (test_rejection_report.Test.test_missing_and_invalid) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.028s
+
+OK
