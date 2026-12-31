@@ -1,0 +1,2 @@
+# S1 literal-prefix follow-up
+Independent synthetic-only helper successor to fbf322e6. Exact binary prefix matching for the approved projection, no runtime/adapter change. Four in-memory fixture-only checks PASS; two positive and two negative, including case-insensitive table collation. Prior suite not rerun here (read-only workspace); no target access. Candidate acceptance NOT_RUN. Run: python3 -B -W error -m unittest -v test_literal_prefix.py.
