@@ -1,0 +1,84 @@
+{
+  "baseline_commit": "eeb99f21b6096bf98f00ba4cb87204c045728168",
+  "baseline_product_code_modified": false,
+  "baseline_tree": "ad44ec872d4c95d4e77125928632dd081dc88412",
+  "candidate_replay": "NOT_RUN",
+  "cargo": "1.100.1",
+  "cases": [
+    {
+      "observed": {
+        "pair_host_ok": 1,
+        "pairing_info": 1,
+        "peer_rows": 1,
+        "returned_ok": true
+      },
+      "status": "PASS",
+      "test": "w1_pairing_positive_control_durable_row_audit_telemetry"
+    },
+    {
+      "observed": {
+        "hash_mismatch": 1,
+        "other_project_evidence_empty": true,
+        "pair_host_ok": 0,
+        "pairing_info": 0,
+        "peer_rows": 0,
+        "permanent_rejected": 1,
+        "unknown": 0,
+        "valid_proof_count_or_absent_zero": 0
+      },
+      "status": "PASS",
+      "test": "w1_bad_relay_proof_signature_never_counts_as_valid"
+    },
+    {
+      "expected": {
+        "pair_host_ok": 0,
+        "pairing_info": 0,
+        "peer_rows": 0,
+        "returned_ok": false
+      },
+      "observed": {
+        "pair_host_ok": 1,
+        "pairing_info": 1,
+        "peer_rows": 0,
+        "returned_ok": true
+      },
+      "status": "FAIL",
+      "test": "w1_record_peer_failure_must_not_report_pairing_complete",
+      "trigger_rejection_probe_passed": true
+    },
+    {
+      "expected": {
+        "ignored_then_valid_unknown_count": 1,
+        "proposed_valid_proof_counter": 1
+      },
+      "observed": {
+        "ignored_then_valid_unknown_count": 2,
+        "proposed_valid_proof_counter": null,
+        "valid_pair_host_ok": 1,
+        "valid_pair_peer_rows": 1,
+        "valid_pairing_info": 1
+      },
+      "status": "FAIL",
+      "test": "w1_valid_relay_proof_must_not_be_resolution_unknown"
+    }
+  ],
+  "completed_utc": "2026-12-31T12:03:15Z",
+  "exit": 101,
+  "expected_baseline_red": true,
+  "fail": 2,
+  "file_sha256": {
+    "Cargo.lock": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+    "crates/peerpact-node/src/peer/server.rs": "cb7db37cf9f1a10b49f1d1887dadd8e8b7e43f4ff9469dd2cf9242013513b720",
+    "crates/peerpact-node/src/peer/server/pairing_contract_tests.rs": "5e9f5d1a91a09ff628c919c968ce640723d8074bb555d64085a7105741141ccf"
+  },
+  "filtered": 441,
+  "g1_xh": "BLOCKED",
+  "g8_full_2gib": "NOT_RUN",
+  "harness_command": "cargo test --locked --offline -p peerpact-node --lib w1_ -- --test-threads=1",
+  "official_qa05": "FAIL (7/8 original first membership cohort; not re-run)",
+  "original_bootstrap_root_cause": "UNKNOWN",
+  "pass": 2,
+  "platform": "linux-x86_64",
+  "rustc": "1.100.1",
+  "scope": "local synthetic focused test-only donor, not QA05 replay or cross-host proof"
+}

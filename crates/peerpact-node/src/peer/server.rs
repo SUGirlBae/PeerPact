@@ -6183,3 +6183,7 @@ mod tests {
         tb.abort();
     }
 }
+
+// Test-only donor for issue #11: no production-path changes.
+#[cfg(test)]
+mod pairing_contract_tests;
