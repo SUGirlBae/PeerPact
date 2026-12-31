@@ -1,0 +1,1191 @@
+{
+  "scope": "W5 exact canonical binary defensive synthetic signed timed recovery; donor six verdicts + invalid_record; no production identities, no imported node sends, no release claim",
+  "source_sha": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "node_sha256": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+  "project_option": "--project-id",
+  "cases": [
+    {
+      "cycle": 1,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "pin_E": true,
+        "pin_F": true,
+        "independent_wrong_authority": true,
+        "pin_wrong_D": true,
+        "neighbor_C": true,
+        "neighbor_D": true,
+        "neighbor_E": true,
+        "neighbor_F": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "invalid_record_pin_matches": true,
+        "legitimate_renewal": true,
+        "new_generation_persisted": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "missing_pin": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_pin_missing",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 0,
+            "membership_count": 0,
+            "watermark_count": 0,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 0,
+            "membership_count": 0,
+            "watermark_count": 0,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_pin_missing",
+            "returncode": 1,
+            "result": {
+              "code": "restore_pin_missing"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_pin_missing",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "wrong_pin": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_authority_mismatch",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_authority_mismatch",
+            "returncode": 1,
+            "result": {
+              "code": "restore_authority_mismatch"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_authority_mismatch",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "wrong_expected_project": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "restore_project_mismatch",
+              "marker": "restore_project_mismatch",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_project_mismatch",
+            "returncode": 1,
+            "result": {
+              "code": "restore_project_mismatch"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "restore_project_mismatch",
+              "marker": "restore_project_mismatch",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "invalid_record": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "hash_mismatch",
+              "marker": "restore_record_invalid",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_record_invalid",
+            "returncode": 1,
+            "result": {
+              "code": "restore_record_invalid"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "hash_mismatch",
+              "marker": "restore_record_invalid",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "correct_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null,
+            "shape": {
+              "returncode": 0,
+              "envelope_ok_false": false,
+              "error_code": "UNRECOGNIZED",
+              "outer_prefix": "UNRECOGNIZED",
+              "marker": "UNRECOGNIZED",
+              "shape": "UNRECOGNIZED",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "selected_rows_match": true,
+          "listing": {
+            "http": 200,
+            "ok": true,
+            "error": null,
+            "states": [
+              "active",
+              "active"
+            ]
+          }
+        },
+        "idempotent": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null,
+            "shape": {
+              "returncode": 0,
+              "envelope_ok_false": false,
+              "error_code": "UNRECOGNIZED",
+              "outer_prefix": "UNRECOGNIZED",
+              "marker": "UNRECOGNIZED",
+              "shape": "UNRECOGNIZED",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "selected_rows_unchanged": true,
+          "semantic_changed_components": []
+        },
+        "stale_generation": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "version_unsupported",
+              "marker": "version_unsupported",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": true
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          },
+          "strict_observation": {
+            "expected_marker": "version_unsupported",
+            "returncode": 1,
+            "result": {
+              "code": "version_unsupported"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "version_unsupported",
+              "marker": "version_unsupported",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": true
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        }
+      },
+      "verdicts": {
+        "missing_pin": "PASS",
+        "wrong_pin": "PASS",
+        "wrong_expected_project": "PASS",
+        "invalid_record": "PASS",
+        "correct_pin": "PASS",
+        "idempotent": "PASS",
+        "stale_generation": "PASS"
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    },
+    {
+      "cycle": 2,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "pin_E": true,
+        "pin_F": true,
+        "independent_wrong_authority": true,
+        "pin_wrong_D": true,
+        "neighbor_C": true,
+        "neighbor_D": true,
+        "neighbor_E": true,
+        "neighbor_F": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "invalid_record_pin_matches": true,
+        "legitimate_renewal": true,
+        "new_generation_persisted": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "missing_pin": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_pin_missing",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 0,
+            "membership_count": 0,
+            "watermark_count": 0,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 0,
+            "membership_count": 0,
+            "watermark_count": 0,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_pin_missing",
+            "returncode": 1,
+            "result": {
+              "code": "restore_pin_missing"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_pin_missing",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "wrong_pin": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_authority_mismatch",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_authority_mismatch",
+            "returncode": 1,
+            "result": {
+              "code": "restore_authority_mismatch"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_authority_mismatch",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "wrong_expected_project": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "restore_project_mismatch",
+              "marker": "restore_project_mismatch",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_project_mismatch",
+            "returncode": 1,
+            "result": {
+              "code": "restore_project_mismatch"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "restore_project_mismatch",
+              "marker": "restore_project_mismatch",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "invalid_record": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "hash_mismatch",
+              "marker": "restore_record_invalid",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_record_invalid",
+            "returncode": 1,
+            "result": {
+              "code": "restore_record_invalid"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "hash_mismatch",
+              "marker": "restore_record_invalid",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "correct_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null,
+            "shape": {
+              "returncode": 0,
+              "envelope_ok_false": false,
+              "error_code": "UNRECOGNIZED",
+              "outer_prefix": "UNRECOGNIZED",
+              "marker": "UNRECOGNIZED",
+              "shape": "UNRECOGNIZED",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "selected_rows_match": true,
+          "listing": {
+            "http": 200,
+            "ok": true,
+            "error": null,
+            "states": [
+              "active",
+              "active"
+            ]
+          }
+        },
+        "idempotent": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null,
+            "shape": {
+              "returncode": 0,
+              "envelope_ok_false": false,
+              "error_code": "UNRECOGNIZED",
+              "outer_prefix": "UNRECOGNIZED",
+              "marker": "UNRECOGNIZED",
+              "shape": "UNRECOGNIZED",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "selected_rows_unchanged": true,
+          "semantic_changed_components": []
+        },
+        "stale_generation": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "version_unsupported",
+              "marker": "version_unsupported",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": true
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          },
+          "strict_observation": {
+            "expected_marker": "version_unsupported",
+            "returncode": 1,
+            "result": {
+              "code": "version_unsupported"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "version_unsupported",
+              "marker": "version_unsupported",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": true
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        }
+      },
+      "verdicts": {
+        "missing_pin": "PASS",
+        "wrong_pin": "PASS",
+        "wrong_expected_project": "PASS",
+        "invalid_record": "PASS",
+        "correct_pin": "PASS",
+        "idempotent": "PASS",
+        "stale_generation": "PASS"
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    },
+    {
+      "cycle": 3,
+      "checks": {
+        "bound_v2": true,
+        "p2p_only_A": true,
+        "p2p_only_B": true,
+        "authority_separate": true,
+        "pin_A": true,
+        "pin_B": true,
+        "pin_E": true,
+        "pin_F": true,
+        "independent_wrong_authority": true,
+        "pin_wrong_D": true,
+        "neighbor_C": true,
+        "neighbor_D": true,
+        "neighbor_E": true,
+        "neighbor_F": true,
+        "signed_grant_A_0": true,
+        "signed_grant_A_1": true,
+        "active_grants_A": true,
+        "signed_grant_B_0": true,
+        "signed_grant_B_1": true,
+        "active_grants_B": true,
+        "authorized_board_post": true,
+        "board_one_each": true,
+        "source_pin_two_records_three_watermarks": true,
+        "export_valid_timed_bundle": true,
+        "invalid_record_pin_matches": true,
+        "legitimate_renewal": true,
+        "new_generation_persisted": true
+      },
+      "observations": {
+        "list_A": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "list_B": {
+          "http": 200,
+          "ok": true,
+          "error": null,
+          "states": [
+            "active",
+            "active"
+          ]
+        },
+        "source": {
+          "pin_count": 1,
+          "membership_count": 2,
+          "watermark_count": 3,
+          "board_count": 1
+        },
+        "bundle": {
+          "records": 2,
+          "watermarks": 3,
+          "explicit_authority_pin_field": false
+        },
+        "missing_pin": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_pin_missing",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 0,
+            "membership_count": 0,
+            "watermark_count": 0,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 0,
+            "membership_count": 0,
+            "watermark_count": 0,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_pin_missing",
+            "returncode": 1,
+            "result": {
+              "code": "restore_pin_missing"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_pin_missing",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "wrong_pin": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_authority_mismatch",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_authority_mismatch",
+            "returncode": 1,
+            "result": {
+              "code": "restore_authority_mismatch"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "consent_required",
+              "marker": "restore_authority_mismatch",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "wrong_expected_project": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "restore_project_mismatch",
+              "marker": "restore_project_mismatch",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_project_mismatch",
+            "returncode": 1,
+            "result": {
+              "code": "restore_project_mismatch"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "restore_project_mismatch",
+              "marker": "restore_project_mismatch",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "invalid_record": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "hash_mismatch",
+              "marker": "restore_record_invalid",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 0,
+            "watermark_count": 1,
+            "board_count": 0
+          },
+          "strict_observation": {
+            "expected_marker": "restore_record_invalid",
+            "returncode": 1,
+            "result": {
+              "code": "restore_record_invalid"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "hash_mismatch",
+              "marker": "restore_record_invalid",
+              "shape": "TYPED_WRAPPER",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        },
+        "correct_pin": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null,
+            "shape": {
+              "returncode": 0,
+              "envelope_ok_false": false,
+              "error_code": "UNRECOGNIZED",
+              "outer_prefix": "UNRECOGNIZED",
+              "marker": "UNRECOGNIZED",
+              "shape": "UNRECOGNIZED",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "selected_rows_match": true,
+          "listing": {
+            "http": 200,
+            "ok": true,
+            "error": null,
+            "states": [
+              "active",
+              "active"
+            ]
+          }
+        },
+        "idempotent": {
+          "restore": {
+            "exit": 0,
+            "ok": true,
+            "error": null,
+            "shape": {
+              "returncode": 0,
+              "envelope_ok_false": false,
+              "error_code": "UNRECOGNIZED",
+              "outer_prefix": "UNRECOGNIZED",
+              "marker": "UNRECOGNIZED",
+              "shape": "UNRECOGNIZED",
+              "literal_prefix_matches": false,
+              "stale_message_match": false
+            }
+          },
+          "selected_rows_unchanged": true,
+          "semantic_changed_components": []
+        },
+        "stale_generation": {
+          "restore": {
+            "exit": 1,
+            "ok": false,
+            "error": "cli_error",
+            "shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "version_unsupported",
+              "marker": "version_unsupported",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": true
+            }
+          },
+          "semantic_changed_components": [],
+          "before": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          },
+          "after": {
+            "pin_count": 1,
+            "membership_count": 2,
+            "watermark_count": 3,
+            "board_count": 1
+          },
+          "strict_observation": {
+            "expected_marker": "version_unsupported",
+            "returncode": 1,
+            "result": {
+              "code": "version_unsupported"
+            },
+            "semantic_diff": [],
+            "side_effects": [],
+            "observed_shape": {
+              "returncode": 1,
+              "envelope_ok_false": true,
+              "error_code": "cli_error",
+              "outer_prefix": "version_unsupported",
+              "marker": "version_unsupported",
+              "shape": "LITERAL",
+              "literal_prefix_matches": true,
+              "stale_message_match": true
+            },
+            "checker": {
+              "fields_valid": true,
+              "errors": []
+            },
+            "strong_pass": true
+          }
+        }
+      },
+      "verdicts": {
+        "missing_pin": "PASS",
+        "wrong_pin": "PASS",
+        "wrong_expected_project": "PASS",
+        "invalid_record": "PASS",
+        "correct_pin": "PASS",
+        "idempotent": "PASS",
+        "stale_generation": "PASS"
+      },
+      "failure": null,
+      "cleanup": {
+        "children_reaped": true,
+        "ports_released": true,
+        "lab_removed": true
+      }
+    }
+  ],
+  "artifact_integrity_after": true
+}

@@ -1,0 +1,53 @@
+{
+  "source_sha": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "tree_sha": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+  "cargo_lock_sha256": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+  "toolchain": "1.100.1",
+  "locked_offline": true,
+  "unfiltered": true,
+  "suites": {
+    "export_snapshot_tx": {
+      "exit": 0,
+      "tests": {
+        "export_snapshot_after_channels": "ok",
+        "export_unknown_project_rolls_back_read_tx_cleanly": "ok",
+        "restore_project_scope_verified_enforces_project_pin_and_atomicity": "ok",
+        "verify_integrity_rejects_message_with_missing_channel": "ok"
+      },
+      "passed": 4,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 0
+    },
+    "m10_restore_isolation_and_rollback": {
+      "exit": 0,
+      "tests": {
+        "issue11_dotted_and_wildcard_project_ids_isolate_channel_seq_scope": "ok",
+        "issue11_forged_dotted_channel_and_seq_aliases_fail_closed": "ok",
+        "p0_1_cross_project_collisions_fail_closed_and_leave_proj_b_untouched": "ok",
+        "p0_1_verify_integrity_rejects_orphan_child_projections_and_tampering": "ok",
+        "p0_2_stale_snapshot_cannot_rollback_revoke_watermark_peer_or_seq": "ok",
+        "positive_clean_roundtrip_and_idempotent_rerestore_succeed": "ok"
+      },
+      "passed": 6,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 0
+    },
+    "project_backup_restore_security": {
+      "exit": 0,
+      "tests": {
+        "cli_project_export_and_restore_refuse_symlink_and_non_regular_inputs": "ok",
+        "cli_project_restore_enforces_issue10_authority_and_record_contract": "ok",
+        "cli_project_restore_preserves_monotonic_seq_and_project_watermarks": "ok",
+        "cli_project_restore_refuses_cross_project_collision_with_json_error": "ok",
+        "cli_project_restore_refuses_stale_snapshot_rollback_and_allows_idempotent_rerestore": "ok",
+        "cli_project_restore_refuses_while_serve_holds_writer_lock_and_recovers_after_stop": "ok"
+      },
+      "passed": 6,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 0
+    }
+  }
+}

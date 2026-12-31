@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "scope": "W5 candidate-local synthetic defensive recovery only; no RC/release or cross-host",
+  "candidate": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "tree": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+  "harness_donor": "e6b8871a8a48100a2ecdd528314b47a24dc74b28",
+  "donor_tree": "5060a00bd544e51bc5bb42ed4416a91c8d55c0b3",
+  "ci_run": 52978620740,
+  "canonical_artifact_id": 18336375010,
+  "zip_sha256": "68aef522d972abc467135793ce508a5094d5008ce4d85ec6ceb13e78b719778c",
+  "binary_sha256": {
+    "peerpact-node": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+    "peerpact-relay": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36"
+  },
+  "replay_started_utc": "2026-12-31T17:49:59Z",
+  "replay_ended_utc": "2026-12-31T17:50:07Z",
+  "exits": {
+    "timed": 0,
+    "untimed": 0
+  },
+  "lab_directory_empty_after": true,
+  "b3_helper": {
+    "upstream_commit": "df610ddc3b93841ffc59a87e3da659a15910eb46",
+    "donor_wrapper_commit": "53328771c500fa3e7921831624c946150117fdf9",
+    "wrapper_source_sha256": "d716807564e4b77827465acf6fa01e4b43bed623d328f055a1ecc8a327c3a77f",
+    "binary_sha256": "f6da158fd50de1b3e1b4bb047b670b45f8cb78269b00985ae7228820ce60de79",
+    "official_vector_checks": 70,
+    "official_vectors_passed": 70
+  },
+  "adapted_file_sha256": {
+    "recovery_contract.py": "35b7edb2ff788df5531b0a5888f941fa2b04fb54b5b40c30022b11c20d32fc36",
+    "untimed_recovery.py": "1c5dda77933b4ace0e08cca9db121fc5b0d1842b97ec26ee69f948c8553c00d9",
+    "state_fingerprint.py": "b552662f9bcc17e68dd6306c84eb2436fec45164a6093fd5e25ff35c67feef30",
+    "rejection_report.py": "1bca49250c813a82e56d36f36e154257e95094b62319de2551ae4d74b165b4a7",
+    "w5_guard.py": "810babb0c3848a27fc3a5405d736072574f8a1ffa738b47aedd22a55a0ea9793",
+    "test_w5_guard.py": "7a4a31fc691bc52bca2c6f511e06b4df327dabd81850395cd667ba20ef4c7bfa",
+    "recovery_contract.patch": "09f07ca20bcfa9077ae31808b272dceba33c6ec81804539647c36bf8dfc7bc5f"
+  },
+  "original_donor_sha256": {
+    "recovery_contract.py": "90bf469f630025e23ba40da6d15d0c9a593b74ac6b54cd286d1429aa9c6a077a",
+    "untimed_recovery.py": "1c5dda77933b4ace0e08cca9db121fc5b0d1842b97ec26ee69f948c8553c00d9",
+    "state_fingerprint.py": "b552662f9bcc17e68dd6306c84eb2436fec45164a6093fd5e25ff35c67feef30",
+    "rejection_report.py": "1bca49250c813a82e56d36f36e154257e95094b62319de2551ae4d74b165b4a7"
+  },
+  "checker_self_test": {
+    "adapter_synthetic_fields": 36,
+    "donor_helper_tests": 18,
+    "strict_report_negative_mutations_rejected": 30
+  },
+  "strict_verifier_exit": 0,
+  "qa05": "CLOSED_PASS",
+  "issue10": "RUNNER_PASS_AWAITING_INDEPENDENT_REVIEW",
+  "g1_xh": "BLOCKED",
+  "g8_full": "NOT_RUN",
+  "release_approved": false
+}

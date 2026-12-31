@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "untimed_cycles": 3,
+  "untimed_checks": 57,
+  "timed_cycles": 3,
+  "timed_setup": 81,
+  "timed_verdicts": 21,
+  "exact_negative_observations": 15,
+  "positive_timed_verdicts": 6,
+  "rust_unfiltered": 16
+}

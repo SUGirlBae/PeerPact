@@ -1,0 +1,72 @@
+--- donor/recovery_contract.py
++++ adapter/recovery_contract.py
+@@ -4,8 +4,9 @@
+ import argparse, hashlib, json, pathlib, shutil, socket, sqlite3, struct, subprocess, tempfile, time, urllib.request, urllib.error
+ from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+ from state_fingerprint import fingerprint,changed
++from w5_guard import error_shape,metadata,effects,replica_set,invalid_record_fixture,check_negative
+ SHA="8b9023cf51fcff28c1371c45933d85d1a2a42cd309a5e03418e634e35e760c89"
+-B3_SHA="8876469166c09ece558e2ff34e511e7e2373d2a1434db8eaa91cb35dd8f28e21"
++B3_SHA="f6da158fd50de1b3e1b4bb047b670b45f8cb78269b00985ae7228820ce60de79"
+ SOURCE="eeb99f21b6096bf98f00ba4cb87204c045728168"
+ PID="shiro-timed-recovery"
+ FORMAT="peerpact-project-membership-v1"
+@@ -91,7 +92,7 @@
+         args=["project-restore","--state-dir",str(sides[s]),"--in",str(path)]
+         if project_option:args.extend([project_option,expected])
+         rc,j=cli("CLI",args,False)
+-        return {"exit":rc,"ok":rc==0 and j.get("ok") is not False and j.get("project_id")==PID,"error":j.get("error",{}).get("code")}
++        return {"exit":rc,"ok":rc==0 and j.get("ok") is not False and j.get("project_id")==PID,"error":j.get("error",{}).get("code"),"shape":error_shape(rc,j)}
+     def listing(s):
+         o,j=observe(s,"/v1/members/list?project_id="+PID)
+         o["states"]=sorted(r["state"] for r in j.get("data",{}).get("memberships",[]))
+@@ -147,13 +148,22 @@
+         bundle=json.loads(out.read_bytes());p=bundle["payload"]
+         req(rc==0 and j["checksum_blake3"]==bundle["checksum_blake3"] and len(p["project_memberships"])==2 and len(p["membership_watermarks"])==3,"export_valid_timed_bundle")
+         obs["bundle"]={"records":len(p["project_memberships"]),"watermarks":len(p["membership_watermarks"]),"explicit_authority_pin_field":any("authority_pin" in k for k in p)}
+-        def negative(label,s,expected=PID):
++        def negative(label,s,expected=PID,fixture=out):
+             pre=fingerprint(sides[s]/"replica.db");before=inspect(s)
+-            r=restore(s,out,expected);post=fingerprint(sides[s]/"replica.db")
++            fs_before=metadata(lab)
++            other_before=replica_set(lab,sides[s]/"replica.db")
++            children_before=sum(ch.poll() is None for ch in children)
++            r=restore(s,fixture,expected);post=fingerprint(sides[s]/"replica.db")
+             diff=changed(pre,post);after=inspect(s)
+-            # No raw hashes or SQLite rows are published.
+-            obs[label]={"restore":r,"semantic_changed_components":diff,"before":before,"after":after}
+-            verdicts[label]="PASS" if r["exit"]!=0 and not r["ok"] and not diff else "FAIL"
++            other_after=replica_set(lab,sides[s]/"replica.db")
++            fs_diff=effects(fs_before,metadata(lab))
++            if other_before!=other_after:fs_diff.append("non_target_replica_semantic_changed")
++            children_after=sum(ch.poll() is None for ch in children)
++            if children_before or children_after:fs_diff.append("child_process_present_during_negative")
++            # No raw hashes, paths, messages or SQLite rows are published.
++            check=check_negative(label,r["shape"],diff,fs_diff)
++            obs[label]={"restore":r,"semantic_changed_components":diff,"before":before,"after":after,"strict_observation":check}
++            verdicts[label]="PASS" if r["exit"]!=0 and not r["ok"] and not diff and check["strong_pass"] else "FAIL"
+         negative("missing_pin","C")
+         negative("wrong_pin","D")
+         if project_option:
+@@ -161,6 +171,11 @@
+         else:
+             verdicts["wrong_expected_project"]="NOT_RUN"
+             obs["wrong_expected_project"]={"reason":"base CLI has no independently selected expected-project option"}
++        # Fifth negative: same pinned authority, malformed synthetic signed-row projection.
++        req(pin_matches("F",ap["signing_key"]),"invalid_record_pin_matches")
++        bad=lab/"invalid-record.json"
++        invalid_record_fixture(bundle,b3,bad)
++        negative("invalid_record","F",fixture=bad)
+         # Valid independently pinned target and idempotent restore on source.
+         neighbor_before=neighbor("E");r=restore("E",out);p2,m2,w2,b2=read_db("E")
+         rows_ok=p2==1 and m2==source[1] and w2==source[2] and b2==source[3] and pin_matches("E",ap["signing_key"]) and len(neighbor_before)==1 and neighbor("E")==neighbor_before
+@@ -188,7 +203,7 @@
+     node=a.binary.resolve(strict=True);b3=a.b3.resolve(strict=True);assert sha(node)==a.node_sha256 and sha(b3)==B3_SHA and 1<=a.cycles<=3
+     if a.source_sha != SOURCE and not a.project_option:raise SystemExit("candidate requires explicit expected-project option")
+     cases=[cycle(node,b3,i+1,a.project_option) for i in range(a.cycles)]
+-    result={"scope":"synthetic signed timed recovery characterization, no production identities, no imported node sends, no acceptance claim","source_sha":a.source_sha,"node_sha256":a.node_sha256,"project_option":a.project_option,"cases":cases,"artifact_integrity_after":sha(node)==a.node_sha256 and sha(b3)==B3_SHA}
++    result={"scope":"W5 exact canonical binary defensive synthetic signed timed recovery; donor six verdicts + invalid_record; no production identities, no imported node sends, no release claim","source_sha":a.source_sha,"node_sha256":a.node_sha256,"project_option":a.project_option,"cases":cases,"artifact_integrity_after":sha(node)==a.node_sha256 and sha(b3)==B3_SHA}
+     with a.output.open("x") as f:json.dump(result,f,indent=2);f.write("\n")
+     print(json.dumps(result,indent=2))
+-    raise SystemExit(0 if result["artifact_integrity_after"] and all(c["failure"] is None and len(c["verdicts"])==6 and all(v=="PASS" for v in c["verdicts"].values()) and all(c["cleanup"].values()) for c in cases) else 1)
++    raise SystemExit(0 if result["artifact_integrity_after"] and all(c["failure"] is None and len(c["verdicts"])==7 and all(v=="PASS" for v in c["verdicts"].values()) and all(c["cleanup"].values()) for c in cases) else 1)
