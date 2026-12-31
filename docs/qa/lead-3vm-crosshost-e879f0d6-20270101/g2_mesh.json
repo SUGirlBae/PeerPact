@@ -1,0 +1,31 @@
+{
+  "status": "PASS",
+  "project_id": "g2-mesh-3vm",
+  "directed_pairs": {
+    "host_a_to_host_b": {
+      "probe": 200,
+      "exact_row": true
+    },
+    "host_a_to_host_c": {
+      "probe": 200,
+      "exact_row": true
+    },
+    "host_b_to_host_a": {
+      "probe": 200,
+      "exact_row": true
+    },
+    "host_b_to_host_c": {
+      "probe": 200,
+      "exact_row": true
+    },
+    "host_c_to_host_a": {
+      "probe": 200,
+      "exact_row": true
+    },
+    "host_c_to_host_b": {
+      "probe": 200,
+      "exact_row": true
+    }
+  },
+  "private_project_vm3_rows": 0
+}

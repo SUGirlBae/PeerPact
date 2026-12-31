@@ -1,0 +1,8 @@
+{
+  "status": "PASS",
+  "observer_graph_http": 200,
+  "observer_graph_no_body_leak": true,
+  "cross_host_active_grant_allowed": true,
+  "cross_host_signed_revoke_denied_live": true,
+  "cross_host_signed_revoke_denied_after_restart": true
+}

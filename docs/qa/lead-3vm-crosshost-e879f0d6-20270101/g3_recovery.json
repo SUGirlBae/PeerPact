@@ -1,0 +1,8 @@
+{
+  "status": "PASS",
+  "modes": {
+    "p2p_only_outage_restart_recovery": "PASS",
+    "server_only_relay_restart_no_direct": "PASS",
+    "hybrid_direct_relay_total_outage_recovery": "PASS"
+  }
+}

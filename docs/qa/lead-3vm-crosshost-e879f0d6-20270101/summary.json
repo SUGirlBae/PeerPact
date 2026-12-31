@@ -1,0 +1,54 @@
+{
+  "schema": "peerpact.lead.3vm-crosshost.v1",
+  "source_sha": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "tree_sha": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+  "canonical_artifact_id": 18336375010,
+  "ci_run_id": 52978620740,
+  "node_sha256": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+  "relay_sha256": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+  "model_invoked": false,
+  "public_listeners": false,
+  "transport_overlay": "private-l3-tun-over-pinned-ssh",
+  "three_distinct_boot_ids": true,
+  "three_distinct_machine_ids": true,
+  "three_distinct_ssh_hostkeys": true,
+  "hosts": {
+    "host_a": {
+      "uname": "Linux 6.18.60 x86_64",
+      "salted_boot_id_sha256": "7929253b90370d6d977d4a28dcf5c98583e497e574fb19ad6d8b6b89cde5877c",
+      "salted_machine_id_sha256": "bbdc06c960f3041b74944a7046ed1fc9129493612fe3d8a09b4c2617793318ab",
+      "salted_hostkey_sha256": "d2b58ef068308c1047eb34a09e6d124e2138a060017a6e020d36cf6b4e4334cb",
+      "node_sha256_before": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+      "relay_sha256_before": null,
+      "node_sha256_after": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01"
+    },
+    "host_b": {
+      "uname": "Linux 6.18.60 x86_64",
+      "salted_boot_id_sha256": "6f10cad334407f82dd0799284cabc7e848b24f9ba7b9731f6298f3a89c29ff33",
+      "salted_machine_id_sha256": "4538d9c9418007fabb21dfede9c6364e2d71ecf083bd2a18c891a567b31665ea",
+      "salted_hostkey_sha256": "e7e1215ba7a89bf453b1a6149931a3f6c378906e06f803a3c47a04f6d953c3ef",
+      "node_sha256_before": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+      "relay_sha256_before": null,
+      "node_sha256_after": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01"
+    },
+    "host_c": {
+      "uname": "Linux 6.18.60 x86_64",
+      "salted_boot_id_sha256": "5b41493d64592748a1d91b7fddc459a906461a0fbfface3898751bddb5f5c272",
+      "salted_machine_id_sha256": "ad47a84c883c2b734c853e2e6143d864e4a1dc5d8bad60df5e7c847e0bff301e",
+      "salted_hostkey_sha256": "acf032a3ffa59ecfc8089f8cd96d63fd1c6722b467107b56a02d6de203d483c3",
+      "node_sha256_before": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+      "relay_sha256_before": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+      "node_sha256_after": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+      "relay_sha256_after": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36"
+    }
+  },
+  "gates": {
+    "G1_XH": "PASS",
+    "G2_MESH_3VM": "PASS",
+    "G3_RECOVERY": "PASS",
+    "G6_GRAPH_MEMBERSHIP": "PASS",
+    "G7_GIT_TEAM": "PASS"
+  },
+  "status": "PASS",
+  "teardown_verified_all_3_vms": true
+}
