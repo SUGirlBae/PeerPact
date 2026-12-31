@@ -1,0 +1,360 @@
+{
+  "scope": "W6-G8 full 2GiB candidate-local same-host p2p-only, no cross-host or release claim",
+  "plan_sha256": "a5d7fb0093ea9bdeb13fdb12cf4245f4752c7259f1bb0db58e6acb9a9b0e7b62",
+  "source_sha": "e879f0d67eaea43b6a7805cf29d82aac6fabd1fa",
+  "tree_sha": "b4ecb5f581069cd296425c9ef6d7812ac61ca50c",
+  "size_bytes": 2147483648,
+  "total_chunks": 32768,
+  "node_sha256_before": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+  "hasher_sha256_before": "f6da158fd50de1b3e1b4bb047b670b45f8cb78269b00985ae7228820ce60de79",
+  "failure": "local_api_transport_peerpact_artifact_transfer",
+  "timing": {
+    "work_elapsed_s": 202.283,
+    "cleanup_included": true,
+    "wall_elapsed_s": 208.025
+  },
+  "interruption": {
+    "initial_accept_count": 0
+  },
+  "completion": {},
+  "source_file": {},
+  "destination_file": {},
+  "disk_samples": [
+    {
+      "time_ms": 88,
+      "free_bytes": 61166141440
+    },
+    {
+      "time_ms": 5101,
+      "free_bytes": 60619649024
+    },
+    {
+      "time_ms": 10154,
+      "free_bytes": 59952750592
+    },
+    {
+      "time_ms": 15181,
+      "free_bytes": 59256496128
+    },
+    {
+      "time_ms": 20184,
+      "free_bytes": 59017420800
+    },
+    {
+      "time_ms": 25188,
+      "free_bytes": 58995724288
+    },
+    {
+      "time_ms": 30190,
+      "free_bytes": 58950373376
+    },
+    {
+      "time_ms": 35192,
+      "free_bytes": 58918129664
+    },
+    {
+      "time_ms": 40195,
+      "free_bytes": 58882674688
+    },
+    {
+      "time_ms": 45199,
+      "free_bytes": 58846236672
+    },
+    {
+      "time_ms": 50216,
+      "free_bytes": 58785484800
+    },
+    {
+      "time_ms": 55217,
+      "free_bytes": 58726043648
+    },
+    {
+      "time_ms": 60220,
+      "free_bytes": 58664636416
+    },
+    {
+      "time_ms": 65223,
+      "free_bytes": 58604277760
+    },
+    {
+      "time_ms": 70227,
+      "free_bytes": 58543919104
+    },
+    {
+      "time_ms": 75230,
+      "free_bytes": 58483232768
+    },
+    {
+      "time_ms": 80232,
+      "free_bytes": 58425430016
+    },
+    {
+      "time_ms": 85237,
+      "free_bytes": 58390761472
+    },
+    {
+      "time_ms": 90241,
+      "free_bytes": 58361008128
+    },
+    {
+      "time_ms": 95247,
+      "free_bytes": 58327453696
+    },
+    {
+      "time_ms": 100260,
+      "free_bytes": 58294751232
+    },
+    {
+      "time_ms": 105261,
+      "free_bytes": 58260148224
+    },
+    {
+      "time_ms": 110263,
+      "free_bytes": 58226790400
+    },
+    {
+      "time_ms": 115265,
+      "free_bytes": 58192777216
+    },
+    {
+      "time_ms": 120266,
+      "free_bytes": 58157584384
+    },
+    {
+      "time_ms": 125267,
+      "free_bytes": 58122522624
+    },
+    {
+      "time_ms": 130268,
+      "free_bytes": 58087526400
+    },
+    {
+      "time_ms": 135269,
+      "free_bytes": 58051416064
+    },
+    {
+      "time_ms": 140270,
+      "free_bytes": 58016288768
+    },
+    {
+      "time_ms": 145273,
+      "free_bytes": 57982603264
+    },
+    {
+      "time_ms": 150275,
+      "free_bytes": 57948983296
+    },
+    {
+      "time_ms": 155282,
+      "free_bytes": 57914642432
+    },
+    {
+      "time_ms": 160283,
+      "free_bytes": 57880690688
+    },
+    {
+      "time_ms": 165284,
+      "free_bytes": 57845563392
+    },
+    {
+      "time_ms": 170288,
+      "free_bytes": 57810370560
+    },
+    {
+      "time_ms": 175297,
+      "free_bytes": 57778126848
+    },
+    {
+      "time_ms": 180297,
+      "free_bytes": 57743065088
+    },
+    {
+      "time_ms": 185300,
+      "free_bytes": 57708134400
+    },
+    {
+      "time_ms": 190318,
+      "free_bytes": 57674645504
+    },
+    {
+      "time_ms": 195321,
+      "free_bytes": 57637814272
+    },
+    {
+      "time_ms": 200331,
+      "free_bytes": 57588596736
+    },
+    {
+      "time_ms": 202283,
+      "free_bytes": 57577193472
+    },
+    {
+      "time_ms": 205332,
+      "free_bytes": 57561792512
+    },
+    {
+      "time_ms": 207879,
+      "free_bytes": 61166137344
+    }
+  ],
+  "processes": [
+    {
+      "role": "setup",
+      "process_instance": "instance-1",
+      "start_s": 0.1,
+      "duration_s": 0.314,
+      "sample_offsets_s": [
+        0.002,
+        0.122,
+        0.306
+      ],
+      "samples": 3,
+      "sample_source": "linux_proc_pid_vmhwm",
+      "peak_rss_kib": 25672,
+      "reaped": true
+    },
+    {
+      "role": "setup",
+      "process_instance": "instance-2",
+      "start_s": 0.222,
+      "duration_s": 0.183,
+      "sample_offsets_s": [
+        0.0,
+        0.077,
+        0.175
+      ],
+      "samples": 3,
+      "sample_source": "linux_proc_pid_vmhwm",
+      "peak_rss_kib": 25700,
+      "reaped": true
+    },
+    {
+      "role": "sender",
+      "process_instance": "instance-3",
+      "start_s": 0.518,
+      "duration_s": 206.839,
+      "sample_offsets_s": [
+        0.001,
+        0.09,
+        4.595,
+        9.65,
+        14.664,
+        19.668,
+        24.671,
+        29.673,
+        34.675,
+        39.679,
+        44.694,
+        49.698,
+        54.7,
+        59.703,
+        64.708,
+        69.71,
+        74.712,
+        79.716,
+        84.722,
+        89.724,
+        94.736,
+        99.742,
+        104.744,
+        109.746,
+        114.747,
+        119.749,
+        124.749,
+        129.75,
+        134.752,
+        139.753,
+        144.756,
+        149.762,
+        154.764,
+        159.765,
+        164.766,
+        169.775,
+        174.779,
+        179.78,
+        184.793,
+        189.801,
+        194.807,
+        199.813,
+        201.803,
+        204.815
+      ],
+      "samples": 44,
+      "sample_source": "linux_proc_pid_vmhwm",
+      "peak_rss_kib": 27868,
+      "reaped": true
+    },
+    {
+      "role": "receiver_before_cut",
+      "process_instance": "instance-4",
+      "start_s": 0.608,
+      "duration_s": 201.712,
+      "sample_offsets_s": [
+        0.001,
+        0.127,
+        4.505,
+        9.56,
+        14.574,
+        19.578,
+        24.581,
+        29.583,
+        34.585,
+        39.589,
+        44.604,
+        49.608,
+        54.61,
+        59.613,
+        64.618,
+        69.621,
+        74.622,
+        79.627,
+        84.632,
+        89.634,
+        94.646,
+        99.652,
+        104.654,
+        109.656,
+        114.657,
+        119.659,
+        124.66,
+        129.66,
+        134.662,
+        139.663,
+        144.666,
+        149.672,
+        154.674,
+        159.675,
+        164.676,
+        169.685,
+        174.689,
+        179.69,
+        184.703,
+        189.711,
+        194.718,
+        199.723,
+        201.677
+      ],
+      "samples": 43,
+      "sample_source": "linux_proc_pid_vmhwm",
+      "peak_rss_kib": 25500,
+      "reaped": true
+    }
+  ],
+  "steps": {
+    "bound_v2": true,
+    "p2p_policy_a": true,
+    "p2p_policy_b": true,
+    "actual_hash_file_size_source": true
+  },
+  "transfer_checkpoints": [],
+  "initial_free_disk_bytes": 61166141440,
+  "cleanup": {
+    "children_reaped": true,
+    "ports_released": true,
+    "scratch_removed": true
+  },
+  "min_free_disk_bytes": 57561792512,
+  "node_sha256_after": "ecf76a66404ea039a54e3f855400387226cf25ecbc562625861be72e7b7f3b01",
+  "hasher_sha256_after": "f6da158fd50de1b3e1b4bb047b670b45f8cb78269b00985ae7228820ce60de79",
+  "guard_failure": null
+}

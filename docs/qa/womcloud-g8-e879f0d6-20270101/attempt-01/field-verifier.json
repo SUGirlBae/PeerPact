@@ -1,0 +1,7 @@
+{
+  "report_fields_valid": false,
+  "errors": [
+    "missing_or_invalid_field"
+  ],
+  "scope": "2GiB transfer subgate report structure only; not runtime attestation, candidate selection, full G8 or production acceptance"
+}
