@@ -2305,7 +2305,7 @@ async fn apply_relay_inbound(
     // the pairing messages. Trying the frame first and handing anything
     // else to the pairing layer is what lets pairing and syncing share
     // one mailbox with no discriminator on the wire.
-    let (outcome, evidence, error_stage) = match serde_json::from_slice::<SealedFrame>(bytes) {
+    let (outcome, evidence_update) = match serde_json::from_slice::<SealedFrame>(bytes) {
         Ok(frame) => match node.handle_inbound_frame(&frame).await {
             Ok(outcome) => {
                 let evidence = crate::graph::DeliveryEvidence::inbound(&outcome);
@@ -2314,7 +2314,7 @@ async fn apply_relay_inbound(
                     delivery_evidence = evidence.label(),
                     "relay frame resolved"
                 );
-                (RelayInboundOutcome::Accepted, evidence, None)
+                (RelayInboundOutcome::Accepted, Some((evidence, None)))
             }
             Err(code) => {
                 let outcome = RelayInboundOutcome::from_error(code);
@@ -2327,8 +2327,10 @@ async fn apply_relay_inbound(
                 );
                 (
                     outcome,
-                    outcome.error_evidence(),
-                    Some((Some(frame.header.kind), code)),
+                    Some((
+                        outcome.error_evidence(),
+                        Some((Some(frame.header.kind), code)),
+                    )),
                 )
             }
         },
@@ -2336,12 +2338,23 @@ async fn apply_relay_inbound(
             .observe_relay_bytes_scoped(bytes, transport.configured_project_id())
             .await
         {
+            Ok(crate::tools::RelayPairingOutcome::PairingProofVerified) => {
+                tracing::debug!(
+                    project = transport.configured_project_id(),
+                    delivery_seq = inbound.delivery_seq,
+                    "relay pairing proof verified"
+                );
+                node.record_relay_pairing_proof_received(transport.configured_project_id());
+                (RelayInboundOutcome::Accepted, None)
+            }
             // observe_relay_bytes also accepts ignored/unknown inputs. Preserve
             // queue resolution, but never claim local application persistence.
-            Ok(()) => (
+            Ok(crate::tools::RelayPairingOutcome::Unknown) => (
                 RelayInboundOutcome::Accepted,
-                crate::graph::DeliveryEvidence::RecipientResolutionUnknown,
-                None,
+                Some((
+                    crate::graph::DeliveryEvidence::RecipientResolutionUnknown,
+                    None,
+                )),
             ),
             Err(code) => {
                 let outcome = RelayInboundOutcome::from_error(code);
@@ -2352,11 +2365,20 @@ async fn apply_relay_inbound(
                     delivery_seq = inbound.delivery_seq,
                     "relay pairing envelope resolved with error"
                 );
-                (outcome, outcome.error_evidence(), Some((None, code)))
+                (
+                    outcome,
+                    Some((outcome.error_evidence(), Some((None, code)))),
+                )
             }
         },
     };
-    node.record_relay_inbound_evidence(transport.configured_project_id(), evidence, error_stage);
+    if let Some((evidence, error_stage)) = evidence_update {
+        node.record_relay_inbound_evidence(
+            transport.configured_project_id(),
+            evidence,
+            error_stage,
+        );
+    }
     if outcome == RelayInboundOutcome::Accepted
         && !node.kill_switch.is_engaged()
         && (node
@@ -6183,3 +6205,9 @@ mod tests {
         tb.abort();
     }
 }
+
+// Test-only donor for issue #11: no production-path changes.
+#[cfg(test)]
+#[rustfmt::skip]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod pairing_contract_tests;

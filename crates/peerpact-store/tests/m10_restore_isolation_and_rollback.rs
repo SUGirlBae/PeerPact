@@ -469,11 +469,29 @@ async fn p0_1_cross_project_collisions_fail_closed_and_leave_proj_b_untouched() 
     })
     .await;
 
-    // 2. messages.channel_id referencing proj-b's channel even when msg_id & exported channels are disjoint.
-    assert_collision_fails_closed_and_rolls_back("messages.channel_id", |p| {
-        p.messages[0].channel_id = "ch-b-shared".to_owned();
-    })
-    .await;
+    // 2. messages.channel_id referencing proj-b's channel while exported channels stay disjoint
+    //    now fails verify_integrity() and restore_project_scope() with StoreError::Corrupt.
+    let dst = Store::open_in_memory_with_additive_migrations()
+        .await
+        .unwrap();
+    seed_project_b(&dst).await;
+    let before = snapshot_all_tables(&dst).await;
+    let mut orphan_msg_payload = export_clean_project_a().await.payload;
+    orphan_msg_payload.messages[0].channel_id = "ch-b-shared".to_owned();
+    let orphan_msg = ScopedProjectBackup::seal(orphan_msg_payload).unwrap();
+    assert!(matches!(
+        orphan_msg.verify_integrity().unwrap_err(),
+        StoreError::Corrupt(_)
+    ));
+    assert!(matches!(
+        dst.restore_project_scope(&orphan_msg).await.unwrap_err(),
+        StoreError::Corrupt(_)
+    ));
+    assert_eq!(
+        snapshot_all_tables(&dst).await,
+        before,
+        "messages.channel_id missing from payload.channels must leave destination DB unchanged"
+    );
 
     // 3. messages.msg_id collision.
     assert_collision_fails_closed_and_rolls_back("msg_id", |p| {

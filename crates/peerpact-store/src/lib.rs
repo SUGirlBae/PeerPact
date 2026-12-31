@@ -854,6 +854,12 @@ impl ScopedProjectBackup {
             parse_channel_seq(&seq.key, &seq.value)?;
         }
         for msg in &self.payload.messages {
+            if !own_channel_ids.contains(msg.channel_id.as_str()) {
+                return Err(StoreError::Corrupt(format!(
+                    "scoped project backup message {} references missing channel {}",
+                    msg.msg_id, msg.channel_id
+                )));
+            }
             if let Some(&ch_pid) = channel_projects.get(msg.channel_id.as_str()) {
                 if ch_pid != pid {
                     return Err(StoreError::Corrupt(format!(
@@ -2125,7 +2131,8 @@ impl Store {
         }
     }
 
-    /// Export all replica state strictly scoped to `project_id`.
+    /// Export all replica state strictly scoped to `project_id` from one
+    /// consistent SQLite read snapshot.
     ///
     /// Never exports unrelated projects, private device keys, `outbox`,
     /// `audit_log`, `workspace_bindings`, or `direct_wake_*` grants.
@@ -2138,6 +2145,32 @@ impl Store {
         &self,
         project_id: &str,
     ) -> Result<ScopedProjectBackup, StoreError> {
+        self.export_project_scope_with_after_channels_hook(project_id, || async {})
+            .await
+    }
+
+    /// Export all replica state strictly scoped to `project_id` within a single
+    /// `BEGIN DEFERRED` SQLite read transaction, invoking `after_channels`
+    /// immediately after reading `channels` while holding the read snapshot.
+    ///
+    /// This seam enables deterministic WAL snapshot-isolation tests without
+    /// altering production query order or isolation semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Unknown`] if `project_id` does not exist, or
+    /// [`StoreError::Sqlx`] / [`StoreError::Corrupt`] /
+    /// [`StoreError::UnsupportedSchemaVersion`] /
+    /// [`StoreError::MigrationChecksumMismatch`] on read or integrity failure.
+    pub async fn export_project_scope_with_after_channels_hook<F, Fut>(
+        &self,
+        project_id: &str,
+        after_channels: F,
+    ) -> Result<ScopedProjectBackup, StoreError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let pid = project_id.trim();
         if pid.is_empty() || pid != project_id {
             return Err(StoreError::Unknown {
@@ -2145,451 +2178,472 @@ impl Store {
                 id: project_id.to_owned(),
             });
         }
-        let additive_schema_version = self.additive_schema_version().await?;
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN DEFERRED").execute(&mut *conn).await?;
 
-        let project_row = sqlx::query(
-            "SELECT project_id, name, repo_url, repo_owner, repo_name, content_key_wrapped,
-                    sequencer_peer, last_seq, created_at, updated_at
-             FROM projects WHERE project_id = ?",
-        )
-        .bind(pid)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| StoreError::Unknown {
-            kind: "project",
-            id: pid.to_owned(),
-        })?;
+        let outcome = async {
+            // Execute the first read immediately inside `BEGIN DEFERRED` so
+            // SQLite pins one shared WAL snapshot across schema inspection and
+            // every table read through `local_device` `seq.%`.
+            let additive_schema_version = inspect_additive_schema_in_tx(&mut conn).await?;
 
-        let project = ExportedProjectRow {
-            project_id: project_row.try_get("project_id")?,
-            name: project_row.try_get("name")?,
-            repo_url: project_row.try_get("repo_url")?,
-            repo_owner: project_row.try_get("repo_owner")?,
-            repo_name: project_row.try_get("repo_name")?,
-            content_key_wrapped: project_row.try_get("content_key_wrapped")?,
-            sequencer_peer: project_row.try_get("sequencer_peer")?,
-            last_seq: project_row.try_get("last_seq")?,
-            created_at: project_row.try_get("created_at")?,
-            updated_at: project_row.try_get("updated_at")?,
-        };
-
-        let peer_rows = sqlx::query(
-            "SELECT project_id, fingerprint, display_name, github_username, os_arch, role, pubkey,
-                    paired_at, last_seen_at, trust_state
-             FROM peers WHERE project_id = ? ORDER BY fingerprint ASC",
-        )
-        .bind(pid)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut peers = Vec::with_capacity(peer_rows.len());
-        for row in peer_rows {
-            peers.push(ExportedPeerRow {
-                project_id: row.try_get("project_id")?,
-                fingerprint: row.try_get("fingerprint")?,
-                display_name: row.try_get("display_name")?,
-                github_username: row.try_get("github_username")?,
-                os_arch: row.try_get("os_arch")?,
-                role: row.try_get("role")?,
-                pubkey: row.try_get("pubkey")?,
-                paired_at: row.try_get("paired_at")?,
-                last_seen_at: row.try_get("last_seen_at")?,
-                trust_state: row.try_get("trust_state")?,
-            });
-        }
-
-        let channel_rows = sqlx::query(
-            "SELECT channel_id, project_id, name, created_at
-             FROM channels WHERE project_id = ? ORDER BY channel_id ASC",
-        )
-        .bind(pid)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut channels = Vec::with_capacity(channel_rows.len());
-        for row in channel_rows {
-            channels.push(ExportedChannelRow {
-                channel_id: row.try_get("channel_id")?,
-                project_id: row.try_get("project_id")?,
-                name: row.try_get("name")?,
-                created_at: row.try_get("created_at")?,
-            });
-        }
-
-        let message_rows = sqlx::query(
-            "SELECT msg_id, project_id, channel_id, seq, author_fp, kind, body_json, ref_seq,
-                    created_at, received_at
-             FROM messages WHERE project_id = ? ORDER BY created_at ASC, msg_id ASC",
-        )
-        .bind(pid)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut messages = Vec::with_capacity(message_rows.len());
-        for row in message_rows {
-            messages.push(ExportedMessageRow {
-                msg_id: row.try_get("msg_id")?,
-                project_id: row.try_get("project_id")?,
-                channel_id: row.try_get("channel_id")?,
-                seq: row.try_get("seq")?,
-                author_fp: row.try_get("author_fp")?,
-                kind: row.try_get("kind")?,
-                body_json: row.try_get("body_json")?,
-                ref_seq: row.try_get("ref_seq")?,
-                created_at: row.try_get("created_at")?,
-                received_at: row.try_get("received_at")?,
-            });
-        }
-
-        let task_rows = sqlx::query(
-            "SELECT task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
-                    verifier_fp, created_at, updated_at
-             FROM tasks WHERE project_id = ? ORDER BY created_at ASC, task_id ASC",
-        )
-        .bind(pid)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut tasks = Vec::with_capacity(task_rows.len());
-        for row in task_rows {
-            tasks.push(ExportedTaskRow {
-                task_id: row.try_get("task_id")?,
-                project_id: row.try_get("project_id")?,
-                title: row.try_get("title")?,
-                contract_json: row.try_get("contract_json")?,
-                state: row.try_get("state")?,
-                author_fp: row.try_get("author_fp")?,
-                assignee_fp: row.try_get("assignee_fp")?,
-                verifier_fp: row.try_get("verifier_fp")?,
-                created_at: row.try_get("created_at")?,
-                updated_at: row.try_get("updated_at")?,
-            });
-        }
-
-        let boost_rows = sqlx::query(
-            "SELECT boost_id, project_id, requester_fp, responder_fp, question, max_rounds,
-                    turn_budget, rounds_used, state, conclusion, created_at, updated_at
-             FROM boost_sessions WHERE project_id = ? ORDER BY created_at ASC, boost_id ASC",
-        )
-        .bind(pid)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut boost_sessions = Vec::with_capacity(boost_rows.len());
-        for row in boost_rows {
-            boost_sessions.push(ExportedBoostSessionRow {
-                boost_id: row.try_get("boost_id")?,
-                project_id: row.try_get("project_id")?,
-                requester_fp: row.try_get("requester_fp")?,
-                responder_fp: row.try_get("responder_fp")?,
-                question: row.try_get("question")?,
-                max_rounds: row.try_get("max_rounds")?,
-                turn_budget: row.try_get("turn_budget")?,
-                rounds_used: row.try_get("rounds_used")?,
-                state: row.try_get("state")?,
-                conclusion: row.try_get("conclusion")?,
-                created_at: row.try_get("created_at")?,
-                updated_at: row.try_get("updated_at")?,
-            });
-        }
-
-        let lease_rows = sqlx::query(
-            "SELECT project_id, rel_path, holder_fp, acquired_at, expires_at, reason
-             FROM file_leases WHERE project_id = ? ORDER BY rel_path ASC",
-        )
-        .bind(pid)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut file_leases = Vec::with_capacity(lease_rows.len());
-        for row in lease_rows {
-            file_leases.push(ExportedFileLeaseRow {
-                project_id: row.try_get("project_id")?,
-                rel_path: row.try_get("rel_path")?,
-                holder_fp: row.try_get("holder_fp")?,
-                acquired_at: row.try_get("acquired_at")?,
-                expires_at: row.try_get("expires_at")?,
-                reason: row.try_get("reason")?,
-            });
-        }
-
-        let telemetry_rows = sqlx::query(
-            "SELECT event_id, project_id, kind, severity, peer_fp, detail_json, created_at
-             FROM telemetry_events WHERE project_id = ? ORDER BY created_at ASC, event_id ASC",
-        )
-        .bind(pid)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut telemetry_events = Vec::with_capacity(telemetry_rows.len());
-        for row in telemetry_rows {
-            telemetry_events.push(ExportedTelemetryEventRow {
-                event_id: row.try_get("event_id")?,
-                project_id: row.try_get("project_id")?,
-                kind: row.try_get("kind")?,
-                severity: row.try_get("severity")?,
-                peer_fp: row.try_get("peer_fp")?,
-                detail_json: row.try_get("detail_json")?,
-                created_at: row.try_get("created_at")?,
-            });
-        }
-
-        let mut thread_projections = Vec::new();
-        let mut turn_projections = Vec::new();
-        let mut turn_item_projections = Vec::new();
-        let mut checkpoint_projections = Vec::new();
-        let mut worktree_projections = Vec::new();
-        let mut project_memberships = Vec::new();
-        let mut membership_watermarks = Vec::new();
-
-        if additive_schema_version >= 3 {
-            let thr_rows = sqlx::query(
-                "SELECT owner_fp, thread_id, project_id, worktree_id, title, state,
-                        active_turn_id, last_event_seq, created_at, updated_at
-                 FROM thread_projections WHERE project_id = ?
-                 ORDER BY owner_fp ASC, thread_id ASC",
+            let project_row = sqlx::query(
+                "SELECT project_id, name, repo_url, repo_owner, repo_name, content_key_wrapped,
+                        sequencer_peer, last_seq, created_at, updated_at
+                 FROM projects WHERE project_id = ?",
             )
             .bind(pid)
-            .fetch_all(&self.pool)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| StoreError::Unknown {
+                kind: "project",
+                id: pid.to_owned(),
+            })?;
+
+            let project = ExportedProjectRow {
+                project_id: project_row.try_get("project_id")?,
+                name: project_row.try_get("name")?,
+                repo_url: project_row.try_get("repo_url")?,
+                repo_owner: project_row.try_get("repo_owner")?,
+                repo_name: project_row.try_get("repo_name")?,
+                content_key_wrapped: project_row.try_get("content_key_wrapped")?,
+                sequencer_peer: project_row.try_get("sequencer_peer")?,
+                last_seq: project_row.try_get("last_seq")?,
+                created_at: project_row.try_get("created_at")?,
+                updated_at: project_row.try_get("updated_at")?,
+            };
+
+            let peer_rows = sqlx::query(
+                "SELECT project_id, fingerprint, display_name, github_username, os_arch, role, pubkey,
+                        paired_at, last_seen_at, trust_state
+                 FROM peers WHERE project_id = ? ORDER BY fingerprint ASC",
+            )
+            .bind(pid)
+            .fetch_all(&mut *conn)
             .await?;
-            for row in thr_rows {
-                thread_projections.push(ExportedThreadProjectionRow {
-                    owner_fp: row.try_get("owner_fp")?,
-                    thread_id: row.try_get("thread_id")?,
+            let mut peers = Vec::with_capacity(peer_rows.len());
+            for row in peer_rows {
+                peers.push(ExportedPeerRow {
                     project_id: row.try_get("project_id")?,
-                    worktree_id: row.try_get("worktree_id")?,
+                    fingerprint: row.try_get("fingerprint")?,
+                    display_name: row.try_get("display_name")?,
+                    github_username: row.try_get("github_username")?,
+                    os_arch: row.try_get("os_arch")?,
+                    role: row.try_get("role")?,
+                    pubkey: row.try_get("pubkey")?,
+                    paired_at: row.try_get("paired_at")?,
+                    last_seen_at: row.try_get("last_seen_at")?,
+                    trust_state: row.try_get("trust_state")?,
+                });
+            }
+
+            let channel_rows = sqlx::query(
+                "SELECT channel_id, project_id, name, created_at
+                 FROM channels WHERE project_id = ? ORDER BY channel_id ASC",
+            )
+            .bind(pid)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut channels = Vec::with_capacity(channel_rows.len());
+            for row in channel_rows {
+                channels.push(ExportedChannelRow {
+                    channel_id: row.try_get("channel_id")?,
+                    project_id: row.try_get("project_id")?,
+                    name: row.try_get("name")?,
+                    created_at: row.try_get("created_at")?,
+                });
+            }
+
+            after_channels().await;
+
+            let message_rows = sqlx::query(
+                "SELECT msg_id, project_id, channel_id, seq, author_fp, kind, body_json, ref_seq,
+                        created_at, received_at
+                 FROM messages WHERE project_id = ? ORDER BY created_at ASC, msg_id ASC",
+            )
+            .bind(pid)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut messages = Vec::with_capacity(message_rows.len());
+            for row in message_rows {
+                messages.push(ExportedMessageRow {
+                    msg_id: row.try_get("msg_id")?,
+                    project_id: row.try_get("project_id")?,
+                    channel_id: row.try_get("channel_id")?,
+                    seq: row.try_get("seq")?,
+                    author_fp: row.try_get("author_fp")?,
+                    kind: row.try_get("kind")?,
+                    body_json: row.try_get("body_json")?,
+                    ref_seq: row.try_get("ref_seq")?,
+                    created_at: row.try_get("created_at")?,
+                    received_at: row.try_get("received_at")?,
+                });
+            }
+
+            let task_rows = sqlx::query(
+                "SELECT task_id, project_id, title, contract_json, state, author_fp, assignee_fp,
+                        verifier_fp, created_at, updated_at
+                 FROM tasks WHERE project_id = ? ORDER BY created_at ASC, task_id ASC",
+            )
+            .bind(pid)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut tasks = Vec::with_capacity(task_rows.len());
+            for row in task_rows {
+                tasks.push(ExportedTaskRow {
+                    task_id: row.try_get("task_id")?,
+                    project_id: row.try_get("project_id")?,
                     title: row.try_get("title")?,
+                    contract_json: row.try_get("contract_json")?,
                     state: row.try_get("state")?,
-                    active_turn_id: row.try_get("active_turn_id")?,
-                    last_event_seq: row.try_get("last_event_seq")?,
+                    author_fp: row.try_get("author_fp")?,
+                    assignee_fp: row.try_get("assignee_fp")?,
+                    verifier_fp: row.try_get("verifier_fp")?,
                     created_at: row.try_get("created_at")?,
                     updated_at: row.try_get("updated_at")?,
                 });
             }
 
-            let thread_keys: BTreeSet<(String, String)> = thread_projections
-                .iter()
-                .map(|t| (t.owner_fp.clone(), t.thread_id.clone()))
-                .collect();
-
-            if !thread_keys.is_empty() {
-                let turn_rows = sqlx::query(
-                    "SELECT owner_fp, thread_id, turn_id, provider_session_id, ordinal, state,
-                            baseline_checkpoint, final_checkpoint, started_at, ended_at, last_event_seq
-                     FROM turn_projections
-                     ORDER BY owner_fp ASC, thread_id ASC, ordinal ASC",
-                )
-                .fetch_all(&self.pool)
-                .await?;
-                for row in turn_rows {
-                    let owner_fp: String = row.try_get("owner_fp")?;
-                    let thread_id: String = row.try_get("thread_id")?;
-                    if thread_keys.contains(&(owner_fp.clone(), thread_id.clone())) {
-                        turn_projections.push(ExportedTurnProjectionRow {
-                            owner_fp,
-                            thread_id,
-                            turn_id: row.try_get("turn_id")?,
-                            provider_session_id: row.try_get("provider_session_id")?,
-                            ordinal: row.try_get("ordinal")?,
-                            state: row.try_get("state")?,
-                            baseline_checkpoint: row.try_get("baseline_checkpoint")?,
-                            final_checkpoint: row.try_get("final_checkpoint")?,
-                            started_at: row.try_get("started_at")?,
-                            ended_at: row.try_get("ended_at")?,
-                            last_event_seq: row.try_get("last_event_seq")?,
-                        });
-                    }
-                }
-
-                let item_rows = sqlx::query(
-                    "SELECT owner_fp, thread_id, turn_id, item_id, item_kind, redacted_summary,
-                            native_ref, payload_json, last_event_seq, created_at
-                     FROM turn_item_projections
-                     ORDER BY owner_fp ASC, thread_id ASC, turn_id ASC, item_id ASC",
-                )
-                .fetch_all(&self.pool)
-                .await?;
-                for row in item_rows {
-                    let owner_fp: String = row.try_get("owner_fp")?;
-                    let thread_id: String = row.try_get("thread_id")?;
-                    if thread_keys.contains(&(owner_fp.clone(), thread_id.clone())) {
-                        turn_item_projections.push(ExportedTurnItemProjectionRow {
-                            owner_fp,
-                            thread_id,
-                            turn_id: row.try_get("turn_id")?,
-                            item_id: row.try_get("item_id")?,
-                            item_kind: row.try_get("item_kind")?,
-                            redacted_summary: row.try_get("redacted_summary")?,
-                            native_ref: row.try_get("native_ref")?,
-                            payload_json: row.try_get("payload_json")?,
-                            last_event_seq: row.try_get("last_event_seq")?,
-                            created_at: row.try_get("created_at")?,
-                        });
-                    }
-                }
-
-                if additive_schema_version >= 4 {
-                    let ck_rows = sqlx::query(
-                        "SELECT owner_fp, thread_id, turn_id, checkpoint_id, baseline_turn_id,
-                                final_turn_id, state, captured_at, last_event_seq
-                         FROM checkpoint_projections
-                         ORDER BY owner_fp ASC, thread_id ASC, turn_id ASC, checkpoint_id ASC",
-                    )
-                    .fetch_all(&self.pool)
-                    .await?;
-                    for row in ck_rows {
-                        let owner_fp: String = row.try_get("owner_fp")?;
-                        let thread_id: String = row.try_get("thread_id")?;
-                        if thread_keys.contains(&(owner_fp.clone(), thread_id.clone())) {
-                            checkpoint_projections.push(ExportedCheckpointProjectionRow {
-                                owner_fp,
-                                thread_id,
-                                turn_id: row.try_get("turn_id")?,
-                                checkpoint_id: row.try_get("checkpoint_id")?,
-                                baseline_turn_id: row.try_get("baseline_turn_id")?,
-                                final_turn_id: row.try_get("final_turn_id")?,
-                                state: row.try_get("state")?,
-                                captured_at: row.try_get("captured_at")?,
-                                last_event_seq: row.try_get("last_event_seq")?,
-                            });
-                        }
-                    }
-                }
+            let boost_rows = sqlx::query(
+                "SELECT boost_id, project_id, requester_fp, responder_fp, question, max_rounds,
+                        turn_budget, rounds_used, state, conclusion, created_at, updated_at
+                 FROM boost_sessions WHERE project_id = ? ORDER BY created_at ASC, boost_id ASC",
+            )
+            .bind(pid)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut boost_sessions = Vec::with_capacity(boost_rows.len());
+            for row in boost_rows {
+                boost_sessions.push(ExportedBoostSessionRow {
+                    boost_id: row.try_get("boost_id")?,
+                    project_id: row.try_get("project_id")?,
+                    requester_fp: row.try_get("requester_fp")?,
+                    responder_fp: row.try_get("responder_fp")?,
+                    question: row.try_get("question")?,
+                    max_rounds: row.try_get("max_rounds")?,
+                    turn_budget: row.try_get("turn_budget")?,
+                    rounds_used: row.try_get("rounds_used")?,
+                    state: row.try_get("state")?,
+                    conclusion: row.try_get("conclusion")?,
+                    created_at: row.try_get("created_at")?,
+                    updated_at: row.try_get("updated_at")?,
+                });
             }
 
-            if additive_schema_version >= 4 {
-                let wt_rows = sqlx::query(
-                    "SELECT owner_fp, project_id, worktree_id, branch, head_checkpoint, state,
-                            last_event_seq, created_at, updated_at
-                     FROM worktree_projections WHERE project_id = ?
-                     ORDER BY owner_fp ASC, worktree_id ASC",
+            let lease_rows = sqlx::query(
+                "SELECT project_id, rel_path, holder_fp, acquired_at, expires_at, reason
+                 FROM file_leases WHERE project_id = ? ORDER BY rel_path ASC",
+            )
+            .bind(pid)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut file_leases = Vec::with_capacity(lease_rows.len());
+            for row in lease_rows {
+                file_leases.push(ExportedFileLeaseRow {
+                    project_id: row.try_get("project_id")?,
+                    rel_path: row.try_get("rel_path")?,
+                    holder_fp: row.try_get("holder_fp")?,
+                    acquired_at: row.try_get("acquired_at")?,
+                    expires_at: row.try_get("expires_at")?,
+                    reason: row.try_get("reason")?,
+                });
+            }
+
+            let telemetry_rows = sqlx::query(
+                "SELECT event_id, project_id, kind, severity, peer_fp, detail_json, created_at
+                 FROM telemetry_events WHERE project_id = ? ORDER BY created_at ASC, event_id ASC",
+            )
+            .bind(pid)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut telemetry_events = Vec::with_capacity(telemetry_rows.len());
+            for row in telemetry_rows {
+                telemetry_events.push(ExportedTelemetryEventRow {
+                    event_id: row.try_get("event_id")?,
+                    project_id: row.try_get("project_id")?,
+                    kind: row.try_get("kind")?,
+                    severity: row.try_get("severity")?,
+                    peer_fp: row.try_get("peer_fp")?,
+                    detail_json: row.try_get("detail_json")?,
+                    created_at: row.try_get("created_at")?,
+                });
+            }
+
+            let mut thread_projections = Vec::new();
+            let mut turn_projections = Vec::new();
+            let mut turn_item_projections = Vec::new();
+            let mut checkpoint_projections = Vec::new();
+            let mut worktree_projections = Vec::new();
+            let mut project_memberships = Vec::new();
+            let mut membership_watermarks = Vec::new();
+
+            if additive_schema_version >= 3 {
+                let thr_rows = sqlx::query(
+                    "SELECT owner_fp, thread_id, project_id, worktree_id, title, state,
+                            active_turn_id, last_event_seq, created_at, updated_at
+                     FROM thread_projections WHERE project_id = ?
+                     ORDER BY owner_fp ASC, thread_id ASC",
                 )
                 .bind(pid)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *conn)
                 .await?;
-                for row in wt_rows {
-                    worktree_projections.push(ExportedWorktreeProjectionRow {
+                for row in thr_rows {
+                    thread_projections.push(ExportedThreadProjectionRow {
                         owner_fp: row.try_get("owner_fp")?,
+                        thread_id: row.try_get("thread_id")?,
                         project_id: row.try_get("project_id")?,
                         worktree_id: row.try_get("worktree_id")?,
-                        branch: row.try_get("branch")?,
-                        head_checkpoint: row.try_get("head_checkpoint")?,
+                        title: row.try_get("title")?,
                         state: row.try_get("state")?,
+                        active_turn_id: row.try_get("active_turn_id")?,
                         last_event_seq: row.try_get("last_event_seq")?,
                         created_at: row.try_get("created_at")?,
                         updated_at: row.try_get("updated_at")?,
                     });
                 }
-            }
 
-            if additive_schema_version >= 7 {
-                let mem_rows = sqlx::query(
-                    "SELECT project_id, subject_pubkey, subject_fp, authority_pubkey, generation,
-                            op, role, issued_at_ms, expires_at_ms, record_json, signature_hex,
-                            recorded_at_ms
-                     FROM project_memberships WHERE project_id = ?
-                     ORDER BY subject_pubkey ASC",
-                )
-                .bind(pid)
-                .fetch_all(&self.pool)
-                .await?;
-                for row in mem_rows {
-                    project_memberships.push(ExportedProjectMembershipRow {
-                        project_id: row.try_get("project_id")?,
-                        subject_pubkey: row.try_get("subject_pubkey")?,
-                        subject_fp: row.try_get("subject_fp")?,
-                        authority_pubkey: row.try_get("authority_pubkey")?,
-                        generation: row.try_get("generation")?,
-                        op: row.try_get("op")?,
-                        role: row.try_get("role")?,
-                        issued_at_ms: row.try_get("issued_at_ms")?,
-                        expires_at_ms: row.try_get("expires_at_ms")?,
-                        record_json: row.try_get("record_json")?,
-                        signature_hex: row.try_get("signature_hex")?,
-                        recorded_at_ms: row.try_get("recorded_at_ms")?,
-                    });
+                let thread_keys: BTreeSet<(String, String)> = thread_projections
+                    .iter()
+                    .map(|t| (t.owner_fp.clone(), t.thread_id.clone()))
+                    .collect();
+
+                if !thread_keys.is_empty() {
+                    let turn_rows = sqlx::query(
+                        "SELECT owner_fp, thread_id, turn_id, provider_session_id, ordinal, state,
+                                baseline_checkpoint, final_checkpoint, started_at, ended_at, last_event_seq
+                         FROM turn_projections
+                         ORDER BY owner_fp ASC, thread_id ASC, ordinal ASC",
+                    )
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    for row in turn_rows {
+                        let owner_fp: String = row.try_get("owner_fp")?;
+                        let thread_id: String = row.try_get("thread_id")?;
+                        if thread_keys.contains(&(owner_fp.clone(), thread_id.clone())) {
+                            turn_projections.push(ExportedTurnProjectionRow {
+                                owner_fp,
+                                thread_id,
+                                turn_id: row.try_get("turn_id")?,
+                                provider_session_id: row.try_get("provider_session_id")?,
+                                ordinal: row.try_get("ordinal")?,
+                                state: row.try_get("state")?,
+                                baseline_checkpoint: row.try_get("baseline_checkpoint")?,
+                                final_checkpoint: row.try_get("final_checkpoint")?,
+                                started_at: row.try_get("started_at")?,
+                                ended_at: row.try_get("ended_at")?,
+                                last_event_seq: row.try_get("last_event_seq")?,
+                            });
+                        }
+                    }
+
+                    let item_rows = sqlx::query(
+                        "SELECT owner_fp, thread_id, turn_id, item_id, item_kind, redacted_summary,
+                                native_ref, payload_json, last_event_seq, created_at
+                         FROM turn_item_projections
+                         ORDER BY owner_fp ASC, thread_id ASC, turn_id ASC, item_id ASC",
+                    )
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    for row in item_rows {
+                        let owner_fp: String = row.try_get("owner_fp")?;
+                        let thread_id: String = row.try_get("thread_id")?;
+                        if thread_keys.contains(&(owner_fp.clone(), thread_id.clone())) {
+                            turn_item_projections.push(ExportedTurnItemProjectionRow {
+                                owner_fp,
+                                thread_id,
+                                turn_id: row.try_get("turn_id")?,
+                                item_id: row.try_get("item_id")?,
+                                item_kind: row.try_get("item_kind")?,
+                                redacted_summary: row.try_get("redacted_summary")?,
+                                native_ref: row.try_get("native_ref")?,
+                                payload_json: row.try_get("payload_json")?,
+                                last_event_seq: row.try_get("last_event_seq")?,
+                                created_at: row.try_get("created_at")?,
+                            });
+                        }
+                    }
+
+                    if additive_schema_version >= 4 {
+                        let ck_rows = sqlx::query(
+                            "SELECT owner_fp, thread_id, turn_id, checkpoint_id, baseline_turn_id,
+                                    final_turn_id, state, captured_at, last_event_seq
+                             FROM checkpoint_projections
+                             ORDER BY owner_fp ASC, thread_id ASC, turn_id ASC, checkpoint_id ASC",
+                        )
+                        .fetch_all(&mut *conn)
+                        .await?;
+                        for row in ck_rows {
+                            let owner_fp: String = row.try_get("owner_fp")?;
+                            let thread_id: String = row.try_get("thread_id")?;
+                            if thread_keys.contains(&(owner_fp.clone(), thread_id.clone())) {
+                                checkpoint_projections.push(ExportedCheckpointProjectionRow {
+                                    owner_fp,
+                                    thread_id,
+                                    turn_id: row.try_get("turn_id")?,
+                                    checkpoint_id: row.try_get("checkpoint_id")?,
+                                    baseline_turn_id: row.try_get("baseline_turn_id")?,
+                                    final_turn_id: row.try_get("final_turn_id")?,
+                                    state: row.try_get("state")?,
+                                    captured_at: row.try_get("captured_at")?,
+                                    last_event_seq: row.try_get("last_event_seq")?,
+                                });
+                            }
+                        }
+                    }
                 }
 
-                let wm_rows = sqlx::query(
-                    "SELECT project_id, subject_pubkey, max_observed_at_ms, max_generation, updated_at_ms
-                     FROM membership_watermarks WHERE project_id = ?
-                     ORDER BY subject_pubkey ASC",
-                )
-                .bind(pid)
-                .fetch_all(&self.pool)
-                .await?;
-                for row in wm_rows {
-                    membership_watermarks.push(ExportedMembershipWatermarkRow {
-                        project_id: row.try_get("project_id")?,
-                        subject_pubkey: row.try_get("subject_pubkey")?,
-                        max_observed_at_ms: row.try_get("max_observed_at_ms")?,
-                        max_generation: row.try_get("max_generation")?,
-                        updated_at_ms: row.try_get("updated_at_ms")?,
+                if additive_schema_version >= 4 {
+                    let wt_rows = sqlx::query(
+                        "SELECT owner_fp, project_id, worktree_id, branch, head_checkpoint, state,
+                                last_event_seq, created_at, updated_at
+                         FROM worktree_projections WHERE project_id = ?
+                         ORDER BY owner_fp ASC, worktree_id ASC",
+                    )
+                    .bind(pid)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    for row in wt_rows {
+                        worktree_projections.push(ExportedWorktreeProjectionRow {
+                            owner_fp: row.try_get("owner_fp")?,
+                            project_id: row.try_get("project_id")?,
+                            worktree_id: row.try_get("worktree_id")?,
+                            branch: row.try_get("branch")?,
+                            head_checkpoint: row.try_get("head_checkpoint")?,
+                            state: row.try_get("state")?,
+                            last_event_seq: row.try_get("last_event_seq")?,
+                            created_at: row.try_get("created_at")?,
+                            updated_at: row.try_get("updated_at")?,
+                        });
+                    }
+                }
+
+                if additive_schema_version >= 7 {
+                    let mem_rows = sqlx::query(
+                        "SELECT project_id, subject_pubkey, subject_fp, authority_pubkey, generation,
+                                op, role, issued_at_ms, expires_at_ms, record_json, signature_hex,
+                                recorded_at_ms
+                         FROM project_memberships WHERE project_id = ?
+                         ORDER BY subject_pubkey ASC",
+                    )
+                    .bind(pid)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    for row in mem_rows {
+                        project_memberships.push(ExportedProjectMembershipRow {
+                            project_id: row.try_get("project_id")?,
+                            subject_pubkey: row.try_get("subject_pubkey")?,
+                            subject_fp: row.try_get("subject_fp")?,
+                            authority_pubkey: row.try_get("authority_pubkey")?,
+                            generation: row.try_get("generation")?,
+                            op: row.try_get("op")?,
+                            role: row.try_get("role")?,
+                            issued_at_ms: row.try_get("issued_at_ms")?,
+                            expires_at_ms: row.try_get("expires_at_ms")?,
+                            record_json: row.try_get("record_json")?,
+                            signature_hex: row.try_get("signature_hex")?,
+                            recorded_at_ms: row.try_get("recorded_at_ms")?,
+                        });
+                    }
+
+                    let wm_rows = sqlx::query(
+                        "SELECT project_id, subject_pubkey, max_observed_at_ms, max_generation, updated_at_ms
+                         FROM membership_watermarks WHERE project_id = ?
+                         ORDER BY subject_pubkey ASC",
+                    )
+                    .bind(pid)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    for row in wm_rows {
+                        membership_watermarks.push(ExportedMembershipWatermarkRow {
+                            project_id: row.try_get("project_id")?,
+                            subject_pubkey: row.try_get("subject_pubkey")?,
+                            max_observed_at_ms: row.try_get("max_observed_at_ms")?,
+                            max_generation: row.try_get("max_generation")?,
+                            updated_at_ms: row.try_get("updated_at_ms")?,
+                        });
+                    }
+                }
+            }
+
+            // Export ONLY per-project channel sequence counters (`seq.<project_id>.<channel_id>`),
+            // filtering in Rust to avoid SQL LIKE wildcard surprises and dotted-prefix sibling leaks.
+            let own_channel_ids: BTreeSet<&str> = channels
+                .iter()
+                .map(|c| c.channel_id.as_str())
+                .collect();
+            let other_projects: Vec<String> =
+                sqlx::query_scalar("SELECT project_id FROM projects WHERE project_id != ?")
+                    .bind(pid)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            let dot_prefix = format!("{pid}.");
+            let sibling_seq_prefixes: Vec<String> = other_projects
+                .into_iter()
+                .filter(|op| op.starts_with(&dot_prefix))
+                .map(|op| format!("seq.{op}."))
+                .collect();
+            let other_channel_rows: Vec<(String, String)> =
+                sqlx::query_as("SELECT project_id, channel_id FROM channels WHERE project_id != ?")
+                    .bind(pid)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            let other_seq_keys: BTreeSet<String> = other_channel_rows
+                .into_iter()
+                .map(|(op, och)| format!("seq.{op}.{och}"))
+                .collect();
+            let seq_rows =
+                sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'seq.%' ORDER BY k ASC")
+                    .fetch_all(&mut *conn)
+                    .await?;
+            let mut channel_seqs = Vec::new();
+            for row in seq_rows {
+                let k: String = row.try_get("k")?;
+                if is_scoped_channel_seq_key(pid, &k, &own_channel_ids)
+                    && !other_seq_keys.contains(&k)
+                    && !sibling_seq_prefixes.iter().any(|pref| k.starts_with(pref))
+                {
+                    channel_seqs.push(ExportedChannelSeq {
+                        key: k,
+                        value: row.try_get("v")?,
                     });
                 }
             }
-        }
 
-        // Export ONLY per-project channel sequence counters (`seq.<project_id>.<channel_id>`),
-        // filtering in Rust to avoid SQL LIKE wildcard surprises and dotted-prefix sibling leaks.
-        let own_channel_ids: BTreeSet<&str> = channels
-            .iter()
-            .map(|c| c.channel_id.as_str())
-            .chain(messages.iter().map(|m| m.channel_id.as_str()))
-            .collect();
-        let other_projects: Vec<String> =
-            sqlx::query_scalar("SELECT project_id FROM projects WHERE project_id != ?")
-                .bind(pid)
-                .fetch_all(&self.pool)
-                .await?;
-        let dot_prefix = format!("{pid}.");
-        let sibling_seq_prefixes: Vec<String> = other_projects
-            .into_iter()
-            .filter(|op| op.starts_with(&dot_prefix))
-            .map(|op| format!("seq.{op}."))
-            .collect();
-        let other_channel_rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT project_id, channel_id FROM channels WHERE project_id != ?")
-                .bind(pid)
-                .fetch_all(&self.pool)
-                .await?;
-        let other_seq_keys: BTreeSet<String> = other_channel_rows
-            .into_iter()
-            .map(|(op, och)| format!("seq.{op}.{och}"))
-            .collect();
-        let seq_rows =
-            sqlx::query("SELECT k, v FROM local_device WHERE k LIKE 'seq.%' ORDER BY k ASC")
-                .fetch_all(&self.pool)
-                .await?;
-        let mut channel_seqs = Vec::new();
-        for row in seq_rows {
-            let k: String = row.try_get("k")?;
-            if is_scoped_channel_seq_key(pid, &k, &own_channel_ids)
-                && !other_seq_keys.contains(&k)
-                && !sibling_seq_prefixes.iter().any(|pref| k.starts_with(pref))
-            {
-                channel_seqs.push(ExportedChannelSeq {
-                    key: k,
-                    value: row.try_get("v")?,
-                });
+            ScopedProjectBackup::seal(ScopedProjectBackupPayload {
+                schema: SCOPED_BACKUP_SCHEMA,
+                project_id: pid.to_owned(),
+                exported_at_ms: now_ms(),
+                additive_schema_version,
+                project,
+                peers,
+                channels,
+                messages,
+                tasks,
+                boost_sessions,
+                file_leases,
+                telemetry_events,
+                thread_projections,
+                turn_projections,
+                turn_item_projections,
+                checkpoint_projections,
+                worktree_projections,
+                project_memberships,
+                membership_watermarks,
+                channel_seqs,
+            })
+        }
+        .await;
+
+        match outcome {
+            Ok(backup) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(backup)
+            }
+            Err(err) => {
+                sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
+                Err(err)
             }
         }
-
-        ScopedProjectBackup::seal(ScopedProjectBackupPayload {
-            schema: SCOPED_BACKUP_SCHEMA,
-            project_id: pid.to_owned(),
-            exported_at_ms: now_ms(),
-            additive_schema_version,
-            project,
-            peers,
-            channels,
-            messages,
-            tasks,
-            boost_sessions,
-            file_leases,
-            telemetry_events,
-            thread_projections,
-            turn_projections,
-            turn_item_projections,
-            checkpoint_projections,
-            worktree_projections,
-            project_memberships,
-            membership_watermarks,
-            channel_seqs,
-        })
     }
 
     /// Restore a verified [`ScopedProjectBackup`] into this replica atomically.
@@ -2615,11 +2669,114 @@ impl Store {
             });
         }
 
+        self.restore_project_scope_inner::<fn(
+            Option<&str>,
+            &[ExportedProjectMembershipRow],
+            &[ExportedMembershipWatermarkRow],
+        ) -> Result<(), StoreError>>(backup, None)
+            .await
+    }
+
+    /// Restore a verified [`ScopedProjectBackup`] into this replica atomically
+    /// only after matching `expected_project_id` and validating authority pin
+    /// and membership/watermark rows inside the write transaction.
+    ///
+    /// Preserves all unrelated projects and all private device keys in
+    /// `local_device`. Reads the pinned membership authority from
+    /// `local_device` (`project_membership_authority.v1.<hex(project_id)>`)
+    /// under `BEGIN IMMEDIATE` and runs `verify_authority_and_records` before
+    /// any `INSERT` or `UPDATE`. Any error rolls back the entire transaction
+    /// with zero changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on project mismatch, integrity failure,
+    /// unsupported schema, verifier callback error, or database transaction
+    /// failure.
+    pub async fn restore_project_scope_verified<F>(
+        &self,
+        expected_project_id: &str,
+        backup: &ScopedProjectBackup,
+        verify_authority_and_records: F,
+    ) -> Result<ProjectRestoreReport, StoreError>
+    where
+        F: FnOnce(
+            Option<&str>,
+            &[ExportedProjectMembershipRow],
+            &[ExportedMembershipWatermarkRow],
+        ) -> Result<(), StoreError>,
+    {
+        let expected = expected_project_id.trim();
+        if expected.is_empty()
+            || expected != expected_project_id
+            || expected != backup.payload.project_id
+            || expected != backup.payload.project.project_id
+        {
+            return Err(StoreError::Protocol(peerpact_proto::ProtoError::new(
+                ErrorCode::ConsentRequired,
+                format!(
+                    "restore_project_mismatch: expected '{expected_project_id}', archive has '{}'",
+                    backup.payload.project_id
+                ),
+            )));
+        }
+        backup.verify_integrity()?;
+        let p = &backup.payload;
+        let target_ver = self.additive_schema_version().await?;
+        if p.additive_schema_version > target_ver {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: p.additive_schema_version,
+                max_supported: target_ver,
+            });
+        }
+
+        self.restore_project_scope_inner(backup, Some(verify_authority_and_records))
+            .await
+    }
+
+    async fn restore_project_scope_inner<F>(
+        &self,
+        backup: &ScopedProjectBackup,
+        verify_authority_and_records: Option<F>,
+    ) -> Result<ProjectRestoreReport, StoreError>
+    where
+        F: FnOnce(
+            Option<&str>,
+            &[ExportedProjectMembershipRow],
+            &[ExportedMembershipWatermarkRow],
+        ) -> Result<(), StoreError>,
+    {
+        let p = &backup.payload;
+        let pid = p.project_id.as_str();
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
-        let pid = p.project_id.as_str();
         let outcome = async {
+            let target_ver = inspect_additive_schema_in_tx(&mut conn).await?;
+            if p.additive_schema_version > target_ver {
+                return Err(StoreError::UnsupportedSchemaVersion {
+                    found: p.additive_schema_version,
+                    max_supported: target_ver,
+                });
+            }
+
+            if let Some(verify) = verify_authority_and_records {
+                let auth_key = format!(
+                    "project_membership_authority.v1.{}",
+                    encode_hex_lower(pid.as_bytes())
+                );
+                let raw_pin: Option<String> =
+                    sqlx::query_scalar("SELECT v FROM local_device WHERE k = ?")
+                        .bind(&auth_key)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                verify(
+                    raw_pin.as_deref(),
+                    &p.project_memberships,
+                    &p.membership_watermarks,
+                )?;
+            }
+
             sqlx::query(
                 "INSERT INTO projects (
                     project_id, name, repo_url, repo_owner, repo_name, content_key_wrapped,
@@ -3371,6 +3528,67 @@ impl Store {
             }
         }
     }
+}
+
+async fn inspect_additive_schema_in_tx(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<u32, StoreError> {
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master \
+         WHERE type = 'table' AND name = 'schema_migrations'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if exists == 0 {
+        return Ok(1);
+    }
+
+    let rows =
+        sqlx::query("SELECT version, name, checksum FROM schema_migrations ORDER BY version ASC")
+            .fetch_all(&mut *conn)
+            .await?;
+
+    let mut highest = 1u32;
+    for row in rows {
+        let version_i: i64 = row.try_get("version")?;
+        let name: String = row.try_get("name")?;
+        let checksum: String = row.try_get("checksum")?;
+        let version = u32::try_from(version_i).map_err(|_| StoreError::MigrationFailed {
+            version: 0,
+            message: format!("invalid negative schema_migrations version {version_i}"),
+        })?;
+        if version > schema::CURRENT_ADDITIVE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: version,
+                max_supported: schema::CURRENT_ADDITIVE_SCHEMA_VERSION,
+            });
+        }
+        if version < 2 {
+            return Err(StoreError::MigrationFailed {
+                version,
+                message: format!("unexpected v1 or invalid ledger version {version}"),
+            });
+        }
+        let Some(spec) = schema::ADDITIVE_MIGRATIONS
+            .iter()
+            .find(|s| s.version == version)
+        else {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: version,
+                max_supported: schema::CURRENT_ADDITIVE_SCHEMA_VERSION,
+            });
+        };
+        let expected = schema::migration_checksum(spec.sql);
+        if name != spec.name || checksum != expected {
+            return Err(StoreError::MigrationChecksumMismatch {
+                version,
+                expected,
+                found: checksum,
+            });
+        }
+        highest = highest.max(version);
+    }
+    Ok(highest)
 }
 
 fn restore_path_conflict(detail: String) -> StoreError {

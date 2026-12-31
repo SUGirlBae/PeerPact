@@ -444,6 +444,15 @@ pub(crate) struct RelayTelemetryEntry {
     pub failures: u64,
 }
 
+/// Outcome of feeding non-sealed relay bytes into the pairing layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayPairingOutcome {
+    /// Payload was ignored or had no verified pairing-proof outcome.
+    Unknown,
+    /// A `PairingProof` passed signature verification and completed host pairing.
+    PairingProofVerified,
+}
+
 /// Local aggregate relay delivery outcomes, counting attempts rather than
 /// unique messages. The key is the configured subscription project, not the
 /// unauthenticated relay-supplied envelope identifiers.
@@ -456,6 +465,7 @@ struct RelayInboundEvidence {
     permanent_rejected: u64,
     transient_deferred: u64,
     resolution_unknown: u64,
+    pairing_proof_received: u64,
     // Closed ErrorCode vocabulary only; no relay-provided strings or payloads.
     sealed_error_codes: BTreeMap<&'static str, u64>,
     pairing_error_codes: BTreeMap<&'static str, u64>,
@@ -2070,13 +2080,10 @@ impl Node {
         }
     }
 
-    /// Count one local relay delivery attempt without treating queue resolution
-    /// or permanent rejection as evidence of recipient persistence.
-    pub(crate) fn record_relay_inbound_evidence(
+    fn update_relay_inbound_evidence(
         &self,
         project_id: &str,
-        evidence: DeliveryEvidence,
-        error_stage: Option<(Option<peerpact_proto::FrameKind>, ErrorCode)>,
+        update: impl FnOnce(&mut RelayInboundEvidence),
     ) {
         if let Ok(mut entries) = self.relay_inbound_evidence.lock() {
             let pos = entries
@@ -2088,6 +2095,23 @@ impl Node {
                         project_id: project_id.to_owned(),
                         ..Default::default()
                     });
+            update(&mut entry);
+            entries.push(entry);
+            if entries.len() > 256 {
+                entries.remove(0);
+            }
+        }
+    }
+
+    /// Count one local relay delivery attempt without treating queue resolution
+    /// or permanent rejection as evidence of recipient persistence.
+    pub(crate) fn record_relay_inbound_evidence(
+        &self,
+        project_id: &str,
+        evidence: DeliveryEvidence,
+        error_stage: Option<(Option<peerpact_proto::FrameKind>, ErrorCode)>,
+    ) {
+        self.update_relay_inbound_evidence(project_id, |entry| {
             let counter = match evidence {
                 DeliveryEvidence::RecipientPersistedLocal => &mut entry.recipient_board_persisted,
                 DeliveryEvidence::RecipientAppliedLocal => &mut entry.recipient_other_applied,
@@ -2115,11 +2139,14 @@ impl Node {
                     *count = count.saturating_add(1);
                 }
             }
-            entries.push(entry);
-            if entries.len() > 256 {
-                entries.remove(0);
-            }
-        }
+        });
+    }
+
+    /// Count one signature-verified inbound `PairingProof` handled on a relay route.
+    pub(crate) fn record_relay_pairing_proof_received(&self, project_id: &str) {
+        self.update_relay_inbound_evidence(project_id, |entry| {
+            entry.pairing_proof_received = entry.pairing_proof_received.saturating_add(1);
+        });
     }
 
     /// Remove a stopped relay subscription's telemetry entry.
@@ -3829,6 +3856,29 @@ impl Node {
         let now = peerpact_store::now_ms();
         match crate::peer::exchange::joiner_complete(&mut pending, &self.identity, &response, now) {
             Ok((proof, session, peer)) => {
+                let peer_fp = peer.fingerprint.to_hex();
+                if let Err(code) = self
+                    .record_peer(
+                        &response.project_id,
+                        &peer,
+                        "pending",
+                        &response.role,
+                        response.display_name.as_deref(),
+                        response.github.username.as_deref(),
+                    )
+                    .await
+                {
+                    if let Ok(mut state) = self.peer.state.lock() {
+                        state.pairing_response = None;
+                    }
+                    let _cleared = self.clear_local_key(KEY_PAIR_JOINER_RESPONSE).await;
+                    tracing::warn!(
+                        code = code.as_str(),
+                        peer = %peer_fp,
+                        "could not persist paired peer in pair_join"
+                    );
+                    return mcp::err(code, "could not persist paired peer");
+                }
                 if let Ok(mut state) = self.peer.state.lock() {
                     // The exchange is spent: `finish` consumed it, and keeping it would
                     // let a stale share be offered again. The host's answer is spent too,
@@ -3839,7 +3889,6 @@ impl Node {
                 if let Err(err) = self.clear_local_key(KEY_PAIR_JOINER_RESPONSE).await {
                     tracing::warn!(error = %err, "failed to clear persisted joiner response");
                 }
-                let peer_fp = peer.fingerprint.to_hex();
                 let (persisted_extra_snaps, persisted_was_revoked) = self
                     .load_persisted_session_snapshots_for_reconcile(&peer_fp, &response.project_id)
                     .await;
@@ -3857,15 +3906,6 @@ impl Node {
                     &peer_fp,
                     &persisted_extra_snaps,
                     persisted_was_revoked,
-                )
-                .await;
-                self.record_peer(
-                    &response.project_id,
-                    &peer,
-                    "pending",
-                    &response.role,
-                    response.display_name.as_deref(),
-                    response.github.username.as_deref(),
                 )
                 .await;
                 drop(membership_guard);
@@ -12152,10 +12192,13 @@ impl Node {
     /// Record a peer in the `peers` table, creating the project row it references.
     ///
     /// The row is what `peerpact_peer_list` and `peerpact_pair_approve` operate on, so
-    /// a pairing that does not write it would leave a peer reachable on the wire and
-    /// invisible to the operator. A failure here is not fatal to the exchange (the
-    /// session is already live) but it is logged, because a silent miss would make
-    /// the approve command report `no pending peer` for a peer that exists.
+    /// a pairing that does not write it must fail rather than leaving a peer live in
+    /// memory while reporting completion without a durable record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error code when creating the project row or writing the
+    /// peer row fails.
     async fn record_peer(
         &self,
         project_id: &str,
@@ -12164,14 +12207,14 @@ impl Node {
         role: &str,
         display_name: Option<&str>,
         github_username: Option<&str>,
-    ) {
+    ) -> Result<(), ErrorCode> {
         if let Err(err) = self
             .store
             .upsert_project(project_id, project_id, None)
             .await
         {
             tracing::warn!(error = %err, "could not create the project row for a peer");
-            return;
+            return Err(err.code().unwrap_or(ErrorCode::HashMismatch));
         }
         // A malformed key is a peer we cannot pin; storing zero bytes keeps the row
         // consistent (`pubkey` is NOT NULL) and the fingerprint is the real index.
@@ -12212,7 +12255,11 @@ impl Node {
         .await;
         if let Err(err) = result {
             tracing::warn!(error = %err, "could not record a paired peer");
+            return Err(StoreError::Sqlx(err)
+                .code()
+                .unwrap_or(ErrorCode::HashMismatch));
         }
+        Ok(())
     }
 
     /// Persist one telemetry event. Returns whether it was a new row.
@@ -17141,7 +17188,7 @@ impl Node {
         &self,
         bytes: &[u8],
         relay_project: &str,
-    ) -> Result<(), ErrorCode> {
+    ) -> Result<RelayPairingOutcome, ErrorCode> {
         if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
             if value.get("signature").is_some() && value.get("project_id").is_none() {
                 let pending = self
@@ -17172,7 +17219,7 @@ impl Node {
                 }
             }
         }
-        self.observe_relay_bytes(bytes).await
+        self.observe_relay_bytes_outcome(bytes).await
     }
 
     /// Feed a relay-delivered payload that is not a sealed frame to the pairing layer.
@@ -17186,24 +17233,31 @@ impl Node {
     /// Returns the pairing layer's refusal, so a host that is mid-exchange can report
     /// a bad share rather than dropping it silently.
     pub async fn observe_relay_bytes(&self, bytes: &[u8]) -> Result<(), ErrorCode> {
+        self.observe_relay_bytes_outcome(bytes).await.map(|_| ())
+    }
+
+    async fn observe_relay_bytes_outcome(
+        &self,
+        bytes: &[u8],
+    ) -> Result<RelayPairingOutcome, ErrorCode> {
         let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-            return Ok(());
+            return Ok(RelayPairingOutcome::Unknown);
         };
         let Some(object) = value.as_object() else {
-            return Ok(());
+            return Ok(RelayPairingOutcome::Unknown);
         };
         // A sealed frame also has a `signature`, so it would decode as a
         // `PairingProof` — serde ignores unknown fields. Checking for the frame's own
         // routing header first is what keeps the two shapes apart.
         if object.contains_key("header") {
-            return Ok(());
+            return Ok(RelayPairingOutcome::Unknown);
         }
         // A host's answer: the joiner cannot complete the exchange inside this loop
         // (that needs the tool call, and the tool result), so the answer is stashed and
         // `peerpact_pair_join` picks it up on its next invocation.
         if object.contains_key("spake2_share") && object.contains_key("role") {
             let Ok(response) = serde_json::from_value::<PairingResponse>(value) else {
-                return Ok(());
+                return Ok(RelayPairingOutcome::Unknown);
             };
             let _membership_guard = self.auth_membership_lock.lock().await;
             self.verify_legacy_pair_scope(&response.project_id, &response.identity)
@@ -17221,7 +17275,7 @@ impl Node {
                         && pending.project_id == response.project_id
                         && pending.is_live(peerpact_store::now_ms())
                 }) {
-                    return Ok(());
+                    return Ok(RelayPairingOutcome::Unknown);
                 }
                 if let Some(slot) = state.relay_pair_reply.as_ref() {
                     if slot.host == response.fingerprint().to_hex()
@@ -17231,7 +17285,7 @@ impl Node {
                             let _delivered = slot.sender.send(response);
                         }
                     }
-                    return Ok(());
+                    return Ok(RelayPairingOutcome::Unknown);
                 }
             }
             if let Ok(encoded) = serde_json::to_string(&response) {
@@ -17243,13 +17297,13 @@ impl Node {
             if let Ok(mut state) = self.peer.state.lock() {
                 state.pairing_response = Some(response);
             }
-            return Ok(());
+            return Ok(RelayPairingOutcome::Unknown);
         }
         // A joiner's opening message: the host can answer without any further input,
         // so it does so here and leaves the response for the relay client to send.
         if object.contains_key("spake2_share") {
             let Ok(request) = serde_json::from_value::<PairingRequest>(value) else {
-                return Ok(());
+                return Ok(RelayPairingOutcome::Unknown);
             };
             let answer = self.host_pair_answer(&request).await?;
             let body = serde_json::to_vec(&answer).map_err(|_| ErrorCode::HashMismatch)?;
@@ -17258,11 +17312,11 @@ impl Node {
                     .submit(&request.project_id, &request.fingerprint().to_hex(), &body)
                     .await;
             }
-            return Ok(());
+            return Ok(RelayPairingOutcome::Unknown);
         }
         if object.contains_key("signature") {
             let Ok(proof) = serde_json::from_value::<PairingProof>(value) else {
-                return Ok(());
+                return Ok(RelayPairingOutcome::Unknown);
             };
             let _outcome = self.host_pair_complete(&proof).await?;
             if self.kill_switch.guard().is_ok()
@@ -17271,8 +17325,9 @@ impl Node {
             {
                 let _flushed = self.flush_outbox().await;
             }
+            return Ok(RelayPairingOutcome::PairingProofVerified);
         }
-        Ok(())
+        Ok(RelayPairingOutcome::Unknown)
     }
 
     /// Answer a joiner's [`PairingRequest`] as the host.
@@ -17458,6 +17513,28 @@ impl Node {
                     }
                     return Err(code);
                 }
+                // Persist the peer row before mutating live session state,
+                // host pairing records, audit log, or telemetry so a SQLite
+                // write failure never reports false pairing completion or
+                // leaves an unpersisted session behind.
+                if let Err(code) = self
+                    .record_peer(
+                        &request.project_id,
+                        &established.peer,
+                        &established.trust_state,
+                        &established.role,
+                        request.display_name.as_deref(),
+                        request.github_username.as_deref(),
+                    )
+                    .await
+                {
+                    if let Ok(mut state) = self.peer.state.lock() {
+                        if state.pending.is_none() {
+                            state.pending = Some(pending);
+                        }
+                    }
+                    return Err(code);
+                }
                 if let Ok(mut state) = self.peer.state.lock() {
                     state.host_request = None;
                     state.codes.remove(&spent_code);
@@ -17490,15 +17567,6 @@ impl Node {
                     &fingerprint,
                     &persisted_extra_snaps,
                     persisted_was_revoked,
-                )
-                .await;
-                self.record_peer(
-                    &request.project_id,
-                    &established.peer,
-                    &established.trust_state,
-                    &established.role,
-                    request.display_name.as_deref(),
-                    request.github_username.as_deref(),
                 )
                 .await;
                 drop(membership_guard);
@@ -19165,7 +19233,8 @@ mod tests {
         node.install_persisted_session(&peer.public(), "p", "observer", session)
             .await;
         node.record_peer("p", &peer.public(), "pinned", "observer", None, None)
-            .await;
+            .await
+            .unwrap();
 
         let args = json!({"to":fp.to_ascii_uppercase()});
         let ack = async {
@@ -19271,7 +19340,8 @@ mod tests {
                 None,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
         node_b
             .record_peer(
                 "p",
@@ -19281,7 +19351,8 @@ mod tests {
                 None,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
         (node_a, node_b, dir_a, dir_b)
     }
 
@@ -20655,7 +20726,8 @@ mod tests {
         let fp = peer.fingerprint().to_hex();
         for project in ["p-one", "p-two", "p-three"] {
             node.record_peer(project, &peer.public(), "pinned", "observer", None, None)
-                .await;
+                .await
+                .unwrap();
         }
         let first = node
             .probe_one("p-one", &fp, "unknown", std::time::Duration::from_millis(1))
@@ -21836,7 +21908,8 @@ mod tests {
                 None,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
         let stored_name: String = sqlx::query_scalar(
             "SELECT display_name FROM peers WHERE project_id = 'proj-persisted' AND fingerprint = ?",
         )

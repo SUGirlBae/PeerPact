@@ -119,6 +119,9 @@ enum Command {
     },
     /// Restore one project's scoped replica state from a checksum-verified JSON file.
     ProjectRestore {
+        /// Independently expected target project identifier.
+        #[arg(long)]
+        project_id: String,
         /// Input JSON file path (`-` for stdin).
         #[arg(long = "in")]
         in_path: PathBuf,
@@ -955,13 +958,217 @@ async fn run_project_export(
     Ok(true)
 }
 
+fn ct_eq_hex(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn restore_guard_err(
+    code: peerpact_proto::ErrorCode,
+    marker: &str,
+    detail: String,
+) -> peerpact_store::StoreError {
+    peerpact_store::StoreError::Protocol(peerpact_proto::ProtoError::new(
+        code,
+        format!("{marker}: {detail}"),
+    ))
+}
+
+fn verify_restore_authority_and_records(
+    expected_project_id: &str,
+    raw_pin: Option<&str>,
+    memberships: &[peerpact_store::ExportedProjectMembershipRow],
+    watermarks: &[peerpact_store::ExportedMembershipWatermarkRow],
+) -> Result<(), peerpact_store::StoreError> {
+    use peerpact_crypto::fingerprint_of;
+    use peerpact_crypto::membership::{
+        parse_verifying_key_hex, MembershipError, SignedMembershipRecord,
+    };
+    use peerpact_node::roster::ProjectAuthorityPin;
+    use peerpact_proto::ErrorCode;
+
+    // Matches roster.rs::PROJECT_CLOCK_SENTINEL written alongside every pin and membership apply.
+    const PROJECT_CLOCK_SENTINEL: &str = "__project_clock__";
+    const MAX_MEMBERSHIP_JSON_BYTES: usize = 16_384;
+
+    if memberships.is_empty() && watermarks.is_empty() {
+        return Ok(());
+    }
+
+    let Some(raw_pin) = raw_pin else {
+        return Err(restore_guard_err(
+            ErrorCode::ConsentRequired,
+            "restore_pin_missing",
+            format!(
+                "project '{expected_project_id}' has membership/watermark records but no local pinned authority"
+            ),
+        ));
+    };
+
+    let pin: ProjectAuthorityPin = serde_json::from_str(raw_pin).map_err(|_| {
+        restore_guard_err(
+            ErrorCode::HashMismatch,
+            "restore_record_invalid",
+            "local project authority pin JSON is malformed".to_owned(),
+        )
+    })?;
+    if pin.project_id != expected_project_id || pin.pinned_at_ms <= 0 {
+        return Err(restore_guard_err(
+            ErrorCode::HashMismatch,
+            "restore_record_invalid",
+            "local project authority pin scope or timestamp is invalid".to_owned(),
+        ));
+    }
+    let pin_vk = parse_verifying_key_hex(&pin.authority_pubkey).map_err(|_| {
+        restore_guard_err(
+            ErrorCode::HashMismatch,
+            "restore_record_invalid",
+            "local project authority pin public key is invalid".to_owned(),
+        )
+    })?;
+    let expected_pin_fp = fingerprint_of(&pin_vk.to_bytes()).to_hex();
+    if !ct_eq_hex(&pin.authority_fp, &expected_pin_fp) {
+        return Err(restore_guard_err(
+            ErrorCode::HashMismatch,
+            "restore_record_invalid",
+            "local project authority pin fingerprint mismatch".to_owned(),
+        ));
+    }
+
+    for wm in watermarks {
+        if wm.project_id != expected_project_id || wm.max_generation < 0 {
+            return Err(restore_guard_err(
+                ErrorCode::HashMismatch,
+                "restore_record_invalid",
+                "watermark project_id or max_generation is invalid".to_owned(),
+            ));
+        }
+        if wm.subject_pubkey == PROJECT_CLOCK_SENTINEL {
+            if wm.max_generation != 0 {
+                return Err(restore_guard_err(
+                    ErrorCode::HashMismatch,
+                    "restore_record_invalid",
+                    "project clock watermark must have max_generation 0".to_owned(),
+                ));
+            }
+        } else if parse_verifying_key_hex(&wm.subject_pubkey).is_err() {
+            return Err(restore_guard_err(
+                ErrorCode::HashMismatch,
+                "restore_record_invalid",
+                "watermark subject_pubkey is not a valid lowercase 64-hex Ed25519 key".to_owned(),
+            ));
+        }
+    }
+
+    for row in memberships {
+        if row.project_id != expected_project_id {
+            return Err(restore_guard_err(
+                ErrorCode::HashMismatch,
+                "restore_record_invalid",
+                "membership row project_id does not match expected project".to_owned(),
+            ));
+        }
+        if row.record_json.len() > MAX_MEMBERSHIP_JSON_BYTES {
+            return Err(restore_guard_err(
+                ErrorCode::HashMismatch,
+                "restore_record_invalid",
+                "membership record_json exceeds size limit".to_owned(),
+            ));
+        }
+        let record: SignedMembershipRecord =
+            serde_json::from_str(&row.record_json).map_err(|_| {
+                restore_guard_err(
+                    ErrorCode::HashMismatch,
+                    "restore_record_invalid",
+                    "membership record_json failed to parse".to_owned(),
+                )
+            })?;
+
+        let record_gen = i64::try_from(record.generation).map_err(|_| {
+            restore_guard_err(
+                ErrorCode::HashMismatch,
+                "restore_record_invalid",
+                "membership record generation exceeds i64 range".to_owned(),
+            )
+        })?;
+        let expected_subject_fp = record.subject.fingerprint.to_hex();
+        let columns_match = row.project_id == record.project_id
+            && row.subject_pubkey == record.subject.signing_key
+            && row.subject_fp == expected_subject_fp
+            && row.authority_pubkey == record.authority_pubkey
+            && row.generation == record_gen
+            && row.op == record.op.as_str()
+            && row.role == record.role.as_str()
+            && row.issued_at_ms == record.issued_at_ms
+            && row.expires_at_ms == record.expires_at_ms
+            && ct_eq_hex(&row.signature_hex, &record.signature_hex);
+        if !columns_match {
+            return Err(restore_guard_err(
+                ErrorCode::HashMismatch,
+                "restore_record_invalid",
+                "membership row columns diverge from signed record_json".to_owned(),
+            ));
+        }
+
+        // Compare canonical lowercase authority keys in constant time BEFORE general
+        // signature/scope verification so mismatched authorities report restore_authority_mismatch.
+        let record_auth_lower = record.authority_pubkey.trim().to_ascii_lowercase();
+        if !ct_eq_hex(&record.authority_pubkey, &record_auth_lower)
+            || parse_verifying_key_hex(&record.authority_pubkey).is_err()
+        {
+            return Err(restore_guard_err(
+                ErrorCode::HashMismatch,
+                "restore_record_invalid",
+                "membership record authority_pubkey is not a valid lowercase 64-hex Ed25519 key"
+                    .to_owned(),
+            ));
+        }
+        if !ct_eq_hex(&record.authority_pubkey, &pin.authority_pubkey) {
+            return Err(restore_guard_err(
+                ErrorCode::ConsentRequired,
+                "restore_authority_mismatch",
+                format!(
+                    "membership record authority for subject '{}' does not match pinned authority for '{expected_project_id}'",
+                    row.subject_pubkey
+                ),
+            ));
+        }
+        if let Err(err) =
+            record.verify_signature_and_scope(expected_project_id, &pin.authority_pubkey)
+        {
+            return match err {
+                MembershipError::AuthorityMismatch => Err(restore_guard_err(
+                    ErrorCode::ConsentRequired,
+                    "restore_authority_mismatch",
+                    err.to_string(),
+                )),
+                other => Err(restore_guard_err(
+                    ErrorCode::HashMismatch,
+                    "restore_record_invalid",
+                    other.to_string(),
+                )),
+            };
+        }
+    }
+
+    Ok(())
+}
+
 async fn run_project_restore(
     target_dir: &Path,
+    expected_project_id: &str,
     in_path: &Path,
     mcp_port: u16,
     json_output: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
+    let expected = expected_project_id.trim();
+    if expected.is_empty() || expected != expected_project_id {
+        return Err(format!(
+            "restore_project_mismatch: expected --project-id must be non-empty without surrounding whitespace, got '{expected_project_id}'"
+        )
+        .into());
+    }
     let raw = if in_path == Path::new("-") {
         let mut buf = Vec::new();
         std::io::stdin()
@@ -986,6 +1193,15 @@ async fn run_project_restore(
         std::fs::read(in_path)?
     };
     let backup: peerpact_store::ScopedProjectBackup = serde_json::from_slice(&raw)?;
+    if backup.payload.project_id != expected_project_id
+        || backup.payload.project.project_id != expected_project_id
+    {
+        return Err(format!(
+            "restore_project_mismatch: expected '{expected_project_id}', archive has '{}'",
+            backup.payload.project_id
+        )
+        .into());
+    }
     backup.verify_integrity()?;
 
     #[cfg(not(windows))]
@@ -1019,7 +1235,20 @@ async fn run_project_restore(
         peerpact_node::bound_auth::check_normal_replica_start(&db_path).await?;
     }
     let store = Store::open_with_additive_migrations(&db_path).await?;
-    let report = store.restore_project_scope(&backup).await?;
+    let report = store
+        .restore_project_scope_verified(
+            expected_project_id,
+            &backup,
+            |raw_pin, memberships, watermarks| {
+                verify_restore_authority_and_records(
+                    expected_project_id,
+                    raw_pin,
+                    memberships,
+                    watermarks,
+                )
+            },
+        )
+        .await?;
     emit_json(&serde_json::to_value(&report)?, json_output)?;
     Ok(true)
 }
@@ -1204,9 +1433,14 @@ async fn run_cli(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             let target_dir = state_dir.as_deref().unwrap_or(&data_dir);
             return run_project_export(target_dir, project_id, out, json_output).await;
         }
-        Command::ProjectRestore { in_path, state_dir } => {
+        Command::ProjectRestore {
+            project_id,
+            in_path,
+            state_dir,
+        } => {
             let target_dir = state_dir.as_deref().unwrap_or(&data_dir);
-            return run_project_restore(target_dir, in_path, ports.mcp, json_output).await;
+            return run_project_restore(target_dir, project_id, in_path, ports.mcp, json_output)
+                .await;
         }
         Command::Status => Some(("peerpact_status", json!({}))),
         Command::Auth {
@@ -3566,6 +3800,8 @@ mod tests {
         let rst = Cli::try_parse_from([
             "peerpact-node",
             "project-restore",
+            "--project-id",
+            "alpha",
             "--in",
             "/tmp/alpha.json",
             "--state-dir",
@@ -3575,10 +3811,22 @@ mod tests {
         assert!(matches!(
             rst.command,
             Some(Command::ProjectRestore {
+                ref project_id,
                 state_dir: Some(_),
                 ..
-            })
+            }) if project_id == "alpha"
         ));
+
+        assert!(
+            Cli::try_parse_from([
+                "peerpact-node",
+                "project-restore",
+                "--in",
+                "/tmp/alpha.json"
+            ])
+            .is_err(),
+            "project-restore must require --project-id"
+        );
     }
 
     #[tokio::test]
@@ -3615,8 +3863,26 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
+        let empty_err = run_project_restore(dst_dir.path(), "", &backup_path, free_port, true)
+            .await
+            .expect_err("empty project-id must fail");
         assert!(
-            run_project_restore(dst_dir.path(), &backup_path, free_port, true)
+            empty_err.to_string().contains("restore_project_mismatch"),
+            "{empty_err}"
+        );
+        let mismatch_err =
+            run_project_restore(dst_dir.path(), "other-proj", &backup_path, free_port, true)
+                .await
+                .expect_err("mismatched project-id must fail");
+        assert!(
+            mismatch_err
+                .to_string()
+                .contains("restore_project_mismatch"),
+            "{mismatch_err}"
+        );
+        assert!(!dst_dir.path().join("replica.db").exists());
+        assert!(
+            run_project_restore(dst_dir.path(), "proj-cli", &backup_path, free_port, true)
                 .await
                 .expect("restore")
         );
@@ -3634,7 +3900,7 @@ mod tests {
         parsed["payload"]["project"]["name"] = json!("Tampered");
         std::fs::write(&backup_path, serde_json::to_vec(&parsed).unwrap()).unwrap();
         assert!(
-            run_project_restore(dst_dir.path(), &backup_path, free_port, true)
+            run_project_restore(dst_dir.path(), "proj-cli", &backup_path, free_port, true)
                 .await
                 .is_err()
         );
