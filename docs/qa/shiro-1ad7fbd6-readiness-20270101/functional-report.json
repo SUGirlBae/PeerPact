@@ -1,0 +1,99 @@
+{
+  "schema": "shiro.candidate-functional-evidence.v1",
+  "observed_at_utc": "2027-01-01",
+  "source_commit": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+  "source_tree": "691bc010d9543df7dace88e520889373276cc2e9",
+  "ci": {
+    "run_id": 53080061000,
+    "latest_attempt_jobs_success": 23,
+    "total_jobs": 23,
+    "previous_windows_failure_preserved": true
+  },
+  "artifact": {
+    "id": 18378490153,
+    "bytes": 19480300,
+    "zip_sha256": "e9d7ee8a2b918b0b058b6328be27ad70caf5e76b15a7bea17ff2326922d2b919",
+    "node_sha256": "576fcfc73129ae0dfb13a6c081b71d68276b894426fe2d84aad09e1438d791b9",
+    "relay_sha256": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36",
+    "digest_check": "PASS",
+    "private_copy_preserved": true
+  },
+  "workflow_a": {
+    "scope": "ordinary offline untimed synthetic local functionality, not full acceptance",
+    "result": "PASS",
+    "all_ten_cli_steps_exit_zero": true,
+    "board_result": "PASS",
+    "groups": [
+      {
+        "name": "peers",
+        "before": 1,
+        "after": 1,
+        "equal": true
+      },
+      {
+        "name": "tasks",
+        "before": 0,
+        "after": 0,
+        "equal": true
+      },
+      {
+        "name": "channels",
+        "before": 1,
+        "after": 1,
+        "equal": true
+      },
+      {
+        "name": "messages",
+        "before": 1,
+        "after": 1,
+        "equal": true
+      },
+      {
+        "name": "project_memberships",
+        "before": 0,
+        "after": 0,
+        "equal": true
+      },
+      {
+        "name": "membership_watermarks",
+        "before": 0,
+        "after": 0,
+        "equal": true
+      }
+    ],
+    "matched": 6,
+    "total": 6,
+    "cleanup": true,
+    "archive_unchanged": true,
+    "process_exit_code": 0,
+    "source_of_report": "Transcription of observed aggregate command output; raw synthetic exports and scratch cleaned."
+  },
+  "s3_g9": {
+    "scope": "static and existing CI log review",
+    "result": "PASS",
+    "old_to_new_blobs_unchanged": {
+      "release.yml": "0b8629c8da074750c06b92fbfd0c67b50c7fff4e",
+      "release-trust.mjs": "35efe86c68b715b45f65ecc6218e3b48437778ec",
+      "release-workflow-hardening.test.mjs": "7fe4c94814e5ab0b0495aea1c8574e5688e3cd5e"
+    },
+    "named_checks_passed": 20,
+    "named_checks_total": 20,
+    "plugin_job_ids": [
+      164371983421,
+      164371983672,
+      164371983971,
+      164371984279,
+      164372034231
+    ],
+    "real_signing": "NOT_RUN"
+  },
+  "runtime_gates": {
+    "qa05": "NOT_RUN_BY_SHIRO",
+    "w5": "NOT_RUN_BY_SHIRO",
+    "g8": "NOT_RUN_BY_SHIRO",
+    "crosshost": "NOT_RUN_BY_SHIRO",
+    "release_approved": false
+  },
+  "historical_old_candidate_g8_attempt03": "FAIL preserved",
+  "lead_handoff": "https://github.com/SUGirlBae/PeerPact/issues/12#issuecomment-8272205378"
+}
