@@ -1296,9 +1296,16 @@ pub(crate) async fn reconcile(node: &Node) {
         .bind(&fp)
         .fetch_optional(node.store.pool())
         .await;
-        if !pending.is_ok_and(|row| row.is_none()) {
+        let mismatch_rekey_only = if pending.is_ok_and(|row| row.is_none()) {
+            false
+        } else if node
+            .outbox_blocked_by_hash_mismatch_without_hello(&r.project, &fp)
+            .await
+        {
+            true
+        } else {
             continue;
-        }
+        };
         enum RecoveryWork {
             Packet(PublicIdentity, String, Packet),
             Rekey(PublicIdentity, String),
@@ -1317,13 +1324,17 @@ pub(crate) async fn reconcile(node: &Node) {
             let epoch = node.artifact_session_epoch(&curr.project, &curr.peer);
             if let Some(old) = curr.recovery_epoch {
                 if epoch.is_some_and(|new| new != old) {
-                    curr.recovery_epoch = None;
-                    curr.requested = None;
-                    let packet = schedule_pull(&mut curr).ok().flatten();
-                    if save(&root, &curr).is_err() {
-                        continue;
+                    if mismatch_rekey_only {
+                        None
+                    } else {
+                        curr.recovery_epoch = None;
+                        curr.requested = None;
+                        let packet = schedule_pull(&mut curr).ok().flatten();
+                        if save(&root, &curr).is_err() {
+                            continue;
+                        }
+                        packet.map(|p| RecoveryWork::Packet(curr.peer, curr.project, p))
                     }
-                    packet.map(|p| RecoveryWork::Packet(curr.peer, curr.project, p))
                 } else if now().saturating_sub(curr.request_at) >= REQUEST_RETRY_MS
                     && curr.retries < MAX_RETRIES
                 {
@@ -1350,6 +1361,8 @@ pub(crate) async fn reconcile(node: &Node) {
                     continue;
                 }
                 Some(RecoveryWork::Rekey(curr.peer, curr.project))
+            } else if mismatch_rekey_only {
+                None
             } else {
                 let packet = if curr.next == curr.offer.total() {
                     if finish(node, &root, &mut curr).is_ok() {

@@ -12508,6 +12508,7 @@ impl Node {
             sealed.header.seq,
             peerpact_store::now_ms()
         );
+        let _saved = self.save_peer_session(peer_fp).await;
         match body {
             PeerFrame::Artifact {
                 packet: crate::artifact_transfer::Packet::Data { id, index, .. },
@@ -12577,7 +12578,6 @@ impl Node {
             queued_transport_path,
             tags,
         );
-        let _saved = self.save_peer_session(peer_fp).await;
         Ok(msg_id)
     }
 
@@ -13181,6 +13181,33 @@ impl Node {
             && s.state == SessionState::Established
             && matches!(s.role.as_str(), "owner" | "collaborator"))
         .then_some(s.session_epoch)
+    }
+
+    pub(crate) async fn outbox_blocked_by_hash_mismatch_without_hello(
+        &self,
+        project_id: &str,
+        peer_fp: &str,
+    ) -> bool {
+        let Ok(rows) = sqlx::query_as::<_, (String, i64)>(
+            "SELECT msg_id, (instr(CAST(frame_blob AS TEXT), '\"kind\":\"hello\"') > 0)
+             FROM outbox
+             WHERE acked_at IS NULL AND project_id = ? AND LOWER(peer_fp) = LOWER(?)",
+        )
+        .bind(project_id)
+        .bind(peer_fp)
+        .fetch_all(self.store.pool())
+        .await
+        else {
+            return false;
+        };
+        if rows.is_empty() || rows.iter().any(|(_, is_hello)| *is_hello != 0) {
+            return false;
+        }
+        let Ok(errs) = self.peer.outbox_last_error.lock() else {
+            return false;
+        };
+        rows.iter()
+            .any(|(msg_id, _)| errs.get(msg_id) == Some(&ErrorCode::HashMismatch))
     }
 
     /// Queue the existing signed Hello recovery handshake without invoking a
@@ -16015,7 +16042,8 @@ impl Node {
         let Ok(rows) = rows else {
             return empty;
         };
-        let mut skip_peers: HashSet<String> = self
+        let mut skip_peers: HashSet<String> = HashSet::new();
+        let cooldown_peers_init: HashSet<String> = self
             .peer
             .outbox_retry_until_ms
             .lock()
@@ -16027,6 +16055,7 @@ impl Node {
                     .collect()
             })
             .unwrap_or_default();
+        let mut cooldown_peers = cooldown_peers_init;
 
         #[derive(Clone)]
         struct CandidateRow {
@@ -16079,7 +16108,9 @@ impl Node {
             let to = row.peer_fp;
             let to_norm = to.trim().to_ascii_lowercase();
 
-            if skip_peers.contains(&to_norm) {
+            if skip_peers.contains(&to_norm)
+                || (!row.maybe_hello && cooldown_peers.contains(&to_norm))
+            {
                 prior_unacked_by_peer
                     .entry(to_norm)
                     .or_default()
@@ -16204,6 +16235,7 @@ impl Node {
                 OrphanedHelloInit,
                 SkipPeerDeferred,
             }
+            let bypassed_prior_rows = !prior_for_peer.is_empty();
             let _row_access = self.peer_mutation_access_async(&to_norm).await;
             let pre_action = HELD_INBOUND_PEER_LOCKS
                 .scope(
@@ -16798,6 +16830,49 @@ impl Node {
                                     let _saved = self.save_peer_session(&to_norm).await;
                                 }
                             }
+                            if is_hello && !is_hello_init && bypassed_prior_rows {
+                                let snaps_opt = self.peer.state.lock().ok().and_then(|mut st| {
+                                    let s = st.find_session_mut(&to_norm)?;
+                                    if s.state != SessionState::Established
+                                        || s.project_id != project_id
+                                        || s.is_unconfirmed_candidate()
+                                    {
+                                        return None;
+                                    }
+                                    let mut v = Vec::new();
+                                    for rsnap in
+                                        std::mem::take(&mut s.pending_outbox_reseal_snapshots)
+                                    {
+                                        push_unique_reseal_snapshot(&mut v, rsnap);
+                                    }
+                                    if let Some(ref rb) = s.probe_rollback {
+                                        push_unique_reseal_snapshot(&mut v, rb.snapshot.clone());
+                                    }
+                                    for prev in &s.previous_sessions {
+                                        push_unique_reseal_snapshot(
+                                            &mut v,
+                                            prev.session.snapshot(),
+                                        );
+                                    }
+                                    (!v.is_empty()).then_some(v)
+                                });
+                                if let Some(snaps) = snaps_opt {
+                                    let outcome = self
+                                        .reseal_pending_non_hello_outbox_locked(
+                                            &enqueue_guard,
+                                            &project_id,
+                                            &to_norm,
+                                            &snaps,
+                                            None,
+                                            false,
+                                        )
+                                        .await;
+                                    if outcome.changed || outcome.reordered_tail {
+                                        skip_peers.insert(to_norm.clone());
+                                        epoch_shifted = true;
+                                    }
+                                }
+                            }
                             let meta = self
                                 .peer
                                 .outbox_meta
@@ -17040,6 +17115,103 @@ impl Node {
                                 } else {
                                     PostSubmitFollowup::RecordFailure(code)
                                 }
+                            } else if code == ErrorCode::HashMismatch {
+                                let has_unacked_hello: Option<i64> = sqlx::query_scalar(
+                                    "SELECT 1 FROM outbox
+                                     WHERE acked_at IS NULL
+                                       AND project_id = ?
+                                       AND LOWER(peer_fp) = LOWER(?)
+                                       AND instr(CAST(frame_blob AS TEXT), '\"kind\":\"hello\"') > 0
+                                     LIMIT 1",
+                                )
+                                .bind(&project_id)
+                                .bind(&to_norm)
+                                .fetch_optional(self.store.pool())
+                                .await
+                                .ok()
+                                .flatten();
+                                let snaps_opt = if has_unacked_hello.is_none() {
+                                    serde_json::from_slice::<SealedFrame>(&frame).ok().and_then(
+                                        |sealed| {
+                                            let own_pub = self.public_identity();
+                                            self.peer.state.lock().ok().and_then(|mut st| {
+                                                let s = st.find_session_mut(&to_norm)?;
+                                                if s.state != SessionState::Established
+                                                    || s.project_id != project_id
+                                                    || s.is_unconfirmed_candidate()
+                                                {
+                                                    return None;
+                                                }
+                                                let under_cur =
+                                                    s.session.as_ref().is_some_and(|cur| {
+                                                        crate::peer::frame::recover_own_sealed_frame(
+                                                            &cur.snapshot(),
+                                                            &own_pub,
+                                                            &sealed,
+                                                        )
+                                                        .is_some()
+                                                    });
+                                                if under_cur {
+                                                    return None;
+                                                }
+                                                let mut v = Vec::new();
+                                                for rsnap in &s.pending_outbox_reseal_snapshots {
+                                                    push_unique_reseal_snapshot(
+                                                        &mut v,
+                                                        rsnap.clone(),
+                                                    );
+                                                }
+                                                if let Some(ref rb) = s.probe_rollback {
+                                                    push_unique_reseal_snapshot(
+                                                        &mut v,
+                                                        rb.snapshot.clone(),
+                                                    );
+                                                }
+                                                for prev in &s.previous_sessions {
+                                                    push_unique_reseal_snapshot(
+                                                        &mut v,
+                                                        prev.session.snapshot(),
+                                                    );
+                                                }
+                                                let recoverable = v.iter().any(|sn| {
+                                                    crate::peer::frame::recover_own_sealed_frame(
+                                                        sn, &own_pub, &sealed,
+                                                    )
+                                                    .is_some()
+                                                });
+                                                if recoverable {
+                                                    s.pending_outbox_reseal_snapshots.clear();
+                                                    Some(v)
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        },
+                                    )
+                                } else {
+                                    None
+                                };
+                                if let Some(snaps) = snaps_opt {
+                                    let outcome = self
+                                        .reseal_pending_non_hello_outbox_locked(
+                                            &enqueue_guard,
+                                            &project_id,
+                                            &to_norm,
+                                            &snaps,
+                                            None,
+                                            false,
+                                        )
+                                        .await;
+                                    if outcome.changed {
+                                        skip_peers.insert(to_norm.clone());
+                                        epoch_shifted = true;
+                                        PostSubmitFollowup::Done
+                                    } else {
+                                        PostSubmitFollowup::RecordFailure(code)
+                                    }
+                                } else {
+                                    PostSubmitFollowup::RecordFailure(code)
+                                }
                             } else {
                                 PostSubmitFollowup::RecordFailure(code)
                             }
@@ -17089,7 +17261,15 @@ impl Node {
                         Some(peer_epoch_before),
                     )
                     .await;
-                    skip_peers.insert(to_norm);
+                    if is_hello {
+                        skip_peers.insert(to_norm);
+                    } else {
+                        cooldown_peers.insert(to_norm.clone());
+                        prior_unacked_by_peer
+                            .entry(to_norm)
+                            .or_default()
+                            .push(msg_id);
+                    }
                 }
             }
         }
@@ -24653,5 +24833,171 @@ mod tests {
         assert_eq!(marker["kind"], "pull");
         assert_eq!(marker["transfer_id"], "xfer-m2");
         assert_eq!(marker["index"], 0);
+    }
+
+    #[tokio::test]
+    async fn hello_reply_bypasses_hash_mismatch_head_and_reseals_prior_data() {
+        #[derive(Debug)]
+        struct DirectLoopbackSink {
+            receiver: Arc<Node>,
+        }
+        #[async_trait::async_trait]
+        impl FrameSink for DirectLoopbackSink {
+            async fn submit(
+                &self,
+                _project_id: &str,
+                _to: &str,
+                frame: &[u8],
+            ) -> Result<(), ErrorCode> {
+                let sealed: SealedFrame =
+                    serde_json::from_slice(frame).map_err(|_| ErrorCode::HashMismatch)?;
+                self.receiver
+                    .handle_inbound_frame(&sealed)
+                    .await
+                    .map(|_| ())
+            }
+        }
+
+        let (node_a, node_b, dir_a, _dir_b) = paired_probe_nodes().await;
+        let ws_a = dir_a.path().join("ws_a");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        let ws_a = ws_a.canonicalize().unwrap();
+        std::fs::write(ws_a.join("sample.bin"), b"hello-g8-cut-recovery").unwrap();
+        let bound = node_a
+            .call(
+                "peerpact_workspace_bind",
+                &json!({"project_id": "p", "abs_root": ws_a}),
+            )
+            .await;
+        assert!(crate::mcp::is_ok(&bound), "{bound}");
+
+        let offer = node_a
+            .call(
+                "peerpact_artifact_transfer",
+                &json!({
+                    "project_id": "p",
+                    "action": "offer",
+                    "peer_fp": node_b.device_fp,
+                    "rel_path": "sample.bin"
+                }),
+            )
+            .await;
+        assert!(crate::mcp::is_ok(&offer), "{offer}");
+        let tid = offer["data"]["id"].as_str().unwrap().to_owned();
+
+        // Deliver offer from A to B manually.
+        let offer_blob: Vec<u8> = sqlx::query_scalar(
+            "SELECT frame_blob FROM outbox WHERE acked_at IS NULL ORDER BY rowid ASC LIMIT 1",
+        )
+        .fetch_one(node_a.store.pool())
+        .await
+        .unwrap();
+        let offer_sealed: SealedFrame = serde_json::from_slice(&offer_blob).unwrap();
+        node_b.handle_inbound_frame(&offer_sealed).await.unwrap();
+        sqlx::query("DELETE FROM outbox")
+            .execute(node_a.store.pool())
+            .await
+            .unwrap();
+
+        // B accepts auto=true and sends Pull(0) to A, queueing Data(0) in A's outbox.
+        let accept = node_b
+            .call(
+                "peerpact_artifact_transfer",
+                &json!({
+                    "project_id": "p",
+                    "action": "accept",
+                    "id": tid,
+                    "auto": true
+                }),
+            )
+            .await;
+        assert!(crate::mcp::is_ok(&accept), "{accept}");
+        let pull_blob: Vec<u8> = sqlx::query_scalar(
+            "SELECT frame_blob FROM outbox WHERE acked_at IS NULL ORDER BY rowid ASC LIMIT 1",
+        )
+        .fetch_one(node_b.store.pool())
+        .await
+        .unwrap();
+        let pull_sealed: SealedFrame = serde_json::from_slice(&pull_blob).unwrap();
+        node_a.handle_inbound_frame(&pull_sealed).await.unwrap();
+        sqlx::query("DELETE FROM outbox")
+            .execute(node_b.store.pool())
+            .await
+            .unwrap();
+
+        let (m1_id,): (String,) = sqlx::query_as(
+            "SELECT msg_id FROM outbox WHERE acked_at IS NULL ORDER BY rowid ASC LIMIT 1",
+        )
+        .fetch_one(node_a.store.pool())
+        .await
+        .unwrap();
+
+        // Simulate SIGKILL after save_peer_session bumped B.recv_counter without a receipt.
+        {
+            let mut st = node_b.peer.state.lock().unwrap();
+            let sess = st.find_session_mut(&node_a.device_fp).unwrap();
+            let cipher = sess.session.as_mut().unwrap();
+            let mut snap = cipher.snapshot();
+            snap.recv_counter = snap.recv_counter.saturating_add(1);
+            *cipher = Session::from_snapshot(&snap);
+        }
+
+        let node_b = Arc::new(node_b);
+        node_a.set_sink(Arc::new(DirectLoopbackSink {
+            receiver: Arc::clone(&node_b),
+        }));
+
+        // First flush records HashMismatch on Data(0) and places B in cooldown.
+        assert_eq!(node_a.flush_outbox().await, 0);
+        assert_eq!(
+            node_a
+                .peer
+                .outbox_last_error
+                .lock()
+                .unwrap()
+                .get(&m1_id)
+                .copied(),
+            Some(ErrorCode::HashMismatch)
+        );
+        assert!(node_a
+            .peer
+            .outbox_retry_until_ms
+            .lock()
+            .unwrap()
+            .contains_key(&node_b.device_fp.to_ascii_lowercase()));
+
+        // B initiates authenticated gap recovery Hello(v2:init); A rotates to epoch 1
+        // and queues Hello(v2:reply) behind the failed Data(0) row.
+        node_b
+            .queue_artifact_rekey("p", &node_a.identity.public())
+            .await
+            .unwrap();
+        let init_blob: Vec<u8> = sqlx::query_scalar(
+            "SELECT frame_blob FROM outbox WHERE acked_at IS NULL ORDER BY rowid ASC LIMIT 1",
+        )
+        .fetch_one(node_b.store.pool())
+        .await
+        .unwrap();
+        let init_sealed: SealedFrame = serde_json::from_slice(&init_blob).unwrap();
+        node_a.handle_inbound_frame(&init_sealed).await.unwrap();
+        assert_eq!(node_a.peer_session_epoch(&node_b.device_fp), 1);
+
+        // Immediately flush A while B is still in cooldown: Hello(v2:reply) must bypass
+        // Data(0), rotate B to epoch 1, reseal Data(0) onto epoch 1, and drain A's outbox.
+        let flushed = node_a.flush_outbox().await;
+        assert!(
+            flushed >= 2,
+            "expected hello reply + resealed data, got {flushed}"
+        );
+        assert_eq!(node_a.store.pending_count().await.unwrap(), 0);
+        assert_eq!(node_a.peer_session_epoch(&node_b.device_fp), 1);
+        assert_eq!(node_b.peer_session_epoch(&node_a.device_fp), 1);
+        let status = node_b
+            .call(
+                "peerpact_artifact_transfer",
+                &json!({"project_id": "p", "action": "status", "id": tid}),
+            )
+            .await;
+        assert_eq!(status["data"]["state"], "complete", "{status}");
     }
 }
