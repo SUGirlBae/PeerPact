@@ -1,0 +1,15 @@
+{
+  "status": "PASS",
+  "project_id": "g1xh-pair-ab",
+  "mode": "p2p_only",
+  "bound_v2_established": true,
+  "probe_a_to_b_status": 200,
+  "probe_b_to_a_status": 200,
+  "a_to_b_exact_id_author_project_single_row": true,
+  "b_to_a_reply_exact_id_author_single_row": true,
+  "post_restart_zero_loss_zero_dup": true,
+  "overlay_packets_delta": {
+    "host_a_to_host_b": 17,
+    "host_b_to_host_a": 16
+  }
+}

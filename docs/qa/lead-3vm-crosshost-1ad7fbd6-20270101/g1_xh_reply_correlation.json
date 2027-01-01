@@ -1,0 +1,46 @@
+{
+  "schema": "peerpact.lead.g1xh-reply-correlation-supplement.v1",
+  "parent_evidence_commit": null,
+  "source_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+  "tree_sha": "691bc010d9543df7dace88e520889373276cc2e9",
+  "canonical_artifact_id": 18378490153,
+  "ci_run_id": 53080061000,
+  "node_sha256": "576fcfc73129ae0dfb13a6c081b71d68276b894426fe2d84aad09e1438d791b9",
+  "model_invoked": false,
+  "public_listeners": false,
+  "transport_overlay": "private-l3-tun-over-pinned-ssh",
+  "two_distinct_hosts_verified": true,
+  "hosts": {
+    "host_a": {
+      "uname": "Linux 6.18.60 x86_64",
+      "salted_boot_id_sha256": "6c8866434b264d6bae209778589f042f600867be9c63c1893f026793ce55efaf",
+      "salted_machine_id_sha256": "a0991fe936b53f42d01259433a1eceef08fb5f9a9457a8451d4eb1f5852e8141",
+      "salted_hostkey_sha256": "849899893a33441914702669958f8707d4188e7d3e0aa07b20c9baa7aaa2ef5f",
+      "node_sha256_before": "576fcfc73129ae0dfb13a6c081b71d68276b894426fe2d84aad09e1438d791b9",
+      "node_sha256_after": "576fcfc73129ae0dfb13a6c081b71d68276b894426fe2d84aad09e1438d791b9"
+    },
+    "host_b": {
+      "uname": "Linux 6.18.60 x86_64",
+      "salted_boot_id_sha256": "2108a86d56f9559586ea00003e11bdf4fff22be8c8ad570811470b6b5ed02587",
+      "salted_machine_id_sha256": "db4988ce1c88caabfca435aecffa95364e884ffcf9301c40ac61b2f9fb20ad46",
+      "salted_hostkey_sha256": "68d267c6203dfec3e3a33c6bc85288709d08350e3a6878d4210d77cd847897f2",
+      "node_sha256_before": "576fcfc73129ae0dfb13a6c081b71d68276b894426fe2d84aad09e1438d791b9",
+      "node_sha256_after": "576fcfc73129ae0dfb13a6c081b71d68276b894426fe2d84aad09e1438d791b9"
+    }
+  },
+  "checks": {
+    "p1_to_p2_single_row_exact_id_author_project": true,
+    "p2_to_p1_reply_single_row_exact_id_author": true,
+    "p2_to_p1_reply_project_id_column_match": true,
+    "p2_to_p1_reply_ref_seq_equals_p1_parent_seq": true,
+    "p2_to_p1_sql_parent_join_resolves_orig_msg_id": true,
+    "p2_to_p1_reply_inherited_thread_id_match": true,
+    "post_restart_parent_correlation_and_single_row_preserved": true
+  },
+  "overlay_packets_delta": {
+    "host_a_to_host_b": 17,
+    "host_b_to_host_a": 16
+  },
+  "teardown_verified_vm1_vm2": true,
+  "status": "PASS"
+}

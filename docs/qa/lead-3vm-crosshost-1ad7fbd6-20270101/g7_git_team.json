@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "local_lease_acquired_and_released": true,
+  "assignee_self_verify_refused_code": "consent_required",
+  "task_3vm_distinct_verifier_verified": true,
+  "git_sync_push_ok": true,
+  "git_sync_frames_queued": 1,
+  "git_sync_inbox_staged_count": 1,
+  "git_sync_metadata_recorded": true,
+  "dirty_head_protected": true
+}
