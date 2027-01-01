@@ -1,0 +1,7 @@
+# W6-G8 full 2 GiB — new candidate precommit (NOT_RUN)
+
+Lead authorization: issue #12 comment 8272205378. CI 53080061000 attempt 2 23/23, prior attempt 1 failure retained. Candidate 1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39 tree 691bc010d9543df7dace88e520889373276cc2e9. Canonical CI artifact 18378490153, ZIP 19480300 bytes SHA-256 e9d7ee8a2b918b0b058b6328be27ad70caf5e76b15a7bea17ff2326922d2b919. Node and relay bytes independently match lead manifest. Node 576fcfc73129ae0dfb13a6c081b71d68276b894426fe2d84aad09e1438d791b9, relay b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36.
+
+The plan and runner differ from the prior exact attempt03 only in three pins: source SHA, tree SHA, and node SHA-256. No guard, time, retry, cut, cleanup, or fixture change. Checker unchanged; 7/7 unit tests, 4/4 CLI controls. Hasher f6da158fd50de1b3e1b4bb047b670b45f8cb78269b00985ae7228820ce60de79 matches verified prior copy. The historical e879f0d6 attempt01 setup FAIL, attempt02 BLOCKED/UNVERIFIED, and attempt03 terminal FAIL remain separate. Full G8 on this candidate has not started; QA05 and W5 precede it. No cross-host or release claim.
+
+Same work cap 5220 s and wall cap 5400 s including 180 s cleanup reserve; 2GiB, 32768 chunks, cut 19660..19988, free disk >=10GiB, daemon peak RSS <2GiB, sample gap <=60s. Fresh distinct dedicated fixture, one initial accept, no manual resume, checkpoint/terminal evidence append-only, strict S2 check after actual runtime.

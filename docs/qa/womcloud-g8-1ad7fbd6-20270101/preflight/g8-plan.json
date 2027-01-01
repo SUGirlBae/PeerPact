@@ -1,0 +1,15 @@
+{
+  "source_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+  "tree_sha": "691bc010d9543df7dace88e520889373276cc2e9",
+  "node_sha256": "576fcfc73129ae0dfb13a6c081b71d68276b894426fe2d84aad09e1438d791b9",
+  "hasher_sha256": "f6da158fd50de1b3e1b4bb047b670b45f8cb78269b00985ae7228820ce60de79",
+  "size_bytes": 2147483648,
+  "total_chunks": 32768,
+  "wall_cap_s": 5400,
+  "cleanup_reserve_s": 180,
+  "cut_chunks_min": 19660,
+  "cut_chunks_max": 19988,
+  "min_free_disk_bytes": 10737418240,
+  "rss_cap_kib": 2097152,
+  "max_sample_gap_s": 60
+}
