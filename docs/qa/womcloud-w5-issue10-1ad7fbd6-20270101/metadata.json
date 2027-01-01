@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "scope": "W5 candidate-local synthetic defensive recovery only; no RC/release or cross-host",
+  "candidate": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+  "tree": "691bc010d9543df7dace88e520889373276cc2e9",
+  "harness_donor": "e6b8871a8a48100a2ecdd528314b47a24dc74b28",
+  "donor_tree": "5060a00bd544e51bc5bb42ed4416a91c8d55c0b3",
+  "ci_run": 53080061000,
+  "canonical_artifact_id": 18378490153,
+  "zip_sha256": "e9d7ee8a2b918b0b058b6328be27ad70caf5e76b15a7bea17ff2326922d2b919",
+  "binary_sha256": {
+    "peerpact-node": "576fcfc73129ae0dfb13a6c081b71d68276b894426fe2d84aad09e1438d791b9",
+    "peerpact-relay": "b953ede7791375105b40de4bd4b00d80bd05d566d0041fb1de211b4c61392e36"
+  },
+  "replay_started_utc": "2027-01-01T03:59:40Z",
+  "replay_ended_utc": "2027-01-01T04:01:26Z",
+  "exits": {
+    "export_snapshot_tx": 0,
+    "untimed": 0,
+    "timed": 0,
+    "project_backup_restore_security": 0,
+    "m10_restore_isolation_and_rollback": 0
+  },
+  "b3_helper": {
+    "binary_sha256": "f6da158fd50de1b3e1b4bb047b670b45f8cb78269b00985ae7228820ce60de79",
+    "provenance": "exact prior verified helper f6da158f, upstream/donor pins as prior W5 report"
+  },
+  "adapted_file_sha256": {
+    "recovery_contract.py": "35b7edb2ff788df5531b0a5888f941fa2b04fb54b5b40c30022b11c20d32fc36",
+    "untimed_recovery.py": "1c5dda77933b4ace0e08cca9db121fc5b0d1842b97ec26ee69f948c8553c00d9",
+    "state_fingerprint.py": "b552662f9bcc17e68dd6306c84eb2436fec45164a6093fd5e25ff35c67feef30",
+    "rejection_report.py": "1bca49250c813a82e56d36f36e154257e95094b62319de2551ae4d74b165b4a7",
+    "w5_guard.py": "810babb0c3848a27fc3a5405d736072574f8a1ffa738b47aedd22a55a0ea9793",
+    "test_w5_guard.py": "7a4a31fc691bc52bca2c6f511e06b4df327dabd81850395cd667ba20ef4c7bfa",
+    "recovery_contract.patch": "09f07ca20bcfa9077ae31808b272dceba33c6ec81804539647c36bf8dfc7bc5f"
+  },
+  "original_donor_sha256": {
+    "recovery_contract.py": "90bf469f630025e23ba40da6d15d0c9a593b74ac6b54cd286d1429aa9c6a077a",
+    "untimed_recovery.py": "1c5dda77933b4ace0e08cca9db121fc5b0d1842b97ec26ee69f948c8553c00d9",
+    "state_fingerprint.py": "b552662f9bcc17e68dd6306c84eb2436fec45164a6093fd5e25ff35c67feef30",
+    "rejection_report.py": "1bca49250c813a82e56d36f36e154257e95094b62319de2551ae4d74b165b4a7"
+  },
+  "verifier_sha256": "914790286ce8e0996833e4d7a8a5b5f5cf1686150ddcfc33eb173abb300b2f03",
+  "strict_verifier_exit": 0,
+  "release_approved": false
+}

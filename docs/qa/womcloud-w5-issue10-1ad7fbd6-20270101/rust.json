@@ -1,0 +1,53 @@
+{
+  "source_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+  "tree_sha": "691bc010d9543df7dace88e520889373276cc2e9",
+  "cargo_lock_sha256": "eab4143a35e1274d5616d3df9a34a196cabda2b6a6aaa723b9df029e0dd432a7",
+  "locked_offline": true,
+  "unfiltered": true,
+  "suites": {
+    "export_snapshot_tx": {
+      "exit": 0,
+      "passed": 4,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 0,
+      "tests": {
+        "export_snapshot_after_channels": "ok",
+        "export_unknown_project_rolls_back_read_tx_cleanly": "ok",
+        "restore_project_scope_verified_enforces_project_pin_and_atomicity": "ok",
+        "verify_integrity_rejects_message_with_missing_channel": "ok"
+      }
+    },
+    "m10_restore_isolation_and_rollback": {
+      "exit": 0,
+      "passed": 6,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 0,
+      "tests": {
+        "issue11_dotted_and_wildcard_project_ids_isolate_channel_seq_scope": "ok",
+        "issue11_forged_dotted_channel_and_seq_aliases_fail_closed": "ok",
+        "p0_1_cross_project_collisions_fail_closed_and_leave_proj_b_untouched": "ok",
+        "p0_1_verify_integrity_rejects_orphan_child_projections_and_tampering": "ok",
+        "p0_2_stale_snapshot_cannot_rollback_revoke_watermark_peer_or_seq": "ok",
+        "positive_clean_roundtrip_and_idempotent_rerestore_succeed": "ok"
+      }
+    },
+    "project_backup_restore_security": {
+      "exit": 0,
+      "passed": 6,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 0,
+      "tests": {
+        "cli_project_export_and_restore_refuse_symlink_and_non_regular_inputs": "ok",
+        "cli_project_restore_enforces_issue10_authority_and_record_contract": "ok",
+        "cli_project_restore_preserves_monotonic_seq_and_project_watermarks": "ok",
+        "cli_project_restore_refuses_cross_project_collision_with_json_error": "ok",
+        "cli_project_restore_refuses_stale_snapshot_rollback_and_allows_idempotent_rerestore": "ok",
+        "cli_project_restore_refuses_while_serve_holds_writer_lock_and_recovers_after_stop": "ok"
+      }
+    }
+  },
+  "toolchain": "1.100.1"
+}
