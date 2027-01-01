@@ -21446,7 +21446,6 @@ mod tests {
         let id_a = Identity::generate();
         let id_b = Identity::generate();
         let pub_a = id_a.public();
-        let pub_b = id_b.public();
         let fp_a = id_a.fingerprint();
         let fp_b = id_b.fingerprint();
 
@@ -21490,7 +21489,7 @@ mod tests {
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].result, AuditResult::Denied.as_str());
 
-        // 3. Collaborator mismatched project is rejected; 31st post is RateLimited.
+        // 3. Reject the wrong project and the 31st post in one receiver minute.
         {
             let mut state = node_b.peer.state.lock().unwrap();
             state
@@ -21524,22 +21523,15 @@ mod tests {
             ErrorCode::NotPaired
         );
 
-        for i in 0..MSG_PER_MIN_PER_PEER {
-            let msg = PeerFrame::Board {
-                project_id: "p1".into(),
-                channel: "general".into(),
-                msg_id: format!("m-{i}"),
-                text: "ok".into(),
-                seq: Some(i64::from(i) + 1),
-                mentions: Vec::new(),
-                tags: Vec::new(),
-                markers: Vec::new(),
-                ref_seq: None,
-                ref_msg_id: None,
-                thread_id: None,
-                wake_target: None,
-                attachments: Vec::new(),
-            };
+        // Count admissions in the receiver's fixed UTC minute. The timestamp
+        // passed to seal_frame does not set the receiver's clock.
+        const MINUTE_MS: i64 = 60_000;
+        let first = peerpact_store::now_ms().div_euclid(MINUTE_MS);
+        let mut minute = first;
+        let mut admitted = 0;
+        // At most one rollover and 30 writes per minute, then a mandatory refusal.
+        for i in 0..=2 * MSG_PER_MIN_PER_PEER {
+            let msg = receipt_test_board("p1", &format!("m-{i}"), "ok", i64::from(i) + 1);
             let s = seal_frame(
                 &mut sess_a,
                 &id_a,
@@ -21550,29 +21542,71 @@ mod tests {
                 &msg,
             )
             .unwrap();
-            node_b.handle_inbound_frame(&s).await.unwrap();
+            let outcome = node_b.handle_inbound_frame(&s).await;
+            let now = peerpact_store::now_ms().div_euclid(MINUTE_MS);
+            assert!((minute..=first + 1).contains(&now), "unexpected clock jump");
+            let usage = |m| {
+                node_b
+                    .rate_limiter
+                    .peer_used(&s.header.sender, m * MINUTE_MS)
+            };
+            // The wall clock can tick *after* admission. Only advance once the
+            // receiver actually switched buckets and charged the first write.
+            if now != minute && usage(minute) == 0 {
+                assert_eq!(usage(now), 1);
+                eprintln!("receiver minute changed after {admitted} admitted posts");
+                minute = now;
+                admitted = 0;
+            }
+
+            if admitted == MSG_PER_MIN_PER_PEER {
+                assert_eq!(outcome.unwrap_err(), ErrorCode::RateLimited);
+                assert_eq!(usage(minute), admitted);
+                let rows = node_b
+                    .store
+                    .messages_since("p1", "general", 0, i64::from(i) + 1)
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), i as usize, "refused frame changed the Board");
+                return;
+            }
+            assert_eq!(outcome.unwrap().written, 1);
+            admitted += 1;
+            assert_eq!(usage(minute), admitted);
         }
-        let msg_31 = PeerFrame::Board {
-            project_id: "p1".into(),
-            channel: "general".into(),
-            msg_id: "m-31".into(),
-            text: "too-many".into(),
-            seq: Some(31),
-            mentions: Vec::new(),
-            tags: Vec::new(),
-            markers: Vec::new(),
-            ref_seq: None,
-            ref_msg_id: None,
-            thread_id: None,
-            wake_target: None,
-            attachments: Vec::new(),
-        };
-        let s31 = seal_frame(&mut sess_a, &id_a, &fp_b, "p1", 33, 2000, &msg_31).unwrap();
-        assert_eq!(
-            node_b.handle_inbound_frame(&s31).await.unwrap_err(),
-            ErrorCode::RateLimited
-        );
-        let _ = pub_b;
+        panic!("no same-minute refusal after two complete quotas");
+    }
+
+    #[test]
+    fn inbound_peer_quota_rolls_over_at_the_minute_without_resetting_project_usage() {
+        use crate::rate_limit::LimitKind;
+
+        // One millisecond apart, within the same project hour.
+        const EDGE: i64 = 120_000;
+        for before in 0..=MSG_PER_MIN_PER_PEER {
+            let limiter = RateLimiter::new();
+            for _ in 0..before {
+                limiter.admit("a", "p1", EDGE - 1).unwrap();
+            }
+            if before == MSG_PER_MIN_PER_PEER {
+                let err = limiter.admit("a", "p1", EDGE - 1).unwrap_err();
+                assert_eq!(err.kind, LimitKind::PerPeerMinute);
+                assert_eq!(err.window_resets_at, EDGE);
+            }
+
+            for used in 1..=MSG_PER_MIN_PER_PEER {
+                limiter.admit("a", "p1", EDGE).unwrap();
+                assert_eq!(limiter.peer_used("a", EDGE), used);
+            }
+            let err = limiter.admit("a", "p1", EDGE).unwrap_err();
+            assert_eq!(err.kind, LimitKind::PerPeerMinute);
+            assert_eq!(err.window_resets_at, EDGE + 60_000);
+            assert_eq!(
+                limiter.project_used("p1", EDGE),
+                before + MSG_PER_MIN_PER_PEER
+            );
+            limiter.admit("b", "p1", EDGE).unwrap();
+        }
     }
 
     #[tokio::test]
