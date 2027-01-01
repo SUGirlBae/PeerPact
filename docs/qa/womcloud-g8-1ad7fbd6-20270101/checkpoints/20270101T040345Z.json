@@ -1,0 +1,26 @@
+{
+  "schema": "peerpact.womcloud.g8-checkpoint.v1",
+  "attempt": 1,
+  "source_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+  "tree_sha": "691bc010d9543df7dace88e520889373276cc2e9",
+  "start_utc": "2027-01-01T04:02:13Z",
+  "observed_utc": "2027-01-01T04:03:45Z",
+  "plan_sha256": "c9b7d9d78f2d233d8d15991d9751102fb7ef924e526ac9cd80247128ba9e32b4",
+  "runner_sha256": "c012698b5e54382b81dd747a9dd967354b17c0acf9983695a02d7b73abd69066",
+  "progress": {
+    "status": "RUNNING",
+    "phase": "offer",
+    "elapsed_s": 90.299,
+    "last_observed_chunks": 0,
+    "total_chunks": 32768,
+    "abort": null,
+    "min_free_disk_bytes": 57832058880,
+    "processes_started": 4,
+    "processes_reaped": 2,
+    "peak_sampled_rss_kib": 27008,
+    "initial_accept_count": 0,
+    "cut_observed_chunks": null,
+    "restart_chunks": null,
+    "receiver_killed": false
+  }
+}
