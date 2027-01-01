@@ -1,0 +1,35 @@
+{
+  "commit_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+  "jobs": [
+    {
+      "platform": "ubuntu-x64",
+      "head_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+      "conclusion": "success",
+      "run_id": 53080061000
+    },
+    {
+      "platform": "ubuntu-arm64",
+      "head_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+      "conclusion": "success",
+      "run_id": 53080061000
+    },
+    {
+      "platform": "windows-x64",
+      "head_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+      "conclusion": "success",
+      "run_id": 53080061000
+    },
+    {
+      "platform": "macos-x64",
+      "head_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+      "conclusion": "success",
+      "run_id": 53080061000
+    },
+    {
+      "platform": "macos-arm64",
+      "head_sha": "1ad7fbd6005c65ae7a48a8b1db12fbaa615fdf39",
+      "conclusion": "success",
+      "run_id": 53080061000
+    }
+  ]
+}
