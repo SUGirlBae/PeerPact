@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "cd12ee90ca584be51ad0cac8a050b1b5b2486d1e3e7a98c919bc5b7852499c9d",
+  "tests": {
+    "multi_peer_flush_outbox_under_concurrent_watermark_updates_drops_zero_rows": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 4,
+  "cleanup": "PASS"
+}

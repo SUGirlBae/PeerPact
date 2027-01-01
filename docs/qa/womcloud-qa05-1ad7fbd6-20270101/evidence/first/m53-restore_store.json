@@ -1,0 +1,12 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "d480642db41accace0557180d2faa8306585f7f054a4814452aa90efbad8f590",
+  "tests": {
+    "issue11_dotted_and_wildcard_project_ids_isolate_channel_seq_scope": "ok",
+    "issue11_forged_dotted_channel_and_seq_aliases_fail_closed": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 4,
+  "cleanup": "PASS"
+}

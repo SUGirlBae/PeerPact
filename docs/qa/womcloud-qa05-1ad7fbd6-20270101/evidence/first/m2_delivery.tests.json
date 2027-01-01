@@ -1,0 +1,15 @@
+{
+  "status": "PASS",
+  "exit": 0,
+  "sha256": "2661b6e4a1e31a87bd4f6f12aa0f206269cdb53e905f17b21fa32629260c7b75",
+  "tests": {
+    "graph_observation::tests::actual_three_nodes_see_metadata_only_with_offline_catchup": "ok",
+    "peer::server::tests::relay_inbound_errors_distinguish_transient_retry_from_permanent_reject": "ok",
+    "peer::server::tests::submit_receipt_delivery_evidence_is_transport_only": "ok",
+    "tools::tests::board_delivery_evidence_distinguishes_relay_acceptance_from_recipient_persistence": "ok",
+    "tools::tests::board_delivery_notifies_ui_and_pull_packet_compacts_outbox": "ok"
+  },
+  "failure_locations": [],
+  "filtered": 441,
+  "cleanup": "PASS"
+}
